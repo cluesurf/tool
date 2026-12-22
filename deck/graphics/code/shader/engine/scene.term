@@ -729,6 +729,7 @@ task make-scene-shader-unit
   push(fmain-body, stmt-var('float3', 'viewDir', call-1('normalize', sub-e(mem(mem(id('uFrame'), 'cameraPosition'), 'xyz'), mem(id('input'), 'worldPos')))))
   push(fmain-body, stmt-var('float3', 'sunDir', call-1('normalize', mem(mem(id('uFrame'), 'sunDirection'), 'xyz'))))
   push(fmain-body, stmt-var('float3', 'sunRadiance', mul-e(mem(mem(id('uFrame'), 'sunColor'), 'rgb'), mem(mem(id('uFrame'), 'sunDirection'), 'w'))))
+  push(fmain-body, stmt-var('float', 'dayFactor', call-3('smoothstep', lit-float(1.2), lit-float(2.8), mem(mem(id('uFrame'), 'sunDirection'), 'w'))))
 
   # Surface Mode 40: Weta FX Kora (DigiPro 2026 s5.4.1 & s5.4.2) Volumetric Combustion:
   # Hollow thin stoichiometric reaction shell (eq. 41) + T^4 Planck blackbody + CH* blue premixed log base + Kora crust + dark absorptive creosote soot (ZERO orange fog halo!) + pinpoint embers
@@ -854,11 +855,15 @@ task make-scene-shader-unit
   # Exact radiative transfer (ohinai/fireplace volume.wgsl exact integral: L += Tr * e * (1 - a) / sigma!)
   # Soft SDF wood-surface feather eliminates discrete marching-step contours right where flames lick curved teepee logs!
   push(flame-air-step, stmt-var('float', 'logClear', call-3('smoothstep', lit-float(-0.010), lit-float(0.024), id('dLog'))))
-  push(flame-air-step, stmt-var('float3', 'flameEmit', mul-e(grp(add-e(mul-e(call-1('blackbodyFireColor', id('tempKnorm')), mul-e(id('flameDens'), lit-float(4.6))), id('blueEmit'))), id('logClear'))))
+  push(flame-air-step, stmt-var('float', 'flameGain', call-3('lerp', lit-float(4.6), lit-float(3.6), id('dayFactor'))))
+  push(flame-air-step, stmt-var('float3', 'flameEmit', mul-e(grp(add-e(mul-e(call-1('blackbodyFireColor', id('tempKnorm')), mul-e(id('flameDens'), id('flameGain'))), id('blueEmit'))), id('logClear'))))
   push(flame-air-step, stmt-var('float', 'woodSmokeGlow', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.65), lit-float(1.65), id('h')))))
-  push(flame-air-step, stmt-var('float3', 'smokeScatter', mul-e(grp(add-e(mul-e(call-3('float3', lit-float(0.070), lit-float(0.044), lit-float(0.030)), id('woodSmokeGlow')), call-3('float3', lit-raw-float('0.008'), lit-raw-float('0.012'), lit-raw-float('0.018')))), mul-e(id('sootDens'), id('logClear')))))
+  push(flame-air-step, stmt-var('float3', 'smokeColNight', add-e(mul-e(call-3('float3', lit-float(0.070), lit-float(0.044), lit-float(0.030)), id('woodSmokeGlow')), call-3('float3', lit-raw-float('0.008'), lit-raw-float('0.012'), lit-raw-float('0.018')))))
+  push(flame-air-step, stmt-var('float3', 'smokeCol', call-3('lerp', id('smokeColNight'), call-3('float3', lit-float(0.36), lit-float(0.38), lit-float(0.41)), id('dayFactor'))))
+  push(flame-air-step, stmt-var('float3', 'smokeScatter', mul-e(id('smokeCol'), mul-e(id('sootDens'), id('logClear')))))
   push(flame-air-step, stmt-var('float3', 'sparkEmit', mul-e(call-3('float3', lit-float(48.0), lit-float(15.5), lit-float(1.4)), mul-e(id('spMask'), id('logClear')))))
-  push(flame-air-step, stmt-var('float', 'sigmaT', mul-e(grp(add-e(mul-e(id('flameDens'), lit-float(4.2)), mul-e(id('sootDens'), lit-float(0.10)))), id('logClear'))))
+  push(flame-air-step, stmt-var('float', 'sootExt', call-3('lerp', lit-float(0.10), lit-float(0.34), id('dayFactor'))))
+  push(flame-air-step, stmt-var('float', 'sigmaT', mul-e(grp(add-e(mul-e(id('flameDens'), lit-float(4.2)), mul-e(id('sootDens'), id('sootExt')))), id('logClear'))))
   push(flame-air-step, stmt-var('float', 'stepTrans', call-1('exp', mul-e(un('-', id('sigmaT')), id('dt')))))
   push(flame-air-step, stmt-add-assign(id('accum'), mul-e(id('trans'), mul-e(grp(add-e(add-e(id('flameEmit'), id('smokeScatter')), id('sparkEmit'))), id('dt')))))
   push(flame-air-step, stmt-mul-assign(id('trans'), id('stepTrans')))
@@ -908,8 +913,9 @@ task make-scene-shader-unit
   push(water-branch, stmt-var('float3', 'reflDirW', call-2('reflect', un('-', id('viewDir')), id('waterN'))))
   push(water-branch, stmt-set(mem(id('reflDirW'), 'y'), call-2('max', mem(id('reflDirW'), 'y'), lit-float(0.04))))
   push(water-branch, stmt-var('float3', 'skyReflRaw', mul-e(mem(mcall-3(id('tPrefilter'), 'SampleLevel', id('sEnv'), call-1('directionToEquirectUv', call-1('normalize', id('reflDirW'))), lit-float(0.02)), 'rgb'), mem(mem(id('uFrame'), 'sunColor'), 'w'))))
-  # Sleek dark glassy night forest canopy & twilight sky reflection (ZERO noisy mottled grey-blue!)
-  push(water-branch, stmt-var('float3', 'skyRefl', mul-e(id('skyReflRaw'), mul-e(grp(add-e(mul-e(id('wShadow'), lit-float(0.65)), lit-float(0.35))), lit-float(0.28)))))
+  # Day/night sky & canopy reflection scale (sleek dark mirror at night, crisp sunlit alpine sky reflection in daytime!)
+  push(water-branch, stmt-var('float', 'skyReflGain', call-3('lerp', lit-float(0.28), lit-float(0.86), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'skyRefl', mul-e(id('skyReflRaw'), mul-e(grp(add-e(mul-e(id('wShadow'), lit-float(0.65)), lit-float(0.35))), id('skyReflGain')))))
 
   push(water-branch, stmt-var('float3', 'halfW', call-1('normalize', add-e(id('viewDir'), id('sunDir')))))
   push(water-branch, stmt-var('float', 'specW', mul-e(call-2('pow', call-1('saturate', call-2('dot', id('waterN'), id('halfW'))), lit-float(320.0)), lit-float(9.5))))
@@ -936,27 +942,32 @@ task make-scene-shader-unit
   push(wfire-branch, stmt-set(id('fireBedLight'), mul-e(mul-e(mem(mem(id('uFrame'), 'campfireColor'), 'rgb'), id('wFireAtten')), lit-float(0.028))))
   push(water-branch, stmt-if(bin('>', mem(mem(id('uFrame'), 'campfireColor'), 'w'), lit-raw-float('0.01')), wfire-branch))
 
-  # Clean dark crystal-clear riverbed refraction (ZERO busy bright Voronoi noise patches!)
+  # Clean crystal-clear riverbed refraction scaling naturally between night and sunlit day!
   push(water-branch, stmt-var('float3', 'refractRay', call-3('refract', un('-', id('viewDir')), id('waterN'), lit-float(0.75))))
   push(water-branch, stmt-var('float2', 'bedXz', add-e(id('wXz'), mul-e(div-e(mem(id('refractRay'), 'xz'), call-2('max', un('-', mem(id('refractRay'), 'y')), lit-float(0.25))), id('waterDepth')))))
   push(water-branch, stmt-var('float', 'cobbleTex', call-2('fbmRotated', mul-e(id('bedXz'), lit-float(4.5)), lit-int(3))))
-  push(water-branch, stmt-var('float3', 'bedAlbedo', mul-e(call-3('float3', lit-raw-float('0.006'), lit-raw-float('0.007'), lit-raw-float('0.008')), grp(add-e(lit-float(0.75), mul-e(id('cobbleTex'), lit-float(0.45)))))))
+  push(water-branch, stmt-var('float3', 'bedDay', mul-e(call-3('float3', lit-float(0.16), lit-float(0.14), lit-float(0.115)), grp(add-e(lit-float(0.38), mul-e(id('wShadow'), lit-float(0.62)))))))
+  push(water-branch, stmt-var('float3', 'bedBase', call-3('lerp', call-3('float3', lit-raw-float('0.006'), lit-raw-float('0.007'), lit-raw-float('0.008')), id('bedDay'), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'bedAlbedo', mul-e(id('bedBase'), grp(add-e(lit-float(0.75), mul-e(id('cobbleTex'), lit-float(0.45)))))))
   push(water-branch, stmt-var('float3', 'shallowBed', add-e(id('bedAlbedo'), mul-e(id('fireBedLight'), lit-float(0.06)))))
-  push(water-branch, stmt-var('float3', 'deepGlacial', call-3('float3', lit-raw-float('0.0015'), lit-raw-float('0.0045'), lit-raw-float('0.0085'))))
+  push(water-branch, stmt-var('float3', 'deepDay', mul-e(call-3('float3', lit-float(0.028), lit-float(0.090), lit-float(0.115)), grp(add-e(lit-float(0.42), mul-e(id('wShadow'), lit-float(0.58)))))))
+  push(water-branch, stmt-var('float3', 'deepGlacial', call-3('lerp', call-3('float3', lit-raw-float('0.0015'), lit-raw-float('0.0045'), lit-raw-float('0.0085')), id('deepDay'), id('dayFactor'))))
   push(water-branch, stmt-var('float3', 'beerTransmit', call-1('exp', mul-e(un('-', id('waterDepth')), call-3('float3', lit-float(4.2), lit-float(2.2), lit-float(1.65))))))
   push(water-branch, stmt-var('float3', 'refractColor', call-3('lerp', id('deepGlacial'), id('shallowBed'), id('beerTransmit'))))
 
   # Crisp white aeration splashes & subsurface bubbles STRICTLY wrapped tightly around protruding mid-stream wet stones!
   push(water-branch, stmt-var('float', 'subBubbleNoise', call-2('fbmRotated', add-e(mul-e(id('wXz'), lit-float(7.2)), mul-e(call-2('float2', lit-float(-0.18), lit-float(-1.55)), id('timeSec'))), lit-int(4))))
   push(water-branch, stmt-var('float', 'subBubbleMask', mul-e(call-1('saturate', mul-e(mem(id('wakeInfo'), 'y'), lit-float(0.85))), call-3('smoothstep', lit-float(0.44), lit-float(0.84), id('subBubbleNoise')))))
-  push(water-branch, stmt-var('float3', 'subBubbleCol', add-e(mul-e(call-3('float3', lit-float(0.018), lit-float(0.032), lit-float(0.048)), grp(add-e(mul-e(id('wShadow'), lit-float(0.65)), lit-float(0.35)))), mul-e(id('fireBedLight'), lit-float(0.30)))))
+  push(water-branch, stmt-var('float3', 'subBubbleBase', call-3('lerp', call-3('float3', lit-float(0.018), lit-float(0.032), lit-float(0.048)), call-3('float3', lit-float(0.42), lit-float(0.58), lit-float(0.62)), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'subBubbleCol', add-e(mul-e(id('subBubbleBase'), grp(add-e(mul-e(id('wShadow'), lit-float(0.65)), lit-float(0.35)))), mul-e(id('fireBedLight'), lit-float(0.30)))))
   push(water-branch, stmt-set(id('refractColor'), call-3('lerp', id('refractColor'), id('subBubbleCol'), mul-e(id('subBubbleMask'), lit-float(0.42)))))
 
   push(water-branch, stmt-var('float', 'frothCoarse', call-2('fbmRotated', add-e(mul-e(id('wXz'), lit-float(14.0)), mul-e(call-2('float2', lit-float(-0.22), lit-float(-2.35)), id('timeSec'))), lit-int(4))))
   push(water-branch, stmt-var('float', 'frothFine', call-2('fbmRotated', add-e(mul-e(id('wXz'), lit-float(38.0)), mul-e(call-2('float2', lit-float(0.28), lit-float(-3.6)), id('timeSec'))), lit-int(3))))
   push(water-branch, stmt-var('float', 'frothWisps', mul-e(call-3('smoothstep', lit-float(0.44), lit-float(0.82), id('frothCoarse')), call-3('smoothstep', lit-float(0.36), lit-float(0.76), id('frothFine')))))
   push(water-branch, stmt-var('float', 'foamWeight', call-1('saturate', mul-e(mul-e(mul-e(call-3('smoothstep', lit-float(0.30), lit-float(0.88), mem(id('wakeInfo'), 'z')), id('frothWisps')), id('shoreAlpha')), lit-float(0.68)))))
-  push(water-branch, stmt-var('float3', 'foamColor', add-e(mul-e(call-3('float3', lit-float(0.052), lit-float(0.066), lit-float(0.092)), grp(add-e(mul-e(id('wShadow'), lit-float(0.68)), lit-float(0.32)))), mul-e(id('fireBedLight'), lit-float(0.42)))))
+  push(water-branch, stmt-var('float3', 'foamBase', call-3('lerp', call-3('float3', lit-float(0.052), lit-float(0.066), lit-float(0.092)), call-3('float3', lit-float(0.86), lit-float(0.90), lit-float(0.94)), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'foamColor', add-e(mul-e(id('foamBase'), grp(add-e(mul-e(id('wShadow'), lit-float(0.68)), lit-float(0.32)))), mul-e(id('fireBedLight'), lit-float(0.42)))))
 
   # CRYSTAL-CLEAR ZERO-FLOOR SHALLOW EDGE: alpha starts at 0.000 at the shoreline so real submerged wet stones & gravel shine seamlessly through!
   push(water-branch, stmt-var('float3', 'waterLit', add-e(add-e(call-3('lerp', id('refractColor'), id('skyRefl'), call-1('saturate', mul-e(id('fresnelW'), lit-float(0.86)))), id('sunGlint')), id('fireGlintW'))))
@@ -1047,8 +1058,10 @@ task make-scene-shader-unit
 
   push(massif-branch, stmt-var('float', 'snowLumaM', call-2('dot', id('albedoColor'), call-3('float3', lit-raw-float('0.2126'), lit-raw-float('0.7152'), lit-raw-float('0.0722')))))
   push(massif-branch, stmt-var('float', 'isSnowM', call-3('smoothstep', lit-float(0.28), lit-float(0.68), id('snowLumaM'))))
-  # Subtle nocturnal starlight/moonlight alpine color grading: crisp luminous moonlit glaciers, deep dark hornblende andesite crags & conifer foothills
-  push(massif-branch, stmt-set(id('albedoColor'), mul-e(id('albedoColor'), call-3('lerp', call-3('float3', lit-float(0.42), lit-float(0.46), lit-float(0.54)), call-3('float3', lit-float(1.12), lit-float(1.18), lit-float(1.32)), id('isSnowM')))))
+  # Alpine massif grading: nocturnal moonlit glaciers at night, true natural sunlit volcanic slopes and snow in daytime!
+  push(massif-branch, stmt-var('float3', 'massifRockTint', call-3('lerp', call-3('float3', lit-float(0.42), lit-float(0.46), lit-float(0.54)), call-3('float3', lit-float(0.92), lit-float(0.94), lit-float(0.90)), id('dayFactor'))))
+  push(massif-branch, stmt-var('float3', 'massifSnowTint', call-3('lerp', call-3('float3', lit-float(1.12), lit-float(1.18), lit-float(1.32)), call-3('float3', lit-float(1.06), lit-float(1.05), lit-float(1.03)), id('dayFactor'))))
+  push(massif-branch, stmt-set(id('albedoColor'), mul-e(id('albedoColor'), call-3('lerp', id('massifRockTint'), id('massifSnowTint'), id('isSnowM')))))
   push(massif-branch, stmt-set(id('roughness'), call-3('lerp', lit-float(0.96), lit-float(0.76), id('isSnowM'))))
   push(fmain-body, stmt-if(bin('&&', bin('>', id('surfaceMode'), lit-float(19.5)), bin('<', id('surfaceMode'), lit-float(20.5))), massif-branch))
 
