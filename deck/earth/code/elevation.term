@@ -1,0 +1,497 @@
+# Pure-Term Multi-Resolution Digital Elevation Grid, Surface Geometry, and
+# D8 Watershed Hydrology Engine.
+# Implements:
+#   - Valley-floor zero-referenced elevation sampling (preventing cliff seams)
+#   - Continuous bilinear and C1 Catmull-Rom bicubic elevation interpolation
+#   - Analytical Sobel / central-difference surface normal, slope, aspect,
+#     and Laplacian terrain curvature
+#   - O'Callaghan-Mark D8 steepest-descent flow direction (with diagonal
+#     sqrt(2) distance weighting) and O(N log N) elevation-sorted drainage
+#     accumulation
+mark stable
+
+load @term/base/float
+  find arc-tangent
+  find arc-tangent-of
+  find pi
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load ./geodesy
+  find make-tangent-coordinate
+  find tangent-coordinate
+
+# Regular metric digital elevation grid anchored at `(west-meters, south-meters)`.
+# Row 0 corresponds to `south-meters` and increases northward by `cell-size-meters`;
+# column 0 corresponds to `west-meters` and increases eastward by `cell-size-meters`.
+form elevation-grid
+  link width, like number
+  link height, like number
+  link west-meters, like float
+  link south-meters, like float
+  link cell-size-meters, like float
+  link valley-floor-elevation-meters, like float
+  link samples, like list, like float
+
+form elevation-cell-rank, mark hide
+  link cell-index, like number
+  link elevation, like float
+
+task make-elevation-grid
+  take width, like number
+  take height, like number
+  take west-meters, like float
+  take south-meters, like float
+  take cell-size-meters, like float
+  take valley-floor-elevation-meters, like float
+  take samples, like list, like float
+  like elevation-grid
+
+  back
+    make elevation-grid
+      bind width, width
+      bind height, height
+      bind west-meters, west-meters
+      bind south-meters, south-meters
+      bind cell-size-meters, cell-size-meters
+      bind valley-floor-elevation-meters, valley-floor-elevation-meters
+      bind samples, samples
+
+task clamp-integer, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  flex clamped, value
+
+  case is-below(clamped, minimum-value)
+    save clamped, minimum-value
+
+  case is-above(clamped, maximum-value)
+    save clamped, maximum-value
+
+  back clamped
+
+# Clamped raw elevation lookup at integer grid coordinates `(column, row)`.
+task sample-grid-cell
+  take grid, like elevation-grid
+  take column, like number
+  take row, like number
+  like float
+
+  firm clamped-column, clamp-integer(column, 0, subtract(grid.width, 1))
+  firm clamped-row, clamp-integer(row, 0, subtract(grid.height, 1))
+  firm flat-index, add(multiply(clamped-row, grid.width), clamped-column)
+
+  back grid.samples.get(flat-index)
+
+# Continuous bilinear elevation interpolation at metric `(east-meters, north-meters)`.
+task sample-elevation-bilinear
+  take grid, like elevation-grid
+  take east-meters, like float
+  take north-meters, like float
+  like float
+
+  firm grid-x, divide(subtract(east-meters, grid.west-meters), grid.cell-size-meters)
+  firm grid-y, divide(subtract(north-meters, grid.south-meters), grid.cell-size-meters)
+  firm origin-column, to-number(round-down(grid-x))
+  firm origin-row, to-number(round-down(grid-y))
+  flex fraction-x, subtract(grid-x, to-decimal(origin-column))
+  flex fraction-y, subtract(grid-y, to-decimal(origin-row))
+
+  case is-below(fraction-x, 0.0)
+    save fraction-x, 0.0
+
+  case is-above(fraction-x, 1.0)
+    save fraction-x, 1.0
+
+  case is-below(fraction-y, 0.0)
+    save fraction-y, 0.0
+
+  case is-above(fraction-y, 1.0)
+    save fraction-y, 1.0
+
+  firm south-west, sample-grid-cell(grid, origin-column, origin-row)
+  firm south-east, sample-grid-cell(grid, add(origin-column, 1), origin-row)
+  firm north-west, sample-grid-cell(grid, origin-column, add(origin-row, 1))
+  firm north-east, sample-grid-cell(grid, add(origin-column, 1), add(origin-row, 1))
+  firm south-blend, add(south-west, multiply(subtract(south-east, south-west), fraction-x))
+  firm north-blend, add(north-west, multiply(subtract(north-east, north-west), fraction-x))
+
+  back add(south-blend, multiply(subtract(north-blend, south-blend), fraction-y))
+
+# Valley-floor zero-referenced elevation in meters above `valley-floor-elevation-meters`.
+task sample-elevation-above-valley
+  take grid, like elevation-grid
+  take east-meters, like float
+  take north-meters, like float
+  like float
+
+  back subtract(sample-elevation-bilinear(grid, east-meters, north-meters), grid.valley-floor-elevation-meters)
+
+task catmull-rom-1d, mark private
+  take sample-0, like float
+  take sample-1, like float
+  take sample-2, like float
+  take sample-3, like float
+  take fraction, like float
+  like float
+
+  firm squared, multiply(fraction, fraction)
+  firm cubed, multiply(squared, fraction)
+  firm term-0, multiply(2.0, sample-1)
+  firm term-1, multiply(subtract(sample-2, sample-0), fraction)
+  firm term-2, multiply(subtract(add(subtract(multiply(2.0, sample-0), multiply(5.0, sample-1)), multiply(4.0, sample-2)), sample-3), squared)
+  firm term-3, multiply(add(subtract(add(subtract(0.0, sample-0), multiply(3.0, sample-1)), multiply(3.0, sample-2)), sample-3), cubed)
+
+  back multiply(0.5, add(add(term-0, term-1), add(term-2, term-3)))
+
+# Smooth C1 Catmull-Rom bicubic elevation interpolation at `(east-meters, north-meters)`.
+task sample-elevation-bicubic
+  take grid, like elevation-grid
+  take east-meters, like float
+  take north-meters, like float
+  like float
+
+  firm grid-x, divide(subtract(east-meters, grid.west-meters), grid.cell-size-meters)
+  firm grid-y, divide(subtract(north-meters, grid.south-meters), grid.cell-size-meters)
+  firm origin-column, to-number(round-down(grid-x))
+  firm origin-row, to-number(round-down(grid-y))
+  flex fraction-x, subtract(grid-x, to-decimal(origin-column))
+  flex fraction-y, subtract(grid-y, to-decimal(origin-row))
+
+  case is-below(fraction-x, 0.0)
+    save fraction-x, 0.0
+
+  case is-above(fraction-x, 1.0)
+    save fraction-x, 1.0
+
+  case is-below(fraction-y, 0.0)
+    save fraction-y, 0.0
+
+  case is-above(fraction-y, 1.0)
+    save fraction-y, 1.0
+
+  firm row-minus-1
+    catmull-rom-1d
+      bind sample-0, sample-grid-cell(grid, subtract(origin-column, 1), subtract(origin-row, 1))
+      bind sample-1, sample-grid-cell(grid, origin-column, subtract(origin-row, 1))
+      bind sample-2, sample-grid-cell(grid, add(origin-column, 1), subtract(origin-row, 1))
+      bind sample-3, sample-grid-cell(grid, add(origin-column, 2), subtract(origin-row, 1))
+      bind fraction, fraction-x
+  firm row-zero
+    catmull-rom-1d
+      bind sample-0, sample-grid-cell(grid, subtract(origin-column, 1), origin-row)
+      bind sample-1, sample-grid-cell(grid, origin-column, origin-row)
+      bind sample-2, sample-grid-cell(grid, add(origin-column, 1), origin-row)
+      bind sample-3, sample-grid-cell(grid, add(origin-column, 2), origin-row)
+      bind fraction, fraction-x
+  firm row-plus-1
+    catmull-rom-1d
+      bind sample-0, sample-grid-cell(grid, subtract(origin-column, 1), add(origin-row, 1))
+      bind sample-1, sample-grid-cell(grid, origin-column, add(origin-row, 1))
+      bind sample-2, sample-grid-cell(grid, add(origin-column, 1), add(origin-row, 1))
+      bind sample-3, sample-grid-cell(grid, add(origin-column, 2), add(origin-row, 1))
+      bind fraction, fraction-x
+  firm row-plus-2
+    catmull-rom-1d
+      bind sample-0, sample-grid-cell(grid, subtract(origin-column, 1), add(origin-row, 2))
+      bind sample-1, sample-grid-cell(grid, origin-column, add(origin-row, 2))
+      bind sample-2, sample-grid-cell(grid, add(origin-column, 1), add(origin-row, 2))
+      bind sample-3, sample-grid-cell(grid, add(origin-column, 2), add(origin-row, 2))
+      bind fraction, fraction-x
+
+  back
+    catmull-rom-1d
+      bind sample-0, row-minus-1
+      bind sample-1, row-zero
+      bind sample-2, row-plus-1
+      bind sample-3, row-plus-2
+      bind fraction, fraction-y
+
+# Analytical Sobel 3x3 weighted gradient returning unit East-North-Up surface normal.
+task sample-surface-normal
+  take grid, like elevation-grid
+  take column, like number
+  take row, like number
+  like tangent-coordinate
+
+  firm south-west, sample-grid-cell(grid, subtract(column, 1), subtract(row, 1))
+  firm south, sample-grid-cell(grid, column, subtract(row, 1))
+  firm south-east, sample-grid-cell(grid, add(column, 1), subtract(row, 1))
+  firm west, sample-grid-cell(grid, subtract(column, 1), row)
+  firm east, sample-grid-cell(grid, add(column, 1), row)
+  firm north-west, sample-grid-cell(grid, subtract(column, 1), add(row, 1))
+  firm north, sample-grid-cell(grid, column, add(row, 1))
+  firm north-east, sample-grid-cell(grid, add(column, 1), add(row, 1))
+  firm scale, multiply(8.0, grid.cell-size-meters)
+  firm gradient-east, divide(subtract(add(add(north-east, multiply(2.0, east)), south-east), add(add(north-west, multiply(2.0, west)), south-west)), scale)
+  firm gradient-north, divide(subtract(add(add(north-west, multiply(2.0, north)), north-east), add(add(south-west, multiply(2.0, south)), south-east)), scale)
+  firm raw-east, subtract(0.0, gradient-east)
+  firm raw-north, subtract(0.0, gradient-north)
+  firm raw-up, 1.0
+  firm magnitude, square-root(add(add(multiply(raw-east, raw-east), multiply(raw-north, raw-north)), multiply(raw-up, raw-up)))
+
+  back make-tangent-coordinate(divide(raw-east, magnitude), divide(raw-north, magnitude), divide(raw-up, magnitude))
+
+# Terrain slope angle in degrees [0, 90) at integer grid cell `(column, row)`.
+task sample-slope-degrees
+  take grid, like elevation-grid
+  take column, like number
+  take row, like number
+  like float
+
+  firm normal, sample-surface-normal(grid, column, row)
+  firm horizontal-magnitude, square-root(add(multiply(normal.east-meters, normal.east-meters), multiply(normal.north-meters, normal.north-meters)))
+
+  back multiply(arc-tangent(divide(horizontal-magnitude, normal.up-meters)), divide(180.0, pi()))
+
+# Downslope terrain compass aspect in degrees [0, 360) clockwise from true North.
+task sample-aspect-degrees
+  take grid, like elevation-grid
+  take column, like number
+  take row, like number
+  like float
+
+  firm normal, sample-surface-normal(grid, column, row)
+  firm raw-degrees, multiply(arc-tangent-of(normal.east-meters, normal.north-meters), divide(180.0, pi()))
+
+  fork test, is-below(raw-degrees, 0.0)
+    hold back add(raw-degrees, 360.0)
+
+  back raw-degrees
+
+# Discrete Laplacian surface curvature (`d^2 z / dx^2 + d^2 z / dy^2` in 1/meters).
+# Positive values mark concave valleys/basins; negative values mark convex ridges/peaks.
+task sample-surface-curvature
+  take grid, like elevation-grid
+  take column, like number
+  take row, like number
+  like float
+
+  firm center, sample-grid-cell(grid, column, row)
+  firm west, sample-grid-cell(grid, subtract(column, 1), row)
+  firm east, sample-grid-cell(grid, add(column, 1), row)
+  firm south, sample-grid-cell(grid, column, subtract(row, 1))
+  firm north, sample-grid-cell(grid, column, add(row, 1))
+  firm cell-squared, multiply(grid.cell-size-meters, grid.cell-size-meters)
+
+  back divide(subtract(add(add(west, east), add(south, north)), multiply(4.0, center)), cell-squared)
+
+# Compute O'Callaghan-Mark D8 watershed flow directions for every grid cell:
+#   0 = sink / flat
+#   1 = East (+1, 0), 2 = South-East (+1, -1), 3 = South (0, -1), 4 = South-West (-1, -1),
+#   5 = West (-1, 0), 6 = North-West (-1, +1), 7 = North (0, +1), 8 = North-East (+1, +1).
+task compute-d8-flow-directions
+  take grid, like elevation-grid
+  like list, like number
+
+  firm diagonal-distance, multiply(grid.cell-size-meters, 1.4142135623730951)
+  firm cardinal-distance, grid.cell-size-meters
+  flex directions, make list
+  flex row, 0
+
+  walk case, is-below(row, grid.height)
+    flex column, 0
+
+    walk case, is-below(column, grid.width)
+      firm center-elevation, sample-grid-cell(grid, column, row)
+      flex steepest-slope, 0.0
+      flex best-direction, 0
+
+      # Check all 8 neighbors inside bounds.
+      case is-below(add(column, 1), grid.width)
+        firm slope-east, divide(subtract(center-elevation, sample-grid-cell(grid, add(column, 1), row)), cardinal-distance)
+
+        case is-above(slope-east, steepest-slope)
+          save steepest-slope, slope-east
+          save best-direction, 1
+
+      case and(is-below(add(column, 1), grid.width), is-above(row, 0))
+        firm slope-south-east, divide(subtract(center-elevation, sample-grid-cell(grid, add(column, 1), subtract(row, 1))), diagonal-distance)
+
+        case is-above(slope-south-east, steepest-slope)
+          save steepest-slope, slope-south-east
+          save best-direction, 2
+
+      case is-above(row, 0)
+        firm slope-south, divide(subtract(center-elevation, sample-grid-cell(grid, column, subtract(row, 1))), cardinal-distance)
+
+        case is-above(slope-south, steepest-slope)
+          save steepest-slope, slope-south
+          save best-direction, 3
+
+      case and(is-above(column, 0), is-above(row, 0))
+        firm slope-south-west, divide(subtract(center-elevation, sample-grid-cell(grid, subtract(column, 1), subtract(row, 1))), diagonal-distance)
+
+        case is-above(slope-south-west, steepest-slope)
+          save steepest-slope, slope-south-west
+          save best-direction, 4
+
+      case is-above(column, 0)
+        firm slope-west, divide(subtract(center-elevation, sample-grid-cell(grid, subtract(column, 1), row)), cardinal-distance)
+
+        case is-above(slope-west, steepest-slope)
+          save steepest-slope, slope-west
+          save best-direction, 5
+
+      case and(is-above(column, 0), is-below(add(row, 1), grid.height))
+        firm slope-north-west, divide(subtract(center-elevation, sample-grid-cell(grid, subtract(column, 1), add(row, 1))), diagonal-distance)
+
+        case is-above(slope-north-west, steepest-slope)
+          save steepest-slope, slope-north-west
+          save best-direction, 6
+
+      case is-below(add(row, 1), grid.height)
+        firm slope-north, divide(subtract(center-elevation, sample-grid-cell(grid, column, add(row, 1))), cardinal-distance)
+
+        case is-above(slope-north, steepest-slope)
+          save steepest-slope, slope-north
+          save best-direction, 7
+
+      case and(is-below(add(column, 1), grid.width), is-below(add(row, 1), grid.height))
+        firm slope-north-east, divide(subtract(center-elevation, sample-grid-cell(grid, add(column, 1), add(row, 1))), diagonal-distance)
+
+        case is-above(slope-north-east, steepest-slope)
+          save steepest-slope, slope-north-east
+          save best-direction, 8
+
+      directions.push(best-direction)
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back directions
+
+task sort-cells-by-elevation-descending, mark private
+  take ranks, like list, like elevation-cell-rank
+  like list, like elevation-cell-rank
+
+  firm count, ranks.length
+
+  fork test, is-maximum(count, 1)
+    hold back ranks
+
+  flex current, make list
+
+  walk ranks
+    take item
+
+    current.push(item)
+
+  flex width, 1
+
+  walk case, is-below(width, count)
+    flex next-buffer, make list
+    flex left-start, 0
+
+    walk case, is-below(left-start, count)
+      flex middle, add(left-start, width)
+
+      case is-above(middle, count)
+        save middle, count
+
+      flex right-end, add(left-start, multiply(width, 2))
+
+      case is-above(right-end, count)
+        save right-end, count
+
+      flex left-cursor, left-start
+      flex right-cursor, middle
+
+      walk case, and(is-below(left-cursor, middle), is-below(right-cursor, right-end))
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+
+        fork
+          case is-minimum(left-item.elevation, right-item.elevation)
+            next-buffer.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next-buffer.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, middle)
+        next-buffer.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next-buffer.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, add(left-start, multiply(width, 2))
+
+    save current, next-buffer
+    save width, multiply(width, 2)
+
+  back current
+
+# Compute D8 upstream drainage accumulation (total cells draining into and including
+# each cell) in O(N log N) time by sweeping cells from highest to lowest elevation.
+task compute-d8-flow-accumulation
+  take grid, like elevation-grid
+  like list, like number
+
+  firm total-cells, multiply(grid.width, grid.height)
+  firm directions, compute-d8-flow-directions(grid)
+  flex accumulation, make list
+  flex cell-ranks, make list
+  flex index, 0
+
+  walk case, is-below(index, total-cells)
+    accumulation.push(1)
+    cell-ranks.push
+      make elevation-cell-rank
+        bind cell-index, index
+        bind elevation, grid.samples.get(index)
+
+    save index, add(index, 1)
+
+  firm ordered, sort-cells-by-elevation-descending(cell-ranks)
+
+  walk ordered
+    take item
+
+    firm cell-index, item.cell-index
+    firm direction, directions.get(cell-index)
+
+    case is-above(direction, 0)
+      firm row, to-number(round-down(divide(to-decimal(cell-index), to-decimal(grid.width))))
+      firm column, subtract(cell-index, multiply(row, grid.width))
+      flex target-column, column
+      flex target-row, row
+
+      fork
+        case is-equal(direction, 1)
+          save target-column, add(column, 1)
+        case is-equal(direction, 2)
+          save target-column, add(column, 1)
+          save target-row, subtract(row, 1)
+        case is-equal(direction, 3)
+          save target-row, subtract(row, 1)
+        case is-equal(direction, 4)
+          save target-column, subtract(column, 1)
+          save target-row, subtract(row, 1)
+        case is-equal(direction, 5)
+          save target-column, subtract(column, 1)
+        case is-equal(direction, 6)
+          save target-column, subtract(column, 1)
+          save target-row, add(row, 1)
+        case is-equal(direction, 7)
+          save target-row, add(row, 1)
+        miss
+          save target-column, add(column, 1)
+          save target-row, add(row, 1)
+
+      firm target-index, add(multiply(target-row, grid.width), target-column)
+      firm upstream-count, accumulation.get(cell-index)
+
+      accumulation.set(target-index, add(accumulation.get(target-index), upstream-count))
+
+  back accumulation

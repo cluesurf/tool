@@ -1,0 +1,386 @@
+# Steady-state building physics: parallel-path thermal bridging
+# R/U-values, whole-envelope heat loss, BRE daylight factor,
+# passive solar gain, and Euler-Bernoulli structural deflection
+# checks for `@tool/space`.
+mark stable
+
+load @term/base/float
+  find square-root
+
+load @term/base/list
+  find list
+
+load ./building
+  find building-interior-volume
+  find building-model
+  find building-total-floor-area
+  find room-floor-area
+  find room-space
+  find wall-net-area
+  find wall-opening
+
+load ./framing
+  find assembly-layer
+  find wall-assembly
+
+load ./site
+  find clamp-float
+  find maximum-float
+
+# Parallel-path thermal resistance and transmittance result for
+# a wall assembly.
+form assembly-thermal-result
+  link cavity-r-value-m2k-per-w, like float
+  link stud-path-r-value-m2k-per-w, like float
+  link framing-fraction, like float
+  link effective-r-value-m2k-per-w, like float
+  link effective-u-value-w-per-m2k, like float
+  link thermal-bridge-penalty-ratio, like float
+
+# Steady-state whole-building heat loss breakdown in Watts at a
+# given delta-T.
+form thermal-envelope-report
+  link delta-temperature-kelvin, like float
+  link wall-heat-loss-watts, like float
+  link roof-heat-loss-watts, like float
+  link slab-heat-loss-watts, like float
+  link glazing-heat-loss-watts, like float
+  link infiltration-heat-loss-watts, like float
+  link total-heat-loss-watts, like float
+  link specific-heat-loss-w-per-m2, like float
+  link effective-ach-natural, like float
+
+# Room daylight autonomy (BRE split-flux daylight factor) and
+# passive solar gain.
+form daylight-solar-report
+  link window-to-floor-ratio, like float
+  link average-daylight-factor-percent, like float
+  link passive-solar-gain-watts, like float
+  link meets-daylight-target, like boolean
+
+# Simply-supported rectangular beam Euler-Bernoulli deflection
+# evaluation.
+form structural-deflection-report
+  link span-meters, like float
+  link uniform-load-newtons-per-meter, like float
+  link moment-of-inertia-m4, like float
+  link elastic-modulus-pascals, like float
+  link maximum-deflection-meters, like float
+  link allowable-deflection-meters, like float
+  link deflection-ratio, like float
+  link utilization-ratio, like float
+  link passes-deflection-limit, like boolean
+
+# Accumulate cavity and stud thermal resistance across all
+# layers of an assembly.
+form layer-resistance-pair
+  link cavity-r, like float
+  link stud-path-r, like float
+
+task accumulate-assembly-resistances
+  take assembly, like wall-assembly
+  like layer-resistance-pair
+
+  flex cavity-r, like float
+    0.15
+
+  flex stud-path-r, like float
+    0.15
+
+  walk assembly.layers
+    take layer
+
+    firm safe-thickness, maximum-float(0.0, layer.thickness-meters)
+
+    firm safe-layer-k
+      maximum-float(0.001, layer.thermal-conductivity-w-per-mk)
+
+    firm layer-r, divide(safe-thickness, safe-layer-k)
+    save cavity-r, add(cavity-r, layer-r)
+
+    flex stud-layer-r, like float
+      layer-r
+
+    case layer.is-framing-cavity
+      firm safe-stud-k
+        maximum-float(0.001, assembly.stud-thermal-conductivity-w-per-mk)
+
+      save stud-layer-r, divide(safe-thickness, safe-stud-k)
+
+    save stud-path-r, add(stud-path-r, stud-layer-r)
+
+  back
+    make layer-resistance-pair
+      bind cavity-r, cavity-r
+      bind stud-path-r, stud-path-r
+
+# Compute effective assembly R-value (m^2*K/W) and U-value
+# (W/m^2*K) using ASHRAE parallel-path thermal bridging
+# correction between cavity insulation and framing studs,
+# including interior (0.12) and exterior (0.03) air films.
+task compute-assembly-thermal-performance
+  take assembly, like wall-assembly
+  like assembly-thermal-result
+
+  firm resistances, accumulate-assembly-resistances(assembly)
+  firm cavity-r, resistances.cavity-r
+  firm stud-path-r, resistances.stud-path-r
+
+  flex framing-fraction, like float
+    0.0
+
+  case is-above(assembly.stud-spacing-meters, 0.0)
+    firm raw-fraction
+      divide(assembly.stud-width-meters, assembly.stud-spacing-meters)
+
+    save framing-fraction, clamp-float(raw-fraction, 0.0, 1.0)
+
+  firm cavity-fraction, subtract(1.0, framing-fraction)
+  firm cavity-u, divide(cavity-fraction, maximum-float(0.0001, cavity-r))
+
+  firm stud-u
+    divide(framing-fraction, maximum-float(0.0001, stud-path-r))
+
+  firm effective-u, add(cavity-u, stud-u)
+  firm effective-r, divide(1.0, maximum-float(0.000001, effective-u))
+
+  firm penalty
+    maximum-float 0.0
+      subtract(1.0, divide(effective-r, maximum-float(0.0001, cavity-r)))
+
+  back
+    make assembly-thermal-result
+      bind cavity-r-value-m2k-per-w, cavity-r
+      bind stud-path-r-value-m2k-per-w, stud-path-r
+      bind framing-fraction, framing-fraction
+      bind effective-r-value-m2k-per-w, effective-r
+      bind effective-u-value-w-per-m2k, effective-u
+      bind thermal-bridge-penalty-ratio, penalty
+
+# Compute whole-building steady-state heat loss in Watts across
+# exterior walls, roofs, ground slabs, windows/doors, and ACH50
+# natural air infiltration.
+task compute-thermal-envelope
+  take building, like building-model
+  take indoor-temperature-celsius, like float
+  take outdoor-temperature-celsius, like float
+  like thermal-envelope-report
+
+  firm delta-t
+    maximum-float 0.0
+      subtract(indoor-temperature-celsius, outdoor-temperature-celsius)
+
+  flex wall-loss, 0.0
+  flex glazing-loss, 0.0
+  flex slab-loss, 0.0
+  flex roof-loss, 0.0
+
+  walk building.stories
+    take story
+
+    walk story.walls
+      take wall
+
+      case wall.is-exterior
+        firm thermal, compute-assembly-thermal-performance(wall.assembly)
+        firm net-area, wall-net-area(wall)
+
+        save wall-loss
+          add wall-loss
+            multiply(multiply(net-area, thermal.effective-u-value-w-per-m2k), delta-t)
+
+        walk wall.openings
+          take opening
+
+          firm opening-area
+            multiply maximum-float(0.0, opening.width-meters)
+              maximum-float(0.0, opening.height-meters)
+
+          save glazing-loss
+            add glazing-loss
+              multiply(multiply(opening-area, maximum-float(0.0, opening.u-value-w-per-m2k)), delta-t)
+
+    # Ground-contact slabs on level 0 conduct heat to
+    # ground/exterior.
+    case is-equal(story.level-index, 0)
+      walk story.slabs
+        take slab
+
+        firm slab-area
+          multiply maximum-float(0.0, slab.width-meters)
+            maximum-float(0.0, slab.depth-meters)
+
+        save slab-loss
+          add slab-loss
+            multiply(multiply(slab-area, maximum-float(0.0, slab.u-value-w-per-m2k)), delta-t)
+
+  walk building.roofs
+    take roof
+
+    firm slope-factor
+      square-root(add(1.0, multiply(roof.pitch-ratio, roof.pitch-ratio)))
+
+    firm roof-area
+      multiply
+        multiply(maximum-float(0.0, roof.span-meters), maximum-float(0.0, roof.ridge-length-meters))
+        slope-factor
+
+    save roof-loss
+      add roof-loss
+        multiply(multiply(roof-area, maximum-float(0.0, roof.u-value-w-per-m2k)), delta-t)
+
+  # Standard LBL shelter factor N = 20 converts ACH50 to natural
+  # ACH. Volumetric heat capacity of air: 1.2 kg/m^3 * 1005
+  # J/kgK / 3600 s/h = 0.335 W/(m^3*K).
+  firm ach-natural
+    divide(maximum-float(0.0, building.air-changes-per-hour-50pa), 20.0)
+
+  firm interior-volume, building-interior-volume(building)
+
+  firm infiltration-loss
+    multiply multiply(0.335, ach-natural)
+      multiply(interior-volume, delta-t)
+
+  firm total-loss
+    add add(wall-loss, roof-loss)
+      add(slab-loss, add(glazing-loss, infiltration-loss))
+
+  firm total-floor-area, building-total-floor-area(building)
+  flex specific-loss, 0.0
+
+  case is-above(total-floor-area, 0.0)
+    save specific-loss, divide(total-loss, total-floor-area)
+
+  back
+    make thermal-envelope-report
+      bind delta-temperature-kelvin, delta-t
+      bind wall-heat-loss-watts, wall-loss
+      bind roof-heat-loss-watts, roof-loss
+      bind slab-heat-loss-watts, slab-loss
+      bind glazing-heat-loss-watts, glazing-loss
+      bind infiltration-heat-loss-watts, infiltration-loss
+      bind total-heat-loss-watts, total-loss
+      bind specific-heat-loss-w-per-m2, specific-loss
+      bind effective-ach-natural, ach-natural
+
+# Compute room average daylight factor using the BRE split-flux
+# approximation DF(%) = (T * A_glazing * sky_angle_deg) /
+# (A_total_surfaces * (1 - R^2)) and passive solar heat gain in
+# Watts.
+task compute-room-daylight-and-solar
+  take room, like room-space
+  take openings, like list, like wall-opening
+  take incident-irradiance-w-per-m2, like float
+  take sky-angle-degrees, like float
+  take surface-reflectance, like float
+  like daylight-solar-report
+
+  firm floor-area, room-floor-area(room)
+
+  firm perimeter
+    multiply 2.0
+      add(maximum-float(0.0, room.width-meters), maximum-float(0.0, room.depth-meters))
+
+  firm total-surface-area
+    add multiply(2.0, floor-area)
+      multiply(perimeter, maximum-float(0.0, room.ceiling-height-meters))
+
+  flex glazing-area, 0.0
+  flex weighted-transmittance, 0.0
+  flex solar-gain, 0.0
+
+  walk openings
+    take opening
+
+    case is-equal(opening.kind, 'window')
+      firm area
+        multiply maximum-float(0.0, opening.width-meters)
+          maximum-float(0.0, opening.height-meters)
+
+      save glazing-area, add(glazing-area, area)
+
+      save weighted-transmittance
+        add weighted-transmittance
+          multiply(area, opening.visible-transmittance)
+
+      save solar-gain
+        add solar-gain
+          multiply(multiply(area, opening.solar-heat-gain-coefficient), maximum-float(0.0, incident-irradiance-w-per-m2))
+
+  flex window-to-floor, 0.0
+
+  case is-above(floor-area, 0.0)
+    save window-to-floor, divide(glazing-area, floor-area)
+
+  firm clamped-reflectance
+    clamp-float
+      bind value, surface-reflectance
+      bind minimum-value, 0.0
+      bind maximum-value, 0.92
+
+  firm reflectance-term
+    subtract(1.0, multiply(clamped-reflectance, clamped-reflectance))
+
+  firm safe-surface-area, maximum-float(0.01, total-surface-area)
+
+  firm daylight-factor
+    divide
+      multiply(weighted-transmittance, maximum-float(0.0, sky-angle-degrees))
+      multiply(safe-surface-area, reflectance-term)
+
+  back
+    make daylight-solar-report
+      bind window-to-floor-ratio, window-to-floor
+      bind average-daylight-factor-percent, daylight-factor
+      bind passive-solar-gain-watts, solar-gain
+      bind meets-daylight-target, is-minimum(daylight-factor, 2.0)
+
+# Check uniform-load deflection of a simply-supported
+# rectangular beam or floor joist using Euler-Bernoulli theory:
+# delta = 5 * w * L^4 / (384 * E * I) with I = b * h^3 / 12
+# against limit L / limit-divisor (e.g., L / 360).
+task check-beam-deflection
+  take span-meters, like float
+  take uniform-load-newtons-per-meter, like float
+  take width-meters, like float
+  take depth-meters, like float
+  take elastic-modulus-pascals, like float
+  take limit-divisor, like float
+  like structural-deflection-report
+
+  firm safe-span, maximum-float(0.001, span-meters)
+  firm safe-load, maximum-float(0.0, uniform-load-newtons-per-meter)
+  firm safe-width, maximum-float(0.001, width-meters)
+  firm safe-depth, maximum-float(0.001, depth-meters)
+  firm safe-modulus, maximum-float(1.0, elastic-modulus-pascals)
+  firm safe-divisor, maximum-float(1.0, limit-divisor)
+  firm depth-cubed, multiply(safe-depth, multiply(safe-depth, safe-depth))
+  firm moment-of-inertia, divide(multiply(safe-width, depth-cubed), 12.0)
+  firm span-squared, multiply(safe-span, safe-span)
+  firm span-fourth, multiply(span-squared, span-squared)
+  firm numerator, multiply(multiply(5.0, safe-load), span-fourth)
+
+  firm denominator
+    multiply(384.0, multiply(safe-modulus, moment-of-inertia))
+
+  firm maximum-deflection, divide(numerator, denominator)
+  firm allowable-deflection, divide(safe-span, safe-divisor)
+  flex deflection-ratio, 1000000.0
+
+  case is-above(maximum-deflection, 0.000000001)
+    save deflection-ratio, divide(safe-span, maximum-deflection)
+
+  firm utilization, divide(maximum-deflection, allowable-deflection)
+  firm passes, is-maximum(maximum-deflection, allowable-deflection)
+
+  back
+    make structural-deflection-report
+      bind span-meters, safe-span
+      bind uniform-load-newtons-per-meter, safe-load
+      bind moment-of-inertia-m4, moment-of-inertia
+      bind elastic-modulus-pascals, safe-modulus
+      bind maximum-deflection-meters, maximum-deflection
+      bind allowable-deflection-meters, allowable-deflection
+      bind deflection-ratio, deflection-ratio
+      bind utilization-ratio, utilization
+      bind passes-deflection-limit, passes

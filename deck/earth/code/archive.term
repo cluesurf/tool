@@ -1,0 +1,524 @@
+# Pure-Term Canonical `.zone` Binary Archive Codec via `@term/base/lace/bytes`.
+# Implements an HTTP Range-streamable binary world envelope:
+#   - 48-byte fixed little-endian header with `ZONE` magic (0x5A 0x4F 0x4E 0x45)
+#   - Hilbert-sorted 36-byte fixed-stride Region Directory (O(N log N) merge sort)
+#   - O(log N) binary lookup returning exact HTTP `Range` byte offsets
+#   - Sparse persistent `W = G(S, V) + Delta` edit-delta serialization & decoding
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find byte-at
+  find bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u32-le
+  find write-u8
+
+load @term/base/list
+  find list
+
+load ./address
+  find make-region-key
+  find region-key
+  find region-key-compare
+
+# Sparse persistent modification record (`Delta` in `W = G(S, V) + Delta`).
+form zone-edit-kind
+  case zone-edit-remove
+  case zone-edit-place
+  case zone-edit-carve
+  case zone-edit-plant
+  case zone-edit-modify
+
+form zone-edit-record
+  link kind, like zone-edit-kind
+  link region, like region-key
+  link local-x, like number
+  link local-y, like number
+  link local-z, like number
+  link object-seed, like number
+  link payload, like bytes
+
+# Input region block packed into a `.zone` archive (auto-sorted by Hilbert key).
+form zone-region-block
+  link morton-key, like region-key
+  link hilbert-key, like region-key
+  link level, like number
+  link occupancy-mask, like number
+  link flags, like number
+  link geometric-error-micrometers, like number
+  link payload, like bytes
+
+# Decoded 36-byte fixed-stride Region Directory entry.
+form zone-directory-entry
+  link hilbert-key, like region-key
+  link morton-key, like region-key
+  link level, like number
+  link occupancy-mask, like number
+  link flags, like number
+  link payload-offset, like number
+  link payload-length, like number
+  link geometric-error-micrometers, like number
+
+# Decoded 48-byte `.zone` archive header.
+form zone-archive-header
+  link format-version, like number
+  link flags, like number
+  link micrometers-per-unit, like number
+  link region-axis-bits, like number
+  link local-axis-bits, like number
+  link world-seed-high, like number
+  link world-seed-low, like number
+  link generator-version, like number
+  link directory-offset, like number
+  link directory-count, like number
+  link edit-delta-offset, like number
+  link edit-delta-count, like number
+
+# Complete in-memory specification of a `.zone` archive to serialize.
+form zone-archive-document
+  link world-seed-high, like number
+  link world-seed-low, like number
+  link generator-version, like number
+  link regions, like list, like zone-region-block
+  link edits, like list, like zone-edit-record
+
+# Exact HTTP `Range: bytes=start-byte..end-byte` lookup result for a region.
+form zone-range-lookup
+  link found, like boolean
+  link directory-index, like number
+  link start-byte, like number
+  link end-byte, like number
+  link byte-length, like number
+  link geometric-error-micrometers, like number
+
+task edit-kind-to-code, mark private
+  take kind, like zone-edit-kind
+  like number
+
+  sift kind
+    case zone-edit-remove
+      back 1
+    case zone-edit-place
+      back 2
+    case zone-edit-carve
+      back 3
+    case zone-edit-plant
+      back 4
+    case zone-edit-modify
+      back 5
+
+task edit-kind-from-code, mark private
+  take code, like number
+  like zone-edit-kind
+
+  fork
+    case is-equal(code, 1)
+      back make zone-edit-remove
+    case is-equal(code, 2)
+      back make zone-edit-place
+    case is-equal(code, 3)
+      back make zone-edit-carve
+    case is-equal(code, 4)
+      back make zone-edit-plant
+    miss
+      back make zone-edit-modify
+
+task read-unsigned-8, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  sift byte-at(data, offset)
+    case some
+      take value
+      back value
+    case none
+      back 0
+
+task read-unsigned-16-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-0, read-unsigned-8(data, offset)
+  firm byte-1, read-unsigned-8(data, add(offset, 1))
+
+  back bitwise-or(byte-0, shift-left(byte-1, 8))
+
+task read-unsigned-32-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm byte-0, read-unsigned-8(data, offset)
+  firm byte-1, read-unsigned-8(data, add(offset, 1))
+  firm byte-2, read-unsigned-8(data, add(offset, 2))
+  firm byte-3, read-unsigned-8(data, add(offset, 3))
+  firm low-16, bitwise-or(byte-0, shift-left(byte-1, 8))
+  firm high-16, bitwise-or(byte-2, shift-left(byte-3, 8))
+
+  back add(low-16, multiply(high-16, 65536))
+
+# Stable O(N log N) bottom-up merge sort for region blocks ordered by ascending Hilbert key.
+task sort-regions-by-hilbert, mark private
+  take regions, like list, like zone-region-block
+  like list, like zone-region-block
+
+  firm count, regions.length
+
+  fork test, is-maximum(count, 1)
+    hold back regions
+
+  flex current, make list
+
+  walk regions
+    take region
+
+    current.push(region)
+
+  flex width, 1
+
+  walk case, is-below(width, count)
+    flex next-buffer, make list
+    flex left-start, 0
+
+    walk case, is-below(left-start, count)
+      flex middle, add(left-start, width)
+
+      case is-above(middle, count)
+        save middle, count
+
+      flex right-end, add(left-start, multiply(width, 2))
+
+      case is-above(right-end, count)
+        save right-end, count
+
+      flex left-cursor, left-start
+      flex right-cursor, middle
+
+      walk case, and(is-below(left-cursor, middle), is-below(right-cursor, right-end))
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+
+        fork
+          case is-maximum(region-key-compare(left-item.hilbert-key, right-item.hilbert-key), 0)
+            next-buffer.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next-buffer.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, middle)
+        next-buffer.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next-buffer.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, add(left-start, multiply(width, 2))
+
+    save current, next-buffer
+    save width, multiply(width, 2)
+
+  back current
+
+# Serialize a standalone list of sparse persistent edit-delta records (`W = G(S, V) + Delta`).
+task encode-zone-edits
+  take edits, like list, like zone-edit-record
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-u32-le(sink, edits.length)
+
+  walk edits
+    take edit
+
+    write-u8(sink, edit-kind-to-code(edit.kind))
+    write-u8(sink, 0)
+    write-u16-le(sink, 0)
+    write-u32-le(sink, edit.region.high)
+    write-u32-le(sink, edit.region.low)
+    write-u32-le(sink, edit.local-x)
+    write-u32-le(sink, edit.local-y)
+    write-u32-le(sink, edit.local-z)
+    write-u32-le(sink, edit.object-seed)
+    write-u32-le(sink, bytes-length(edit.payload))
+    write-bytes(sink, edit.payload)
+
+  back finish-bytes(sink)
+
+# Deserialize a standalone edit-delta byte buffer produced by `encode-zone-edits`.
+task decode-zone-edits
+  take data, like bytes
+  like list, like zone-edit-record
+
+  flex edits, make list
+
+  fork test, is-below(bytes-length(data), 4)
+    hold back edits
+
+  firm count, read-unsigned-32-le(data, 0)
+
+  back decode-edit-records-at(data, 4, count)
+
+task decode-edit-records-at, mark private
+  take data, like bytes
+  take start-offset, like number
+  take count, like number
+  like list, like zone-edit-record
+
+  flex edits, make list
+  flex cursor, start-offset
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm kind-code, read-unsigned-8(data, cursor)
+    firm region, make-region-key(read-unsigned-32-le(data, add(cursor, 4)), read-unsigned-32-le(data, add(cursor, 8)))
+    firm local-x, read-unsigned-32-le(data, add(cursor, 12))
+    firm local-y, read-unsigned-32-le(data, add(cursor, 16))
+    firm local-z, read-unsigned-32-le(data, add(cursor, 20))
+    firm object-seed, read-unsigned-32-le(data, add(cursor, 24))
+    firm payload-length, read-unsigned-32-le(data, add(cursor, 28))
+    firm payload-start, add(cursor, 32)
+    firm payload, bytes-slice(data, payload-start, add(payload-start, payload-length))
+
+    edits.push
+      make zone-edit-record
+        bind kind, edit-kind-from-code(kind-code)
+        bind region, region
+        bind local-x, local-x
+        bind local-y, local-y
+        bind local-z, local-z
+        bind object-seed, object-seed
+        bind payload, payload
+
+    save cursor, add(payload-start, payload-length)
+    save index, add(index, 1)
+
+  back edits
+
+# Encode a complete `.zone` binary archive using `@term/base/lace/bytes`.
+# Regions are sorted by ascending 3D Hilbert key for optimal HTTP Range locality.
+task encode-zone-archive
+  take document, like zone-archive-document
+  like bytes
+
+  firm sorted, sort-regions-by-hilbert(document.regions)
+  firm header-size, 48
+  firm directory-entry-size, 36
+  firm directory-offset, header-size
+  firm directory-count, sorted.length
+  firm payload-base, add(directory-offset, multiply(directory-count, directory-entry-size))
+
+  flex payload-cursor, payload-base
+  flex payload-offsets, make list
+
+  walk sorted
+    take region
+
+    payload-offsets.push(payload-cursor)
+    save payload-cursor, add(payload-cursor, bytes-length(region.payload))
+
+  firm edit-delta-offset, payload-cursor
+  firm edit-delta-count, document.edits.length
+  firm sink, make-byte-sink()
+
+  # 48-byte fixed little-endian header with `ZONE` magic (90, 79, 78, 69).
+  write-u8(sink, 90)
+  write-u8(sink, 79)
+  write-u8(sink, 78)
+  write-u8(sink, 69)
+  write-u16-le(sink, 1)
+  write-u16-le(sink, 0)
+  write-u32-le(sink, 1)
+  write-u16-le(sink, 21)
+  write-u16-le(sink, 23)
+  write-u32-le(sink, document.world-seed-high)
+  write-u32-le(sink, document.world-seed-low)
+  write-u32-le(sink, document.generator-version)
+  write-u32-le(sink, directory-offset)
+  write-u32-le(sink, directory-count)
+  write-u32-le(sink, edit-delta-offset)
+  write-u32-le(sink, edit-delta-count)
+  write-u32-le(sink, 0)
+
+  # Hilbert-sorted 36-byte fixed-stride Region Directory.
+  flex index, 0
+
+  walk sorted
+    take region
+
+    firm offset, payload-offsets.get(index)
+    firm length, bytes-length(region.payload)
+
+    write-u32-le(sink, region.hilbert-key.high)
+    write-u32-le(sink, region.hilbert-key.low)
+    write-u32-le(sink, region.morton-key.high)
+    write-u32-le(sink, region.morton-key.low)
+    write-u8(sink, region.level)
+    write-u8(sink, region.occupancy-mask)
+    write-u16-le(sink, region.flags)
+    write-u32-le(sink, offset)
+    write-u32-le(sink, length)
+    write-u32-le(sink, region.geometric-error-micrometers)
+    write-u32-le(sink, 0)
+    save index, add(index, 1)
+
+  # Contiguous Hilbert-clustered region payload blocks.
+  walk sorted
+    take region
+
+    write-bytes(sink, region.payload)
+
+  # Embedded sparse persistent edit-delta section (`W = G(S, V) + Delta`).
+  walk document.edits
+    take edit
+
+    write-u8(sink, edit-kind-to-code(edit.kind))
+    write-u8(sink, 0)
+    write-u16-le(sink, 0)
+    write-u32-le(sink, edit.region.high)
+    write-u32-le(sink, edit.region.low)
+    write-u32-le(sink, edit.local-x)
+    write-u32-le(sink, edit.local-y)
+    write-u32-le(sink, edit.local-z)
+    write-u32-le(sink, edit.object-seed)
+    write-u32-le(sink, bytes-length(edit.payload))
+    write-bytes(sink, edit.payload)
+
+  back finish-bytes(sink)
+
+# Validate `ZONE` magic bytes and minimum 48-byte header size.
+task is-valid-zone-archive
+  take data, like bytes
+  like boolean
+
+  fork test, is-below(bytes-length(data), 48)
+    hold back false
+
+  back and(and(is-equal(read-unsigned-8(data, 0), 90), is-equal(read-unsigned-8(data, 1), 79)), and(is-equal(read-unsigned-8(data, 2), 78), is-equal(read-unsigned-8(data, 3), 69)))
+
+# Decode the 48-byte `.zone` archive header.
+task decode-zone-header
+  take data, like bytes
+  like zone-archive-header
+
+  back
+    make zone-archive-header
+      bind format-version, read-unsigned-16-le(data, 4)
+      bind flags, read-unsigned-16-le(data, 6)
+      bind micrometers-per-unit, read-unsigned-32-le(data, 8)
+      bind region-axis-bits, read-unsigned-16-le(data, 12)
+      bind local-axis-bits, read-unsigned-16-le(data, 14)
+      bind world-seed-high, read-unsigned-32-le(data, 16)
+      bind world-seed-low, read-unsigned-32-le(data, 20)
+      bind generator-version, read-unsigned-32-le(data, 24)
+      bind directory-offset, read-unsigned-32-le(data, 28)
+      bind directory-count, read-unsigned-32-le(data, 32)
+      bind edit-delta-offset, read-unsigned-32-le(data, 36)
+      bind edit-delta-count, read-unsigned-32-le(data, 40)
+
+# Decode the Hilbert-sorted Region Directory table from a `.zone` archive.
+task decode-zone-directory
+  take data, like bytes
+  like list, like zone-directory-entry
+
+  firm header, decode-zone-header(data)
+  flex entries, make list
+  flex index, 0
+
+  walk case, is-below(index, header.directory-count)
+    firm base-offset, add(header.directory-offset, multiply(index, 36))
+    firm hilbert-key, make-region-key(read-unsigned-32-le(data, base-offset), read-unsigned-32-le(data, add(base-offset, 4)))
+    firm morton-key, make-region-key(read-unsigned-32-le(data, add(base-offset, 8)), read-unsigned-32-le(data, add(base-offset, 12)))
+
+    entries.push
+      make zone-directory-entry
+        bind hilbert-key, hilbert-key
+        bind morton-key, morton-key
+        bind level, read-unsigned-8(data, add(base-offset, 16))
+        bind occupancy-mask, read-unsigned-8(data, add(base-offset, 17))
+        bind flags, read-unsigned-16-le(data, add(base-offset, 18))
+        bind payload-offset, read-unsigned-32-le(data, add(base-offset, 20))
+        bind payload-length, read-unsigned-32-le(data, add(base-offset, 24))
+        bind geometric-error-micrometers, read-unsigned-32-le(data, add(base-offset, 28))
+
+    save index, add(index, 1)
+
+  back entries
+
+# O(log N) binary search over a Hilbert-sorted Region Directory returning
+# exact inclusive HTTP `Range` byte offsets (`start-byte` .. `end-byte`).
+task lookup-zone-region-range
+  take entries, like list, like zone-directory-entry
+  take target-hilbert-key, like region-key
+  like zone-range-lookup
+
+  flex low, 0
+  flex high, subtract(entries.length, 1)
+
+  walk case, is-maximum(low, high)
+    firm middle, add(low, unsigned-shift-right(subtract(high, low), 1))
+    firm entry, entries.get(middle)
+    firm ordering, region-key-compare(entry.hilbert-key, target-hilbert-key)
+
+    fork
+      case is-equal(ordering, 0)
+        flex end-byte, entry.payload-offset
+
+        case is-above(entry.payload-length, 0)
+          save end-byte, subtract(add(entry.payload-offset, entry.payload-length), 1)
+
+        back
+          make zone-range-lookup
+            bind found, true
+            bind directory-index, middle
+            bind start-byte, entry.payload-offset
+            bind end-byte, end-byte
+            bind byte-length, entry.payload-length
+            bind geometric-error-micrometers, entry.geometric-error-micrometers
+      case is-below(ordering, 0)
+        save low, add(middle, 1)
+      miss
+        save high, subtract(middle, 1)
+
+  back
+    make zone-range-lookup
+      bind found, false
+      bind directory-index, -1
+      bind start-byte, 0
+      bind end-byte, 0
+      bind byte-length, 0
+      bind geometric-error-micrometers, 0
+
+# Slice the exact payload bytes for a directory entry (equivalent to an HTTP Range read).
+task slice-zone-region-payload
+  take data, like bytes
+  take entry, like zone-directory-entry
+  like bytes
+
+  back bytes-slice(data, entry.payload-offset, add(entry.payload-offset, entry.payload-length))
+
+# Decode all embedded sparse persistent edit-delta records from a `.zone` archive.
+task decode-zone-archive-edits
+  take data, like bytes
+  like list, like zone-edit-record
+
+  firm header, decode-zone-header(data)
+
+  back decode-edit-records-at(data, header.edit-delta-offset, header.edit-delta-count)

@@ -1,0 +1,402 @@
+# Mechanical, Electrical, and Plumbing (`building-systems`)
+# load, flow, hydraulic, and duct airflow engineering solvers
+# for `@tool/space`.
+mark stable
+
+load @term/base/float
+  find pi
+  find power
+  find square-root
+
+load @term/base/list
+  find list
+
+load ./site
+  find maximum-float
+
+# Single electrical branch circuit load and overcurrent
+# protection rating.
+form circuit-load
+  link identifier, like text
+  link name, like text
+  link power-watts, like float
+  link voltage-volts, like float
+  link breaker-amperes, like float
+  link is-continuous, like boolean
+
+# NEC 80% continuous-load evaluation result for one electrical
+# branch circuit.
+form circuit-evaluation
+  link identifier, like text
+  link load-amperes, like float
+  link allowable-amperes, like float
+  link utilization-ratio, like float
+  link passes-nec-check, like boolean
+
+# Main residential or commercial electrical distribution panel.
+form electrical-panel
+  link identifier, like text
+  link main-service-amperes, like float
+  link service-voltage-volts, like float
+  link circuits, like list, like circuit-load
+
+# Whole-panel electrical load, service capacity, and NEC circuit
+# audit report.
+form electrical-panel-report
+  link total-connected-watts, like float
+  link required-service-amperes, like float
+  link panel-utilization-ratio, like float
+  link circuit-evaluations, like list, like circuit-evaluation
+  link all-circuits-pass, like boolean
+  link service-adequate, like boolean
+
+# Plumbing domestic water supply or drain pipe run with WSFU
+# fixture demand.
+form plumbing-run
+  link identifier, like text
+  link name, like text
+  link fixture-units, like float
+  link pipe-diameter-meters, like float
+  link run-length-meters, like float
+  link roughness-factor, like float
+
+# Hunter/IPC peak flow, velocity, pipe sizing, and
+# Darcy-Weisbach head loss report.
+form plumbing-run-report
+  link identifier, like text
+  link peak-flow-liters-per-minute, like float
+  link flow-velocity-meters-per-second, like float
+  link head-loss-pascals, like float
+  link recommended-diameter-meters, like float
+  link passes-velocity-check, like boolean
+
+# Conditioned HVAC thermal zone with supply duct geometry and
+# return balance.
+form hvac-zone
+  link identifier, like text
+  link name, like text
+  link floor-area-square-meters, like float
+  link ceiling-height-meters, like float
+  link design-airflow-cfm, like float
+  link supply-duct-width-meters, like float
+  link supply-duct-height-meters, like float
+  link return-airflow-cfm, like float
+
+# HVAC zone duct sizing, air velocity, and supply/return balance
+# report.
+form hvac-zone-report
+  link identifier, like text
+  link airflow-cubic-meters-per-second, like float
+  link duct-area-square-meters, like float
+  link air-velocity-meters-per-second, like float
+  link required-minimum-duct-area-square-meters, like float
+  link passes-velocity-check, like boolean
+  link return-balance-ratio, like float
+  link is-balanced, like boolean
+
+# Complete building mechanical, electrical, and plumbing system
+# model.
+form building-systems
+  link electrical, like electrical-panel
+  link plumbing-runs, like list, like plumbing-run
+  link hvac-zones, like list, like hvac-zone
+
+# Aggregated compliance and balance report across electrical,
+# plumbing, and HVAC.
+form building-systems-report
+  link electrical-report, like electrical-panel-report
+  link plumbing-reports, like list, like plumbing-run-report
+  link hvac-reports, like list, like hvac-zone-report
+  link total-supply-cfm, like float
+  link total-return-cfm, like float
+  link system-balance-ratio, like float
+  link all-systems-pass, like boolean
+
+# Evaluate one electrical branch circuit under the NEC 80%
+# continuous load rule.
+task evaluate-circuit-load
+  take circuit, like circuit-load
+  like circuit-evaluation
+
+  firm safe-voltage, maximum-float(1.0, circuit.voltage-volts)
+  firm safe-breaker, maximum-float(1.0, circuit.breaker-amperes)
+
+  firm load-amperes
+    divide(maximum-float(0.0, circuit.power-watts), safe-voltage)
+
+  flex allowable-amperes, safe-breaker
+
+  case circuit.is-continuous
+    save allowable-amperes, multiply(0.80, safe-breaker)
+
+  firm utilization-ratio, divide(load-amperes, safe-breaker)
+  firm passes-nec-check, is-maximum(load-amperes, allowable-amperes)
+
+  back
+    make circuit-evaluation
+      bind identifier, circuit.identifier
+      bind load-amperes, load-amperes
+      bind allowable-amperes, allowable-amperes
+      bind utilization-ratio, utilization-ratio
+      bind passes-nec-check, passes-nec-check
+
+# Evaluate an entire electrical panel and every branch circuit
+# for NEC compliance.
+task evaluate-electrical-panel
+  take panel, like electrical-panel
+  like electrical-panel-report
+
+  flex total-watts, 0.0
+
+  flex evaluations, like list, like circuit-evaluation
+    make list
+
+  flex all-pass, true
+
+  walk panel.circuits
+    take circuit
+
+    firm evaluation, evaluate-circuit-load(circuit)
+
+    evaluations.push(evaluation)
+
+    save total-watts
+      add(total-watts, maximum-float(0.0, circuit.power-watts))
+
+    case not(evaluation.passes-nec-check)
+      save all-pass, false
+
+  firm safe-voltage, maximum-float(1.0, panel.service-voltage-volts)
+  firm safe-service, maximum-float(1.0, panel.main-service-amperes)
+  firm required-amperes, divide(total-watts, safe-voltage)
+  firm panel-utilization, divide(required-amperes, safe-service)
+
+  firm service-adequate
+    is-maximum(required-amperes, multiply(0.80, safe-service))
+
+  back
+    make electrical-panel-report
+      bind total-connected-watts, total-watts
+      bind required-service-amperes, required-amperes
+      bind panel-utilization-ratio, panel-utilization
+      bind circuit-evaluations, evaluations
+      bind all-circuits-pass, all-pass
+      bind service-adequate, service-adequate
+
+# Estimate residential peak water demand in liters per minute
+# from IPC/Hunter water supply fixture units (WSFU, flush-tank
+# curve fit).
+task hunter-flow-liters-per-minute
+  take fixture-units, like float
+  like float
+
+  case is-maximum(fixture-units, 0.0)
+    back 0.0
+
+  firm gallons-per-minute, multiply(1.85, power(fixture-units, 0.68))
+  back multiply(gallons-per-minute, 3.785411784)
+
+# Pick the smallest standard nominal water pipe inner diameter
+# in meters that keeps peak velocity at or below the IPC 2.4 m/s
+# limit.
+task select-standard-pipe-diameter
+  take minimum-diameter-meters, like float
+  like float
+
+  case is-maximum(minimum-diameter-meters, 0.0127)
+    back 0.0127
+  case is-maximum(minimum-diameter-meters, 0.01905)
+    back 0.01905
+  case is-maximum(minimum-diameter-meters, 0.0254)
+    back 0.0254
+  case is-maximum(minimum-diameter-meters, 0.03175)
+    back 0.03175
+  case is-maximum(minimum-diameter-meters, 0.0381)
+    back 0.0381
+
+  back 0.0508
+
+# Evaluate a plumbing supply run for Hunter peak flow, velocity,
+# Darcy-Weisbach friction head loss (water density 998 kg/m^3),
+# and nominal pipe sizing.
+task evaluate-plumbing-run
+  take run, like plumbing-run
+  like plumbing-run-report
+
+  firm peak-flow-lpm, hunter-flow-liters-per-minute(run.fixture-units)
+  firm flow-cubic-meters-per-second, divide(peak-flow-lpm, 60000.0)
+  firm safe-diameter, maximum-float(0.005, run.pipe-diameter-meters)
+  firm radius, multiply(0.5, safe-diameter)
+  firm cross-section-area, multiply(pi(), multiply(radius, radius))
+  firm velocity, divide(flow-cubic-meters-per-second, cross-section-area)
+
+  # Darcy-Weisbach pressure drop: delta-P = f * (L / D) * (rho *
+  # v^2 / 2).
+  firm water-density, 998.0
+
+  firm dynamic-pressure
+    multiply(0.5, multiply(water-density, multiply(velocity, velocity)))
+
+  firm length-over-diameter
+    divide(maximum-float(0.0, run.run-length-meters), safe-diameter)
+
+  firm head-loss-pascals
+    multiply multiply(run.roughness-factor, length-over-diameter)
+      dynamic-pressure
+
+  firm target-maximum-velocity, 2.4
+
+  firm minimum-diameter
+    square-root
+      divide multiply(4.0, flow-cubic-meters-per-second)
+        multiply(pi(), target-maximum-velocity)
+
+  firm recommended-diameter
+    select-standard-pipe-diameter(minimum-diameter)
+
+  firm passes-velocity-check
+    is-maximum(velocity, target-maximum-velocity)
+
+  back
+    make plumbing-run-report
+      bind identifier, run.identifier
+      bind peak-flow-liters-per-minute, peak-flow-lpm
+      bind flow-velocity-meters-per-second, velocity
+      bind head-loss-pascals, head-loss-pascals
+      bind recommended-diameter-meters, recommended-diameter
+      bind passes-velocity-check, passes-velocity-check
+
+# Compute required HVAC supply airflow in cubic feet per minute
+# (CFM) from room floor area, ceiling height, and target air
+# changes per hour.
+task zone-cfm-requirement
+  take floor-area-square-meters, like float
+  take ceiling-height-meters, like float
+  take air-changes-per-hour, like float
+  like float
+
+  firm room-volume-cubic-meters
+    multiply maximum-float(0.0, floor-area-square-meters)
+      maximum-float(0.0, ceiling-height-meters)
+
+  firm flow-cubic-meters-per-second
+    divide
+      multiply(room-volume-cubic-meters, maximum-float(0.0, air-changes-per-hour))
+      3600.0
+
+  back divide(flow-cubic-meters-per-second, 0.00047194745)
+
+# Evaluate an HVAC supply/return zone for duct cross-section
+# sizing at target air velocity <= 4.5 m/s and supply/return
+# airflow balance within +/- 10%.
+task evaluate-hvac-zone
+  take zone, like hvac-zone
+  like hvac-zone-report
+
+  firm airflow-m3-per-s
+    multiply(maximum-float(0.0, zone.design-airflow-cfm), 0.00047194745)
+
+  firm duct-area
+    maximum-float 0.0001
+      multiply(maximum-float(0.0, zone.supply-duct-width-meters), maximum-float(0.0, zone.supply-duct-height-meters))
+
+  firm velocity, divide(airflow-m3-per-s, duct-area)
+  firm target-velocity, 4.5
+  firm required-duct-area, divide(airflow-m3-per-s, target-velocity)
+  firm passes-velocity-check, is-maximum(velocity, target-velocity)
+  flex balance-ratio, 1.0
+
+  case is-above(zone.design-airflow-cfm, 0.0)
+    save balance-ratio
+      divide maximum-float(0.0, zone.return-airflow-cfm)
+        zone.design-airflow-cfm
+
+  firm balanced
+    and
+      is-minimum(balance-ratio, 0.90)
+      is-maximum(balance-ratio, 1.10)
+
+  back
+    make hvac-zone-report
+      bind identifier, zone.identifier
+      bind airflow-cubic-meters-per-second, airflow-m3-per-s
+      bind duct-area-square-meters, duct-area
+      bind air-velocity-meters-per-second, velocity
+      bind required-minimum-duct-area-square-meters, required-duct-area
+      bind passes-velocity-check, passes-velocity-check
+      bind return-balance-ratio, balance-ratio
+      bind is-balanced, balanced
+
+# Evaluate every electrical, plumbing, and HVAC subsystem in a
+# building.
+task evaluate-building-systems
+  take systems, like building-systems
+  like building-systems-report
+
+  firm electrical-report, evaluate-electrical-panel(systems.electrical)
+
+  flex all-pass
+    and
+      electrical-report.all-circuits-pass
+      electrical-report.service-adequate
+
+  flex plumbing-reports, like list, like plumbing-run-report
+    make list
+
+  walk systems.plumbing-runs
+    take run
+
+    firm report, evaluate-plumbing-run(run)
+
+    plumbing-reports.push(report)
+
+    case not(report.passes-velocity-check)
+      save all-pass, false
+
+  flex hvac-reports, like list, like hvac-zone-report
+    make list
+
+  flex total-supply, 0.0
+  flex total-return, 0.0
+
+  walk systems.hvac-zones
+    take zone
+
+    firm report, evaluate-hvac-zone(zone)
+
+    hvac-reports.push(report)
+
+    save total-supply
+      add(total-supply, maximum-float(0.0, zone.design-airflow-cfm))
+
+    save total-return
+      add(total-return, maximum-float(0.0, zone.return-airflow-cfm))
+
+    case
+      or
+        not(report.passes-velocity-check)
+        not(report.is-balanced)
+
+      save all-pass, false
+
+  flex system-balance, 1.0
+
+  case is-above(total-supply, 0.0)
+    save system-balance, divide(total-return, total-supply)
+
+  case
+    or
+      is-below(system-balance, 0.90)
+      is-above(system-balance, 1.10)
+
+    save all-pass, false
+
+  back
+    make building-systems-report
+      bind electrical-report, electrical-report
+      bind plumbing-reports, plumbing-reports
+      bind hvac-reports, hvac-reports
+      bind total-supply-cfm, total-supply
+      bind total-return-cfm, total-return
+      bind system-balance-ratio, system-balance
+      bind all-systems-pass, all-pass
