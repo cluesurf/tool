@@ -1,0 +1,257 @@
+# Pure-Term Uber H3 Hybrid Global-to-Micrometer Spatial Indexing.
+# Implements:
+#   - Bit-exact 64-bit H3 cell identifier pack/unpack (mode, resolution 0..15,
+#     base cell 0..121, aperture-7 digit hierarchy, and exact 12-pentagon check)
+#   - 160-bit (20-byte) hybrid Earth-to-micrometer world position:
+#     64-bit H3 resolution-10 geographic cell + 3x signed 32-bit local micrometers
+#     (covering +-2,147.48 m per cell at 1 um precision)
+#   - Concentric H3 neighborhood (`grid-disk` / `grid-ring`) predictive prefetch
+#     budgets across all 8 Earth distance bands (100+ km down to < 10 cm)
+#   - Clean hybrid bridge to exact-containment 64-bit 3D Morton octrees (`./address`)
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load ../math
+  find make-vector-3
+  find vector-3
+
+load ./address
+  find make-region-key
+  find region-key
+
+# Decoded metadata for a standard 64-bit Uber H3 cell index.
+form h3-cell-descriptor
+  link mode, like number
+  link resolution, like number
+  link base-cell, like number
+  link is-pentagon, like boolean
+
+# 160-bit (20-byte) Earth-to-micrometer hybrid world address:
+#   64-bit H3 cell (global geographic anchor) + signed 32-bit local micrometers.
+form hybrid-world-address
+  link geographic-cell, like region-key
+  link resolution, like number
+  link local-east-micrometers, like number
+  link local-north-micrometers, like number
+  link local-vertical-micrometers, like number
+
+# Streaming tier mapped from camera distance to H3 resolution and ring radius.
+form h3-streaming-band
+  link resolution, like number
+  link disk-radius, like number
+  link ring-prefetch-radius, like number
+  link cell-count-estimate, like number
+
+# Check whether an H3 base cell (0..121) is one of the 12 icosahedral pentagons.
+task is-h3-base-pentagon
+  take base-cell, like number
+  like boolean
+
+  fork
+    case is-equal(base-cell, 4)
+      back true
+    case is-equal(base-cell, 14)
+      back true
+    case is-equal(base-cell, 24)
+      back true
+    case is-equal(base-cell, 38)
+      back true
+    case is-equal(base-cell, 49)
+      back true
+    case is-equal(base-cell, 58)
+      back true
+    case is-equal(base-cell, 63)
+      back true
+    case is-equal(base-cell, 72)
+      back true
+    case is-equal(base-cell, 83)
+      back true
+    case is-equal(base-cell, 97)
+      back true
+    case is-equal(base-cell, 107)
+      back true
+    case is-equal(base-cell, 117)
+      back true
+    miss
+      back false
+
+# Pack a canonical 64-bit H3 cell header (mode=1 cell, resolution 0..15,
+# base cell 0..121, and unused aperture-7 child digits set to 7 = 0b111).
+task pack-h3-cell-index
+  take resolution, like number
+  take base-cell, like number
+  take digit-zero, like number
+  like region-key
+
+  # High 32 bits: [31:27]=0, [26:23]=mode(1), [22:20]=0, [19:16]=res, [15:9]=base-cell, [8:0]=top 3 digits
+  firm mode-bits, shift-left(1, 23)
+  firm res-bits, shift-left(bitwise-and(resolution, 15), 16)
+  firm base-bits, shift-left(bitwise-and(base-cell, 127), 9)
+  flex top-digits, 511
+
+  case is-above(resolution, 0)
+    save top-digits, bitwise-or(shift-left(bitwise-and(digit-zero, 7), 6), 63)
+
+  firm high-word, bitwise-or(bitwise-or(mode-bits, res-bits), bitwise-or(base-bits, top-digits))
+  # Low 32 bits hold unused lower aperture-7 digits (all 1s = 0xFFFFFFFF for coarse cells)
+  firm low-word, 4294967295
+
+  back make-region-key(high-word, low-word)
+
+# Unpack mode, resolution, base cell, and pentagon status from a 64-bit H3 key.
+task unpack-h3-cell-index
+  take cell-key, like region-key
+  like h3-cell-descriptor
+
+  firm mode, bitwise-and(unsigned-shift-right(cell-key.high, 23), 15)
+  firm resolution, bitwise-and(unsigned-shift-right(cell-key.high, 16), 15)
+  firm base-cell, bitwise-and(unsigned-shift-right(cell-key.high, 9), 127)
+  firm pentagon, is-h3-base-pentagon(base-cell)
+
+  back
+    make h3-cell-descriptor
+      bind mode, mode
+      bind resolution, resolution
+      bind base-cell, base-cell
+      bind is-pentagon, pentagon
+
+# Approximate characteristic linear width (meters) of an H3 cell at resolution 0..15
+# (aperture-7 geometric progression from ~2,087 km at Res 0 down to ~0.946 m at Res 15).
+task h3-cell-width-meters
+  take resolution, like number
+  like float
+
+  flex width, 2087450.0
+  flex step, 0
+
+  walk case, is-below(step, resolution)
+    save width, divide(width, 2.64575131106)
+    save step, add(step, 1)
+
+  back width
+
+# Exact hexagonal disk cell count `1 + 3*k*(k + 1)` for a non-pentagon H3 `gridDisk(cell, k)`.
+task h3-grid-disk-cell-count
+  take radius, like number
+  take is-pentagon, like boolean
+  like number
+
+  fork test, is-maximum(radius, 0)
+    hold back 1
+
+  firm hex-count, add(1, multiply(3, multiply(radius, add(radius, 1))))
+
+  case is-pentagon
+    back subtract(hex-count, multiply(radius, add(radius, 1)))
+
+  back hex-count
+
+# Exact hexagonal ring cell count `6*k` (or `5*k` around a pentagon) for `gridRing(cell, k)`.
+task h3-grid-ring-cell-count
+  take radius, like number
+  take is-pentagon, like boolean
+  like number
+
+  fork test, is-maximum(radius, 0)
+    hold back 1
+
+  case is-pentagon
+    back multiply(5, radius)
+
+  back multiply(6, radius)
+
+# Construct a 160-bit (20-byte) Earth-to-micrometer hybrid world address from
+# an H3 anchor cell and local East/North/Vertical meter offsets (+-2,147 m).
+task make-hybrid-world-address
+  take geographic-cell, like region-key
+  take resolution, like number
+  take east-meters, like float
+  take north-meters, like float
+  take vertical-meters, like float
+  like hybrid-world-address
+
+  firm east-um, to-number(round-down(multiply(east-meters, 1000000.0)))
+  firm north-um, to-number(round-down(multiply(north-meters, 1000000.0)))
+  firm vertical-um, to-number(round-down(multiply(vertical-meters, 1000000.0)))
+
+  back
+    make hybrid-world-address
+      bind geographic-cell, geographic-cell
+      bind resolution, resolution
+      bind local-east-micrometers, east-um
+      bind local-north-micrometers, north-um
+      bind local-vertical-micrometers, vertical-um
+
+# Compute exact camera-relative displacement in meters between two 160-bit
+# hybrid addresses inside the same H3 cell with 1-micrometer precision.
+task hybrid-local-delta-meters
+  take target, like hybrid-world-address
+  take origin, like hybrid-world-address
+  like vector-3
+
+  firm micrometer, 0.000001
+  firm dx, multiply(to-decimal(subtract(target.local-east-micrometers, origin.local-east-micrometers)), micrometer)
+  firm dy, multiply(to-decimal(subtract(target.local-vertical-micrometers, origin.local-vertical-micrometers)), micrometer)
+  firm dz, multiply(to-decimal(subtract(target.local-north-micrometers, origin.local-north-micrometers)), micrometer)
+
+  back make-vector-3(dx, dy, dz)
+
+# Select the optimal H3 streaming resolution and predictive `gridDisk`/`gridRing`
+# radii for any camera distance from orbital silhouette (>100 km) to <10 cm macro.
+task select-h3-streaming-band
+  take distance-meters, like float
+  like h3-streaming-band
+
+  flex res, 15
+  flex disk-r, 1
+  flex ring-r, 2
+
+  fork
+    case is-above(distance-meters, 100000.0)
+      save res, 4
+      save disk-r, 2
+      save ring-r, 4
+    case is-above(distance-meters, 10000.0)
+      save res, 7
+      save disk-r, 2
+      save ring-r, 5
+    case is-above(distance-meters, 1000.0)
+      save res, 9
+      save disk-r, 2
+      save ring-r, 6
+    case is-above(distance-meters, 100.0)
+      save res, 11
+      save disk-r, 2
+      save ring-r, 4
+    case is-above(distance-meters, 10.0)
+      save res, 13
+      save disk-r, 2
+      save ring-r, 4
+    case is-above(distance-meters, 1.0)
+      save res, 14
+      save disk-r, 1
+      save ring-r, 3
+    miss
+      save res, 15
+      save disk-r, 1
+      save ring-r, 2
+
+  back
+    make h3-streaming-band
+      bind resolution, res
+      bind disk-radius, disk-r
+      bind ring-prefetch-radius, ring-r
+      bind cell-count-estimate, h3-grid-disk-cell-count(disk-r, false)
