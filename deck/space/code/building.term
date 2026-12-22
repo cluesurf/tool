@@ -1,0 +1,510 @@
+# Hierarchical architectural BIM graph, geometry helpers, room
+# adjacency, opening clearance checks, and IRC stair ergonomics
+# validation for `@tool/space`.
+mark stable
+
+load @term/base/float
+  find absolute
+  find arc-tangent
+  find arc-tangent-of
+  find pi
+  find square-root
+  find to-decimal
+
+load @term/base/list
+  find list
+
+load ./framing
+  find framing-opening
+  find wall-assembly
+
+load ./site
+  find maximum-float
+  find minimum-float
+  find site-parcel
+
+# Two-dimensional plan-view coordinate in meters.
+form point-2
+  link x, like float
+  link y, like float
+
+# Construct a 2D point in meters.
+task make-point-2
+  take x, like float
+  take y, like float
+  like point-2
+
+  back
+    make point-2
+      bind x, x
+      bind y, y
+
+# Three-dimensional world-space coordinate or extent in meters
+# (Y-up).
+form point-3
+  link x, like float
+  link y, like float
+  link z, like float
+
+# Construct a 3D point or extent vector in meters.
+task make-point-3
+  take x, like float
+  take y, like float
+  take z, like float
+  like point-3
+
+  back
+    make point-3
+      bind x, x
+      bind y, y
+      bind z, z
+
+# Window or door opening hosted inside a wall segment.
+form wall-opening
+  link identifier, like text
+  link kind, like text
+  link offset-meters, like float
+  link width-meters, like float
+  link height-meters, like float
+  link sill-height-meters, like float
+  link u-value-w-per-m2k, like float
+  link solar-heat-gain-coefficient, like float
+
+  link visible-transmittance, like float
+    fall 0.72
+
+# Straight architectural wall segment with physical assembly and
+# hosted openings.
+form wall-segment
+  link identifier, like text
+  link start, like point-2
+  link finish, like point-2
+  link height-meters, like float
+  link thickness-meters, like float
+  link assembly, like wall-assembly
+  link openings, like list, like wall-opening
+  link is-exterior, like boolean
+  link material-identifier, like text
+
+# Rectangular interior room zone inside a building story.
+form room-space
+  link identifier, like text
+  link name, like text
+  link origin, like point-2
+  link width-meters, like float
+  link depth-meters, like float
+  link ceiling-height-meters, like float
+  link occupancy-kind, like text
+
+# Horizontal floor or foundation slab.
+form floor-slab
+  link identifier, like text
+  link origin, like point-2
+  link width-meters, like float
+  link depth-meters, like float
+  link thickness-meters, like float
+  link u-value-w-per-m2k, like float
+  link material-identifier, like text
+
+# Pitched gable roof structure spanning a rectangular building
+# footprint.
+form roof-plane
+  link identifier, like text
+  link origin, like point-2
+  link span-meters, like float
+  link ridge-length-meters, like float
+  link pitch-ratio, like float
+  link overhang-meters, like float
+  link u-value-w-per-m2k, like float
+  link material-identifier, like text
+
+# Straight architectural stair flight connecting story
+# elevations.
+form stair-flight
+  link identifier, like text
+  link origin, like point-2
+  link total-rise-meters, like float
+  link riser-count, like number
+  link tread-depth-meters, like float
+  link width-meters, like float
+  link headroom-meters, like float
+
+# IRC R311.7 and Blondel ergonomic validation result for a stair
+# flight.
+form stair-code-report
+  link riser-height-meters, like float
+  link tread-depth-meters, like float
+  link total-run-meters, like float
+  link slope-degrees, like float
+  link blondel-value-meters, like float
+  link riser-compliant, like boolean
+  link tread-compliant, like boolean
+  link width-compliant, like boolean
+  link headroom-compliant, like boolean
+  link blondel-compliant, like boolean
+  link is-code-compliant, like boolean
+
+# One vertical story level containing rooms, walls, slabs, and
+# stairs.
+form building-story
+  link identifier, like text
+  link level-index, like number
+  link elevation-meters, like float
+  link story-height-meters, like float
+  link rooms, like list, like room-space
+  link walls, like list, like wall-segment
+  link slabs, like list, like floor-slab
+  link stairs, like list, like stair-flight
+
+# Root hierarchical architectural BIM model anchored to a site
+# parcel.
+form building-model
+  link name, like text
+  link parcel, like site-parcel
+  link stories, like list, like building-story
+  link roofs, like list, like roof-plane
+  link air-changes-per-hour-50pa, like float
+
+# Return the horizontal length of a wall segment in meters.
+task wall-segment-length
+  take wall, like wall-segment
+  like float
+
+  firm delta-x, subtract(wall.finish.x, wall.start.x)
+  firm delta-y, subtract(wall.finish.y, wall.start.y)
+
+  back
+    square-root(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)))
+
+# Return the plan-view orientation angle of a wall segment in
+# radians.
+task wall-segment-azimuth-radians
+  take wall, like wall-segment
+  like float
+
+  firm delta-x, subtract(wall.finish.x, wall.start.x)
+  firm delta-y, subtract(wall.finish.y, wall.start.y)
+
+  back arc-tangent-of(delta-y, delta-x)
+
+# Return gross wall elevation area (length * height) before
+# deducting openings.
+task wall-gross-area
+  take wall, like wall-segment
+  like float
+
+  back
+    multiply wall-segment-length(wall)
+      maximum-float(0.0, wall.height-meters)
+
+# Return combined area of all openings hosted in a wall segment.
+task wall-openings-area
+  take wall, like wall-segment
+  like float
+
+  flex total, 0.0
+
+  walk wall.openings
+    take opening
+
+    save total
+      add total
+        multiply(maximum-float(0.0, opening.width-meters), maximum-float(0.0, opening.height-meters))
+
+  back total
+
+# Return net opaque wall area after subtracting hosted doors and
+# windows.
+task wall-net-area
+  take wall, like wall-segment
+  like float
+
+  back
+    maximum-float 0.0
+      subtract(wall-gross-area(wall), wall-openings-area(wall))
+
+# Convert wall-opening records into framing-opening descriptors
+# for framing layout.
+task wall-openings-to-framing-openings
+  take openings, like list, like wall-opening
+  like list, like framing-opening
+
+  flex result, like list, like framing-opening
+    make list
+
+  walk openings
+    take opening
+
+    result.push
+      make framing-opening
+        bind kind, opening.kind
+        bind offset-meters, opening.offset-meters
+        bind width-meters, opening.width-meters
+        bind height-meters, opening.height-meters
+        bind sill-height-meters, opening.sill-height-meters
+
+  back result
+
+# Verify that every opening stays within wall bounds, preserves
+# minimum jamb and header clearances, and never overlaps a
+# neighboring opening.
+task check-wall-opening-clearances
+  take wall, like wall-segment
+  like boolean
+
+  firm length-meters, wall-segment-length(wall)
+  firm minimum-jamb-margin, multiply(2.0, wall.assembly.stud-width-meters)
+  firm minimum-top-clearance, 0.25
+  flex first-index, 0
+
+  walk case, is-below(first-index, wall.openings.length)
+    firm first, wall.openings.get(first-index)
+    firm first-end, add(first.offset-meters, first.width-meters)
+    firm first-top, add(first.sill-height-meters, first.height-meters)
+
+    case is-below(first.offset-meters, minimum-jamb-margin)
+      back false
+    case is-above(first-end, subtract(length-meters, minimum-jamb-margin))
+      back false
+    case
+      is-above(first-top, subtract(wall.height-meters, minimum-top-clearance))
+      back false
+
+    case
+      or
+        is-maximum(first.width-meters, 0.0)
+        is-maximum(first.height-meters, 0.0)
+
+      back false
+
+    flex second-index, add(first-index, 1)
+
+    walk case, is-below(second-index, wall.openings.length)
+      firm second, wall.openings.get(second-index)
+      firm second-end, add(second.offset-meters, second.width-meters)
+
+      firm separated-left
+        is-maximum(add(first-end, minimum-jamb-margin), second.offset-meters)
+
+      firm separated-right
+        is-maximum(add(second-end, minimum-jamb-margin), first.offset-meters)
+
+      case not(or(separated-left, separated-right))
+        back false
+
+      save second-index, add(second-index, 1)
+
+    save first-index, add(first-index, 1)
+
+  back true
+
+# Return interior floor area of a room in square meters.
+task room-floor-area
+  take room, like room-space
+  like float
+
+  back
+    multiply maximum-float(0.0, room.width-meters)
+      maximum-float(0.0, room.depth-meters)
+
+# Return interior air volume of a room in cubic meters.
+task room-volume
+  take room, like room-space
+  like float
+
+  back
+    multiply room-floor-area(room)
+      maximum-float(0.0, room.ceiling-height-meters)
+
+# Determine whether two axis-aligned rooms share a common wall
+# boundary segment of positive length within `tolerance-meters`.
+task rooms-are-adjacent
+  take first-room, like room-space
+  take second-room, like room-space
+  take tolerance-meters, like float
+  like boolean
+
+  firm first-x-maximum, add(first-room.origin.x, first-room.width-meters)
+  firm first-y-maximum, add(first-room.origin.y, first-room.depth-meters)
+
+  firm second-x-maximum
+    add(second-room.origin.x, second-room.width-meters)
+
+  firm second-y-maximum
+    add(second-room.origin.y, second-room.depth-meters)
+
+  firm overlap-x
+    subtract minimum-float(first-x-maximum, second-x-maximum)
+      maximum-float(first-room.origin.x, second-room.origin.x)
+
+  firm overlap-y
+    subtract minimum-float(first-y-maximum, second-y-maximum)
+      maximum-float(first-room.origin.y, second-room.origin.y)
+
+  firm touch-vertical
+    or
+      is-maximum(absolute(subtract(first-x-maximum, second-room.origin.x)), tolerance-meters)
+      is-maximum(absolute(subtract(second-x-maximum, first-room.origin.x)), tolerance-meters)
+
+  firm touch-horizontal
+    or
+      is-maximum(absolute(subtract(first-y-maximum, second-room.origin.y)), tolerance-meters)
+      is-maximum(absolute(subtract(second-y-maximum, first-room.origin.y)), tolerance-meters)
+
+  firm shares-vertical-wall
+    and
+      touch-vertical
+      is-above(overlap-y, tolerance-meters)
+
+  firm shares-horizontal-wall
+    and
+      touch-horizontal
+      is-above(overlap-x, tolerance-meters)
+
+  back or(shares-vertical-wall, shares-horizontal-wall)
+
+# Validate a stair flight against IRC residential rise/run
+# limits (riser 0.15..0.197 m, tread >= 0.254 m, width >= 0.914
+# m, headroom >= 2.032 m) and Blondel ergonomic comfort rule (2 *
+# riser + tread in 0.60..0.65 m).
+task validate-stair-flight
+  take stair, like stair-flight
+  like stair-code-report
+
+  flex riser-height, 0.0
+
+  case is-above(stair.riser-count, 0)
+    save riser-height
+      divide(stair.total-rise-meters, to-decimal(stair.riser-count))
+
+  firm tread-count
+    maximum-float(0.0, to-decimal(subtract(stair.riser-count, 1)))
+
+  firm total-run, multiply(tread-count, stair.tread-depth-meters)
+  flex slope-degrees, 0.0
+
+  case is-above(stair.tread-depth-meters, 0.0)
+    save slope-degrees
+      multiply arc-tangent(divide(riser-height, stair.tread-depth-meters))
+        divide(180.0, pi())
+
+  firm blondel-value
+    add(multiply(2.0, riser-height), stair.tread-depth-meters)
+
+  firm riser-compliant
+    and
+      is-minimum(riser-height, 0.15)
+      is-maximum(riser-height, 0.197)
+
+  firm tread-compliant, is-minimum(stair.tread-depth-meters, 0.254)
+  firm width-compliant, is-minimum(stair.width-meters, 0.914)
+  firm headroom-compliant, is-minimum(stair.headroom-meters, 2.032)
+
+  firm blondel-compliant
+    and
+      is-minimum(blondel-value, 0.60)
+      is-maximum(blondel-value, 0.65)
+
+  firm compliant
+    and
+      riser-compliant
+      tread-compliant
+      width-compliant
+      headroom-compliant
+      blondel-compliant
+
+  back
+    make stair-code-report
+      bind riser-height-meters, riser-height
+      bind tread-depth-meters, stair.tread-depth-meters
+      bind total-run-meters, total-run
+      bind slope-degrees, slope-degrees
+      bind blondel-value-meters, blondel-value
+      bind riser-compliant, riser-compliant
+      bind tread-compliant, tread-compliant
+      bind width-compliant, width-compliant
+      bind headroom-compliant, headroom-compliant
+      bind blondel-compliant, blondel-compliant
+      bind is-code-compliant, compliant
+
+# Return combined floor area across all rooms on all stories of
+# a building.
+task building-total-floor-area
+  take building, like building-model
+  like float
+
+  flex total, 0.0
+
+  walk building.stories
+    take story
+
+    walk story.rooms
+      take room
+
+      save total, add(total, room-floor-area(room))
+
+  back total
+
+# Return combined conditioned interior air volume across all
+# rooms in a building.
+task building-interior-volume
+  take building, like building-model
+  like float
+
+  flex total, 0.0
+
+  walk building.stories
+    take story
+
+    walk story.rooms
+      take room
+
+      save total, add(total, room-volume(room))
+
+  back total
+
+# Return total enclosed exterior perimeter of the ground story
+# (level 0 or first story).
+task building-exterior-perimeter
+  take building, like building-model
+  like float
+
+  flex total, 0.0
+
+  case is-equal(building.stories.length, 0)
+    back 0.0
+
+  firm ground-story, building.stories.get(0)
+
+  walk ground-story.walls
+    take wall
+
+    case wall.is-exterior
+      save total, add(total, wall-segment-length(wall))
+
+  back total
+
+# Return total exterior glazing (window) area across all stories
+# in a building.
+task building-glazing-area
+  take building, like building-model
+  like float
+
+  flex total, 0.0
+
+  walk building.stories
+    take story
+
+    walk story.walls
+      take wall
+
+      case wall.is-exterior
+        walk wall.openings
+          take opening
+
+          case is-equal(opening.kind, 'window')
+            save total
+              add total
+                multiply(maximum-float(0.0, opening.width-meters), maximum-float(0.0, opening.height-meters))
+
+  back total

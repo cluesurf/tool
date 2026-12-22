@@ -1,0 +1,827 @@
+# Core audio signal primitives, deterministic noise generators,
+# Audio EQ Cookbook biquad and Cytomic state-variable filters,
+# ADSR envelopes, soft-clip master limiting, loudness metering,
+# and pure-Term RIFF/WAVE 16-bit PCM serialization.
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/bytes
+  find bytes
+
+load @term/base/float
+  find absolute
+  find cosine
+  find hyperbolic-tangent
+  find logarithm-10
+  find pi
+  find power
+  find round
+  find sine
+  find square-root
+  find tangent
+  find to-decimal
+  find to-number
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-u16-le
+  find write-u32-le
+  find write-utf8
+
+load @term/base/list
+  find list
+
+# Interleaved floating-point PCM audio buffer with samples in
+# [-1.0, 1.0].
+form sound-buffer
+  link sample-rate, like number
+  link channel-count, like number
+  link samples, like list, like float
+
+  task frame-count
+    take self
+    like number
+
+    case is-maximum(self.channel-count, 0)
+      back 0
+
+    back divide(self.samples.length, self.channel-count)
+
+  task duration-seconds
+    take self
+    like float
+
+    case is-maximum(self.sample-rate, 0)
+      back 0.0
+
+    back divide(to-decimal(self.frame-count()), to-decimal(self.sample-rate))
+
+# Construct a sound-buffer from validated sample-rate, channel
+# count, and interleaved sample list.
+task make-sound-buffer
+  take sample-rate, like number
+  take channel-count, like number
+  take samples, like list, like float
+  like sound-buffer
+
+  flex safe-rate, sample-rate
+
+  case is-below(safe-rate, 1)
+    save safe-rate, 48000
+
+  flex safe-channels, channel-count
+
+  case is-below(safe-channels, 1)
+    save safe-channels, 1
+
+  back
+    make sound-buffer
+      bind sample-rate, safe-rate
+      bind channel-count, safe-channels
+      bind samples, samples
+
+# Allocate a zero-filled sound-buffer of the requested length.
+task make-silent-buffer
+  take sample-rate, like number
+  take channel-count, like number
+  take frame-count, like number
+  like sound-buffer
+
+  flex safe-frames, frame-count
+
+  case is-below(safe-frames, 0)
+    save safe-frames, 0
+
+  flex safe-channels, channel-count
+
+  case is-below(safe-channels, 1)
+    save safe-channels, 1
+
+  firm total-samples, multiply(safe-frames, safe-channels)
+  flex samples, make list
+  flex index, 0
+
+  walk case, is-below(index, total-samples)
+    samples.push(0.0)
+    save index, add(index, 1)
+
+  back
+    make-sound-buffer
+      bind sample-rate, sample-rate
+      bind channel-count, safe-channels
+      bind samples, samples
+
+# Single stereo audio sample pair.
+form stereo-frame
+  link left, like float
+  link right, like float
+
+# Construct a stereo-frame from left and right sample values.
+task make-stereo-frame
+  take left, like float
+  take right, like float
+  like stereo-frame
+
+  back
+    make stereo-frame
+      bind left, left
+      bind right, right
+
+# Clamp a floating-point value into [minimum, maximum].
+task clamp-float
+  take value, like float
+  take minimum, like float
+  take maximum, like float
+  like float
+
+  case is-below(value, minimum)
+    back minimum
+
+  case is-above(value, maximum)
+    back maximum
+
+  back value
+
+# Deterministic seeded noise generator state supporting white,
+# 8-octave Voss-McCartney pink, and Brownian red noise with zero
+# system randomness.
+form noise-state, mark shared
+  link register, like number
+  link pink-counter, like number
+  link pink-running-sum, like float
+  link row-0, like float
+  link row-1, like float
+  link row-2, like float
+  link row-3, like float
+  link row-4, like float
+  link row-5, like float
+  link row-6, like float
+  link row-7, like float
+  link brownian-value, like float
+
+# Advance the deterministic 32-bit xorshift state and return a
+# uniform floating-point number in [0.0, 1.0).
+task next-uniform
+  take state, like noise-state
+  like float
+
+  flex current, bitwise-and(state.register, 4294967295)
+
+  case is-equal(current, 0)
+    save current, 2463534242
+
+  save current
+    bitwise-exclusive-or
+      current
+      bitwise-and(shift-left(current, 13), 4294967295)
+  save current, bitwise-exclusive-or(current, unsigned-shift-right(current, 17))
+  save current
+    bitwise-exclusive-or
+      current
+      bitwise-and(shift-left(current, 5), 4294967295)
+  save current, bitwise-and(current, 4294967295)
+
+  save state.register, current
+
+  back divide(to-decimal(current), 4294967296.0)
+
+# Generate one deterministic white-noise sample in [-1.0, 1.0].
+task next-white-noise
+  take state, like noise-state
+  like float
+
+  back subtract(multiply(next-uniform(state), 2.0), 1.0)
+
+# Create a deterministic noise-state seeded with `seed`.
+task make-noise-state
+  take seed, like number
+  like noise-state
+
+  flex masked, bitwise-and(seed, 4294967295)
+
+  case is-equal(masked, 0)
+    save masked, 2463534242
+
+  firm state
+    make noise-state
+      bind register, masked
+      bind pink-counter, 0
+      bind pink-running-sum, 0.0
+      bind row-0, 0.0
+      bind row-1, 0.0
+      bind row-2, 0.0
+      bind row-3, 0.0
+      bind row-4, 0.0
+      bind row-5, 0.0
+      bind row-6, 0.0
+      bind row-7, 0.0
+      bind brownian-value, 0.0
+
+  # Warm up the xorshift register and seed the 8 pink octave rows.
+  firm r0, next-white-noise(state)
+  firm r1, next-white-noise(state)
+  firm r2, next-white-noise(state)
+  firm r3, next-white-noise(state)
+  firm r4, next-white-noise(state)
+  firm r5, next-white-noise(state)
+  firm r6, next-white-noise(state)
+  firm r7, next-white-noise(state)
+
+  save state.row-0, r0
+  save state.row-1, r1
+  save state.row-2, r2
+  save state.row-3, r3
+  save state.row-4, r4
+  save state.row-5, r5
+  save state.row-6, r6
+  save state.row-7, r7
+  save state.pink-running-sum
+    add(add(add(r0, r1), add(r2, r3)), add(add(r4, r5), add(r6, r7)))
+
+  back state
+
+# Generate one Voss-McCartney 1/f pink-noise sample in [-1.0, 1.0].
+task next-pink-noise
+  take state, like noise-state
+  like float
+
+  firm previous-counter, state.pink-counter
+  firm next-counter, bitwise-and(add(previous-counter, 1), 255)
+  firm changed, bitwise-exclusive-or(previous-counter, next-counter)
+
+  save state.pink-counter, next-counter
+
+  case is-unequal(bitwise-and(changed, 1), 0)
+    firm fresh, next-white-noise(state)
+    save state.pink-running-sum
+      add(subtract(state.pink-running-sum, state.row-0), fresh)
+    save state.row-0, fresh
+
+  case is-unequal(bitwise-and(changed, 2), 0)
+    firm fresh, next-white-noise(state)
+    save state.pink-running-sum
+      add(subtract(state.pink-running-sum, state.row-1), fresh)
+    save state.row-1, fresh
+
+  case is-unequal(bitwise-and(changed, 4), 0)
+    firm fresh, next-white-noise(state)
+    save state.pink-running-sum
+      add(subtract(state.pink-running-sum, state.row-2), fresh)
+    save state.row-2, fresh
+
+  case is-unequal(bitwise-and(changed, 8), 0)
+    firm fresh, next-white-noise(state)
+    save state.pink-running-sum
+      add(subtract(state.pink-running-sum, state.row-3), fresh)
+    save state.row-3, fresh
+
+  case is-unequal(bitwise-and(changed, 16), 0)
+    firm fresh, next-white-noise(state)
+    save state.pink-running-sum
+      add(subtract(state.pink-running-sum, state.row-4), fresh)
+    save state.row-4, fresh
+
+  case is-unequal(bitwise-and(changed, 32), 0)
+    firm fresh, next-white-noise(state)
+    save state.pink-running-sum
+      add(subtract(state.pink-running-sum, state.row-5), fresh)
+    save state.row-5, fresh
+
+  case is-unequal(bitwise-and(changed, 64), 0)
+    firm fresh, next-white-noise(state)
+    save state.pink-running-sum
+      add(subtract(state.pink-running-sum, state.row-6), fresh)
+    save state.row-6, fresh
+
+  case is-unequal(bitwise-and(changed, 128), 0)
+    firm fresh, next-white-noise(state)
+    save state.pink-running-sum
+      add(subtract(state.pink-running-sum, state.row-7), fresh)
+    save state.row-7, fresh
+
+  firm octave-total, add(state.pink-running-sum, next-white-noise(state))
+
+  back
+    clamp-float
+      bind value, divide(octave-total, 4.5)
+      bind minimum, -1.0
+      bind maximum, 1.0
+
+# Generate one leaky-integrated Brownian (red) 1/f^2 noise sample
+# in [-1.0, 1.0].
+task next-brownian-noise
+  take state, like noise-state
+  like float
+
+  firm drive, next-white-noise(state)
+  firm integrated
+    add(multiply(state.brownian-value, 0.985), multiply(drive, 0.14))
+  firm bounded
+    clamp-float
+      bind value, integrated
+      bind minimum, -1.0
+      bind maximum, 1.0
+
+  save state.brownian-value, bounded
+
+  back bounded
+
+# Biquad filter topology selector matching the Audio EQ Cookbook.
+form filter-mode
+  case low-pass
+  case high-pass
+  case band-pass
+  case peaking-equalizer
+
+# Direct Form II Transposed second-order biquad filter state.
+form biquad-filter, mark shared
+  link b0, like float
+  link b1, like float
+  link b2, like float
+  link a1, like float
+  link a2, like float
+  link state-1, like float
+  link state-2, like float
+
+# Construct a second-order biquad filter using exact RBJ Audio EQ
+# Cookbook coefficients.
+task make-biquad-filter
+  take mode, like filter-mode
+  take sample-rate, like number
+  take cutoff-frequency, like float
+  take quality-factor, like float
+    fall 0.70710678
+  take gain-decibels, like float
+    fall 0.0
+  like biquad-filter
+
+  firm rate-float, to-decimal(sample-rate)
+  firm safe-cutoff
+    clamp-float
+      bind value, cutoff-frequency
+      bind minimum, 5.0
+      bind maximum, multiply(rate-float, 0.49)
+  firm safe-quality
+    clamp-float
+      bind value, quality-factor
+      bind minimum, 0.05
+      bind maximum, 40.0
+  firm omega, divide(multiply(multiply(2.0, pi()), safe-cutoff), rate-float)
+  firm cos-omega, cosine(omega)
+  firm sin-omega, sine(omega)
+  firm alpha, divide(sin-omega, multiply(2.0, safe-quality))
+
+  flex raw-b0, 1.0
+  flex raw-b1, 0.0
+  flex raw-b2, 0.0
+  flex raw-a0, 1.0
+  flex raw-a1, 0.0
+  flex raw-a2, 0.0
+
+  sift mode
+    case low-pass
+      save raw-b0, multiply(subtract(1.0, cos-omega), 0.5)
+      save raw-b1, subtract(1.0, cos-omega)
+      save raw-b2, raw-b0
+      save raw-a0, add(1.0, alpha)
+      save raw-a1, multiply(-2.0, cos-omega)
+      save raw-a2, subtract(1.0, alpha)
+    case high-pass
+      save raw-b0, multiply(add(1.0, cos-omega), 0.5)
+      save raw-b1, multiply(-1.0, add(1.0, cos-omega))
+      save raw-b2, raw-b0
+      save raw-a0, add(1.0, alpha)
+      save raw-a1, multiply(-2.0, cos-omega)
+      save raw-a2, subtract(1.0, alpha)
+    case band-pass
+      save raw-b0, alpha
+      save raw-b1, 0.0
+      save raw-b2, multiply(-1.0, alpha)
+      save raw-a0, add(1.0, alpha)
+      save raw-a1, multiply(-2.0, cos-omega)
+      save raw-a2, subtract(1.0, alpha)
+    case peaking-equalizer
+      firm linear-gain, power(10.0, divide(gain-decibels, 40.0))
+      save raw-b0, add(1.0, multiply(alpha, linear-gain))
+      save raw-b1, multiply(-2.0, cos-omega)
+      save raw-b2, subtract(1.0, multiply(alpha, linear-gain))
+      save raw-a0, add(1.0, divide(alpha, linear-gain))
+      save raw-a1, multiply(-2.0, cos-omega)
+      save raw-a2, subtract(1.0, divide(alpha, linear-gain))
+
+  back
+    make biquad-filter
+      bind b0, divide(raw-b0, raw-a0)
+      bind b1, divide(raw-b1, raw-a0)
+      bind b2, divide(raw-b2, raw-a0)
+      bind a1, divide(raw-a1, raw-a0)
+      bind a2, divide(raw-a2, raw-a0)
+      bind state-1, 0.0
+      bind state-2, 0.0
+
+# Process a single audio sample through a Direct Form II
+# Transposed biquad filter.
+task process-biquad-sample
+  take filter, like biquad-filter
+  take input-sample, like float
+  like float
+
+  firm output, add(multiply(filter.b0, input-sample), filter.state-1)
+  firm next-state-1
+    add
+      subtract(multiply(filter.b1, input-sample), multiply(filter.a1, output))
+      filter.state-2
+  firm next-state-2
+    subtract(multiply(filter.b2, input-sample), multiply(filter.a2, output))
+
+  save filter.state-1, next-state-1
+  save filter.state-2, next-state-2
+
+  back output
+
+# Filter every channel of a sound-buffer independently with a
+# biquad filter.
+task apply-biquad-filter
+  take buffer, like sound-buffer
+  take mode, like filter-mode
+  take cutoff-frequency, like float
+  take quality-factor, like float
+    fall 0.70710678
+  take gain-decibels, like float
+    fall 0.0
+  like sound-buffer
+
+  firm channels, buffer.channel-count
+  firm frames, buffer.frame-count()
+
+  flex filters, make list
+  flex channel, 0
+
+  walk case, is-below(channel, channels)
+    firm channel-filter
+      make-biquad-filter
+        bind mode, mode
+        bind sample-rate, buffer.sample-rate
+        bind cutoff-frequency, cutoff-frequency
+        bind quality-factor, quality-factor
+        bind gain-decibels, gain-decibels
+
+    filters.push(channel-filter)
+    save channel, add(channel, 1)
+
+  flex output-samples, make list
+  flex frame, 0
+
+  walk case, is-below(frame, frames)
+    flex channel-index, 0
+
+    walk case, is-below(channel-index, channels)
+      firm sample-index, add(multiply(frame, channels), channel-index)
+      firm sample, buffer.samples.get(sample-index)
+      firm active-filter, filters.get(channel-index)
+
+      output-samples.push(process-biquad-sample(active-filter, sample))
+      save channel-index, add(channel-index, 1)
+
+    save frame, add(frame, 1)
+
+  back
+    make-sound-buffer
+      bind sample-rate, buffer.sample-rate
+      bind channel-count, channels
+      bind samples, output-samples
+
+# Zero-delay-feedback Cytomic trapezoidal state-variable filter,
+# unconditionally stable under per-sample cutoff modulation.
+form state-variable-filter, mark shared
+  link sample-rate, like float
+  link capacitor-1, like float
+  link capacitor-2, like float
+
+# Simultaneous low-pass, band-pass, and high-pass outputs of a
+# state-variable filter tick.
+form state-variable-output
+  link low-pass, like float
+  link band-pass, like float
+  link high-pass, like float
+
+# Create a fresh state-variable filter for `sample-rate`.
+task make-state-variable-filter
+  take sample-rate, like number
+  like state-variable-filter
+
+  back
+    make state-variable-filter
+      bind sample-rate, to-decimal(sample-rate)
+      bind capacitor-1, 0.0
+      bind capacitor-2, 0.0
+
+# Process one sample through the Cytomic ZDF state-variable filter.
+task process-state-variable-sample
+  take filter, like state-variable-filter
+  take input-sample, like float
+  take cutoff-frequency, like float
+  take quality-factor, like float
+  like state-variable-output
+
+  firm safe-cutoff
+    clamp-float
+      bind value, cutoff-frequency
+      bind minimum, 10.0
+      bind maximum, multiply(filter.sample-rate, 0.45)
+  firm safe-quality
+    clamp-float
+      bind value, quality-factor
+      bind minimum, 0.1
+      bind maximum, 30.0
+  firm g, tangent(divide(multiply(pi(), safe-cutoff), filter.sample-rate))
+  firm k, divide(1.0, safe-quality)
+  firm a1, divide(1.0, add(1.0, multiply(g, add(g, k))))
+  firm a2, multiply(g, a1)
+  firm a3, multiply(g, a2)
+  firm v3, subtract(input-sample, filter.capacitor-2)
+  firm v1
+    add(multiply(a1, filter.capacitor-1), multiply(a2, v3))
+  firm v2
+    add
+      add(filter.capacitor-2, multiply(a2, filter.capacitor-1))
+      multiply(a3, v3)
+
+  save filter.capacitor-1, subtract(multiply(2.0, v1), filter.capacitor-1)
+  save filter.capacitor-2, subtract(multiply(2.0, v2), filter.capacitor-2)
+
+  firm high-pass
+    subtract(subtract(input-sample, multiply(k, v1)), v2)
+
+  back
+    make state-variable-output
+      bind low-pass, v2
+      bind band-pass, v1
+      bind high-pass, high-pass
+
+# Four-stage Attack-Decay-Sustain-Release envelope parameters.
+form envelope-parameters
+  link attack-seconds, like float
+  link decay-seconds, like float
+  link sustain-level, like float
+  link release-seconds, like float
+
+# Construct ADSR envelope parameters.
+task make-envelope-parameters
+  take attack-seconds, like float
+  take decay-seconds, like float
+  take sustain-level, like float
+  take release-seconds, like float
+  like envelope-parameters
+
+  back
+    make envelope-parameters
+      bind attack-seconds, attack-seconds
+      bind decay-seconds, decay-seconds
+      bind sustain-level
+        clamp-float
+          bind value, sustain-level
+          bind minimum, 0.0
+          bind maximum, 1.0
+      bind release-seconds, release-seconds
+
+# Evaluate an ADSR envelope amplitude at `time-seconds` for a note
+# held until `note-duration-seconds`.
+task evaluate-envelope
+  take parameters, like envelope-parameters
+  take time-seconds, like float
+  take note-duration-seconds, like float
+  like float
+
+  case is-below(time-seconds, 0.0)
+    back 0.0
+
+  firm attack, parameters.attack-seconds
+  firm decay, parameters.decay-seconds
+  firm sustain, parameters.sustain-level
+  firm release, parameters.release-seconds
+
+  # Gate open: attack -> decay -> sustain
+  case is-maximum(time-seconds, note-duration-seconds)
+    case and(is-above(attack, 0.0), is-below(time-seconds, attack))
+      back divide(time-seconds, attack)
+
+    firm after-attack, subtract(time-seconds, attack)
+
+    case and(is-above(decay, 0.0), is-below(after-attack, decay))
+      firm fraction, divide(after-attack, decay)
+      back subtract(1.0, multiply(subtract(1.0, sustain), fraction))
+
+    back sustain
+
+  # Gate closed: release from amplitude held at note-off
+  firm release-elapsed, subtract(time-seconds, note-duration-seconds)
+
+  case or(is-maximum(release, 0.0), is-minimum(release-elapsed, release))
+    back 0.0
+
+  flex release-start-level, sustain
+
+  case and(is-above(attack, 0.0), is-below(note-duration-seconds, attack))
+    save release-start-level, divide(note-duration-seconds, attack)
+
+  case
+    and
+      is-minimum(note-duration-seconds, attack)
+      is-above(decay, 0.0)
+      is-below(subtract(note-duration-seconds, attack), decay)
+    firm decay-fraction, divide(subtract(note-duration-seconds, attack), decay)
+    save release-start-level
+      subtract(1.0, multiply(subtract(1.0, sustain), decay-fraction))
+
+  firm release-fraction, subtract(1.0, divide(release-elapsed, release))
+
+  back multiply(release-start-level, release-fraction)
+
+# Smooth hyperbolic-tangent soft-clip limiter strictly bounding
+# output within (-ceiling, +ceiling).
+task soft-clip-sample
+  take sample, like float
+  take ceiling, like float
+    fall 0.98
+  like float
+
+  firm safe-ceiling
+    clamp-float
+      bind value, ceiling
+      bind minimum, 0.01
+      bind maximum, 1.0
+
+  back multiply(safe-ceiling, hyperbolic-tangent(divide(sample, safe-ceiling)))
+
+# Apply drive gain and soft-clip master limiting across a buffer.
+task apply-master-limiter
+  take buffer, like sound-buffer
+  take drive, like float
+    fall 1.0
+  take ceiling, like float
+    fall 0.98
+  like sound-buffer
+
+  flex output-samples, make list
+  firm total, buffer.samples.length
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm driven, multiply(buffer.samples.get(index), drive)
+    output-samples.push(soft-clip-sample(driven, ceiling))
+    save index, add(index, 1)
+
+  back
+    make-sound-buffer
+      bind sample-rate, buffer.sample-rate
+      bind channel-count, buffer.channel-count
+      bind samples, output-samples
+
+# Compute root-mean-square signal amplitude across all samples.
+task root-mean-square-level
+  take buffer, like sound-buffer
+  like float
+
+  firm total, buffer.samples.length
+
+  case is-equal(total, 0)
+    back 0.0
+
+  flex sum-squares, 0.0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm sample, buffer.samples.get(index)
+    save sum-squares, add(sum-squares, multiply(sample, sample))
+    save index, add(index, 1)
+
+  back square-root(divide(sum-squares, to-decimal(total)))
+
+# Compute peak absolute sample amplitude across all samples.
+task peak-amplitude
+  take buffer, like sound-buffer
+  like float
+
+  firm total, buffer.samples.length
+  flex peak, 0.0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm magnitude, absolute(buffer.samples.get(index))
+
+    case is-above(magnitude, peak)
+      save peak, magnitude
+
+    save index, add(index, 1)
+
+  back peak
+
+# Compute ITU-R BS.1770 K-weighted integrated loudness approximation
+# in LUFS (returns -120.0 for digital silence).
+task integrated-loudness-lufs
+  take buffer, like sound-buffer
+  like float
+
+  firm total, buffer.samples.length
+
+  case is-equal(total, 0)
+    back -120.0
+
+  # Stage 1: RLB 60 Hz high-pass; Stage 2: +4 dB high-mid acoustic
+  # head-shelf approximation via peaking filter at 3000 Hz.
+  firm high-passed
+    apply-biquad-filter
+      bind buffer, buffer
+      bind mode, make high-pass
+      bind cutoff-frequency, 60.0
+      bind quality-factor, 0.5
+      bind gain-decibels, 0.0
+  firm weighted
+    apply-biquad-filter
+      bind buffer, high-passed
+      bind mode, make peaking-equalizer
+      bind cutoff-frequency, 3000.0
+      bind quality-factor, 0.70710678
+      bind gain-decibels, 4.0
+
+  firm channels, weighted.channel-count
+  firm frames, weighted.frame-count()
+
+  case is-equal(frames, 0)
+    back -120.0
+
+  flex total-energy, 0.0
+  flex index, 0
+
+  walk case, is-below(index, weighted.samples.length)
+    firm sample, weighted.samples.get(index)
+    save total-energy, add(total-energy, multiply(sample, sample))
+    save index, add(index, 1)
+
+  # Sum channel mean-squares (BS.1770 sums per-channel z_i).
+  firm mean-square-sum, divide(total-energy, to-decimal(frames))
+
+  case is-maximum(mean-square-sum, 0.000000000001)
+    back -120.0
+
+  back add(-0.691, multiply(10.0, logarithm-10(mean-square-sum)))
+
+# Serialize a sound-buffer into a standard RIFF/WAVE 16-bit signed
+# little-endian PCM byte stream via `@term/base/lace/bytes`.
+task encode-wav-pcm16
+  take buffer, like sound-buffer
+  like bytes
+
+  firm sample-count, buffer.samples.length
+  firm data-byte-count, multiply(sample-count, 2)
+  firm block-align, multiply(buffer.channel-count, 2)
+  firm byte-rate, multiply(buffer.sample-rate, block-align)
+  firm riff-chunk-size, add(36, data-byte-count)
+  firm sink, make-byte-sink()
+
+  write-utf8(sink, 'RIFF')
+  write-u32-le(sink, riff-chunk-size)
+  write-utf8(sink, 'WAVE')
+  write-utf8(sink, 'fmt ')
+  write-u32-le(sink, 16)
+  write-u16-le(sink, 1)
+  write-u16-le(sink, buffer.channel-count)
+  write-u32-le(sink, buffer.sample-rate)
+  write-u32-le(sink, byte-rate)
+  write-u16-le(sink, block-align)
+  write-u16-le(sink, 16)
+  write-utf8(sink, 'data')
+  write-u32-le(sink, data-byte-count)
+
+  flex index, 0
+
+  walk case, is-below(index, sample-count)
+    firm clamped
+      clamp-float
+        bind value, buffer.samples.get(index)
+        bind minimum, -1.0
+        bind maximum, 1.0
+    flex quantized, to-number(round(multiply(clamped, 32767.0)))
+
+    case is-below(quantized, -32768)
+      save quantized, -32768
+
+    case is-above(quantized, 32767)
+      save quantized, 32767
+
+    flex unsigned-pcm, quantized
+
+    case is-below(unsigned-pcm, 0)
+      save unsigned-pcm, add(65536, unsigned-pcm)
+
+    write-u16-le(sink, unsigned-pcm)
+    save index, add(index, 1)
+
+  back finish-bytes(sink)

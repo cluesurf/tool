@@ -1,0 +1,776 @@
+# Comprehensive deterministic test suite for `@tool/earth`.
+# Exercises geodesy, H3 + micrometer hybrid addressing, 3D Morton/Hilbert
+# keys, `.zone` binary archives + edit-deltas, neighborhood streaming,
+# solar/lunar/atmospheric ephemeris, elevation interpolation & D8 watershed
+# hydrology, and Holdridge/Whittaker biome classification.
+mark stable
+
+load @term/base/bytes
+  find from-text
+  find length, name bytes-length
+  find to-text
+
+load @term/base/float
+  find absolute
+  find square-root
+
+load @term/base/list
+  find list
+
+load ../../deck/earth/code/base
+  find apparent-disk-diameter-pixels
+  find biome-alpine-tundra
+  find biome-desert
+  find biome-glacier
+  find biome-montane-conifer
+  find biome-subalpine-conifer
+  find biome-wetland
+  find camera-relative-offset
+  find classify-biome
+  find classify-cascade-elevation-zone
+  find coalesce-byte-ranges
+  find compute-d8-flow-accumulation
+  find compute-d8-flow-directions
+  find compute-solar-ephemeris
+  find decode-zone-archive-edits
+  find decode-zone-directory
+  find decode-zone-edits
+  find decode-zone-header
+  find derive-procedural-seed
+  find ecef-to-enu
+  find ecef-to-geodetic
+  find encode-zone-archive
+  find encode-zone-edits
+  find enu-to-ecef
+  find equatorial-to-horizontal
+  find estimate-mean-annual-temperature-celsius
+  find estimate-snowline-elevation-meters
+  find estimate-treeline-elevation-meters
+  find evaluate-atmospheric-extinction
+  find evaluate-earthshine-factor
+  find evaluate-eddington-limb-darkening
+  find evaluate-finite-disk-penumbra
+  find evaluate-hapke-lunar-reflectance
+  find evaluate-solar-limb-darkening
+  find finite-solar-penumbra-meters
+  find geodetic-to-ecef
+  find geodetic-to-utm
+  find h3-average-edge-meters
+  find h3-child-count
+  find h3-disk-cell-count
+  find h3-is-pentagon
+  find h3-parent-cell
+  find h3-ring-cell-count
+  find haversine-distance-meters
+  find hilbert-decode-3d
+  find hilbert-encode-3d
+  find initial-compass-bearing-degrees
+  find is-valid-zone-archive
+  find julian-centuries-j2000
+  find julian-date-from-utc
+  find local-metric-scale
+  find lookup-zone-region-range
+  find make-cartesian-coordinate
+  find make-default-stream-budget
+  find make-elevation-grid
+  find make-geodetic-coordinate
+  find make-micrometer-address
+  find make-region-key
+  find make-tangent-coordinate
+  find micrometer-address-delta-meters
+  find morton-decode-3d
+  find morton-encode-3d
+  find motion-alignment-multiplier
+  find mount-shasta-reference-profile
+  find occupancy-child-offset
+  find occupancy-has-child
+  find occupancy-set-child
+  find pack-h3-cell
+  find predict-camera-position
+  find region-key-child
+  find region-key-compare
+  find region-key-equal
+  find region-key-neighbor
+  find region-key-parent
+  find residency-absent
+  find residency-active
+  find residency-resident
+  find residency-retained
+  find rozenberg-airmass
+  find sample-aspect-degrees
+  find sample-elevation-above-valley
+  find sample-elevation-bicubic
+  find sample-elevation-bilinear
+  find sample-slope-degrees
+  find sample-surface-curvature
+  find sample-surface-normal
+  find select-earth-scale-band
+  find slice-zone-region-payload
+  find solar-apparent-angular-diameter-degrees
+  find step-stream-scheduler
+  find stream-budget
+  find stream-camera-state
+  find stream-region-entry
+  find unpack-h3-cell
+  find utm-zone-number
+  find wgs84-eccentricity-squared
+  find wgs84-flattening
+  find wgs84-semi-major-axis-meters
+  find wgs84-semi-minor-axis-meters
+  find world-position-from-meters
+  find zone-archive-document
+  find zone-edit-carve
+  find zone-edit-plant
+  find zone-edit-record
+  find zone-region-block
+
+test 'geodesy WGS84 roundtrip precision under 1 cm plus ENU Haversine and UTM'
+  want, is-equal(wgs84-semi-major-axis-meters(), 6378137.0)
+  want, is-below(absolute(subtract(wgs84-semi-minor-axis-meters(), 6356752.314245)), 0.001)
+  want, is-below(absolute(subtract(wgs84-eccentricity-squared(), 0.00669437999014)), 0.0000000001)
+  want, is-above(wgs84-flattening(), 0.00335)
+
+  # Mount Shasta summit round-trip: Geodetic -> ECEF -> Geodetic (< 1e-6 m).
+  firm shasta, make-geodetic-coordinate(41.4092, -122.1949, 4322.0)
+  firm shasta-ecef, geodetic-to-ecef(shasta)
+  firm shasta-back, ecef-to-geodetic(shasta-ecef)
+
+  want, is-below(absolute(subtract(shasta-back.latitude-degrees, shasta.latitude-degrees)), 0.00000001)
+  want, is-below(absolute(subtract(shasta-back.longitude-degrees, shasta.longitude-degrees)), 0.00000001)
+  want, is-below(absolute(subtract(shasta-back.elevation-meters, shasta.elevation-meters)), 0.01)
+
+  # Equator, southern hemisphere, and North Pole edge cases.
+  firm quito, make-geodetic-coordinate(-0.1807, -78.4678, 2850.0)
+  firm quito-back, ecef-to-geodetic(geodetic-to-ecef(quito))
+
+  want, is-below(absolute(subtract(quito-back.latitude-degrees, quito.latitude-degrees)), 0.00000001)
+  want, is-below(absolute(subtract(quito-back.longitude-degrees, quito.longitude-degrees)), 0.00000001)
+  want, is-below(absolute(subtract(quito-back.elevation-meters, quito.elevation-meters)), 0.01)
+
+  firm pole, make-geodetic-coordinate(90.0, 0.0, 12.5)
+  firm pole-back, ecef-to-geodetic(geodetic-to-ecef(pole))
+
+  want, is-below(absolute(subtract(pole-back.latitude-degrees, 90.0)), 0.000001)
+  want, is-below(absolute(subtract(pole-back.elevation-meters, 12.5)), 0.01)
+
+  # ECEF <-> ENU local tangent round-trip at sub-millimeter precision.
+  firm local-offset, make-tangent-coordinate(1250.375, -842.125, 317.625)
+  firm offset-ecef, enu-to-ecef(local-offset, shasta)
+  firm offset-back, ecef-to-enu(offset-ecef, shasta)
+
+  want, is-below(absolute(subtract(offset-back.east-meters, local-offset.east-meters)), 0.0001)
+  want, is-below(absolute(subtract(offset-back.north-meters, local-offset.north-meters)), 0.0001)
+  want, is-below(absolute(subtract(offset-back.up-meters, local-offset.up-meters)), 0.0001)
+
+  # Haversine distance & compass bearing: 1 degree latitude north = ~111.195 km, bearing 0 deg.
+  firm equator-zero, make-geodetic-coordinate(0.0, 0.0, 0.0)
+  firm north-one, make-geodetic-coordinate(1.0, 0.0, 0.0)
+  firm east-one, make-geodetic-coordinate(0.0, 1.0, 0.0)
+  firm dist-north, haversine-distance-meters(equator-zero, north-one)
+  firm bearing-north, initial-compass-bearing-degrees(equator-zero, north-one)
+  firm bearing-east, initial-compass-bearing-degrees(equator-zero, east-one)
+
+  want, is-above(dist-north, 111000.0)
+  want, is-below(dist-north, 111400.0)
+  want, is-below(bearing-north, 0.01)
+  want, is-below(absolute(subtract(bearing-east, 90.0)), 0.01)
+
+  # UTM zone & Gauss-Kruger projection for Mount Shasta (Zone 10N, ~567 km E, ~4584 km N).
+  want, is-equal(utm-zone-number(41.4092, -122.1949), 10)
+  want, is-equal(utm-zone-number(60.0, 5.0), 32)
+
+  firm shasta-utm, geodetic-to-utm(shasta)
+
+  want, is-equal(shasta-utm.zone-number, 10)
+  want, shasta-utm.is-northern-hemisphere
+  want, is-above(shasta-utm.easting-meters, 560000.0)
+  want, is-below(shasta-utm.easting-meters, 575000.0)
+  want, is-above(shasta-utm.northing-meters, 4580000.0)
+  want, is-below(shasta-utm.northing-meters, 4590000.0)
+  want, is-above(shasta-utm.point-scale-factor, 0.9996)
+  want, is-below(shasta-utm.point-scale-factor, 1.0005)
+
+  firm metric, local-metric-scale(41.4092, -122.1949)
+
+  want, is-above(metric.prime-vertical-radius-meters, metric.meridional-radius-meters)
+  want, is-above(metric.utm-scale-factor, 0.9995)
+
+test 'h3 cell pack unpack pentagons parent children micrometer address and 8-band LOD'
+  flex digits, make list
+
+  digits.push(3)
+  digits.push(1)
+  digits.push(5)
+  digits.push(2)
+  digits.push(6)
+  digits.push(0)
+  digits.push(4)
+
+  firm cell, pack-h3-cell(7, 42, digits)
+  firm decoded, unpack-h3-cell(cell)
+
+  want, is-equal(decoded.mode, 1)
+  want, is-equal(decoded.resolution, 7)
+  want, is-equal(decoded.base-cell, 42)
+  want, is-equal(decoded.digits.length, 7)
+  want, is-equal(decoded.digits.get(0), 3)
+  want, is-equal(decoded.digits.get(4), 6)
+  want, is-equal(decoded.digits.get(6), 4)
+  want, not(decoded.is-pentagon)
+  want, not(h3-is-pentagon(cell))
+
+  # Parent truncation preserves upper digits and clears lower digits.
+  firm parent-res-3, h3-parent-cell(cell, 3)
+  firm parent-decoded, unpack-h3-cell(parent-res-3)
+
+  want, is-equal(parent-decoded.resolution, 3)
+  want, is-equal(parent-decoded.base-cell, 42)
+  want, is-equal(parent-decoded.digits.length, 3)
+  want, is-equal(parent-decoded.digits.get(2), 5)
+
+  # Exact pentagon detection (base cell 4 + all zero digits is pentagon; non-zero child is hexagon).
+  flex zero-digits, make list
+
+  zero-digits.push(0)
+  zero-digits.push(0)
+
+  firm pentagon-cell, pack-h3-cell(2, 4, zero-digits)
+
+  want, h3-is-pentagon(pentagon-cell)
+  want, is-equal(h3-child-count(pentagon-cell, 3), 6)
+  want, is-equal(h3-child-count(pentagon-cell, 4), 41)
+  want, is-equal(h3-child-count(cell, 9), 49)
+
+  flex non-center-digits, make list
+
+  non-center-digits.push(0)
+  non-center-digits.push(2)
+
+  firm pentagon-hex-child, pack-h3-cell(2, 4, non-center-digits)
+
+  want, not(h3-is-pentagon(pentagon-hex-child))
+
+  # Average edge lengths shrink monotonically from Res 0 (~1,108 km) to Res 15 (~0.51 m).
+  want, is-above(h3-average-edge-meters(0), 1100000.0)
+  want, is-below(h3-average-edge-meters(15), 0.55)
+  want, is-above(h3-average-edge-meters(8), h3-average-edge-meters(10))
+
+  # Exact disk & ring counts for hexagons vs pentagons.
+  want, is-equal(h3-disk-cell-count(0, false), 1)
+  want, is-equal(h3-disk-cell-count(1, false), 7)
+  want, is-equal(h3-disk-cell-count(2, false), 19)
+  want, is-equal(h3-disk-cell-count(1, true), 6)
+  want, is-equal(h3-disk-cell-count(2, true), 16)
+  want, is-equal(h3-ring-cell-count(2, false), 12)
+  want, is-equal(h3-ring-cell-count(2, true), 10)
+
+  # 160-bit Earth-to-micrometer hybrid addressing & sub-millimeter displacement.
+  firm anchor-a, make-micrometer-address(cell, 1250000, -500000, 320000, 0)
+  firm anchor-b, make-micrometer-address(cell, 1250500, -499250, 320100, 0)
+  firm delta, micrometer-address-delta-meters(anchor-b, anchor-a)
+
+  want, is-below(absolute(subtract(delta.east-meters, 0.0005)), 0.0000001)
+  want, is-below(absolute(subtract(delta.north-meters, 0.00075)), 0.0000001)
+  want, is-below(absolute(subtract(delta.up-meters, 0.0001)), 0.0000001)
+
+  # 8-band multiscale LOD selector spans orbital (band 0) to micrometer macro (band 7).
+  firm orbital-band, select-earth-scale-band(250000.0)
+  firm valley-band, select-earth-scale-band(2500.0)
+  firm macro-band, select-earth-scale-band(0.005)
+
+  want, is-equal(orbital-band.band-index, 0)
+  want, is-equal(orbital-band.h3-resolution, 4)
+  want, is-equal(valley-band.band-index, 2)
+  want, is-equal(valley-band.h3-resolution, 9)
+  want, is-equal(macro-band.band-index, 7)
+  want, is-equal(macro-band.h3-resolution, 15)
+
+test 'address 3D Morton Hilbert bijection octree traversal neighbors and seeds'
+  firm morton, morton-encode-3d(13579, 24680, 98765)
+  firm decoded-morton, morton-decode-3d(morton)
+
+  want, is-equal(decoded-morton.x, 13579)
+  want, is-equal(decoded-morton.y, 24680)
+  want, is-equal(decoded-morton.z, 98765)
+
+  # Parent / child octree inverse identity.
+  firm child-key, region-key-child(morton, 5)
+  firm parent-back, region-key-parent(child-key)
+
+  want, region-key-equal(parent-back, morton)
+
+  # 3D neighbor lookup shifts exact integer coordinates.
+  firm east-neighbor, region-key-neighbor(morton, 1, 0, -2)
+  firm neighbor-coords, morton-decode-3d(east-neighbor)
+
+  want, is-equal(neighbor-coords.x, 13580)
+  want, is-equal(neighbor-coords.y, 24680)
+  want, is-equal(neighbor-coords.z, 98763)
+
+  # 3D Skilling Hilbert curve exact bijection across 12-bit and 16-bit grids.
+  firm hilbert-a, hilbert-encode-3d(17, 42, 99, 12)
+  firm decoded-hilbert-a, hilbert-decode-3d(hilbert-a, 12)
+
+  want, is-equal(decoded-hilbert-a.x, 17)
+  want, is-equal(decoded-hilbert-a.y, 42)
+  want, is-equal(decoded-hilbert-a.z, 99)
+
+  firm hilbert-b, hilbert-encode-3d(1234, 5678, 9012, 16)
+  firm decoded-hilbert-b, hilbert-decode-3d(hilbert-b, 16)
+
+  want, is-equal(decoded-hilbert-b.x, 1234)
+  want, is-equal(decoded-hilbert-b.y, 5678)
+  want, is-equal(decoded-hilbert-b.z, 9012)
+  want, not(is-equal(region-key-compare(hilbert-a, hilbert-b), 0))
+
+  # Sparse occupancy popcount and deterministic procedural seed.
+  flex mask, 0
+
+  save mask, occupancy-set-child(mask, 1)
+  save mask, occupancy-set-child(mask, 4)
+  save mask, occupancy-set-child(mask, 6)
+
+  want, occupancy-has-child(mask, 4)
+  want, not(occupancy-has-child(mask, 3))
+  want, is-equal(occupancy-child-offset(mask, 6), 2)
+
+  firm seed-1, derive-procedural-seed(42, morton, 3, 7)
+  firm seed-2, derive-procedural-seed(42, morton, 3, 7)
+  firm seed-3, derive-procedural-seed(42, morton, 3, 8)
+
+  want, is-equal(seed-1, seed-2)
+  want, not(is-equal(seed-1, seed-3))
+
+  firm pos-a, world-position-from-meters(1000.0, 2000.0, 50.0, 10)
+  firm pos-b, world-position-from-meters(1000.25, 2000.5, 49.75, 10)
+  firm rel, camera-relative-offset(pos-b, pos-a)
+
+  want, is-below(absolute(subtract(rel.x, 0.25)), 0.00001)
+  want, is-below(absolute(subtract(rel.y, 0.5)), 0.00001)
+  want, is-below(absolute(subtract(rel.z, -0.25)), 0.00001)
+
+test 'archive .zone binary encode decode O(log N) range lookup and edit-delta roundtrip'
+  firm key-high, hilbert-encode-3d(12, 10, 8, 8)
+  firm key-low, hilbert-encode-3d(1, 2, 1, 8)
+  firm key-mid, hilbert-encode-3d(5, 4, 3, 8)
+
+  flex regions, make list
+
+  regions.push
+    make zone-region-block
+      bind morton-key, morton-encode-3d(12, 10, 8)
+      bind hilbert-key, key-high
+      bind level, 9
+      bind occupancy-mask, 170
+      bind flags, 1
+      bind geometric-error-micrometers, 250000
+      bind payload, from-text('REGION_HIGH_PAYLOAD')
+
+  regions.push
+    make zone-region-block
+      bind morton-key, morton-encode-3d(1, 2, 1)
+      bind hilbert-key, key-low
+      bind level, 9
+      bind occupancy-mask, 85
+      bind flags, 2
+      bind geometric-error-micrometers, 125000
+      bind payload, from-text('REGION_LOW_DATA')
+
+  regions.push
+    make zone-region-block
+      bind morton-key, morton-encode-3d(5, 4, 3)
+      bind hilbert-key, key-mid
+      bind level, 10
+      bind occupancy-mask, 255
+      bind flags, 3
+      bind geometric-error-micrometers, 62500
+      bind payload, from-text('REGION_MID_CONTENT_42')
+
+  flex edits, make list
+
+  edits.push
+    make zone-edit-record
+      bind kind, make zone-edit-plant
+      bind region, morton-encode-3d(5, 4, 3)
+      bind local-x, 410000
+      bind local-y, 220000
+      bind local-z, 15000
+      bind object-seed, 9001
+      bind payload, from-text('ponderosa-pine')
+
+  edits.push
+    make zone-edit-record
+      bind kind, make zone-edit-carve
+      bind region, morton-encode-3d(1, 2, 1)
+      bind local-x, 12000
+      bind local-y, 34000
+      bind local-z, 56000
+      bind object-seed, 77
+      bind payload, from-text('trail-cut')
+
+  firm archive-bytes
+    encode-zone-archive
+      make zone-archive-document
+        bind world-seed-high, 1024
+        bind world-seed-low, 2048
+        bind generator-version, 4
+        bind regions, regions
+        bind edits, edits
+
+  want, is-valid-zone-archive(archive-bytes)
+  want, not(is-valid-zone-archive(from-text('BAD!')))
+
+  firm header, decode-zone-header(archive-bytes)
+
+  want, is-equal(header.format-version, 1)
+  want, is-equal(header.world-seed-high, 1024)
+  want, is-equal(header.world-seed-low, 2048)
+  want, is-equal(header.generator-version, 4)
+  want, is-equal(header.directory-offset, 48)
+  want, is-equal(header.directory-count, 3)
+  want, is-equal(header.edit-delta-count, 2)
+
+  firm directory, decode-zone-directory(archive-bytes)
+
+  want, is-equal(directory.length, 3)
+  want, is-below(region-key-compare(directory.get(0).hilbert-key, directory.get(1).hilbert-key), 0)
+  want, is-below(region-key-compare(directory.get(1).hilbert-key, directory.get(2).hilbert-key), 0)
+
+  # Binary search Range lookup hits exact payload offsets and slices exact bytes.
+  firm lookup-mid, lookup-zone-region-range(directory, key-mid)
+
+  want, lookup-mid.found
+  want, is-equal(lookup-mid.byte-length, 21)
+  want, is-equal(subtract(lookup-mid.end-byte, lookup-mid.start-byte), 20)
+
+  firm mid-payload, slice-zone-region-payload(archive-bytes, directory.get(lookup-mid.directory-index))
+
+  want, is-equal(to-text(mid-payload), 'REGION_MID_CONTENT_42')
+
+  firm missing-lookup, lookup-zone-region-range(directory, make-region-key(999, 999))
+
+  want, not(missing-lookup.found)
+
+  # Embedded & standalone sparse edit-delta round-trips preserve every record.
+  firm archive-edits, decode-zone-archive-edits(archive-bytes)
+
+  want, is-equal(archive-edits.length, 2)
+  want, is-equal(archive-edits.get(0).object-seed, 9001)
+  want, is-equal(to-text(archive-edits.get(0).payload), 'ponderosa-pine')
+  want, is-equal(to-text(archive-edits.get(1).payload), 'trail-cut')
+
+  firm standalone-bytes, encode-zone-edits(edits)
+  firm standalone-decoded, decode-zone-edits(standalone-bytes)
+
+  want, is-equal(standalone-decoded.length, 2)
+  want, is-equal(standalone-decoded.get(1).local-y, 34000)
+  want, is-equal(to-text(standalone-decoded.get(1).payload), 'trail-cut')
+
+test 'stream predictive scheduler velocity boost eviction budget and range coalescing'
+  firm camera
+    make stream-camera-state
+      bind position, make-cartesian-coordinate(0.0, 0.0, 0.0)
+      bind velocity, make-cartesian-coordinate(20.0, 0.0, 0.0)
+      bind acceleration, make-cartesian-coordinate(0.0, 0.0, 0.0)
+      bind viewport-height, 1080.0
+      bind field-of-view-degrees, 60.0
+
+  firm predicted, predict-camera-position(camera, 3.0)
+
+  want, is-below(absolute(subtract(predicted.x, 60.0)), 0.001)
+
+  # Regions ahead of motion velocity score higher alignment than regions behind.
+  firm ahead-boost, motion-alignment-multiplier(make-cartesian-coordinate(50.0, 0.0, 0.0), camera)
+  firm behind-boost, motion-alignment-multiplier(make-cartesian-coordinate(-50.0, 0.0, 0.0), camera)
+
+  want, is-above(ahead-boost, 1.7)
+  want, is-equal(behind-boost, 1.0)
+
+  firm parent-key, morton-encode-3d(1, 0, 0)
+  firm child-ahead, morton-encode-3d(2, 0, 0)
+  firm child-nearby, morton-encode-3d(3, 0, 0)
+  firm stale-far, morton-encode-3d(40, 40, 40)
+
+  flex entries, make list
+
+  # Loaded parent protecting unloaded wanted child (must NOT be evicted!).
+  entries.push
+    make stream-region-entry
+      bind morton-key, parent-key
+      bind hilbert-key, make-region-key(0, 1)
+      bind parent-key, make-region-key(0, 0)
+      bind has-parent, false
+      bind level, 8
+      bind state, make residency-resident
+      bind center-meters, make-cartesian-coordinate(80.0, 0.0, 0.0)
+      bind geometric-error-meters, 0.01
+      bind byte-offset, 100
+      bind byte-length, 400
+      bind memory-bytes, 500
+      bind compute-cost-milliseconds, 1.0
+      bind last-used-frame, 10
+      bind next-use-frame, 100
+      bind has-cinema-schedule, false
+
+  # Unloaded high-priority region ahead of camera.
+  entries.push
+    make stream-region-entry
+      bind morton-key, child-ahead
+      bind hilbert-key, make-region-key(0, 2)
+      bind parent-key, parent-key
+      bind has-parent, true
+      bind level, 9
+      bind state, make residency-absent
+      bind center-meters, make-cartesian-coordinate(60.0, 0.0, 0.0)
+      bind geometric-error-meters, 1.0
+      bind byte-offset, 1000
+      bind byte-length, 500
+      bind memory-bytes, 400
+      bind compute-cost-milliseconds, 1.0
+      bind last-used-frame, 0
+      bind next-use-frame, 10
+      bind has-cinema-schedule, false
+
+  # Second unloaded wanted region close in byte-offset (should coalesce with child-ahead!).
+  entries.push
+    make stream-region-entry
+      bind morton-key, child-nearby
+      bind hilbert-key, make-region-key(0, 3)
+      bind parent-key, parent-key
+      bind has-parent, true
+      bind level, 9
+      bind state, make residency-absent
+      bind center-meters, make-cartesian-coordinate(70.0, 5.0, 0.0)
+      bind geometric-error-meters, 1.0
+      bind byte-offset, 1600
+      bind byte-length, 400
+      bind memory-bytes, 400
+      bind compute-cost-milliseconds, 1.0
+      bind last-used-frame, 0
+      bind next-use-frame, 12
+      bind has-cinema-schedule, false
+
+  # Far unpinned stale loaded region pushing resident bytes over budget (must be evicted!).
+  entries.push
+    make stream-region-entry
+      bind morton-key, stale-far
+      bind hilbert-key, make-region-key(0, 4)
+      bind parent-key, make-region-key(0, 0)
+      bind has-parent, false
+      bind level, 9
+      bind state, make residency-retained
+      bind center-meters, make-cartesian-coordinate(-50000.0, 0.0, 0.0)
+      bind geometric-error-meters, 0.01
+      bind byte-offset, 50000
+      bind byte-length, 800
+      bind memory-bytes, 700
+      bind compute-cost-milliseconds, 1.0
+      bind last-used-frame, 1
+      bind next-use-frame, 999
+      bind has-cinema-schedule, false
+
+  firm default-budget, make-default-stream-budget()
+  firm tight-budget
+    make stream-budget
+      bind maximum-memory-bytes, 600
+      bind maximum-concurrent-requests, 4
+      bind maximum-merge-gap-bytes, 256
+      bind lookahead-seconds, 3.0
+      bind coarsen-error-pixels, default-budget.coarsen-error-pixels
+      bind refine-error-pixels, default-budget.refine-error-pixels
+      bind reference-network-bytes, default-budget.reference-network-bytes
+      bind reference-compute-milliseconds, default-budget.reference-compute-milliseconds
+      bind reference-memory-bytes, default-budget.reference-memory-bytes
+
+  firm plan, step-stream-scheduler(entries, camera, tight-budget, 50)
+
+  # Parent stays active as fallback; stale far tile evicted; 2 wanted regions coalesced into 1 Range.
+  want, is-equal(plan.active-keys.length, 1)
+  want, region-key-equal(plan.active-keys.get(0), parent-key)
+  want, is-equal(plan.request-keys.length, 2)
+  want, is-equal(plan.evict-keys.length, 1)
+  want, region-key-equal(plan.evict-keys.get(0), stale-far)
+  want, is-maximum(plan.resident-memory-bytes, 600)
+  want, is-equal(plan.fetch-ranges.length, 1)
+  want, is-equal(plan.fetch-ranges.get(0).start-byte, 1000)
+  want, is-equal(plan.fetch-ranges.get(0).end-byte, 1999)
+  want, is-equal(plan.fetch-ranges.get(0).region-count, 2)
+
+test 'ephemeris julian date solar position limb darkening Hapke lunar and Rozenberg extinction'
+  # J2000.0 epoch: 2000-01-01 12:00:00 UTC == JD 2451545.0.
+  firm jd-j2000, julian-date-from-utc(2000, 1, 1, 12, 0, 0.0)
+
+  want, is-below(absolute(subtract(jd-j2000, 2451545.0)), 0.00001)
+  want, is-below(absolute(julian-centuries-j2000(jd-j2000)), 0.00001)
+
+  # Summer solstice solar noon at Mount Shasta (June 21, 2026 ~20:09 UTC):
+  # solar declination ~ +23.4 deg, altitude ~ 90 - (41.4 - 23.4) = ~72 deg.
+  firm summer-noon, compute-solar-ephemeris(41.4092, -122.1949, 2026, 6, 21, 20, 9, 0.0)
+
+  want, is-above(summer-noon.declination-degrees, 23.0)
+  want, is-below(summer-noon.declination-degrees, 23.6)
+  want, is-above(summer-noon.altitude-degrees, 70.0)
+  want, is-below(summer-noon.altitude-degrees, 73.5)
+
+  # Unit ENU sky vector check.
+  firm sun-length, square-root(add(add(multiply(summer-noon.east, summer-noon.east), multiply(summer-noon.north, summer-noon.north)), multiply(summer-noon.up, summer-noon.up)))
+
+  want, is-below(absolute(subtract(sun-length, 1.0)), 0.0001)
+
+  # Winter solstice solar noon declination ~ -23.4 deg.
+  firm winter-noon, compute-solar-ephemeris(41.4092, -122.1949, 2026, 12, 21, 20, 9, 0.0)
+
+  want, is-below(winter-noon.declination-degrees, -23.0)
+  want, is-above(winter-noon.altitude-degrees, 23.0)
+  want, is-below(winter-noon.altitude-degrees, 27.0)
+
+  # Equatorial-to-horizontal zenith check: object with dec == lat at transit (LST == RA) sits at altitude 90 deg.
+  firm overhead, equatorial-to-horizontal(100.0, 41.4, 41.4, 100.0)
+
+  want, is-above(overhead.altitude-degrees, 89.9)
+
+  # Solar disk angular diameter, Eddington limb darkening, and finite-disk penumbra.
+  want, is-below(absolute(subtract(solar-apparent-angular-diameter-degrees(), 0.533)), 0.001)
+
+  firm disk-px, apparent-disk-diameter-pixels(0.533, 60.0, 1920.0)
+
+  want, is-above(disk-px, 14.0)
+  want, is-below(disk-px, 17.0)
+  want, is-below(absolute(subtract(evaluate-eddington-limb-darkening(0.0), 1.0)), 0.0001)
+  want, is-below(absolute(subtract(evaluate-eddington-limb-darkening(1.0), 0.4)), 0.0001)
+  want, is-above(evaluate-solar-limb-darkening(0.5, 0.6), evaluate-solar-limb-darkening(0.95, 0.6))
+
+  firm penumbra-10m, finite-solar-penumbra-meters(10.0)
+
+  want, is-above(penumbra-10m, 0.09)
+  want, is-below(penumbra-10m, 0.095)
+  want, is-equal(evaluate-finite-disk-penumbra(-1.0, 10.0), 0.0)
+  want, is-below(absolute(subtract(evaluate-finite-disk-penumbra(0.0, 10.0), 0.5)), 0.001)
+  want, is-equal(evaluate-finite-disk-penumbra(1.0, 10.0), 1.0)
+
+  # Hapke opposition surge peaks sharply at zero phase angle vs 60 deg phase.
+  firm full-moon-hapke, evaluate-hapke-lunar-reflectance(0.8, 0.8, 0.0, 0.12)
+  firm quarter-moon-hapke, evaluate-hapke-lunar-reflectance(0.8, 0.8, 1.047, 0.12)
+
+  want, is-above(full-moon-hapke, multiply(quarter-moon-hapke, 2.0))
+
+  # Earthshine is strongest at new moon (phase ~ pi) and zero at full moon (phase 0).
+  want, is-below(evaluate-earthshine-factor(0.0, 0.3), 0.001)
+  want, is-above(evaluate-earthshine-factor(3.14159, 0.3), 0.25)
+
+  # Rozenberg airmass: 1.0 at zenith, ~40.0 at horizon; blue light (450 nm) attenuates more than red (650 nm).
+  want, is-below(absolute(subtract(rozenberg-airmass(90.0), 1.0)), 0.002)
+  want, is-below(absolute(subtract(rozenberg-airmass(0.0), 40.0)), 0.01)
+
+  firm blue-ext, evaluate-atmospheric-extinction(30.0, 450.0, 0.04, 1.3, 0.0)
+  firm red-ext, evaluate-atmospheric-extinction(30.0, 650.0, 0.04, 1.3, 0.0)
+
+  want, is-above(blue-ext.rayleigh-optical-depth, multiply(red-ext.rayleigh-optical-depth, 3.0))
+  want, is-below(blue-ext.transmittance, red-ext.transmittance)
+
+test 'elevation bilinear bicubic normals curvature and D8 watershed accumulation'
+  # 4x4 valley-funnel terrain: slopes uniformly inward toward sink at (column=1, row=1).
+  # Valley floor elevation = 1000.0 m.
+  flex samples, make list
+
+  # Row 0 (south)
+  samples.push(1030.0)
+  samples.push(1020.0)
+  samples.push(1025.0)
+  samples.push(1040.0)
+
+  # Row 1 (sink at col 1 = 1000.0 m)
+  samples.push(1015.0)
+  samples.push(1000.0)
+  samples.push(1012.0)
+  samples.push(1030.0)
+
+  # Row 2
+  samples.push(1025.0)
+  samples.push(1010.0)
+  samples.push(1018.0)
+  samples.push(1035.0)
+
+  # Row 3 (north ridge)
+  samples.push(1045.0)
+  samples.push(1032.0)
+  samples.push(1038.0)
+  samples.push(1055.0)
+
+  firm grid, make-elevation-grid(4, 4, 0.0, 0.0, 10.0, 1000.0, samples)
+
+  # Valley-floor zero-referenced sampling returns 0.0 at sink (10 m, 10 m).
+  want, is-below(absolute(sample-elevation-above-valley(grid, 10.0, 10.0)), 0.001)
+  want, is-below(absolute(subtract(sample-elevation-bilinear(grid, 15.0, 10.0), 1006.0)), 0.001)
+
+  # Bicubic interpolation reproduces exact grid vertices and stays smooth mid-cell.
+  want, is-below(absolute(subtract(sample-elevation-bicubic(grid, 10.0, 10.0), 1000.0)), 0.001)
+  want, is-above(sample-elevation-bicubic(grid, 15.0, 15.0), 1000.0)
+  want, is-below(sample-elevation-bicubic(grid, 15.0, 15.0), 1020.0)
+
+  # Analytical surface normal, slope, aspect, and concave valley curvature.
+  firm east-wall-normal, sample-surface-normal(grid, 2, 1)
+  firm normal-len, square-root(add(add(multiply(east-wall-normal.east-meters, east-wall-normal.east-meters), multiply(east-wall-normal.north-meters, east-wall-normal.north-meters)), multiply(east-wall-normal.up-meters, east-wall-normal.up-meters)))
+
+  want, is-below(absolute(subtract(normal-len, 1.0)), 0.0001)
+  want, is-below(east-wall-normal.east-meters, 0.0)
+  want, is-above(sample-slope-degrees(grid, 2, 1), 30.0)
+  want, is-above(sample-aspect-degrees(grid, 2, 1), 180.0)
+  want, is-above(sample-surface-curvature(grid, 1, 1), 0.0)
+
+  # D8 watershed flow directions & accumulation: all 16 cells drain to sink index 5 (row 1, col 1).
+  firm directions, compute-d8-flow-directions(grid)
+  firm accumulation, compute-d8-flow-accumulation(grid)
+
+  want, is-equal(directions.get(5), 0)
+  want, is-equal(directions.get(6), 5)
+  want, is-equal(directions.get(9), 3)
+  want, is-equal(accumulation.get(5), 16)
+  want, is-equal(accumulation.get(15), 1)
+
+test 'biome snowline treeline Holdridge Whittaker classification and Mount Shasta profile'
+  firm arctic-snowline, estimate-snowline-elevation-meters(75.0, 600.0)
+  firm midlat-snowline, estimate-snowline-elevation-meters(41.4, 1250.0)
+  firm tropic-snowline, estimate-snowline-elevation-meters(5.0, 1200.0)
+
+  want, is-below(arctic-snowline, midlat-snowline)
+  want, is-below(midlat-snowline, tropic-snowline)
+
+  firm midlat-treeline, estimate-treeline-elevation-meters(41.4, 1250.0)
+
+  want, is-below(midlat-treeline, midlat-snowline)
+  want, is-above(midlat-treeline, 1800.0)
+
+  # Lapse rate check: 2,000 m climb drops mean annual temperature by 13 C.
+  firm temp-sea, estimate-mean-annual-temperature-celsius(40.0, 0.0)
+  firm temp-2km, estimate-mean-annual-temperature-celsius(40.0, 2000.0)
+
+  want, is-below(absolute(subtract(subtract(temp-sea, temp-2km), 13.0)), 0.001)
+
+  # Life-zone classification checks.
+  firm glacier, classify-biome(41.4, 4200.0, 1250.0, 1)
+  firm desert, classify-biome(32.0, 400.0, 120.0, 1)
+  firm wetland, classify-biome(41.4, 1100.0, 900.0, 32)
+
+  want, is-equal(glacier.name, 'glacier')
+  want, is-above(glacier.surface-albedo, 0.7)
+  want, is-equal(desert.name, 'desert')
+  want, is-equal(wetland.name, 'wetland')
+
+  # Mount Shasta Cascade elevation transect: chaparral -> montane -> subalpine -> alpine -> glacier.
+  firm shasta-ref, mount-shasta-reference-profile()
+
+  want, is-equal(shasta-ref.name, 'Mount Shasta')
+  want, is-equal(shasta-ref.summit-elevation-meters, 4322.0)
+
+  firm zone-valley, classify-cascade-elevation-zone(1100.0, 1)
+  firm zone-montane, classify-cascade-elevation-zone(1500.0, 1)
+  firm zone-subalpine, classify-cascade-elevation-zone(2150.0, 1)
+  firm zone-alpine, classify-cascade-elevation-zone(2800.0, 1)
+  firm zone-glacier, classify-cascade-elevation-zone(3900.0, 1)
+
+  want, is-equal(zone-valley.name, 'chaparral')
+  want, is-equal(zone-montane.name, 'montane-conifer')
+  want, is-equal(zone-subalpine.name, 'subalpine-conifer')
+  want, is-equal(zone-alpine.name, 'alpine-tundra')
+  want, is-equal(zone-glacier.name, 'glacier')

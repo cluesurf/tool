@@ -1,0 +1,166 @@
+# Verification suite for the live GPU multiphysics world runtime in `@tool/physics`.
+mark stable
+
+load @term/base/float
+  find absolute
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+
+load @tool/graphics/3d/voxel/brick
+  find make-sparse-grid
+
+load @tool/graphics/3d/voxel/schema
+  find make-default-voxel-materials
+
+load @tool/graphics/math
+  find make-vector-3
+
+load ../../deck/physics/code/base
+  find amr-flux-interface
+  find apply-conservative-reflux
+  find benchmark-beam-mechanics
+  find benchmark-elastic-collision-1d
+  find benchmark-harmonic-oscillator
+  find benchmark-kepler-orbit
+  find benchmark-poiseuille-velocity
+  find benchmark-taylor-green-decay
+  find compile-world-multiphysics-gpu-pipeline
+  find compute-river-water-volume
+  find initialize-physics-state
+  find make-default-combustion-log
+  find make-empty-physics-model
+  find make-mountain-creek-cells
+  find step-combustion-log
+  find step-river-hydraulics
+  find step-world-multiphysics
+  find world-acoustic-telemetry
+  find world-multiphysics-state
+
+test 'four-target GPU multiphysics compute kernels compile to validated SPIR-V, WGSL, MSL, and PTX'
+  firm pipeline, compile-world-multiphysics-gpu-pipeline()
+
+  want is-equal(pipeline.kora-combustion.name, 'kora_combustion_step')
+  want is-equal(pipeline.kora-combustion.spirv-validation.ok, true)
+  want is-equal(contains(pipeline.kora-combustion.wgsl, 'kora_combustion_step'), true)
+  want is-equal(contains(pipeline.kora-combustion.msl, 'kora_combustion_step'), true)
+  want is-equal(contains(pipeline.kora-combustion.ptx, 'kora_combustion_step'), true)
+
+  want is-equal(pipeline.pahi-river-hydraulics.name, 'pahi_river_hydraulics_step')
+  want is-equal(pipeline.pahi-river-hydraulics.spirv-validation.ok, true)
+  want is-equal(contains(pipeline.pahi-river-hydraulics.wgsl, 'pahi_river_hydraulics_step'), true)
+  want is-equal(contains(pipeline.pahi-river-hydraulics.msl, 'pahi_river_hydraulics_step'), true)
+  want is-equal(contains(pipeline.pahi-river-hydraulics.ptx, 'pahi_river_hydraulics_step'), true)
+
+  want is-equal(pipeline.nanite-foliage-wind.name, 'nanite_foliage_wind_step')
+  want is-equal(pipeline.nanite-foliage-wind.spirv-validation.ok, true)
+  want is-equal(contains(pipeline.nanite-foliage-wind.wgsl, 'nanite_foliage_wind_step'), true)
+  want is-equal(contains(pipeline.nanite-foliage-wind.msl, 'nanite_foliage_wind_step'), true)
+  want is-equal(contains(pipeline.nanite-foliage-wind.ptx, 'nanite_foliage_wind_step'), true)
+
+  want is-equal(pipeline.amr-flux-reflux.name, 'amr_flux_reflux_step')
+  want is-equal(pipeline.amr-flux-reflux.spirv-validation.ok, true)
+  want is-equal(contains(pipeline.amr-flux-reflux.wgsl, 'amr_flux_reflux_step'), true)
+  want is-equal(contains(pipeline.amr-flux-reflux.msl, 'amr_flux_reflux_step'), true)
+  want is-equal(contains(pipeline.amr-flux-reflux.ptx, 'amr_flux_reflux_step'), true)
+
+test 'Kora log pyrolysis consumes wood, builds ash, emits heat, and drives crackle telemetry'
+  flex log-state, make-default-combustion-log()
+  firm start-wood, log-state.wood-mass-kilograms
+  firm start-ash, log-state.ash-mass-kilograms
+
+  flex step-index, 0
+  walk case, is-below(step-index, 20)
+    save log-state, step-combustion-log(log-state, 2.4, 0.25)
+    save step-index, add(step-index, 1)
+
+  want is-below(log-state.wood-mass-kilograms, start-wood)
+  want is-above(log-state.ash-mass-kilograms, start-ash)
+  want is-above(log-state.flame-height-meters, 0.1)
+  want is-above(log-state.radiant-power-watts, 100.0)
+  want is-above(log-state.crackle-events-per-second, 0.5)
+
+test 'Pahi mountain creek hydraulics conserves water volume and builds boulder aeration foam'
+  flex cells, make-mountain-creek-cells(12)
+  firm initial-volume, compute-river-water-volume(cells, 1.0)
+
+  flex step-index, 0
+  walk case, is-below(step-index, 16)
+    save cells, step-river-hydraulics(cells, 1.0, 0.05)
+    save step-index, add(step-index, 1)
+
+  firm final-volume, compute-river-water-volume(cells, 1.0)
+  want is-below(absolute(subtract(final-volume, initial-volume)), 0.0001)
+  want is-above(cells.get(1).entrained-bubble-fraction, 0.08)
+  want is-above(cells.get(1).surface-foam-fraction, 0.10)
+
+test 'conservative AMR flux refluxing matches exact coarse-to-fine mass difference'
+  firm face
+    make amr-flux-interface
+      bind coarse-flux, 2.5
+      bind fine-flux-sum, 2.9
+      bind coarse-cell-area, 2.0
+      bind delta-time-seconds, 0.5
+
+  firm corrected, apply-conservative-reflux(10.0, face)
+  want is-below(absolute(subtract(corrected, 10.1)), 0.000001)
+
+test 'coupled world multiphysics stepper updates mechanics, combustion, river, uniforms, and acoustics'
+  firm model, make-empty-physics-model()
+  firm mechanics, initialize-physics-state(model)
+  firm grid, make-sparse-grid(4, 2, 4, 0.25, make-vector-3(-2.0, 0.0, -2.0), make-default-voxel-materials())
+  firm cells, make-mountain-creek-cells(8)
+  firm start-volume, compute-river-water-volume(cells, 1.0)
+
+  flex state
+    make world-multiphysics-state
+      bind mechanics, mechanics
+      bind combustion, make-default-combustion-log()
+      bind river-cells, cells
+      bind total-water-volume, start-volume
+      bind reflux-residual, 0.0
+      bind gpu-uniform-floats, make list
+      bind acoustic-telemetry
+        make world-acoustic-telemetry
+          bind fire-roar-intensity, 0.5
+          bind fire-crackle-rate-hertz, 12.0
+          bind creek-flow-speed-meters-per-second, 1.0
+          bind creek-bubble-density, 0.1
+          bind wind-speed-meters-per-second, 2.0
+
+  save state, step-world-multiphysics(model, state, grid, 1.0, 0.05)
+
+  want is-equal(state.mechanics.step-index, 1)
+  want is-equal(state.gpu-uniform-floats.length, 8)
+  want is-below(state.reflux-residual, 0.0001)
+  want is-above(state.acoustic-telemetry.fire-crackle-rate-hertz, 0.5)
+  want is-above(state.acoustic-telemetry.creek-flow-speed-meters-per-second, 0.5)
+
+test 'analytical physics benchmarks validate Verlet oscillator, Kepler orbit, elastic collision, beam, Poiseuille, and Taylor-Green'
+  firm osc, benchmark-harmonic-oscillator(4.0, 1.0, 1.0, 0.01, 500)
+  want is-below(osc.relative-energy-drift, 0.001)
+
+  firm col, benchmark-elastic-collision-1d(2.0, 3.0, 1.0, -1.0)
+  want is-below(col.momentum-error, 0.000001)
+  want is-below(col.kinetic-energy-error, 0.000001)
+
+  firm orb, benchmark-kepler-orbit(1.0, 1.0, 1.0, 0.01, 628)
+  want is-below(orb.angular-momentum-drift, 0.0001)
+  want is-below(orb.relative-energy-drift, 0.001)
+
+  firm beam, benchmark-beam-mechanics(1000.0, 2.0, 10000000000.0, 0.0001)
+  want is-above(beam.cantilever-tip-deflection-meters, 0.002)
+  want is-below(beam.cantilever-tip-deflection-meters, 0.003)
+  want is-above(beam.euler-critical-buckling-newtons, 2400000.0)
+
+  firm u-center, benchmark-poiseuille-velocity(100.0, 0.001, 0.05, 0.0)
+  firm u-wall, benchmark-poiseuille-velocity(100.0, 0.001, 0.05, 0.05)
+  want is-above(u-center, 60.0)
+  want is-below(absolute(u-wall), 0.000001)
+
+  firm tg, benchmark-taylor-green-decay(0.01, 2.0, 1.0)
+  want is-above(tg, 0.80)
+  want is-below(tg, 0.90)

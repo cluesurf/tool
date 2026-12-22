@@ -1,0 +1,490 @@
+# Pure-Term Uber H3 Resolution 0..15 Spatial Indexing and 160-Bit
+# Earth-to-Micrometer Hybrid Addressing.
+# Implements:
+#   - Official 64-bit Uber H3 v4 bit layout:
+#       [63]=0, [62:59]=mode(1), [58:56]=0, [55:52]=resolution(0..15),
+#       [51:45]=base-cell(0..121), [44:0]=15 aperture-7 digits (3 bits each,
+#       unused digits filled with 7 = 0b111)
+#   - Exact 12-pentagon check (base cell is pentagon and all active digits == 0)
+#   - Exact parent truncation, aperture-7 child counts, and average edge lengths
+#   - 160-bit Earth-to-micrometer hybrid address combining a 64-bit H3 anchor
+#     cell with 64-bit local 3D Morton/Hilbert offsets and scale exponent
+#   - 8-band multiscale LOD selector and disk/ring predictive prefetch budgets
+mark stable
+
+load @term/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @term/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load ./address
+  find hilbert-encode-3d
+  find make-region-key
+  find morton-encode-3d
+  find region-key
+
+load ./geodesy
+  find make-tangent-coordinate
+  find tangent-coordinate
+
+# Decoded metadata for a 64-bit Uber H3 cell identifier.
+form h3-cell-descriptor
+  link mode, like number
+  link resolution, like number
+  link base-cell, like number
+  link digits, like list, like number
+  link is-pentagon, like boolean
+
+# 160-bit Earth-to-micrometer hybrid world address:
+#   64-bit H3 geographic cell + 64-bit local 3D Morton/Hilbert keys +
+#   signed local micrometer offsets + multiscale exponent.
+form micrometer-address
+  link base-cell-key, like region-key
+  link local-morton-key, like region-key
+  link local-hilbert-key, like region-key
+  link local-east-micrometers, like number
+  link local-north-micrometers, like number
+  link local-vertical-micrometers, like number
+  link scale-exponent, like number
+
+# Multiscale streaming band from orbital (>100 km) down to micrometer macro (<1 cm).
+form earth-scale-band
+  link band-index, like number
+  link h3-resolution, like number
+  link disk-radius, like number
+  link ring-prefetch-radius, like number
+  link disk-cell-count, like number
+  link target-detail-meters, like float
+
+# Check whether an H3 base cell (0..121) is one of the 12 icosahedral pentagons.
+task is-h3-base-pentagon
+  take base-cell, like number
+  like boolean
+
+  fork
+    case is-equal(base-cell, 4)
+      back true
+    case is-equal(base-cell, 14)
+      back true
+    case is-equal(base-cell, 24)
+      back true
+    case is-equal(base-cell, 38)
+      back true
+    case is-equal(base-cell, 49)
+      back true
+    case is-equal(base-cell, 58)
+      back true
+    case is-equal(base-cell, 63)
+      back true
+    case is-equal(base-cell, 72)
+      back true
+    case is-equal(base-cell, 83)
+      back true
+    case is-equal(base-cell, 97)
+      back true
+    case is-equal(base-cell, 107)
+      back true
+    case is-equal(base-cell, 117)
+      back true
+    miss
+      back false
+
+# Extract the 3-bit aperture-7 digit at `digit-position` (1..15) from a 64-bit H3 key.
+task h3-digit-at
+  take cell-key, like region-key
+  take digit-position, like number
+  like number
+
+  firm bit-offset, multiply(subtract(15, digit-position), 3)
+
+  fork
+    case is-minimum(bit-offset, 32)
+      back bitwise-and(unsigned-shift-right(cell-key.high, subtract(bit-offset, 32)), 7)
+    case is-equal(bit-offset, 30)
+      firm low-two, bitwise-and(unsigned-shift-right(cell-key.low, 30), 3)
+      firm high-one, bitwise-and(cell-key.high, 1)
+
+      back bitwise-or(low-two, shift-left(high-one, 2))
+    miss
+      back bitwise-and(unsigned-shift-right(cell-key.low, bit-offset), 7)
+
+# Pack a full 64-bit Uber H3 v4 cell identifier for any resolution 0..15,
+# base cell 0..121, and active aperture-7 digit list (length >= resolution).
+# Unused lower digits (resolution + 1 .. 15) are automatically filled with 7.
+task pack-h3-cell
+  take resolution, like number
+  take base-cell, like number
+  take digits, like list, like number
+  like region-key
+
+  flex clamped-resolution, resolution
+
+  case is-below(clamped-resolution, 0)
+    save clamped-resolution, 0
+
+  case is-above(clamped-resolution, 15)
+    save clamped-resolution, 15
+
+  firm mode-bits, shift-left(1, 27)
+  firm resolution-bits, shift-left(bitwise-and(clamped-resolution, 15), 20)
+  firm base-cell-bits, shift-left(bitwise-and(base-cell, 127), 13)
+
+  flex high-word, bitwise-or(bitwise-or(mode-bits, resolution-bits), base-cell-bits)
+  flex low-word, 0
+  flex position, 1
+
+  walk case, is-maximum(position, 15)
+    flex digit-value, 7
+
+    case is-maximum(position, clamped-resolution)
+      firm index, subtract(position, 1)
+
+      fork
+        case is-below(index, digits.length)
+          save digit-value, bitwise-and(digits.get(index), 7)
+        miss
+          save digit-value, 0
+
+    firm bit-offset, multiply(subtract(15, position), 3)
+
+    fork
+      case is-minimum(bit-offset, 32)
+        save high-word, bitwise-or(high-word, shift-left(digit-value, subtract(bit-offset, 32)))
+      case is-equal(bit-offset, 30)
+        firm low-two, bitwise-and(digit-value, 3)
+        firm high-one, bitwise-and(unsigned-shift-right(digit-value, 2), 1)
+
+        save low-word, bitwise-or(low-word, shift-left(low-two, 30))
+        save high-word, bitwise-or(high-word, high-one)
+      miss
+        save low-word, bitwise-or(low-word, shift-left(digit-value, bit-offset))
+
+    save position, add(position, 1)
+
+  back make-region-key(high-word, low-word)
+
+# Check whether a 64-bit H3 cell is a pentagon (pentagon base cell and every
+# active aperture-7 digit from 1..resolution equals 0).
+task h3-is-pentagon
+  take cell-key, like region-key
+  like boolean
+
+  firm resolution, bitwise-and(unsigned-shift-right(cell-key.high, 20), 15)
+  firm base-cell, bitwise-and(unsigned-shift-right(cell-key.high, 13), 127)
+
+  fork test, not(is-h3-base-pentagon(base-cell))
+    hold back false
+
+  flex position, 1
+
+  walk case, is-maximum(position, resolution)
+    fork test, not(is-equal(h3-digit-at(cell-key, position), 0))
+      hold back false
+
+    save position, add(position, 1)
+
+  back true
+
+# Unpack mode, resolution, base cell, active digits, and pentagon status from a 64-bit H3 key.
+task unpack-h3-cell
+  take cell-key, like region-key
+  like h3-cell-descriptor
+
+  firm mode, bitwise-and(unsigned-shift-right(cell-key.high, 27), 15)
+  firm resolution, bitwise-and(unsigned-shift-right(cell-key.high, 20), 15)
+  firm base-cell, bitwise-and(unsigned-shift-right(cell-key.high, 13), 127)
+  flex digits, make list
+  flex position, 1
+
+  walk case, is-maximum(position, resolution)
+    digits.push(h3-digit-at(cell-key, position))
+    save position, add(position, 1)
+
+  back
+    make h3-cell-descriptor
+      bind mode, mode
+      bind resolution, resolution
+      bind base-cell, base-cell
+      bind digits, digits
+      bind is-pentagon, h3-is-pentagon(cell-key)
+
+# Return the ancestor H3 cell at `parent-resolution` (clamped to 0..cell-resolution).
+task h3-parent-cell
+  take cell-key, like region-key
+  take parent-resolution, like number
+  like region-key
+
+  firm descriptor, unpack-h3-cell(cell-key)
+  flex target-resolution, parent-resolution
+
+  case is-below(target-resolution, 0)
+    save target-resolution, 0
+
+  case is-above(target-resolution, descriptor.resolution)
+    save target-resolution, descriptor.resolution
+
+  flex parent-digits, make list
+  flex index, 0
+
+  walk case, is-below(index, target-resolution)
+    parent-digits.push(descriptor.digits.get(index))
+    save index, add(index, 1)
+
+  back pack-h3-cell(target-resolution, descriptor.base-cell, parent-digits)
+
+# Exact number of descendant H3 cells at `child-resolution` for a hexagon or pentagon cell.
+# For hexagons: 7^delta. For pentagons: 1 + 5 * (7^delta - 1) / 6.
+task h3-child-count
+  take cell-key, like region-key
+  take child-resolution, like number
+  like number
+
+  firm descriptor, unpack-h3-cell(cell-key)
+  firm delta, subtract(child-resolution, descriptor.resolution)
+
+  fork test, is-below(delta, 0)
+    hold back 0
+
+  fork test, is-equal(delta, 0)
+    hold back 1
+
+  flex power-seven, 1
+  flex step, 0
+
+  walk case, is-below(step, delta)
+    save power-seven, multiply(power-seven, 7)
+    save step, add(step, 1)
+
+  case descriptor.is-pentagon
+    firm hexagon-children, multiply(5, to-number(round-down(divide(to-decimal(subtract(power-seven, 1)), 6.0))))
+
+    back add(1, hexagon-children)
+
+  back power-seven
+
+# Official Uber H3 average hexagon edge length in meters for resolutions 0..15.
+task h3-average-edge-meters
+  take resolution, like number
+  like float
+
+  fork
+    case is-maximum(resolution, 0)
+      back 1107712.591
+    case is-equal(resolution, 1)
+      back 418676.0055
+    case is-equal(resolution, 2)
+      back 158244.6558
+    case is-equal(resolution, 3)
+      back 59810.85794
+    case is-equal(resolution, 4)
+      back 22606.3794
+    case is-equal(resolution, 5)
+      back 8544.408276
+    case is-equal(resolution, 6)
+      back 3229.482772
+    case is-equal(resolution, 7)
+      back 1220.629759
+    case is-equal(resolution, 8)
+      back 461.3546837
+    case is-equal(resolution, 9)
+      back 174.3756681
+    case is-equal(resolution, 10)
+      back 65.90780749
+    case is-equal(resolution, 11)
+      back 24.9105614
+    case is-equal(resolution, 12)
+      back 9.415526211
+    case is-equal(resolution, 13)
+      back 3.559893033
+    case is-equal(resolution, 14)
+      back 1.348574562
+    miss
+      back 0.509713273
+
+# Exact H3 `gridDisk(cell, radius)` cell count for predictive streaming budgets.
+task h3-disk-cell-count
+  take radius, like number
+  take is-pentagon, like boolean
+  like number
+
+  fork test, is-maximum(radius, 0)
+    hold back 1
+
+  firm hexagon-count, add(1, multiply(3, multiply(radius, add(radius, 1))))
+
+  case is-pentagon
+    back subtract(hexagon-count, divide-exact-integer(multiply(radius, add(radius, 1)), 2))
+
+  back hexagon-count
+
+task divide-exact-integer, mark private
+  take numerator, like number
+  take denominator, like number
+  like number
+
+  back to-number(round-down(divide(to-decimal(numerator), to-decimal(denominator))))
+
+# Exact H3 `gridRing(cell, radius)` cell count (`6 * k` for hexagon, `5 * k` for pentagon).
+task h3-ring-cell-count
+  take radius, like number
+  take is-pentagon, like boolean
+  like number
+
+  fork test, is-maximum(radius, 0)
+    hold back 1
+
+  case is-pentagon
+    back multiply(5, radius)
+
+  back multiply(6, radius)
+
+task clamp-21-bit-axis, mark private
+  take value, like number
+  like number
+
+  flex clamped, value
+
+  case is-below(clamped, 0)
+    save clamped, 0
+
+  case is-above(clamped, 2097151)
+    save clamped, 2097151
+
+  back clamped
+
+# Construct a 160-bit Earth-to-micrometer hybrid address from a 64-bit H3 base
+# cell, local East/North/Vertical micrometer offsets, and scale exponent.
+# Encodes local 3D Morton and 3D Hilbert keys over a 21-bit quantized local grid.
+task make-micrometer-address
+  take base-cell-key, like region-key
+  take local-east-micrometers, like number
+  take local-north-micrometers, like number
+  take local-vertical-micrometers, like number
+  take scale-exponent, like number
+  like micrometer-address
+
+  firm bias, 1048576
+  firm shift-divisor, power-two-integer(scale-exponent)
+  firm grid-x, clamp-21-bit-axis(add(divide-exact-integer(local-east-micrometers, shift-divisor), bias))
+  firm grid-y, clamp-21-bit-axis(add(divide-exact-integer(local-north-micrometers, shift-divisor), bias))
+  firm grid-z, clamp-21-bit-axis(add(divide-exact-integer(local-vertical-micrometers, shift-divisor), bias))
+  firm local-morton, morton-encode-3d(grid-x, grid-y, grid-z)
+  firm local-hilbert, hilbert-encode-3d(grid-x, grid-y, grid-z, 21)
+
+  back
+    make micrometer-address
+      bind base-cell-key, base-cell-key
+      bind local-morton-key, local-morton
+      bind local-hilbert-key, local-hilbert
+      bind local-east-micrometers, local-east-micrometers
+      bind local-north-micrometers, local-north-micrometers
+      bind local-vertical-micrometers, local-vertical-micrometers
+      bind scale-exponent, scale-exponent
+
+task power-two-integer, mark private
+  take exponent, like number
+  like number
+
+  fork test, is-maximum(exponent, 0)
+    hold back 1
+
+  flex clamped, exponent
+
+  case is-above(clamped, 20)
+    save clamped, 20
+
+  back shift-left(1, clamped)
+
+# Compute exact camera-relative tangent displacement in meters between two
+# micrometer addresses anchored to the same H3 base cell.
+task micrometer-address-delta-meters
+  take target, like micrometer-address
+  take origin, like micrometer-address
+  like tangent-coordinate
+
+  firm micrometer-scale, 0.000001
+  firm delta-east, multiply(to-decimal(subtract(target.local-east-micrometers, origin.local-east-micrometers)), micrometer-scale)
+  firm delta-north, multiply(to-decimal(subtract(target.local-north-micrometers, origin.local-north-micrometers)), micrometer-scale)
+  firm delta-vertical, multiply(to-decimal(subtract(target.local-vertical-micrometers, origin.local-vertical-micrometers)), micrometer-scale)
+
+  back make-tangent-coordinate(delta-east, delta-north, delta-vertical)
+
+# 8-band multiscale LOD selector mapping camera distance from orbital (>100 km)
+# continuously down to micrometer macro (<1 cm).
+task select-earth-scale-band
+  take distance-meters, like float
+  like earth-scale-band
+
+  flex band-index, 7
+  flex resolution, 15
+  flex disk-radius, 1
+  flex ring-radius, 2
+  flex target-detail, 0.00001
+
+  fork
+    case is-above(distance-meters, 100000.0)
+      save band-index, 0
+      save resolution, 4
+      save disk-radius, 2
+      save ring-radius, 4
+      save target-detail, 1000.0
+    case is-above(distance-meters, 10000.0)
+      save band-index, 1
+      save resolution, 7
+      save disk-radius, 2
+      save ring-radius, 5
+      save target-detail, 50.0
+    case is-above(distance-meters, 1000.0)
+      save band-index, 2
+      save resolution, 9
+      save disk-radius, 2
+      save ring-radius, 6
+      save target-detail, 5.0
+    case is-above(distance-meters, 100.0)
+      save band-index, 3
+      save resolution, 11
+      save disk-radius, 2
+      save ring-radius, 4
+      save target-detail, 0.5
+    case is-above(distance-meters, 10.0)
+      save band-index, 4
+      save resolution, 13
+      save disk-radius, 2
+      save ring-radius, 4
+      save target-detail, 0.05
+    case is-above(distance-meters, 1.0)
+      save band-index, 5
+      save resolution, 14
+      save disk-radius, 1
+      save ring-radius, 3
+      save target-detail, 0.005
+    case is-above(distance-meters, 0.05)
+      save band-index, 6
+      save resolution, 15
+      save disk-radius, 1
+      save ring-radius, 2
+      save target-detail, 0.0005
+    miss
+      save band-index, 7
+      save resolution, 15
+      save disk-radius, 1
+      save ring-radius, 2
+      save target-detail, 0.00001
+
+  back
+    make earth-scale-band
+      bind band-index, band-index
+      bind h3-resolution, resolution
+      bind disk-radius, disk-radius
+      bind ring-prefetch-radius, ring-radius
+      bind disk-cell-count, h3-disk-cell-count(disk-radius, false)
+      bind target-detail-meters, target-detail

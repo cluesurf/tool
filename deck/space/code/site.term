@@ -1,0 +1,228 @@
+# Site parcel geometry, zoning setback clipping, solar
+# alignment, and balanced pad earthwork estimation for
+# `@tool/space`.
+mark stable
+
+load @term/base/float
+  find absolute
+  find cosine
+  find pi
+  find square-root
+
+# Return the larger of two floating-point values.
+task maximum-float
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Return the smaller of two floating-point values.
+task minimum-float
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+# Clamp a floating-point value to the inclusive range
+# [minimum-value, maximum-value].
+task clamp-float
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Land parcel geometry, topography, zoning setbacks, and compass
+# orientation. `north-azimuth-degrees` is clockwise degrees from
+# the parcel front axis to true north (0.0 means front-to-rear
+# runs north-to-south).
+form site-parcel
+  link width-meters, like float
+  link depth-meters, like float
+  link elevation-meters, like float
+  link slope-grade, like float
+  link front-setback-meters, like float
+  link rear-setback-meters, like float
+  link side-setback-meters, like float
+  link north-azimuth-degrees, like float
+
+# Construct a site parcel from physical dimensions and zoning
+# setbacks.
+task make-site-parcel
+  take width-meters, like float
+  take depth-meters, like float
+  take elevation-meters, like float
+  take slope-grade, like float
+  take front-setback-meters, like float
+  take rear-setback-meters, like float
+  take side-setback-meters, like float
+  take north-azimuth-degrees, like float
+  like site-parcel
+
+  back
+    make site-parcel
+      bind width-meters, width-meters
+      bind depth-meters, depth-meters
+      bind elevation-meters, elevation-meters
+      bind slope-grade, slope-grade
+      bind front-setback-meters, front-setback-meters
+      bind rear-setback-meters, rear-setback-meters
+      bind side-setback-meters, side-setback-meters
+      bind north-azimuth-degrees, north-azimuth-degrees
+
+# Computed zoning envelope, solar south-facing alignment, and
+# earthwork cut-and-fill volume for a site parcel and proposed
+# building footprint.
+form buildable-envelope
+  link buildable-width-meters, like float
+  link buildable-depth-meters, like float
+  link parcel-area-square-meters, like float
+  link buildable-area-square-meters, like float
+  link lot-coverage-ratio, like float
+  link solar-south-alignment-score, like float
+  link cut-volume-cubic-meters, like float
+  link fill-volume-cubic-meters, like float
+  link total-earthwork-cubic-meters, like float
+  link is-buildable, like boolean
+
+# Compute setback-clipped buildable envelope, lot coverage
+# ratio, solar south-facing alignment score (1.0 = exact true
+# south, 0.0 = exact north), and balanced wedge cut-and-fill
+# earthwork volume for a graded building pad.
+task compute-buildable-envelope
+  take parcel, like site-parcel
+  take building-footprint-square-meters, like float
+  take facade-azimuth-degrees, like float
+  like buildable-envelope
+
+  firm safe-width, maximum-float(0.0, parcel.width-meters)
+  firm safe-depth, maximum-float(0.0, parcel.depth-meters)
+  firm parcel-area, multiply(safe-width, safe-depth)
+
+  firm side-setback-total
+    multiply(2.0, maximum-float(0.0, parcel.side-setback-meters))
+
+  firm front-rear-setback-total
+    add maximum-float(0.0, parcel.front-setback-meters)
+      maximum-float(0.0, parcel.rear-setback-meters)
+
+  firm buildable-width
+    maximum-float(0.0, subtract(safe-width, side-setback-total))
+
+  firm buildable-depth
+    maximum-float(0.0, subtract(safe-depth, front-rear-setback-total))
+
+  firm buildable-area, multiply(buildable-width, buildable-depth)
+
+  firm safe-footprint
+    maximum-float(0.0, building-footprint-square-meters)
+
+  flex lot-coverage, 0.0
+
+  case is-above(parcel-area, 0.0)
+    save lot-coverage, divide(safe-footprint, parcel-area)
+
+  firm world-azimuth
+    add(parcel.north-azimuth-degrees, facade-azimuth-degrees)
+
+  firm south-delta-radians
+    multiply(subtract(world-azimuth, 180.0), divide(pi(), 180.0))
+
+  firm raw-solar-score
+    multiply(0.5, add(1.0, cosine(south-delta-radians)))
+
+  firm solar-score
+    clamp-float
+      bind value, raw-solar-score
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  flex pad-area, buildable-area
+
+  case is-above(safe-footprint, 0.0)
+    save pad-area, minimum-float(safe-footprint, buildable-area)
+
+  flex cut-volume, 0.0
+  flex fill-volume, 0.0
+
+  case
+    and
+      is-above(pad-area, 0.0)
+      is-above(buildable-depth, 0.0)
+
+    firm pad-depth, minimum-float(square-root(pad-area), buildable-depth)
+    firm pad-width, divide(pad-area, pad-depth)
+    firm grade-magnitude, absolute(parcel.slope-grade)
+
+    # Balanced midpoint cut-and-fill over slope grade `g` across
+    # `pad-depth`: cut wedge = 0.5 * (D / 2) * (g * D / 2) * W =
+    # 0.125 * g * D^2 * W.
+    firm wedge-volume
+      multiply multiply(0.125, grade-magnitude)
+        multiply(multiply(pad-depth, pad-depth), pad-width)
+
+    save cut-volume, wedge-volume
+    save fill-volume, wedge-volume
+
+  firm total-earthwork, add(cut-volume, fill-volume)
+  firm footprint-fits, is-maximum(safe-footprint, buildable-area)
+
+  firm has-positive-envelope
+    and
+      is-above(buildable-width, 0.0)
+      is-above(buildable-depth, 0.0)
+
+  firm buildable, and(has-positive-envelope, footprint-fits)
+
+  back
+    make buildable-envelope
+      bind buildable-width-meters, buildable-width
+      bind buildable-depth-meters, buildable-depth
+      bind parcel-area-square-meters, parcel-area
+      bind buildable-area-square-meters, buildable-area
+      bind lot-coverage-ratio, lot-coverage
+      bind solar-south-alignment-score, solar-score
+      bind cut-volume-cubic-meters, cut-volume
+      bind fill-volume-cubic-meters, fill-volume
+      bind total-earthwork-cubic-meters, total-earthwork
+      bind is-buildable, buildable
+
+# Check whether a rectangular building footprint fits inside the
+# setback-clipped buildable envelope and stays within a zoning
+# maximum lot coverage ratio.
+task check-footprint-within-envelope
+  take envelope, like buildable-envelope
+  take building-width-meters, like float
+  take building-depth-meters, like float
+  take maximum-lot-coverage, like float
+  like boolean
+
+  firm fits-width
+    is-maximum(building-width-meters, envelope.buildable-width-meters)
+
+  firm fits-depth
+    is-maximum(building-depth-meters, envelope.buildable-depth-meters)
+
+  firm fits-coverage
+    is-maximum(envelope.lot-coverage-ratio, maximum-lot-coverage)
+
+  back
+    and
+      envelope.is-buildable
+      fits-width
+      fits-depth
+      fits-coverage

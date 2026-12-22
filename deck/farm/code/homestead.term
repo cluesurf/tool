@@ -1,0 +1,603 @@
+# Universal capability-based homestead task dispatch with pet
+# no-go zone safety, 5-tier power-outage load shedding and
+# battery survival forecasting, and controlled reliability
+# failure drills for `@tool/farm`.
+mark stable
+
+load @term/base/list
+  find list
+
+load ./climate
+  find clamp-float
+  find climate-zone-state
+  find climate-zone-targets
+  find evaluate-climate-control
+  find maximum-float
+
+load ./irrigation
+  find evaluate-irrigation-cycle
+  find irrigation-fault
+  find irrigation-telemetry
+  find irrigation-zone
+
+# Classification of an executable homestead agent.
+form agent-kind
+  case automated-robot
+  case fixed-actuator
+  case human-operator
+
+# Universal capability-based homestead work request.
+form homestead-task
+  link task-identifier, like text
+  link action-verb, like text
+  link target-path, like text
+  link required-capability, like text
+  link payload-kilograms, like float
+  link outdoor-required, like boolean
+  link in-pet-zone, like boolean
+
+# Available homestead agent (robot, fixed actuator, or human
+# operator) with capability set and safety certifications.
+form robot-agent
+  link agent-identifier, like text
+  link agent-kind, like agent-kind
+  link capabilities, like list, like text
+  link battery-percent, like float
+  link maximum-payload-kilograms, like float
+  link outdoor-capable, like boolean
+  link available, like boolean
+  link pet-safe-certified, like boolean
+
+# Result of dispatching a homestead task to the best qualified
+# available agent.
+form task-dispatch-result
+  link task-identifier, like text
+  link assigned, like boolean
+  link assigned-agent-identifier, like text
+  link assigned-agent-kind, like agent-kind
+  link fell-back-to-human, like boolean
+  link rejection-reason, like text
+
+# 5-tier power-outage priority hierarchy from life/safety
+# interlocks down to discretionary auxiliaries.
+form power-load-tier
+  case critical-safety
+  case emergency-thermal
+  case essential-pumps
+  case ventilation
+  case discretionary-auxiliaries
+
+# Single electrical load registered on the homestead inverter.
+form homestead-power-load
+  link load-identifier, like text
+  link category, like text
+  link tier, like power-load-tier
+  link power-watts, like float
+
+# Computed outage load-shedding plan and exact battery runtime
+# forecast.
+form outage-load-plan
+  link usable-battery-watt-hours, like float
+  link target-survival-hours, like float
+  link maximum-active-tier, like number
+  link surviving-load-identifiers, like list, like text
+  link shed-load-identifiers, like list, like text
+  link surviving-power-watts, like float
+  link shed-power-watts, like float
+  link projected-runtime-hours, like float
+  link meets-survival-target, like boolean
+
+# Controlled chaos reliability failure scenarios.
+form failure-scenario
+  case sensor-disconnect
+  case stuck-open-leak
+  case dry-reservoir
+  case wildfire-smoke-spike
+  case power-outage
+
+# Verification evidence produced by running one failure drill.
+form failure-drill-result
+  link scenario, like failure-scenario
+  link entered-safe-state, like boolean
+  link alert-raised, like boolean
+  link evidence-summary, like text
+
+# Return whether `agent` advertises `capability`.
+task agent-has-capability
+  mark private
+  take agent, like robot-agent
+  take capability, like text
+  like boolean
+
+  walk agent.capabilities
+    take item
+
+    case is-equal(item, capability)
+      back true
+
+  back false
+
+# Convert a power load tier enum into its numeric priority rank
+# (1 = highest priority critical safety, 5 = lowest priority).
+task power-tier-rank
+  mark private
+  take tier, like power-load-tier
+  like number
+
+  sift tier
+    case critical-safety
+      back 1
+    case emergency-thermal
+      back 2
+    case essential-pumps
+      back 3
+    case ventilation
+      back 4
+    case discretionary-auxiliaries
+      back 5
+
+# Dispatch a homestead task to the best qualified available
+# agent. Prefers automated actuators and robots with sufficient
+# battery and payload while strictly enforcing pet no-go zone
+# certification before falling back to a human operator.
+task dispatch-homestead-task
+  take task-request, like homestead-task
+  take agents, like list, like robot-agent
+  take minimum-robot-battery-percent, like float
+  like task-dispatch-result
+
+  firm safe-minimum-battery
+    clamp-float
+      bind value, minimum-robot-battery-percent
+      bind minimum-value, 0.0
+      bind maximum-value, 100.0
+
+  flex found-agent, false
+  flex best-score, -1.0
+  flex best-identifier, ''
+  flex best-kind, make agent-kind.human-operator
+  flex blocked-by-pet-zone, false
+
+  walk agents
+    take agent
+
+    firm meets-base-requirements
+      and
+        agent.available
+        agent-has-capability(agent, task-request.required-capability)
+        is-minimum(agent.maximum-payload-kilograms, task-request.payload-kilograms)
+        or(not(task-request.outdoor-required), agent.outdoor-capable)
+
+    case meets-base-requirements
+      flex battery-okay, true
+      flex candidate-score, 100.0
+
+      sift agent.agent-kind
+        case automated-robot
+          save battery-okay, is-minimum(agent.battery-percent, safe-minimum-battery)
+          save candidate-score, add(200.0, agent.battery-percent)
+        case fixed-actuator
+          save battery-okay, true
+          save candidate-score, 260.0
+        case human-operator
+          save battery-okay, true
+          save candidate-score, 100.0
+
+      case battery-okay
+        fork
+          case and(task-request.in-pet-zone, not(agent.pet-safe-certified))
+            save blocked-by-pet-zone, true
+          miss
+            case is-above(candidate-score, best-score)
+              save found-agent, true
+              save best-score, candidate-score
+              save best-identifier, agent.agent-identifier
+              save best-kind, agent.agent-kind
+
+  case not(found-agent)
+    flex reason, 'no qualified available agent found'
+
+    case blocked-by-pet-zone
+      save reason, 'qualified agents blocked by pet no-go zone safety policy'
+
+    firm fallback-kind, make agent-kind.human-operator
+
+    back
+      make task-dispatch-result
+        bind task-identifier, task-request.task-identifier
+        bind assigned, false
+        bind assigned-agent-identifier, ''
+        bind assigned-agent-kind, fallback-kind
+        bind fell-back-to-human, false
+        bind rejection-reason, reason
+
+  flex human-fallback, false
+
+  sift best-kind
+    case human-operator
+      save human-fallback, true
+    case automated-robot
+      save human-fallback, false
+    case fixed-actuator
+      save human-fallback, false
+
+  back
+    make task-dispatch-result
+      bind task-identifier, task-request.task-identifier
+      bind assigned, true
+      bind assigned-agent-identifier, best-identifier
+      bind assigned-agent-kind, best-kind
+      bind fell-back-to-human, human-fallback
+      bind rejection-reason, ''
+
+# Evaluate 5-tier power-outage load shedding and forecast exact
+# battery runtime hours. Tier 1 critical safety controllers are
+# never shed; tiers 5 down to 2 are progressively shed until the
+# surviving loads meet `target-survival-hours`.
+task evaluate-outage-load-plan
+  take battery-capacity-watt-hours, like float
+  take state-of-charge-percent, like float
+  take minimum-reserve-percent, like float
+  take target-survival-hours, like float
+  take loads, like list, like homestead-power-load
+  like outage-load-plan
+
+  firm clamped-charge
+    clamp-float
+      bind value, state-of-charge-percent
+      bind minimum-value, 0.0
+      bind maximum-value, 100.0
+
+  firm clamped-reserve
+    clamp-float
+      bind value, minimum-reserve-percent
+      bind minimum-value, 0.0
+      bind maximum-value, 100.0
+
+  firm usable-fraction
+    maximum-float(0.0, divide(subtract(clamped-charge, clamped-reserve), 100.0))
+
+  firm usable-watt-hours
+    multiply(maximum-float(0.0, battery-capacity-watt-hours), usable-fraction)
+
+  firm safe-target-hours, maximum-float(0.1, target-survival-hours)
+
+  flex tier-1-watts, 0.0
+  flex tier-2-watts, 0.0
+  flex tier-3-watts, 0.0
+  flex tier-4-watts, 0.0
+  flex tier-5-watts, 0.0
+
+  walk loads
+    take load-item
+
+    firm watts, maximum-float(0.0, load-item.power-watts)
+
+    sift load-item.tier
+      case critical-safety
+        save tier-1-watts, add(tier-1-watts, watts)
+      case emergency-thermal
+        save tier-2-watts, add(tier-2-watts, watts)
+      case essential-pumps
+        save tier-3-watts, add(tier-3-watts, watts)
+      case ventilation
+        save tier-4-watts, add(tier-4-watts, watts)
+      case discretionary-auxiliaries
+        save tier-5-watts, add(tier-5-watts, watts)
+
+  firm cumulative-2, add(tier-1-watts, tier-2-watts)
+  firm cumulative-3, add(cumulative-2, tier-3-watts)
+  firm cumulative-4, add(cumulative-3, tier-4-watts)
+  firm cumulative-5, add(cumulative-4, tier-5-watts)
+
+  flex active-tier, 1
+
+  fork
+    case is-maximum(multiply(cumulative-5, safe-target-hours), usable-watt-hours)
+      save active-tier, 5
+    case is-maximum(multiply(cumulative-4, safe-target-hours), usable-watt-hours)
+      save active-tier, 4
+    case is-maximum(multiply(cumulative-3, safe-target-hours), usable-watt-hours)
+      save active-tier, 3
+    case is-maximum(multiply(cumulative-2, safe-target-hours), usable-watt-hours)
+      save active-tier, 2
+    miss
+      save active-tier, 1
+
+  flex surviving-identifiers, like list, like text
+    make list
+
+  flex shed-identifiers, like list, like text
+    make list
+
+  flex surviving-watts, 0.0
+  flex shed-watts, 0.0
+
+  walk loads
+    take load-item
+
+    firm watts, maximum-float(0.0, load-item.power-watts)
+    firm rank, power-tier-rank(load-item.tier)
+
+    fork
+      case is-maximum(rank, active-tier)
+        surviving-identifiers.push(load-item.load-identifier)
+        save surviving-watts, add(surviving-watts, watts)
+      miss
+        shed-identifiers.push(load-item.load-identifier)
+        save shed-watts, add(shed-watts, watts)
+
+  flex runtime-hours, 9999.0
+
+  case is-above(surviving-watts, 0.000001)
+    save runtime-hours, divide(usable-watt-hours, surviving-watts)
+
+  firm meets-target, is-minimum(runtime-hours, safe-target-hours)
+
+  back
+    make outage-load-plan
+      bind usable-battery-watt-hours, usable-watt-hours
+      bind target-survival-hours, safe-target-hours
+      bind maximum-active-tier, active-tier
+      bind surviving-load-identifiers, surviving-identifiers
+      bind shed-load-identifiers, shed-identifiers
+      bind surviving-power-watts, surviving-watts
+      bind shed-power-watts, shed-watts
+      bind projected-runtime-hours, runtime-hours
+      bind meets-survival-target, meets-target
+
+# Execute one controlled chaos reliability drill against the
+# live climate, irrigation, and power-outage controllers and
+# verify safe-state entry with explicit alert evidence.
+task run-failure-drill
+  take scenario, like failure-scenario
+  like failure-drill-result
+
+  firm drill-zone
+    make irrigation-zone
+      bind zone-identifier, 'drill-greenhouse-zone-1'
+      bind expected-flow-liters-per-minute, 10.0
+      bind maximum-daily-liters, 200.0
+      bind delivered-today-liters, 40.0
+      bind target-moisture-percent, 60.0
+      bind minimum-temperature-celsius, 2.0
+
+  sift scenario
+    case sensor-disconnect
+      firm telemetry
+        make irrigation-telemetry
+          bind measured-flow-liters-per-minute, 0.0
+          bind soil-moisture-percent, 30.0
+          bind reservoir-level-percent, 80.0
+          bind pipe-temperature-celsius, 18.0
+          bind valve-currently-open, false
+          bind sensor-valid, false
+
+      firm decision, evaluate-irrigation-cycle(drill-zone, telemetry)
+      flex fault-matched, false
+
+      sift decision.fault
+        case invalid-sensor
+          save fault-matched, true
+        miss
+          save fault-matched, false
+
+      firm safe
+        and
+          not(decision.master-valve-open)
+          not(decision.zone-valve-open)
+          not(decision.pump-enabled)
+          fault-matched
+
+      firm drill-scenario, make failure-scenario.sensor-disconnect
+
+      back
+        make failure-drill-result
+          bind scenario, drill-scenario
+          bind entered-safe-state, safe
+          bind alert-raised, decision.critical-alert
+          bind evidence-summary, decision.alert-message
+
+    case stuck-open-leak
+      firm telemetry
+        make irrigation-telemetry
+          bind measured-flow-liters-per-minute, 24.0
+          bind soil-moisture-percent, 45.0
+          bind reservoir-level-percent, 80.0
+          bind pipe-temperature-celsius, 18.0
+          bind valve-currently-open, true
+          bind sensor-valid, true
+
+      firm decision, evaluate-irrigation-cycle(drill-zone, telemetry)
+      flex fault-matched, false
+
+      sift decision.fault
+        case leak-detected
+          save fault-matched, true
+        miss
+          save fault-matched, false
+
+      firm safe
+        and
+          not(decision.master-valve-open)
+          not(decision.zone-valve-open)
+          not(decision.pump-enabled)
+          fault-matched
+
+      firm drill-scenario, make failure-scenario.stuck-open-leak
+
+      back
+        make failure-drill-result
+          bind scenario, drill-scenario
+          bind entered-safe-state, safe
+          bind alert-raised, decision.critical-alert
+          bind evidence-summary, decision.alert-message
+
+    case dry-reservoir
+      firm telemetry
+        make irrigation-telemetry
+          bind measured-flow-liters-per-minute, 0.0
+          bind soil-moisture-percent, 30.0
+          bind reservoir-level-percent, 4.5
+          bind pipe-temperature-celsius, 18.0
+          bind valve-currently-open, false
+          bind sensor-valid, true
+
+      firm decision, evaluate-irrigation-cycle(drill-zone, telemetry)
+      flex fault-matched, false
+
+      sift decision.fault
+        case dry-run-reservoir
+          save fault-matched, true
+        miss
+          save fault-matched, false
+
+      firm safe
+        and
+          not(decision.master-valve-open)
+          not(decision.zone-valve-open)
+          not(decision.pump-enabled)
+          fault-matched
+
+      firm drill-scenario, make failure-scenario.dry-reservoir
+
+      back
+        make failure-drill-result
+          bind scenario, drill-scenario
+          bind entered-safe-state, safe
+          bind alert-raised, decision.critical-alert
+          bind evidence-summary, decision.alert-message
+
+    case wildfire-smoke-spike
+      firm state
+        make climate-zone-state
+          bind zone-identifier, 'drill-greenhouse-zone-1'
+          bind air-temperature-celsius, 31.0
+          bind relative-humidity-percent, 45.0
+          bind leaf-temperature-celsius, 29.0
+          bind outdoor-temperature-celsius, 34.0
+          bind outdoor-pm25-micrograms-per-cubic-meter, 320.0
+          bind outdoor-wind-meters-per-second, 6.0
+          bind snow-load-kilograms-per-square-meter, 0.0
+          bind solar-photosynthetic-flux, 850.0
+          bind is-daytime, true
+
+      firm targets
+        make climate-zone-targets
+          bind target-temperature-celsius, 24.0
+          bind heating-deadband-celsius, 2.0
+          bind cooling-deadband-celsius, 2.0
+          bind maximum-heating-watts, 3000.0
+          bind target-photosynthetic-flux, 450.0
+          bind shade-trigger-photosynthetic-flux, 700.0
+          bind maximum-vapor-pressure-deficit-kpa, 1.4
+          bind minimum-vapor-pressure-deficit-kpa, 0.5
+          bind smoke-isolation-pm25-threshold, 150.0
+          bind high-wind-vent-lockout-meters-per-second, 14.0
+          bind snow-load-vent-lockout-kilograms-per-square-meter, 15.0
+
+      firm command, evaluate-climate-control(state, targets)
+
+      firm safe
+        and
+          command.smoke-isolation-active
+          is-equal(command.roof-vent-percent, 0.0)
+          is-equal(command.exhaust-fan-percent, 0.0)
+
+      firm drill-scenario, make failure-scenario.wildfire-smoke-spike
+
+      back
+        make failure-drill-result
+          bind scenario, drill-scenario
+          bind entered-safe-state, safe
+          bind alert-raised, command.smoke-isolation-active
+          bind evidence-summary, 'wildfire PM2.5 spike sealed roof vents and exhaust fans'
+
+    case power-outage
+      flex loads, like list, like homestead-power-load
+        make list
+
+      firm tier-safety, make power-load-tier.critical-safety
+      firm tier-thermal, make power-load-tier.emergency-thermal
+      firm tier-pumps, make power-load-tier.essential-pumps
+      firm tier-vents, make power-load-tier.ventilation
+      firm tier-auxiliaries, make power-load-tier.discretionary-auxiliaries
+
+      loads.push
+        make homestead-power-load
+          bind load-identifier, 'safety-controller-bus'
+          bind category, 'controllers'
+          bind tier, tier-safety
+          bind power-watts, 40.0
+
+      loads.push
+        make homestead-power-load
+          bind load-identifier, 'freeze-guard-heater'
+          bind category, 'heating'
+          bind tier, tier-thermal
+          bind power-watts, 220.0
+
+      loads.push
+        make homestead-power-load
+          bind load-identifier, 'drip-manifold-pump'
+          bind category, 'pumps'
+          bind tier, tier-pumps
+          bind power-watts, 120.0
+
+      loads.push
+        make homestead-power-load
+          bind load-identifier, 'ridge-exhaust-fans'
+          bind category, 'ventilation'
+          bind tier, tier-vents
+          bind power-watts, 260.0
+
+      loads.push
+        make homestead-power-load
+          bind load-identifier, 'supplemental-grow-lamps'
+          bind category, 'lighting'
+          bind tier, tier-auxiliaries
+          bind power-watts, 1200.0
+
+      firm plan
+        evaluate-outage-load-plan
+          bind battery-capacity-watt-hours, 15000.0
+          bind state-of-charge-percent, 70.0
+          bind minimum-reserve-percent, 15.0
+          bind target-survival-hours, 20.0
+          bind loads, loads
+
+      firm safe
+        and
+          plan.meets-survival-target
+          is-above(plan.shed-load-identifiers.length, 0)
+          is-above(plan.surviving-load-identifiers.length, 0)
+          is-below(plan.maximum-active-tier, 5)
+
+      firm drill-scenario, make failure-scenario.power-outage
+
+      back
+        make failure-drill-result
+          bind scenario, drill-scenario
+          bind entered-safe-state, safe
+          bind alert-raised, is-above(plan.shed-load-identifiers.length, 0)
+          bind evidence-summary, 'power outage shed discretionary loads to preserve critical survival runtime'
+
+# Execute all 5 controlled failure drills in sequence.
+task run-all-failure-drills
+  like list, like failure-drill-result
+
+  flex results, like list, like failure-drill-result
+    make list
+
+  firm scenario-sensor, make failure-scenario.sensor-disconnect
+  firm scenario-leak, make failure-scenario.stuck-open-leak
+  firm scenario-dry, make failure-scenario.dry-reservoir
+  firm scenario-smoke, make failure-scenario.wildfire-smoke-spike
+  firm scenario-outage, make failure-scenario.power-outage
+
+  results.push(run-failure-drill(scenario-sensor))
+  results.push(run-failure-drill(scenario-leak))
+  results.push(run-failure-drill(scenario-dry))
+  results.push(run-failure-drill(scenario-smoke))
+  results.push(run-failure-drill(scenario-outage))
+  back results

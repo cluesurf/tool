@@ -1,0 +1,502 @@
+# Pure-Term WGS84 Geodesy, ECEF/ENU Local Tangent Frames, Haversine
+# Navigation, and Transverse Mercator / UTM Projection.
+# Eliminates float32 planetary jitter by anchoring sub-millimeter local
+# East-North-Up tangent coordinates to any exact WGS84 Earth origin.
+mark stable
+
+load @term/base/float
+  find absolute
+  find arc-sine
+  find arc-tangent
+  find arc-tangent-of
+  find cosine
+  find pi
+  find power
+  find round-down
+  find sine
+  find square-root
+  find tangent
+  find to-decimal
+  find to-number
+
+# Geodetic position on the WGS84 reference ellipsoid.
+form geodetic-coordinate
+  link latitude-degrees, like float
+  link longitude-degrees, like float
+  link elevation-meters, like float
+
+# Earth-Centered Earth-Fixed (ECEF) 3D Cartesian coordinate in meters.
+form cartesian-coordinate
+  link x, like float
+  link y, like float
+  link z, like float
+
+# Local East-North-Up (ENU) tangent-plane coordinate in meters relative to an origin.
+form tangent-coordinate
+  link east-meters, like float
+  link north-meters, like float
+  link up-meters, like float
+
+# Universal Transverse Mercator (UTM) projected coordinate and local distortion metrics.
+form utm-coordinate
+  link zone-number, like number
+  link is-northern-hemisphere, like boolean
+  link easting-meters, like float
+  link northing-meters, like float
+  link point-scale-factor, like float
+  link meridian-convergence-degrees, like float
+
+# Principal WGS84 radii of curvature and local metric scale at a geodetic position.
+form local-metric-geometry
+  link meridional-radius-meters, like float
+  link prime-vertical-radius-meters, like float
+  link utm-scale-factor, like float
+
+# WGS84 equatorial semi-major axis in meters (`a = 6,378,137.0 m`).
+task wgs84-semi-major-axis-meters
+  like float
+
+  back 6378137.0
+
+# WGS84 inverse flattening (`1 / f = 298.257223563`) and flattening `f`.
+task wgs84-flattening
+  like float
+
+  back divide(1.0, 298.257223563)
+
+# WGS84 first eccentricity squared (`e^2 = 2f - f^2`).
+task wgs84-eccentricity-squared
+  like float
+
+  firm flattening, wgs84-flattening()
+
+  back subtract(multiply(2.0, flattening), multiply(flattening, flattening))
+
+# WGS84 polar semi-minor axis in meters (`b = a * (1 - f)`).
+task wgs84-semi-minor-axis-meters
+  like float
+
+  back multiply(wgs84-semi-major-axis-meters(), subtract(1.0, wgs84-flattening()))
+
+# WGS84 second eccentricity squared (`e'^2 = e^2 / (1 - e^2)`).
+task wgs84-second-eccentricity-squared
+  like float
+
+  firm eccentricity-squared, wgs84-eccentricity-squared()
+
+  back divide(eccentricity-squared, subtract(1.0, eccentricity-squared))
+
+# WGS84 mean volumetric Earth radius in meters (`6,371,008.7714 m`).
+task wgs84-mean-radius-meters
+  like float
+
+  back 6371008.7714
+
+task degrees-to-radians
+  take degrees, like float
+  like float
+
+  back multiply(degrees, divide(pi(), 180.0))
+
+task radians-to-degrees
+  take radians, like float
+  like float
+
+  back multiply(radians, divide(180.0, pi()))
+
+task normalize-degrees-positive, mark private
+  take degrees, like float
+  like float
+
+  firm cycles, round-down(divide(degrees, 360.0))
+  flex wrapped, subtract(degrees, multiply(cycles, 360.0))
+
+  case is-below(wrapped, 0.0)
+    save wrapped, add(wrapped, 360.0)
+
+  case is-minimum(wrapped, 360.0)
+    save wrapped, subtract(wrapped, 360.0)
+
+  back wrapped
+
+task make-geodetic-coordinate
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  take elevation-meters, like float
+  like geodetic-coordinate
+
+  back
+    make geodetic-coordinate
+      bind latitude-degrees, latitude-degrees
+      bind longitude-degrees, longitude-degrees
+      bind elevation-meters, elevation-meters
+
+task make-cartesian-coordinate
+  take x, like float
+  take y, like float
+  take z, like float
+  like cartesian-coordinate
+
+  back
+    make cartesian-coordinate
+      bind x, x
+      bind y, y
+      bind z, z
+
+task make-tangent-coordinate
+  take east-meters, like float
+  take north-meters, like float
+  take up-meters, like float
+  like tangent-coordinate
+
+  back
+    make tangent-coordinate
+      bind east-meters, east-meters
+      bind north-meters, north-meters
+      bind up-meters, up-meters
+
+# Convert WGS84 geodetic coordinates to Earth-Centered Earth-Fixed (ECEF) meters.
+task geodetic-to-ecef
+  take coordinate, like geodetic-coordinate
+  like cartesian-coordinate
+
+  firm semi-major, wgs84-semi-major-axis-meters()
+  firm eccentricity-squared, wgs84-eccentricity-squared()
+  firm latitude-radians, degrees-to-radians(coordinate.latitude-degrees)
+  firm longitude-radians, degrees-to-radians(coordinate.longitude-degrees)
+  firm sine-latitude, sine(latitude-radians)
+  firm cosine-latitude, cosine(latitude-radians)
+  firm sine-longitude, sine(longitude-radians)
+  firm cosine-longitude, cosine(longitude-radians)
+  firm prime-vertical, divide(semi-major, square-root(subtract(1.0, multiply(eccentricity-squared, multiply(sine-latitude, sine-latitude)))))
+  firm radial-distance, add(prime-vertical, coordinate.elevation-meters)
+  firm x-meters, multiply(radial-distance, multiply(cosine-latitude, cosine-longitude))
+  firm y-meters, multiply(radial-distance, multiply(cosine-latitude, sine-longitude))
+  firm z-meters, multiply(add(multiply(prime-vertical, subtract(1.0, eccentricity-squared)), coordinate.elevation-meters), sine-latitude)
+
+  back make-cartesian-coordinate(x-meters, y-meters, z-meters)
+
+# Convert Earth-Centered Earth-Fixed (ECEF) meters to WGS84 geodetic coordinates
+# using Bowring's initial parametric estimate refined with Newton-Raphson iterations
+# (converges to sub-nanometer precision across all latitudes including poles).
+task ecef-to-geodetic
+  take position, like cartesian-coordinate
+  like geodetic-coordinate
+
+  firm semi-major, wgs84-semi-major-axis-meters()
+  firm semi-minor, wgs84-semi-minor-axis-meters()
+  firm eccentricity-squared, wgs84-eccentricity-squared()
+  firm second-eccentricity-squared, wgs84-second-eccentricity-squared()
+  firm equatorial-radius, square-root(add(multiply(position.x, position.x), multiply(position.y, position.y)))
+  firm longitude-radians, arc-tangent-of(position.y, position.x)
+
+  fork test, is-below(equatorial-radius, 0.000000001)
+    hold
+      flex polar-latitude, 90.0
+
+      case is-below(position.z, 0.0)
+        save polar-latitude, -90.0
+
+      firm polar-elevation, subtract(absolute(position.z), semi-minor)
+
+      back make-geodetic-coordinate(polar-latitude, 0.0, polar-elevation)
+
+  firm parametric-angle, arc-tangent-of(multiply(position.z, semi-major), multiply(equatorial-radius, semi-minor))
+  firm sine-parametric, sine(parametric-angle)
+  firm cosine-parametric, cosine(parametric-angle)
+  firm sine-cubed, multiply(sine-parametric, multiply(sine-parametric, sine-parametric))
+  firm cosine-cubed, multiply(cosine-parametric, multiply(cosine-parametric, cosine-parametric))
+  firm initial-numerator, add(position.z, multiply(second-eccentricity-squared, multiply(semi-minor, sine-cubed)))
+  firm initial-denominator, subtract(equatorial-radius, multiply(eccentricity-squared, multiply(semi-major, cosine-cubed)))
+
+  flex latitude-radians, arc-tangent-of(initial-numerator, initial-denominator)
+  flex iteration, 0
+
+  walk case, is-below(iteration, 6)
+    firm sine-latitude, sine(latitude-radians)
+    firm prime-vertical, divide(semi-major, square-root(subtract(1.0, multiply(eccentricity-squared, multiply(sine-latitude, sine-latitude)))))
+    firm next-latitude, arc-tangent-of(add(position.z, multiply(eccentricity-squared, multiply(prime-vertical, sine-latitude))), equatorial-radius)
+    firm delta, absolute(subtract(next-latitude, latitude-radians))
+
+    save latitude-radians, next-latitude
+    save iteration, add(iteration, 1)
+
+    case is-below(delta, 0.00000000000001)
+      save iteration, 6
+
+  firm final-sine, sine(latitude-radians)
+  firm final-cosine, cosine(latitude-radians)
+  firm final-prime-vertical, divide(semi-major, square-root(subtract(1.0, multiply(eccentricity-squared, multiply(final-sine, final-sine)))))
+  flex elevation-meters, 0.0
+
+  fork
+    case is-above(absolute(final-cosine), 0.1)
+      save elevation-meters, subtract(divide(equatorial-radius, final-cosine), final-prime-vertical)
+    miss
+      save elevation-meters, subtract(divide(position.z, final-sine), multiply(final-prime-vertical, subtract(1.0, eccentricity-squared)))
+
+  back make-geodetic-coordinate(radians-to-degrees(latitude-radians), radians-to-degrees(longitude-radians), elevation-meters)
+
+# Transform an ECEF position into a local East-North-Up (ENU) tangent frame
+# anchored at `origin` for sub-millimeter precision without planetary jitter.
+task ecef-to-enu
+  take target, like cartesian-coordinate
+  take origin, like geodetic-coordinate
+  like tangent-coordinate
+
+  firm origin-ecef, geodetic-to-ecef(origin)
+  firm delta-x, subtract(target.x, origin-ecef.x)
+  firm delta-y, subtract(target.y, origin-ecef.y)
+  firm delta-z, subtract(target.z, origin-ecef.z)
+  firm latitude-radians, degrees-to-radians(origin.latitude-degrees)
+  firm longitude-radians, degrees-to-radians(origin.longitude-degrees)
+  firm sine-latitude, sine(latitude-radians)
+  firm cosine-latitude, cosine(latitude-radians)
+  firm sine-longitude, sine(longitude-radians)
+  firm cosine-longitude, cosine(longitude-radians)
+  firm east-meters, add(multiply(subtract(0.0, sine-longitude), delta-x), multiply(cosine-longitude, delta-y))
+  firm north-meters
+    add
+      add
+        multiply(multiply(subtract(0.0, sine-latitude), cosine-longitude), delta-x)
+        multiply(multiply(subtract(0.0, sine-latitude), sine-longitude), delta-y)
+      multiply(cosine-latitude, delta-z)
+  firm up-meters
+    add
+      add
+        multiply(multiply(cosine-latitude, cosine-longitude), delta-x)
+        multiply(multiply(cosine-latitude, sine-longitude), delta-y)
+      multiply(sine-latitude, delta-z)
+
+  back make-tangent-coordinate(east-meters, north-meters, up-meters)
+
+# Transform a local East-North-Up (ENU) tangent offset anchored at `origin`
+# back into Earth-Centered Earth-Fixed (ECEF) meters.
+task enu-to-ecef
+  take offset, like tangent-coordinate
+  take origin, like geodetic-coordinate
+  like cartesian-coordinate
+
+  firm origin-ecef, geodetic-to-ecef(origin)
+  firm latitude-radians, degrees-to-radians(origin.latitude-degrees)
+  firm longitude-radians, degrees-to-radians(origin.longitude-degrees)
+  firm sine-latitude, sine(latitude-radians)
+  firm cosine-latitude, cosine(latitude-radians)
+  firm sine-longitude, sine(longitude-radians)
+  firm cosine-longitude, cosine(longitude-radians)
+  firm delta-x
+    add
+      add
+        multiply(subtract(0.0, sine-longitude), offset.east-meters)
+        multiply(multiply(subtract(0.0, sine-latitude), cosine-longitude), offset.north-meters)
+      multiply(multiply(cosine-latitude, cosine-longitude), offset.up-meters)
+  firm delta-y
+    add
+      add
+        multiply(cosine-longitude, offset.east-meters)
+        multiply(multiply(subtract(0.0, sine-latitude), sine-longitude), offset.north-meters)
+      multiply(multiply(cosine-latitude, sine-longitude), offset.up-meters)
+  firm delta-z, add(multiply(cosine-latitude, offset.north-meters), multiply(sine-latitude, offset.up-meters))
+
+  back make-cartesian-coordinate(add(origin-ecef.x, delta-x), add(origin-ecef.y, delta-y), add(origin-ecef.z, delta-z))
+
+# Great-circle spherical Haversine distance in meters between two geodetic coordinates.
+task haversine-distance-meters
+  take origin, like geodetic-coordinate
+  take destination, like geodetic-coordinate
+  like float
+
+  firm origin-latitude, degrees-to-radians(origin.latitude-degrees)
+  firm destination-latitude, degrees-to-radians(destination.latitude-degrees)
+  firm delta-latitude, subtract(destination-latitude, origin-latitude)
+  firm delta-longitude, degrees-to-radians(subtract(destination.longitude-degrees, origin.longitude-degrees))
+  firm half-sine-latitude, sine(multiply(delta-latitude, 0.5))
+  firm half-sine-longitude, sine(multiply(delta-longitude, 0.5))
+  firm chord-term
+    add
+      multiply(half-sine-latitude, half-sine-latitude)
+      multiply(multiply(cosine(origin-latitude), cosine(destination-latitude)), multiply(half-sine-longitude, half-sine-longitude))
+
+  flex clamped-chord, chord-term
+
+  case is-below(clamped-chord, 0.0)
+    save clamped-chord, 0.0
+
+  case is-above(clamped-chord, 1.0)
+    save clamped-chord, 1.0
+
+  firm central-angle, multiply(2.0, arc-sine(square-root(clamped-chord)))
+
+  back multiply(wgs84-mean-radius-meters(), central-angle)
+
+# Initial forward compass bearing in degrees [0, 360) clockwise from true North.
+task initial-compass-bearing-degrees
+  take origin, like geodetic-coordinate
+  take destination, like geodetic-coordinate
+  like float
+
+  firm origin-latitude, degrees-to-radians(origin.latitude-degrees)
+  firm destination-latitude, degrees-to-radians(destination.latitude-degrees)
+  firm delta-longitude, degrees-to-radians(subtract(destination.longitude-degrees, origin.longitude-degrees))
+  firm east-component, multiply(sine(delta-longitude), cosine(destination-latitude))
+  firm north-component
+    subtract
+      multiply(cosine(origin-latitude), sine(destination-latitude))
+      multiply(multiply(sine(origin-latitude), cosine(destination-latitude)), cosine(delta-longitude))
+
+  back normalize-degrees-positive(radians-to-degrees(arc-tangent-of(east-component, north-component)))
+
+# Compute the standard UTM longitudinal zone (1..60), including Norway and Svalbard zones.
+task utm-zone-number
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  like number
+
+  firm wrapped-longitude, subtract(normalize-degrees-positive(add(longitude-degrees, 180.0)), 180.0)
+
+  fork test, and(is-minimum(latitude-degrees, 56.0), is-below(latitude-degrees, 64.0))
+    hold
+      case and(is-minimum(wrapped-longitude, 3.0), is-below(wrapped-longitude, 12.0))
+        back 32
+
+  fork test, and(is-minimum(latitude-degrees, 72.0), is-below(latitude-degrees, 84.0))
+    hold
+      fork
+        case and(is-minimum(wrapped-longitude, 0.0), is-below(wrapped-longitude, 9.0))
+          back 31
+        case and(is-minimum(wrapped-longitude, 9.0), is-below(wrapped-longitude, 21.0))
+          back 33
+        case and(is-minimum(wrapped-longitude, 21.0), is-below(wrapped-longitude, 33.0))
+          back 35
+        case and(is-minimum(wrapped-longitude, 33.0), is-below(wrapped-longitude, 42.0))
+          back 37
+
+  firm raw-zone, add(to-number(round-down(divide(add(wrapped-longitude, 180.0), 6.0))), 1)
+
+  flex clamped-zone, raw-zone
+
+  case is-below(clamped-zone, 1)
+    save clamped-zone, 1
+
+  case is-above(clamped-zone, 60)
+    save clamped-zone, 60
+
+  back clamped-zone
+
+# Project a WGS84 geodetic coordinate to Universal Transverse Mercator (UTM)
+# meters using the standard Gauss-Kruger ellipsoidal series with central scale 0.9996.
+task geodetic-to-utm
+  take coordinate, like geodetic-coordinate
+  like utm-coordinate
+
+  firm zone, utm-zone-number(coordinate.latitude-degrees, coordinate.longitude-degrees)
+  firm is-northern, is-minimum(coordinate.latitude-degrees, 0.0)
+  firm central-meridian-degrees, subtract(to-decimal(multiply(subtract(zone, 1), 6)), 177.0)
+  firm semi-major, wgs84-semi-major-axis-meters()
+  firm eccentricity-squared, wgs84-eccentricity-squared()
+  firm second-eccentricity-squared, wgs84-second-eccentricity-squared()
+  firm central-scale, 0.9996
+  firm latitude-radians, degrees-to-radians(coordinate.latitude-degrees)
+  firm longitude-radians, degrees-to-radians(coordinate.longitude-degrees)
+  firm central-meridian-radians, degrees-to-radians(central-meridian-degrees)
+  firm sine-latitude, sine(latitude-radians)
+  firm cosine-latitude, cosine(latitude-radians)
+  firm tangent-latitude, tangent(latitude-radians)
+  firm prime-vertical, divide(semi-major, square-root(subtract(1.0, multiply(eccentricity-squared, multiply(sine-latitude, sine-latitude)))))
+  firm tangent-squared, multiply(tangent-latitude, tangent-latitude)
+  firm second-eccentricity-term, multiply(second-eccentricity-squared, multiply(cosine-latitude, cosine-latitude))
+  firm longitude-offset, multiply(cosine-latitude, subtract(longitude-radians, central-meridian-radians))
+  firm eccentricity-fourth, multiply(eccentricity-squared, eccentricity-squared)
+  firm eccentricity-sixth, multiply(eccentricity-fourth, eccentricity-squared)
+
+  # Meridional arc length from the equator to `latitude-radians`.
+  firm arc-coefficient-0, subtract(subtract(subtract(1.0, divide(eccentricity-squared, 4.0)), multiply(3.0, divide(eccentricity-fourth, 64.0))), multiply(5.0, divide(eccentricity-sixth, 256.0)))
+  firm arc-coefficient-2, add(add(multiply(3.0, divide(eccentricity-squared, 8.0)), multiply(3.0, divide(eccentricity-fourth, 32.0))), multiply(45.0, divide(eccentricity-sixth, 1024.0)))
+  firm arc-coefficient-4, add(multiply(15.0, divide(eccentricity-fourth, 256.0)), multiply(45.0, divide(eccentricity-sixth, 1024.0)))
+  firm arc-coefficient-6, multiply(35.0, divide(eccentricity-sixth, 3072.0))
+  firm meridional-arc
+    multiply
+      semi-major
+      subtract
+        add
+          subtract(multiply(arc-coefficient-0, latitude-radians), multiply(arc-coefficient-2, sine(multiply(2.0, latitude-radians))))
+          multiply(arc-coefficient-4, sine(multiply(4.0, latitude-radians)))
+        multiply(arc-coefficient-6, sine(multiply(6.0, latitude-radians)))
+
+  firm offset-squared, multiply(longitude-offset, longitude-offset)
+  firm offset-cubed, multiply(offset-squared, longitude-offset)
+  firm offset-fourth, multiply(offset-squared, offset-squared)
+  firm offset-fifth, multiply(offset-fourth, longitude-offset)
+  firm offset-sixth, multiply(offset-fourth, offset-squared)
+
+  firm easting-series
+    add
+      add
+        longitude-offset
+        multiply(divide(add(subtract(1.0, tangent-squared), second-eccentricity-term), 6.0), offset-cubed)
+      multiply
+        divide
+          add
+            subtract(add(subtract(5.0, multiply(18.0, tangent-squared)), multiply(tangent-squared, tangent-squared)), multiply(72.0, second-eccentricity-term))
+            multiply(-58.0, second-eccentricity-squared)
+          120.0
+        offset-fifth
+
+  firm easting-meters, add(500000.0, multiply(multiply(central-scale, prime-vertical), easting-series))
+
+  firm northing-series
+    add
+      add
+        divide(offset-squared, 2.0)
+        multiply(divide(add(subtract(5.0, tangent-squared), add(multiply(9.0, second-eccentricity-term), multiply(4.0, multiply(second-eccentricity-term, second-eccentricity-term)))), 24.0), offset-fourth)
+      multiply
+        divide
+          add
+            subtract(add(subtract(61.0, multiply(58.0, tangent-squared)), multiply(tangent-squared, tangent-squared)), multiply(600.0, second-eccentricity-term))
+            multiply(-330.0, second-eccentricity-squared)
+          720.0
+        offset-sixth
+
+  flex northing-meters, multiply(central-scale, add(meridional-arc, multiply(prime-vertical, multiply(tangent-latitude, northing-series))))
+
+  case not(is-northern)
+    save northing-meters, add(northing-meters, 10000000.0)
+
+  firm point-scale-factor
+    multiply
+      central-scale
+      add
+        add(1.0, multiply(divide(add(1.0, second-eccentricity-term), 2.0), offset-squared))
+        multiply(divide(subtract(add(5.0, multiply(9.0, second-eccentricity-term)), multiply(4.0, tangent-squared)), 24.0), offset-fourth)
+
+  firm meridian-convergence-radians, arc-tangent(multiply(tangent(subtract(longitude-radians, central-meridian-radians)), sine-latitude))
+
+  back
+    make utm-coordinate
+      bind zone-number, zone
+      bind is-northern-hemisphere, is-northern
+      bind easting-meters, easting-meters
+      bind northing-meters, northing-meters
+      bind point-scale-factor, point-scale-factor
+      bind meridian-convergence-degrees, radians-to-degrees(meridian-convergence-radians)
+
+# Compute local WGS84 meridional radius, prime-vertical radius, and UTM metric scale.
+task local-metric-scale
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  like local-metric-geometry
+
+  firm semi-major, wgs84-semi-major-axis-meters()
+  firm eccentricity-squared, wgs84-eccentricity-squared()
+  firm latitude-radians, degrees-to-radians(latitude-degrees)
+  firm sine-latitude, sine(latitude-radians)
+  firm denominator-base, subtract(1.0, multiply(eccentricity-squared, multiply(sine-latitude, sine-latitude)))
+  firm prime-vertical, divide(semi-major, square-root(denominator-base))
+  firm meridional, divide(multiply(semi-major, subtract(1.0, eccentricity-squared)), power(denominator-base, 1.5))
+  firm projected, geodetic-to-utm(make-geodetic-coordinate(latitude-degrees, longitude-degrees, 0.0))
+
+  back
+    make local-metric-geometry
+      bind meridional-radius-meters, meridional
+      bind prime-vertical-radius-meters, prime-vertical
+      bind utm-scale-factor, projected.point-scale-factor
