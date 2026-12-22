@@ -1,0 +1,379 @@
+# Pure-Term Unified World Scene & Mount Shasta Tile Archive (`@tool/graphics/world-archive`):
+#   - Packs 256-byte GPU-aligned `.slab` columnar layers (foliage and rock
+#     instances with species dictionary + lossless `alp_float` transforms) into
+#     a single H3-indexed immutable `term/rack` container (`payload_kind = 1` `slab_v1`)
+#   - Replaces raw `.bin`/`.t64`/JSON world dumps while supporting coalesced
+#     HTTP `Range` streaming
+mark stable
+
+load @term/base/bytes
+  find allocate
+  find bytes
+  find from-text
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find none
+  find some
+
+load ../../data/code/format/common
+  find compare-bytes-lex
+  find compute-xxh64
+  find encode-be-key-8
+  find make-word-64
+  find word-64
+
+load ../../data/code/format/slab
+  find decode-slab
+  find default-slab-encode-options
+  find encode-slab
+  find make-slab-column-input
+  find make-slab-float
+  find make-slab-text
+  find slab-cell-value
+  find slab-column-input
+  find slab-encode-options
+  find slab-float
+  find slab-text
+
+load ../../data/code/format/rack
+  find decode-rack
+  find encode-rack
+  find make-default-rack-build-options
+  find rack-build-options
+  find rack-document
+  find rack-encode-result
+  find rack-entry-input
+  find rack-get
+
+# ---- World Instance & Tile Forms ----
+
+form world-scene-instance
+  link species-or-rock-identifier, like text
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link scale-factor, like float
+  link yaw-radians, like float
+  link age-or-weathering, like float
+
+form world-scene-tile
+  link tile-key-high, like number
+  link tile-key-low, like number
+  link detail-level, like number
+  link instances, like list, like world-scene-instance
+
+form world-archive-build-result
+  link valid, like boolean
+  link rack-bytes, like bytes
+  link tile-count, like number
+  link total-instance-count, like number
+  link message, like text
+
+form world-archive-tile-result
+  link valid, like boolean
+  link found, like boolean
+  link instances, like list, like world-scene-instance
+  link gpu-aligned, like boolean
+  link message, like text
+
+# ---- Internal Helpers ----
+
+task extract-world-text, mark private
+  take cell, like slab-cell-value
+  like text
+
+  sift cell
+    case slab-text
+      take v
+      back v
+    miss
+      back ''
+
+task extract-world-float, mark private
+  take cell, like slab-cell-value
+  like float
+
+  sift cell
+    case slab-float
+      take v
+      back v
+    miss
+      back 0.0
+
+task sort-world-rack-inputs, mark private
+  take entries, like list, like rack-entry-input
+  like list, like rack-entry-input
+
+  firm count, entries.length
+  case is-maximum(count, 1)
+    back entries
+
+  flex current, like list, like rack-entry-input
+    make list
+  walk entries
+    take item
+    current.push(item)
+
+  flex width, 1
+  walk case, is-below(width, count)
+    flex next-buffer, like list, like rack-entry-input
+      make list
+    flex left-start, 0
+    walk case, is-below(left-start, count)
+      flex middle, add(left-start, width)
+      case is-above(middle, count)
+        save middle, count
+      flex right-end, add(left-start, multiply(width, 2))
+      case is-above(right-end, count)
+        save right-end, count
+      flex left-cursor, left-start
+      flex right-cursor, middle
+      walk case, and(is-below(left-cursor, middle), is-below(right-cursor, right-end))
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+        firm key-cmp, compare-bytes-lex(left-item.key, right-item.key)
+        fork
+          case or(is-below(key-cmp, 0), and(is-equal(key-cmp, 0), is-maximum(left-item.level, right-item.level)))
+            next-buffer.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next-buffer.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+      walk case, is-below(left-cursor, middle)
+        next-buffer.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+      walk case, is-below(right-cursor, right-end)
+        next-buffer.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+      save left-start, add(left-start, multiply(width, 2))
+    save current, next-buffer
+    save width, multiply(width, 2)
+
+  back current
+
+# ---- 256-Byte GPU-Aligned `.slab` Tile Codec ----
+
+task encode-world-instance-slab
+  take instances, like list, like world-scene-instance
+  like bytes
+
+  flex id-vals, like list, like slab-cell-value
+    make list
+  flex x-vals, like list, like slab-cell-value
+    make list
+  flex y-vals, like list, like slab-cell-value
+    make list
+  flex z-vals, like list, like slab-cell-value
+    make list
+  flex scale-vals, like list, like slab-cell-value
+    make list
+  flex yaw-vals, like list, like slab-cell-value
+    make list
+  flex weather-vals, like list, like slab-cell-value
+    make list
+
+  walk instances
+    take item
+    id-vals.push(make-slab-text(item.species-or-rock-identifier))
+    x-vals.push(make-slab-float(item.position-x))
+    y-vals.push(make-slab-float(item.position-y))
+    z-vals.push(make-slab-float(item.position-z))
+    scale-vals.push(make-slab-float(item.scale-factor))
+    yaw-vals.push(make-slab-float(item.yaw-radians))
+    weather-vals.push(make-slab-float(item.age-or-weathering))
+
+  flex col-id, make-slab-column-input('kind_id', 12, false, id-vals)
+  save col-id.forced-encoding, 2
+  save col-id.build-bloom, true
+
+  flex col-x, make-slab-column-input('pos_x', 11, false, x-vals)
+  save col-x.forced-encoding, 10
+  save col-x.forced-outer-codec, 1
+
+  flex col-y, make-slab-column-input('pos_y', 11, false, y-vals)
+  save col-y.forced-encoding, 10
+  save col-y.forced-outer-codec, 1
+
+  flex col-z, make-slab-column-input('pos_z', 11, false, z-vals)
+  save col-z.forced-encoding, 10
+  save col-z.forced-outer-codec, 1
+
+  flex col-scale, make-slab-column-input('scale', 11, false, scale-vals)
+  save col-scale.forced-encoding, 10
+
+  flex col-yaw, make-slab-column-input('yaw', 11, false, yaw-vals)
+  save col-yaw.forced-encoding, 10
+
+  flex col-weather, make-slab-column-input('weathering', 11, false, weather-vals)
+  save col-weather.forced-encoding, 10
+
+  flex columns, like list, like slab-column-input
+    make list
+  columns.push(col-id)
+  columns.push(col-x)
+  columns.push(col-y)
+  columns.push(col-z)
+  columns.push(col-scale)
+  columns.push(col-yaw)
+  columns.push(col-weather)
+
+  flex options, default-slab-encode-options()
+  save options.alignment-shift, 8
+  save options.zero-copy-aligned, true
+
+  back encode-slab(columns, options)
+
+task decode-world-instance-slab
+  take slab-bytes, like bytes
+  like world-archive-tile-result
+
+  flex instances, like list, like world-scene-instance
+    make list
+  firm decoded, decode-slab(slab-bytes)
+
+  case not(decoded.valid)
+    back
+      make world-archive-tile-result
+        bind valid, false
+        bind found, false
+        bind instances, instances
+        bind gpu-aligned, false
+        bind message, decoded.message
+
+  sift decoded.document
+    case some
+      take document
+      case is-below(document.columns.length, 7)
+        back
+          make world-archive-tile-result
+            bind valid, false
+            bind found, false
+            bind instances, instances
+            bind gpu-aligned, false
+            bind message, 'world instance slab requires 7 columns'
+
+      firm aligned, is-equal(document.header.alignment-shift, 8)
+      firm row-count, document.columns.get(0).values.length
+      flex row, 0
+      walk case, is-below(row, row-count)
+        instances.push
+          make world-scene-instance
+            bind species-or-rock-identifier, extract-world-text(document.columns.get(0).values.get(row))
+            bind position-x, extract-world-float(document.columns.get(1).values.get(row))
+            bind position-y, extract-world-float(document.columns.get(2).values.get(row))
+            bind position-z, extract-world-float(document.columns.get(3).values.get(row))
+            bind scale-factor, extract-world-float(document.columns.get(4).values.get(row))
+            bind yaw-radians, extract-world-float(document.columns.get(5).values.get(row))
+            bind age-or-weathering, extract-world-float(document.columns.get(6).values.get(row))
+        save row, add(row, 1)
+
+      back
+        make world-archive-tile-result
+          bind valid, true
+          bind found, true
+          bind instances, instances
+          bind gpu-aligned, aligned
+          bind message, ''
+    case none
+      back
+        make world-archive-tile-result
+          bind valid, false
+          bind found, false
+          bind instances, instances
+          bind gpu-aligned, false
+          bind message, 'missing world instance slab document'
+
+# ---- H3-Indexed `.rack` World Scene Archive ----
+
+task encode-world-scene-archive
+  take tiles, like list, like world-scene-tile
+  like world-archive-build-result
+
+  flex entries, like list, like rack-entry-input
+    make list
+  flex total-instances, 0
+
+  walk tiles
+    take tile
+    firm key-bytes, encode-be-key-8(make-word-64(tile.tile-key-high, tile.tile-key-low))
+    firm slab-payload, encode-world-instance-slab(tile.instances)
+    save total-instances, add(total-instances, tile.instances.length)
+    entries.push
+      make rack-entry-input
+        bind key, key-bytes
+        bind secondary-key, make-word-64(0, 0)
+        bind level, tile.detail-level
+        bind payload-kind, 1
+        bind tombstone, false
+        bind has-checksum, true
+        bind is-key-run, false
+        bind user-flags, 0
+        bind error-or-metadata, tile.instances.length
+        bind payload, slab-payload
+
+  firm sorted, sort-world-rack-inputs(entries)
+  firm options, make-default-rack-build-options(2, 8)
+  firm built, encode-rack(sorted, options)
+
+  case not(built.valid)
+    back
+      make world-archive-build-result
+        bind valid, false
+        bind rack-bytes, allocate(0)
+        bind tile-count, 0
+        bind total-instance-count, 0
+        bind message, built.message
+
+  back
+    make world-archive-build-result
+      bind valid, true
+      bind rack-bytes, built.data
+      bind tile-count, tiles.length
+      bind total-instance-count, total-instances
+      bind message, ''
+
+task lookup-world-scene-tile
+  take rack-bytes, like bytes
+  take tile-key-high, like number
+  take tile-key-low, like number
+  take detail-level, like number
+  like world-archive-tile-result
+
+  flex empty-list, like list, like world-scene-instance
+    make list
+  firm decoded, decode-rack(rack-bytes)
+
+  case not(decoded.valid)
+    back
+      make world-archive-tile-result
+        bind valid, false
+        bind found, false
+        bind instances, empty-list
+        bind gpu-aligned, false
+        bind message, decoded.message
+
+  firm key-bytes, encode-be-key-8(make-word-64(tile-key-high, tile-key-low))
+  firm hit, rack-get(decoded.document, key-bytes, detail-level)
+
+  case not(hit.valid)
+    back
+      make world-archive-tile-result
+        bind valid, false
+        bind found, false
+        bind instances, empty-list
+        bind gpu-aligned, false
+        bind message, hit.message
+
+  case not(hit.found)
+    back
+      make world-archive-tile-result
+        bind valid, true
+        bind found, false
+        bind instances, empty-list
+        bind gpu-aligned, false
+        bind message, ''
+
+  back decode-world-instance-slab(hit.payload)
