@@ -1,0 +1,1100 @@
+# Exact dense matrix and vector linear algebra over `Q`.
+#
+# All entries are canonical `exact-rational` fractions stored in
+# flat row-major order. Row-reduced echelon form, rank,
+# determinant, matrix inverse, linear solving, and Gram matrices
+# execute with exact rational pivoting and zero floating-point
+# drift or pivot tolerance heuristics.
+mark stable
+
+load @term/base/exception
+  find defect
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./rational
+  find exact-rational
+  find rational-add
+  find rational-divide
+  find rational-equal
+  find rational-from-integer
+  find rational-is-zero
+  find rational-multiply
+  find rational-negate
+  find rational-one
+  find rational-subtract
+  find rational-zero
+
+# ---- Types ----
+
+# Exact dense `row-count x column-count` matrix over `Q` stored
+# in row-major order.
+form exact-matrix
+  link row-count, like number
+  link column-count, like number
+  link entries, like list, like exact-rational
+
+# Exact Gauss-Jordan row-reduced echelon factorization over `Q`.
+form echelon-reduction
+  link reduced-matrix, like exact-matrix
+  link pivot-columns, like list, like number
+  link rank, like number
+  link determinant-factor, like exact-rational
+
+# ---- Internal helpers ----
+
+task matrix-slot
+  mark private
+  take column-count, like number
+  take row-index, like number
+  take column-index, like number
+  like number
+
+  back add(multiply(row-index, column-count), column-index)
+
+task copy-rational-list
+  mark private
+  take source, like list, like exact-rational
+  like list, like exact-rational
+
+  flex copied, like list, like exact-rational
+    make list
+
+  walk source
+    take entry
+
+    copied.push(entry)
+
+  back copied
+
+# ---- Exact rational vectors ----
+
+# Exact inner product `<left, right>` in `Q^n`.
+task rational-vector-dot
+  take left, like list, like exact-rational
+  take right, like list, like exact-rational
+  like exact-rational
+
+  case is-unequal(left.length, right.length)
+    halt defect
+      bind thing, 'vector-length'
+      bind expected, 'vectors of equal length for inner product'
+
+  flex total, rational-zero()
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    firm term, rational-multiply(left.get(index), right.get(index))
+
+    save total, rational-add(total, term)
+    save index, add(index, 1)
+
+  back total
+
+# Exact squared Euclidean norm `<vector, vector>` in `Q`.
+task rational-vector-squared-norm
+  take vector, like list, like exact-rational
+  like exact-rational
+
+  back rational-vector-dot(vector, vector)
+
+# Add two rational vectors of equal length.
+task rational-vector-add
+  take left, like list, like exact-rational
+  take right, like list, like exact-rational
+  like list, like exact-rational
+
+  case is-unequal(left.length, right.length)
+    halt defect
+      bind thing, 'vector-length'
+      bind expected, 'vectors of equal length for addition'
+
+  flex summed, like list, like exact-rational
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    summed.push(rational-add(left.get(index), right.get(index)))
+    save index, add(index, 1)
+
+  back summed
+
+# Subtract `right` from `left` in `Q^n`.
+task rational-vector-subtract
+  take left, like list, like exact-rational
+  take right, like list, like exact-rational
+  like list, like exact-rational
+
+  case is-unequal(left.length, right.length)
+    halt defect
+      bind thing, 'vector-length'
+      bind expected, 'vectors of equal length for subtraction'
+
+  flex difference, like list, like exact-rational
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    difference.push(rational-subtract(left.get(index), right.get(index)))
+    save index, add(index, 1)
+
+  back difference
+
+# Scale every entry of a rational vector by `scalar`.
+task rational-vector-scale
+  take vector, like list, like exact-rational
+  take scalar, like exact-rational
+  like list, like exact-rational
+
+  flex scaled, like list, like exact-rational
+    make list
+
+  walk vector
+    take entry
+
+    scaled.push(rational-multiply(entry, scalar))
+
+  back scaled
+
+# Test exact componentwise equality of two rational vectors.
+task rational-vector-equal
+  take left, like list, like exact-rational
+  take right, like list, like exact-rational
+  like boolean
+
+  case is-unequal(left.length, right.length)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, left.length)
+    case not(rational-equal(left.get(index), right.get(index)))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# ---- Matrix constructors and accessors ----
+
+# Construct a validated `exact-matrix` from flat row-major
+# `entries`.
+task make-exact-matrix
+  take row-count, like number
+  take column-count, like number
+  take entries, like list, like exact-rational
+  like exact-matrix
+
+  case or(is-below(row-count, 0), is-below(column-count, 0))
+    halt defect
+      bind thing, 'matrix-dimensions'
+      bind expected, 'non-negative row and column counts'
+
+  case is-unequal(entries.length, multiply(row-count, column-count))
+    halt defect
+      bind thing, 'entries'
+      bind expected, 'row-count multiplied by column-count matrix entries'
+
+  back
+    make exact-matrix
+      bind row-count, row-count
+      bind column-count, column-count
+      bind entries, copy-rational-list(entries)
+
+# Build an `exact-matrix` from a list of rational rows.
+task matrix-from-rows
+  take rows, like list, like list, like exact-rational
+  like exact-matrix
+
+  firm row-count, rows.length
+
+  case is-equal(row-count, 0)
+    flex empty, like list, like exact-rational
+      make list
+
+    back
+      make exact-matrix
+        bind row-count, 0
+        bind column-count, 0
+        bind entries, empty
+
+  firm column-count, rows.get(0).length
+
+  flex entries, like list, like exact-rational
+    make list
+
+  walk rows
+    take row
+
+    case is-unequal(row.length, column-count)
+      halt defect
+        bind thing, 'rows'
+        bind expected, 'uniform row lengths in matrix'
+
+    walk row
+      take entry
+
+      entries.push(entry)
+
+  back
+    make exact-matrix
+      bind row-count, row-count
+      bind column-count, column-count
+      bind entries, entries
+
+# Build an `exact-matrix` from rows of whole numbers.
+task matrix-from-integer-rows
+  take rows, like list, like list, like number
+  like exact-matrix
+
+  flex rational-rows, like list, like list, like exact-rational
+    make list
+
+  walk rows
+    take row
+
+    flex converted-row, like list, like exact-rational
+      make list
+
+    walk row
+      take entry
+
+      converted-row.push(rational-from-integer(entry))
+
+    rational-rows.push(converted-row)
+
+  back matrix-from-rows(rational-rows)
+
+# Build the `row-count x column-count` zero matrix.
+task matrix-zero
+  take row-count, like number
+  take column-count, like number
+  like exact-matrix
+
+  case or(is-below(row-count, 0), is-below(column-count, 0))
+    halt defect
+      bind thing, 'matrix-dimensions'
+      bind expected, 'non-negative matrix dimensions'
+
+  firm total, multiply(row-count, column-count)
+
+  flex entries, like list, like exact-rational
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    entries.push(rational-zero())
+    save index, add(index, 1)
+
+  back
+    make exact-matrix
+      bind row-count, row-count
+      bind column-count, column-count
+      bind entries, entries
+
+# Build the `dimension x dimension` identity matrix `I`.
+task matrix-identity
+  take dimension, like number
+  like exact-matrix
+
+  case is-below(dimension, 0)
+    halt defect
+      bind thing, 'dimension'
+      bind expected, 'non-negative identity matrix dimension'
+
+  flex entries, like list, like exact-rational
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, dimension)
+    flex column-index, 0
+
+    walk case, is-below(column-index, dimension)
+      fork
+        case is-equal(row-index, column-index)
+          entries.push(rational-one())
+        miss
+          entries.push(rational-zero())
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back
+    make exact-matrix
+      bind row-count, dimension
+      bind column-count, dimension
+      bind entries, entries
+
+# Build a square diagonal matrix from `diagonal-entries`.
+task matrix-diagonal
+  take diagonal-entries, like list, like exact-rational
+  like exact-matrix
+
+  firm dimension, diagonal-entries.length
+
+  flex entries, like list, like exact-rational
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, dimension)
+    flex column-index, 0
+
+    walk case, is-below(column-index, dimension)
+      fork
+        case is-equal(row-index, column-index)
+          entries.push(diagonal-entries.get(row-index))
+        miss
+          entries.push(rational-zero())
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back
+    make exact-matrix
+      bind row-count, dimension
+      bind column-count, dimension
+      bind entries, entries
+
+# Read entry `(row-index, column-index)` of `matrix`.
+task matrix-entry
+  take matrix, like exact-matrix
+  take row-index, like number
+  take column-index, like number
+  like exact-rational
+
+  case
+    or
+      is-below(row-index, 0)
+      is-minimum(row-index, matrix.row-count)
+      is-below(column-index, 0)
+      is-minimum(column-index, matrix.column-count)
+    halt defect
+      bind thing, 'matrix-index'
+      bind expected, 'in-bounds row and column index'
+
+  firm slot
+    matrix-slot
+      bind column-count, matrix.column-count
+      bind row-index, row-index
+      bind column-index, column-index
+
+  back matrix.entries.get(slot)
+
+# Extract row `row-index` as a rational vector.
+task matrix-row
+  take matrix, like exact-matrix
+  take row-index, like number
+  like list, like exact-rational
+
+  case or(is-below(row-index, 0), is-minimum(row-index, matrix.row-count))
+    halt defect
+      bind thing, 'row-index'
+      bind expected, 'in-bounds matrix row index'
+
+  flex extracted, like list, like exact-rational
+    make list
+
+  flex column-index, 0
+
+  walk case, is-below(column-index, matrix.column-count)
+    firm slot
+      matrix-slot
+        bind column-count, matrix.column-count
+        bind row-index, row-index
+        bind column-index, column-index
+
+    extracted.push(matrix.entries.get(slot))
+    save column-index, add(column-index, 1)
+
+  back extracted
+
+# Extract column `column-index` as a rational vector.
+task matrix-column
+  take matrix, like exact-matrix
+  take column-index, like number
+  like list, like exact-rational
+
+  case or(is-below(column-index, 0), is-minimum(column-index, matrix.column-count))
+    halt defect
+      bind thing, 'column-index'
+      bind expected, 'in-bounds matrix column index'
+
+  flex extracted, like list, like exact-rational
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, matrix.row-count)
+    firm slot
+      matrix-slot
+        bind column-count, matrix.column-count
+        bind row-index, row-index
+        bind column-index, column-index
+
+    extracted.push(matrix.entries.get(slot))
+    save row-index, add(row-index, 1)
+
+  back extracted
+
+# Test exact equality between two matrices over `Q`.
+task matrix-equal
+  take left, like exact-matrix
+  take right, like exact-matrix
+  like boolean
+
+  case
+    or
+      is-unequal(left.row-count, right.row-count)
+      is-unequal(left.column-count, right.column-count)
+    back false
+
+  back rational-vector-equal(left.entries, right.entries)
+
+# ---- Matrix arithmetic ----
+
+# Add two matrices of identical dimensions.
+task matrix-add
+  take left, like exact-matrix
+  take right, like exact-matrix
+  like exact-matrix
+
+  case
+    or
+      is-unequal(left.row-count, right.row-count)
+      is-unequal(left.column-count, right.column-count)
+    halt defect
+      bind thing, 'matrix-dimensions'
+      bind expected, 'equal matrix dimensions for addition'
+
+  back
+    make exact-matrix
+      bind row-count, left.row-count
+      bind column-count, left.column-count
+      bind entries, rational-vector-add(left.entries, right.entries)
+
+# Subtract `right` from `left` for matrices of identical
+# dimensions.
+task matrix-subtract
+  take left, like exact-matrix
+  take right, like exact-matrix
+  like exact-matrix
+
+  case
+    or
+      is-unequal(left.row-count, right.row-count)
+      is-unequal(left.column-count, right.column-count)
+    halt defect
+      bind thing, 'matrix-dimensions'
+      bind expected, 'equal matrix dimensions for subtraction'
+
+  back
+    make exact-matrix
+      bind row-count, left.row-count
+      bind column-count, left.column-count
+      bind entries, rational-vector-subtract(left.entries, right.entries)
+
+# Negate every entry of `matrix`.
+task matrix-negate
+  take matrix, like exact-matrix
+  like exact-matrix
+
+  flex negated, like list, like exact-rational
+    make list
+
+  walk matrix.entries
+    take entry
+
+    negated.push(rational-negate(entry))
+
+  back
+    make exact-matrix
+      bind row-count, matrix.row-count
+      bind column-count, matrix.column-count
+      bind entries, negated
+
+# Multiply every entry of `matrix` by `scalar`.
+task matrix-scale
+  take matrix, like exact-matrix
+  take scalar, like exact-rational
+  like exact-matrix
+
+  back
+    make exact-matrix
+      bind row-count, matrix.row-count
+      bind column-count, matrix.column-count
+      bind entries, rational-vector-scale(matrix.entries, scalar)
+
+# Compute the exact transpose `A^T`.
+task matrix-transpose
+  take matrix, like exact-matrix
+  like exact-matrix
+
+  flex transposed, like list, like exact-rational
+    make list
+
+  flex column-index, 0
+
+  walk case, is-below(column-index, matrix.column-count)
+    flex row-index, 0
+
+    walk case, is-below(row-index, matrix.row-count)
+      firm slot
+        matrix-slot
+          bind column-count, matrix.column-count
+          bind row-index, row-index
+          bind column-index, column-index
+
+      transposed.push(matrix.entries.get(slot))
+      save row-index, add(row-index, 1)
+
+    save column-index, add(column-index, 1)
+
+  back
+    make exact-matrix
+      bind row-count, matrix.column-count
+      bind column-count, matrix.row-count
+      bind entries, transposed
+
+# Compute the exact matrix product `left * right`.
+task matrix-multiply
+  take left, like exact-matrix
+  take right, like exact-matrix
+  like exact-matrix
+
+  case is-unequal(left.column-count, right.row-count)
+    halt defect
+      bind thing, 'matrix-dimensions'
+      bind expected, 'left column count equal to right row count'
+
+  flex entries, like list, like exact-rational
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, left.row-count)
+    flex column-index, 0
+
+    walk case, is-below(column-index, right.column-count)
+      flex sum, rational-zero()
+      flex inner-index, 0
+
+      walk case, is-below(inner-index, left.column-count)
+        firm left-slot
+          matrix-slot
+            bind column-count, left.column-count
+            bind row-index, row-index
+            bind column-index, inner-index
+
+        firm right-slot
+          matrix-slot
+            bind column-count, right.column-count
+            bind row-index, inner-index
+            bind column-index, column-index
+
+        firm left-value, left.entries.get(left-slot)
+        firm right-value, right.entries.get(right-slot)
+
+        case and(not(rational-is-zero(left-value)), not(rational-is-zero(right-value)))
+          save sum, rational-add(sum, rational-multiply(left-value, right-value))
+
+        save inner-index, add(inner-index, 1)
+
+      entries.push(sum)
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back
+    make exact-matrix
+      bind row-count, left.row-count
+      bind column-count, right.column-count
+      bind entries, entries
+
+# Multiply `matrix` by column `vector`, returning `matrix * vector`.
+task matrix-multiply-vector
+  take matrix, like exact-matrix
+  take vector, like list, like exact-rational
+  like list, like exact-rational
+
+  case is-unequal(matrix.column-count, vector.length)
+    halt defect
+      bind thing, 'vector-length'
+      bind expected, 'vector length matching matrix column count'
+
+  flex output, like list, like exact-rational
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, matrix.row-count)
+    flex total, rational-zero()
+    flex column-index, 0
+
+    walk case, is-below(column-index, matrix.column-count)
+      firm slot
+        matrix-slot
+          bind column-count, matrix.column-count
+          bind row-index, row-index
+          bind column-index, column-index
+
+      firm entry, matrix.entries.get(slot)
+      firm factor, vector.get(column-index)
+
+      case and(not(rational-is-zero(entry)), not(rational-is-zero(factor)))
+        save total, rational-add(total, rational-multiply(entry, factor))
+
+      save column-index, add(column-index, 1)
+
+    output.push(total)
+    save row-index, add(row-index, 1)
+
+  back output
+
+# Raise a square `matrix` to a non-negative integer `exponent` by
+# exact binary exponentiation.
+task matrix-power
+  take matrix, like exact-matrix
+  take exponent, like number
+  like exact-matrix
+
+  case is-unequal(matrix.row-count, matrix.column-count)
+    halt defect
+      bind thing, 'matrix-dimensions'
+      bind expected, 'square matrix for exponentiation'
+
+  case is-below(exponent, 0)
+    halt defect
+      bind thing, 'exponent'
+      bind expected, 'non-negative integer matrix exponent'
+
+  flex accumulator, matrix-identity(matrix.row-count)
+  flex factor, matrix
+  flex remaining, exponent
+
+  walk case, is-above(remaining, 0)
+    case is-equal(modulo(remaining, 2), 1)
+      save accumulator, matrix-multiply(accumulator, factor)
+
+    save remaining, divide(remaining, 2)
+
+    case is-above(remaining, 0)
+      save factor, matrix-multiply(factor, factor)
+
+  back accumulator
+
+# Compute the exact trace `sum_i A_{i,i}` of a square matrix.
+task matrix-trace
+  take matrix, like exact-matrix
+  like exact-rational
+
+  case is-unequal(matrix.row-count, matrix.column-count)
+    halt defect
+      bind thing, 'matrix-dimensions'
+      bind expected, 'square matrix for trace'
+
+  flex total, rational-zero()
+  flex index, 0
+
+  walk case, is-below(index, matrix.row-count)
+    firm slot
+      matrix-slot
+        bind column-count, matrix.column-count
+        bind row-index, index
+        bind column-index, index
+
+    save total, rational-add(total, matrix.entries.get(slot))
+    save index, add(index, 1)
+
+  back total
+
+# Build the exact Gram matrix `G_{i,j} = <vectors[i], vectors[j]>`
+# over `Q`.
+task matrix-gram
+  take vectors, like list, like list, like exact-rational
+  like exact-matrix
+
+  firm count, vectors.length
+
+  flex entries, like list, like exact-rational
+    make list
+
+  flex left-index, 0
+
+  walk case, is-below(left-index, count)
+    firm left-vector, vectors.get(left-index)
+    flex right-index, 0
+
+    walk case, is-below(right-index, count)
+      firm right-vector, vectors.get(right-index)
+
+      entries.push(rational-vector-dot(left-vector, right-vector))
+      save right-index, add(right-index, 1)
+
+    save left-index, add(left-index, 1)
+
+  back
+    make exact-matrix
+      bind row-count, count
+      bind column-count, count
+      bind entries, entries
+
+# ---- Exact Gauss-Jordan elimination, determinant, inverse, solve ----
+
+# Compute the exact row-reduced echelon form (RREF), pivot column
+# indices, rank, and determinant scaling factor over `Q`.
+task matrix-row-reduced-echelon
+  take matrix, like exact-matrix
+  like echelon-reduction
+
+  firm row-count, matrix.row-count
+  firm column-count, matrix.column-count
+
+  flex working, copy-rational-list(matrix.entries)
+
+  flex pivot-columns, like list, like number
+    make list
+
+  flex determinant-factor, rational-one()
+  flex pivot-row, 0
+  flex column-index, 0
+
+  walk case, and(is-below(pivot-row, row-count), is-below(column-index, column-count))
+    flex found-row, -1
+    flex search-row, pivot-row
+
+    walk case, and(is-below(search-row, row-count), is-equal(found-row, -1))
+      firm check-slot
+        matrix-slot
+          bind column-count, column-count
+          bind row-index, search-row
+          bind column-index, column-index
+
+      case not(rational-is-zero(working.get(check-slot)))
+        save found-row, search-row
+
+      save search-row, add(search-row, 1)
+
+    case is-minimum(found-row, 0)
+      case is-unequal(found-row, pivot-row)
+        flex swap-column, column-index
+
+        walk case, is-below(swap-column, column-count)
+          firm top-slot
+            matrix-slot
+              bind column-count, column-count
+              bind row-index, pivot-row
+              bind column-index, swap-column
+
+          firm bottom-slot
+            matrix-slot
+              bind column-count, column-count
+              bind row-index, found-row
+              bind column-index, swap-column
+
+          firm saved-entry, working.get(top-slot)
+
+          working.set(top-slot, working.get(bottom-slot))
+          working.set(bottom-slot, saved-entry)
+          save swap-column, add(swap-column, 1)
+
+        save determinant-factor, rational-negate(determinant-factor)
+
+      firm pivot-slot
+        matrix-slot
+          bind column-count, column-count
+          bind row-index, pivot-row
+          bind column-index, column-index
+
+      firm pivot-value, working.get(pivot-slot)
+
+      save determinant-factor, rational-multiply(determinant-factor, pivot-value)
+
+      flex normalize-column, column-index
+
+      walk case, is-below(normalize-column, column-count)
+        firm slot
+          matrix-slot
+            bind column-count, column-count
+            bind row-index, pivot-row
+            bind column-index, normalize-column
+
+        working.set(slot, rational-divide(working.get(slot), pivot-value))
+        save normalize-column, add(normalize-column, 1)
+
+      flex target-row, 0
+
+      walk case, is-below(target-row, row-count)
+        case is-unequal(target-row, pivot-row)
+          firm lead-slot
+            matrix-slot
+              bind column-count, column-count
+              bind row-index, target-row
+              bind column-index, column-index
+
+          firm factor, working.get(lead-slot)
+
+          case not(rational-is-zero(factor))
+            flex eliminate-column, column-index
+
+            walk case, is-below(eliminate-column, column-count)
+              firm target-slot
+                matrix-slot
+                  bind column-count, column-count
+                  bind row-index, target-row
+                  bind column-index, eliminate-column
+
+              firm source-slot
+                matrix-slot
+                  bind column-count, column-count
+                  bind row-index, pivot-row
+                  bind column-index, eliminate-column
+
+              firm product, rational-multiply(factor, working.get(source-slot))
+              firm updated, rational-subtract(working.get(target-slot), product)
+
+              working.set(target-slot, updated)
+              save eliminate-column, add(eliminate-column, 1)
+
+        save target-row, add(target-row, 1)
+
+      pivot-columns.push(column-index)
+      save pivot-row, add(pivot-row, 1)
+
+    save column-index, add(column-index, 1)
+
+  firm reduced
+    make exact-matrix
+      bind row-count, row-count
+      bind column-count, column-count
+      bind entries, working
+
+  back
+    make echelon-reduction
+      bind reduced-matrix, reduced
+      bind pivot-columns, pivot-columns
+      bind rank, pivot-columns.length
+      bind determinant-factor, determinant-factor
+
+# Return the exact rank of `matrix` over `Q`.
+task matrix-rank
+  take matrix, like exact-matrix
+  like number
+
+  firm reduction, matrix-row-reduced-echelon(matrix)
+
+  back reduction.rank
+
+# Compute the exact determinant of a square matrix over `Q`.
+task matrix-determinant
+  take matrix, like exact-matrix
+  like exact-rational
+
+  case is-unequal(matrix.row-count, matrix.column-count)
+    halt defect
+      bind thing, 'matrix-dimensions'
+      bind expected, 'square matrix for determinant'
+
+  case is-equal(matrix.row-count, 0)
+    back rational-one()
+
+  firm reduction, matrix-row-reduced-echelon(matrix)
+
+  case is-below(reduction.rank, matrix.row-count)
+    back rational-zero()
+
+  back reduction.determinant-factor
+
+# Compute the exact matrix inverse `A^{-1}` via Gauss-Jordan
+# elimination on `[A | I]`, returning `none` if non-square or
+# singular.
+task matrix-inverse
+  take matrix, like exact-matrix
+  like maybe, like exact-matrix
+
+  case is-unequal(matrix.row-count, matrix.column-count)
+    firm non-square, like maybe, like exact-matrix
+      make none
+
+    back non-square
+
+  firm dimension, matrix.row-count
+
+  case is-equal(dimension, 0)
+    back make some, bind value, matrix-identity(0)
+
+  firm double-width, multiply(dimension, 2)
+
+  flex augmented-entries, like list, like exact-rational
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, dimension)
+    flex left-column, 0
+
+    walk case, is-below(left-column, dimension)
+      firm slot
+        matrix-slot
+          bind column-count, dimension
+          bind row-index, row-index
+          bind column-index, left-column
+
+      augmented-entries.push(matrix.entries.get(slot))
+      save left-column, add(left-column, 1)
+
+    flex right-column, 0
+
+    walk case, is-below(right-column, dimension)
+      fork
+        case is-equal(row-index, right-column)
+          augmented-entries.push(rational-one())
+        miss
+          augmented-entries.push(rational-zero())
+
+      save right-column, add(right-column, 1)
+
+    save row-index, add(row-index, 1)
+
+  firm augmented
+    make exact-matrix
+      bind row-count, dimension
+      bind column-count, double-width
+      bind entries, augmented-entries
+
+  firm reduction, matrix-row-reduced-echelon(augmented)
+
+  case is-unequal(reduction.rank, dimension)
+    firm singular, like maybe, like exact-matrix
+      make none
+
+    back singular
+
+  flex pivot-index, 0
+
+  walk case, is-below(pivot-index, dimension)
+    case is-unequal(reduction.pivot-columns.get(pivot-index), pivot-index)
+      firm rank-deficient, like maybe, like exact-matrix
+        make none
+
+      back rank-deficient
+
+    save pivot-index, add(pivot-index, 1)
+
+  flex inverse-entries, like list, like exact-rational
+    make list
+
+  flex extract-row, 0
+
+  walk case, is-below(extract-row, dimension)
+    flex extract-column, 0
+
+    walk case, is-below(extract-column, dimension)
+      firm slot
+        matrix-slot
+          bind column-count, double-width
+          bind row-index, extract-row
+          bind column-index, add(dimension, extract-column)
+
+      inverse-entries.push(reduction.reduced-matrix.entries.get(slot))
+      save extract-column, add(extract-column, 1)
+
+    save extract-row, add(extract-row, 1)
+
+  back
+    make some
+      bind value
+        make exact-matrix
+          bind row-count, dimension
+          bind column-count, dimension
+          bind entries, inverse-entries
+
+# Solve the exact linear system `matrix * x = right-hand-side`
+# over `Q`, returning `some(x)` when a unique solution exists and
+# `none` when the system is inconsistent or underdetermined.
+task matrix-solve
+  take matrix, like exact-matrix
+  take right-hand-side, like list, like exact-rational
+  like maybe, like list, like exact-rational
+
+  case is-unequal(matrix.row-count, right-hand-side.length)
+    halt defect
+      bind thing, 'right-hand-side'
+      bind expected, 'right-hand-side length matching matrix row count'
+
+  firm row-count, matrix.row-count
+  firm column-count, matrix.column-count
+  firm augmented-columns, add(column-count, 1)
+
+  flex augmented-entries, like list, like exact-rational
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, row-count)
+    flex column-index, 0
+
+    walk case, is-below(column-index, column-count)
+      firm slot
+        matrix-slot
+          bind column-count, column-count
+          bind row-index, row-index
+          bind column-index, column-index
+
+      augmented-entries.push(matrix.entries.get(slot))
+      save column-index, add(column-index, 1)
+
+    augmented-entries.push(right-hand-side.get(row-index))
+    save row-index, add(row-index, 1)
+
+  firm augmented
+    make exact-matrix
+      bind row-count, row-count
+      bind column-count, augmented-columns
+      bind entries, augmented-entries
+
+  firm reduction, matrix-row-reduced-echelon(augmented)
+
+  case is-unequal(reduction.rank, column-count)
+    firm not-unique, like maybe, like list, like exact-rational
+      make none
+
+    back not-unique
+
+  flex check-index, 0
+
+  walk case, is-below(check-index, column-count)
+    case is-unequal(reduction.pivot-columns.get(check-index), check-index)
+      firm inconsistent, like maybe, like list, like exact-rational
+        make none
+
+      back inconsistent
+
+    save check-index, add(check-index, 1)
+
+  flex solution, like list, like exact-rational
+    make list
+
+  flex variable-index, 0
+
+  walk case, is-below(variable-index, column-count)
+    firm value-slot
+      matrix-slot
+        bind column-count, augmented-columns
+        bind row-index, variable-index
+        bind column-index, column-count
+
+    solution.push(reduction.reduced-matrix.entries.get(value-slot))
+    save variable-index, add(variable-index, 1)
+
+  back make some, bind value, solution
