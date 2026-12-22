@@ -1,5 +1,5 @@
 // Browser DOM hydration, cursor, and static template adoption helpers for
-// `@tree/display/view/render`.
+// `@tool/display/view/render`.
 // Bound via `bind render-host, name 'global:render-host'` in `../render-host.term`.
 const renderHost = {
   canHydrate(): boolean {

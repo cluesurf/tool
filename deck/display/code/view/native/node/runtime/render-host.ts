@@ -1,4 +1,4 @@
-// Node in-memory DOM hydration and cursor helpers for `@tree/display/view/render`.
+// Node in-memory DOM hydration and cursor helpers for `@tool/display/view/render`.
 // Bound via `bind render-host, name 'global:render-host'` in `../render-host.term`.
 const renderHost = {
   setHydrating(active: boolean): boolean {

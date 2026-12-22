@@ -1,4 +1,4 @@
-// Node static-asset path resolution helpers for `@tree/display/view/native/node/asset-file`:
+// Node static-asset path resolution helpers for `@tool/display/view/native/node/asset-file`:
 // safe `/base/` subpath decoding, realpath containment inside `build/`, and binary extension check.
 //
 // Bound via `bind asset-host, name 'global:asset-host'` in `../asset-file.term`.

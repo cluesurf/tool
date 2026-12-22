@@ -1,5 +1,5 @@
 // Runtime SQL parameter boxing, decoding, and row access for Kotlin.
-// Reached only through `@tree/database/value`.
+// Reached only through `@tool/database/value`.
 object databaseValue {
     fun errorText(problem: Any): String = problem.toString()
 

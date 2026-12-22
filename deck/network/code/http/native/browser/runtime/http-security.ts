@@ -1,4 +1,4 @@
-// Browser HTTP security runtime shim for `@tree/network/http/native/security`.
+// Browser HTTP security runtime shim for `@tool/network/http/native/security`.
 // Wraps Web `Headers`, `URLSearchParams`, `crypto.subtle.timingSafeEqual`
 // (with constant-time XOR fallback), `TextEncoder`/`TextDecoder`, and `btoa`/`atob`.
 // Bound via `bind http-security, name 'global:http-security'`.

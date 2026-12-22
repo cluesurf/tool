@@ -14,9 +14,9 @@ Deterministic fixed-capacity bump allocator, four arena-backed bounded data stru
 From the workspace root, format, typecheck, lint, test, and compile to a native binary:
 
 ```sh
-node deck/term/deck/term/host/line.js format --check deck/term/deck/tree/case/arena/code deck/term/deck/tree/case/arena/test
-node deck/term/deck/term/host/line.js check --strict deck/term/deck/tree/case/arena/code/base.term
-node deck/term/deck/term/host/line.js lint --strict --all deck/term/deck/tree/case/arena/code deck/term/deck/tree/case/arena/test
-node deck/term/deck/term/host/line.js test deck/term/deck/tree/case/arena/test/arena.term
-node deck/term/deck/term/host/line.js build --emit rust --compile --dev --output tmp/arena-bin deck/term/deck/tree/case/arena/code/base.term
+node deck/term/deck/term/host/line.js format --check deck/term/deck/tool/case/arena/code deck/term/deck/tool/case/arena/test
+node deck/term/deck/term/host/line.js check --strict deck/term/deck/tool/case/arena/code/base.term
+node deck/term/deck/term/host/line.js lint --strict --all deck/term/deck/tool/case/arena/code deck/term/deck/tool/case/arena/test
+node deck/term/deck/term/host/line.js test deck/term/deck/tool/case/arena/test/arena.term
+node deck/term/deck/term/host/line.js build --emit rust --compile --dev --output tmp/arena-bin deck/term/deck/tool/case/arena/code/base.term
 ```

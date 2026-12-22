@@ -1,5 +1,5 @@
 // Runtime SQL parameter boxing, decoding, and row access for Swift.
-// Reached only through `@tree/database/value`.
+// Reached only through `@tool/database/value`.
 import Foundation
 
 enum databaseValue {

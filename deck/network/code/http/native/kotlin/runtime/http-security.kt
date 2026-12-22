@@ -1,4 +1,4 @@
-// Kotlin HTTP security runtime shim for `@tree/network/http/native/security`.
+// Kotlin HTTP security runtime shim for `@tool/network/http/native/security`.
 // Wraps `java.security.MessageDigest.isEqual`, `java.util.Base64`, and
 // `java.net.URLDecoder`.
 // Bound via `bind http-security, name 'global:http-security'`.

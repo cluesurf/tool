@@ -1,4 +1,4 @@
-// Node fallback host helper for `@tree/display/view/native/rust/host` (used when
+// Node fallback host helper for `@tool/display/view/native/rust/host` (used when
 // cross-env route compilation tests run under Node).
 //
 // Bound via `bind rust-view-host, name 'global:rust-view-host'` in `../host.term`.

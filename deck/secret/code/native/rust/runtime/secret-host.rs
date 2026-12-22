@@ -1,4 +1,4 @@
-// Thin Rust host primitives for `@tree/secret`: private-mode file writes,
+// Thin Rust host primitives for `@tool/secret`: private-mode file writes,
 // `/dev/tty` no-echo secret prompts, interactive ceremony prompts, stderr
 // writes, inherited-stdio secret injection, synchronous backoff sleep, and
 // pinned `bws` archive download + single-entry zip unpack.

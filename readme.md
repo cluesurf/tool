@@ -1,39 +1,63 @@
-# Tree
+<br/>
+<br/>
+<br/>
+<br/>
+<br/>
+<br/>
+<br/>
 
-Universal domain framework built on top of [Term](https://github.com/cluesurf/term).
+<p align='center'>
+  <img src='https://github.com/cluesurf/tool/blob/make/view/term.svg?raw=true' height='192'>
+</p>
 
-Tree holds domain decks that plug into `@term/base` without inflating the core language compiler or runtime. Each package lives under `deck/<name>/` with the same layout as `term`.
+<h3 align='center'>
+  tool
+</h3>
+<p align='center'>
+  Universal domain framework built on Term Ψ
+</p>
+
+<br/>
+<br/>
+<br/>
+
+## Introduction
+
+**Tool** is the universal domain framework built on top of [Term](https://github.com/cluesurf/term).
+
+Tool holds domain decks that plug into `@term/base` without inflating the core language compiler or runtime. Each package lives under `deck/<name>/` with the same layout as `term`.
 
 ## Packages
 
-- [`@tree/build`](deck/build/deck.term) holds content-addressed incremental DAG build graph and artifact cache primitives.
-- [`@tree/call`](deck/call/deck.term) holds declarative REST resource query, select, filter, cursor pagination, and mutation primitives.
-- [`@tree/cluster`](deck/cluster/deck.term) holds job queues, leases, retries, cron schedules, and durable workflows.
-- [`@tree/container`](deck/container/deck.term) holds OCI Image Spec v1.1 manifest, config, layer, and registry primitives.
-- [`@tree/data`](deck/data/deck.term) holds data validation schemas and runtime validators.
-- [`@tree/database`](deck/database/deck.term) holds SQL drivers, connection pools, migrations, queries, and outbox primitives.
-- [`@tree/display`](deck/display/deck.term) holds cross-target DOM, view, terminal, desktop, and mobile display bridges.
-- [`@tree/grammar`](deck/grammar/deck.term) holds extended binary (`blob/`), text (`text/`), and tree-dialect (`tree/`) format and language grammars built on `@term/grammar`.
-- [`@tree/graphics`](deck/graphics/deck.term) holds the pure-Term 2D/3D graphics and multiscale world engine, including WebGPU and `wgpu` rendering, Slang shader compilation, OpenPBR materials, spatial streaming, physical nature modules, and a deterministic software device.
-- [`@tree/identity`](deck/identity/deck.term) holds authentication, sessions, authorization policies, and enterprise federation.
-- [`@tree/infrastructure`](deck/infrastructure/deck.term) holds declarative infrastructure stacks, OpenTofu JSON compiler, plan analyzer, and deploy rollback pipelines.
-- [`@tree/intelligence`](deck/intelligence/deck.term) holds classical ML, GBDT, clustering, anomaly detection, tensors, autograd, quantization, ONNX, LLM inference, RAG, structured outputs, evals, guardrails, agents, MCP client and server, NLP, computer vision, reinforcement learning, and ML operations.
-- [`@tree/interface`](deck/interface/deck.term) holds headless user interface components, styling, fonts, layouts, and interactive interface logic.
-- [`@tree/media/base`](deck/media/deck.term) holds image transforms, PNG/PPM codecs, Open Graph SVG rendering, PDF generation, WAV audio, and DSP filters.
-- [`@tree/messaging`](deck/messaging/deck.term) holds email, SMTP, notifications, realtime presence, and webhooks.
-- [`@tree/network`](deck/network/deck.term) holds HTTP server, routing, middleware, cookies, CORS, CSRF, WebSockets, and HTML escaping.
-- [`@tree/provider`](deck/provider/deck.term) holds thin third-party API connectors for AI inference, cloud, payments, communications, and developer platforms.
-- [`@tree/robotics`](deck/robotics/deck.term) holds deterministic robotics foundations, safety invariants, simulation, hardware buses, sensors, actuators, controllers, estimation, SLAM, URDF/SDF robot descriptions, perception, voxel worlds, motion planning, missions, fleet dispatch, MCAP recording, and bridge adapters.
-- [`@tree/secret`](deck/secret/deck.term) holds encrypted secret manifests, keychains, vaults, zero-plaintext injection, and leak guards.
-- [`@tree/security`](deck/security/deck.term) holds PII and secret redaction, CSP and security headers, WAF request guard, consent and erasure sweeps, hash-chained audit logs, and CycloneDX SBOM.
-- [`@tree/storage`](deck/storage/deck.term) holds object storage, SigV4 signing, uploads, attachments, and caching.
-- [`@tree/telemetry`](deck/telemetry/deck.term) holds structured application metrics and observability hooks.
-- [`@tree/web`](deck/web/deck.term) holds web client routing, loaders, islands, progressive forms, offline sync, and request scopes.
-- [`@tree/workspace`](deck/workspace/deck.term) holds multi-tenant administration, billing, flags, retention, and isolation laws.
+- [`@tool/build`](deck/build/deck.term) holds content-addressed incremental DAG build graph and artifact cache primitives.
+- [`@tool/call`](deck/call/deck.term) holds declarative REST resource query, select, filter, cursor pagination, and mutation primitives.
+- [`@tool/cluster`](deck/cluster/deck.term) holds job queues, leases, retries, cron schedules, and durable workflows.
+- [`@tool/container`](deck/container/deck.term) holds OCI Image Spec v1.1 manifest, config, layer, and registry primitives.
+- [`@tool/data`](deck/data/deck.term) holds data validation schemas and runtime validators.
+- [`@tool/database`](deck/database/deck.term) holds SQL drivers, connection pools, migrations, queries, and outbox primitives.
+- [`@tool/display`](deck/display/deck.term) holds cross-target DOM, view, terminal, desktop, and mobile display bridges.
+- [`@tool/grammar`](deck/grammar/deck.term) holds extended binary (`blob/`), text (`text/`), and tree-dialect (`tree/`) format and language grammars built on `@term/grammar`.
+- [`@tool/graphics`](deck/graphics/deck.term) holds the pure-Term 2D/3D graphics and multiscale world engine, including WebGPU and `wgpu` rendering, Slang shader compilation, OpenPBR materials, spatial streaming, physical nature modules, and a deterministic software device.
+- [`@tool/identity`](deck/identity/deck.term) holds authentication, sessions, authorization policies, and enterprise federation.
+- [`@tool/infrastructure`](deck/infrastructure/deck.term) holds declarative infrastructure stacks, OpenTofu JSON compiler, plan analyzer, and deploy rollback pipelines.
+- [`@tool/intelligence`](deck/intelligence/deck.term) holds classical ML, GBDT, clustering, anomaly detection, tensors, autograd, quantization, ONNX, LLM inference, RAG, structured outputs, evals, guardrails, agents, MCP client and server, NLP, computer vision, reinforcement learning, and ML operations.
+- [`@tool/interface`](deck/interface/deck.term) holds headless user interface components, styling, fonts, layouts, and interactive interface logic.
+- [`@tool/media/base`](deck/media/deck.term) holds image transforms, PNG/PPM codecs, Open Graph SVG rendering, PDF generation, WAV audio, and DSP filters.
+- [`@tool/messaging`](deck/messaging/deck.term) holds email, SMTP, notifications, realtime presence, and webhooks.
+- [`@tool/network`](deck/network/deck.term) holds HTTP server, routing, middleware, cookies, CORS, CSRF, WebSockets, and HTML escaping.
+- [`@tool/physics`](deck/physics/deck.term) holds deterministic physical modeling and simulation primitives.
+- [`@tool/provider`](deck/provider/deck.term) holds thin third-party API connectors for AI inference, cloud, payments, communications, and developer platforms.
+- [`@tool/robotics`](deck/robotics/deck.term) holds deterministic robotics foundations, safety invariants, simulation, hardware buses, sensors, actuators, controllers, estimation, SLAM, URDF/SDF robot descriptions, perception, voxel worlds, motion planning, missions, fleet dispatch, MCAP recording, and bridge adapters.
+- [`@tool/secret`](deck/secret/deck.term) holds encrypted secret manifests, keychains, vaults, zero-plaintext injection, and leak guards.
+- [`@tool/security`](deck/security/deck.term) holds PII and secret redaction, CSP and security headers, WAF request guard, consent and erasure sweeps, hash-chained audit logs, and CycloneDX SBOM.
+- [`@tool/storage`](deck/storage/deck.term) holds object storage, SigV4 signing, uploads, attachments, and caching.
+- [`@tool/telemetry`](deck/telemetry/deck.term) holds structured application metrics and observability hooks.
+- [`@tool/web`](deck/web/deck.term) holds web client routing, loaders, islands, progressive forms, offline sync, and request scopes.
+- [`@tool/workspace`](deck/workspace/deck.term) holds multi-tenant administration, billing, flags, retention, and isolation laws.
 
 ## World Engine
 
-[`@tree/graphics`](deck/graphics/deck.term) includes a pure-Term 3D world and rendering engine designed to span planetary scales down to close-up botanical and geological detail. Shaders are authored as pure-Term ASTs in [`deck/graphics/code/shader/`](deck/graphics/code/shader/base.term) and compiled to Slang and WGSL for native `wgpu` (Metal, Vulkan, DirectX) and browser WebGPU, alongside a deterministic software renderer for headless tests.
+[`@tool/graphics`](deck/graphics/deck.term) includes a pure-Term 3D world and rendering engine designed to span planetary scales down to close-up botanical and geological detail. Shaders are authored as pure-Term ASTs in [`deck/graphics/code/shader/`](deck/graphics/code/shader/base.term) and compiled to Slang and WGSL for native `wgpu` (Metal, Vulkan, DirectX) and browser WebGPU, alongside a deterministic software renderer for headless tests.
 
 - [`engine/`](deck/graphics/code/engine/base.term) provides the scene graph, terrain grids, camera trajectories, and world export pipeline.
 - [`shader/`](deck/graphics/code/shader/base.term) compiles pure-Term shader modules into Slang and GLSL, including OpenPBR surface shading, directional and point shadows, atmospheric scattering, and night-sky rendering.
@@ -48,12 +72,28 @@ Tree holds domain decks that plug into `@term/base` without inflating the core l
 ## Layout
 
 ```text
-deck.term          workspace manifest (@tree/code)
-deck/<name>/       domain packages (@tree/<name>)
+deck.term          workspace manifest (@tool/code)
+deck/<name>/       domain packages (@tool/<name>)
 case/<name>/       runnable scenes and applications
 test/<name>/       verification suites
 ```
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Copyright 2018-2026 Lance Pollard / <a href='https://clue.surf'>ClueSurf</a>
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+## ClueSurf
+
+Made by [ClueSurf](https://clue.surf), meditating on the universe.

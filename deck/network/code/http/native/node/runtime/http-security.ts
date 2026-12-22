@@ -1,4 +1,4 @@
-// Node HTTP security runtime shim for `@tree/network/http/native/security`.
+// Node HTTP security runtime shim for `@tool/network/http/native/security`.
 // Wraps `hono/utils/cookie`, Web `Headers`, `URLSearchParams`, `node:crypto`
 // (`timingSafeEqual`), and `Buffer` (`base64url`).
 // Bound via `bind http-security, name 'global:http-security'`.

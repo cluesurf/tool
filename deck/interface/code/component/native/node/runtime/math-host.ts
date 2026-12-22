@@ -1,4 +1,4 @@
-// Node / SSR host primitives for `@tree/interface/component/math-view`.
+// Node / SSR host primitives for `@tool/interface/component/math-view`.
 //
 // Bound via `bind math-host, name 'global:math-host'` in `../math-host.term`.
 const mathHost = {

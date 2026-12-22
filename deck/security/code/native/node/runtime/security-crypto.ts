@@ -1,4 +1,4 @@
-// node cryptographic and HTML sanitization runtime shim for `@tree/security`.
+// node cryptographic and HTML sanitization runtime shim for `@tool/security`.
 // Prepended via `bind security-crypto, name 'global:security-crypto'`.
 
 const securityCrypto = {

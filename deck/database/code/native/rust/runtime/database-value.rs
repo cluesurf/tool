@@ -1,5 +1,5 @@
 // Runtime SQL parameter boxing, decoding, and row access for Rust.
-// Reached only through `@tree/database/value`.
+// Reached only through `@tool/database/value`.
 mod database_value {
     use std::any::Any;
     use std::cell::RefCell;

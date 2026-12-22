@@ -1,4 +1,4 @@
-// Swift HTTP security runtime shim for `@tree/network/http/native/security`.
+// Swift HTTP security runtime shim for `@tool/network/http/native/security`.
 // Wraps Foundation (`Data`, `removingPercentEncoding`, `base64EncodedString`)
 // and constant-time UTF-8 comparison.
 // Bound via `bind http-security, name 'global:http-security'`.

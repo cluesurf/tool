@@ -1,4 +1,4 @@
-// Node and Cloudflare host primitives for `@tree/display/dom/native/node/html`:
+// Node and Cloudflare host primitives for `@tool/display/dom/native/node/html`:
 // shared AsyncLocalStorage render scope, scoped stylesheet manifest extraction,
 // and XSS-safe Suspense `<template>` HTML sanitization.
 //

@@ -1,5 +1,5 @@
 // Thin Node/Browser WebSocket client transport host for
-// `@tree/network/http/websocket-client`.
+// `@tool/network/http/websocket-client`.
 // Bound via `bind websocket-client-host, name 'global:websocket-client-host'`.
 const websocketClientHost = {
   connect(

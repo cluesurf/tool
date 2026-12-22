@@ -41,7 +41,7 @@ struct CliOptions {
 fn parse_cli_options() -> CliOptions {
     let mut options = CliOptions {
         world_manifest_path: PathBuf::from(
-            "/Users/lancepollard/base/crew/cluesurf/deck/term/deck/tree/tmp/mount-shasta-world.json",
+            "/Users/lancepollard/base/crew/cluesurf/deck/term/deck/tool/tmp/mount-shasta-world.json",
         ),
         audit_directory: None,
         record_video_path: None,

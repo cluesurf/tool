@@ -1,4 +1,4 @@
-// Native Rust SSR HTML runtime helpers for `@tree/display/dom/native/rust/html`:
+// Native Rust SSR HTML runtime helpers for `@tool/display/dom/native/rust/html`:
 // per-request `tokio::task_local!` render scope, environment variable lookup,
 // indentation, XSS-safe HTML/JSON escapers, and Suspense `<template>` sanitization.
 //

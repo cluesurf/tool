@@ -1,4 +1,4 @@
-// Thin browser DOM focus helper for `@tree/web/client/accessibility`.
+// Thin browser DOM focus helper for `@tool/web/client/accessibility`.
 // Bound via `bind accessibility-host, name 'global:accessibility-host'`
 // in `../accessibility.term`.
 const accessibilityHost = {

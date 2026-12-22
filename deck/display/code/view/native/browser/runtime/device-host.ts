@@ -1,4 +1,4 @@
-// Browser device and Web API host primitives for `@tree/display/view/native/browser/*`:
+// Browser device and Web API host primitives for `@tool/display/view/native/browser/*`:
 // battery manager lookup, camera video/canvas capture, user-mediated file pick/export,
 // MediaRecorder capture, Web Share file capability, and callback settler promises.
 //

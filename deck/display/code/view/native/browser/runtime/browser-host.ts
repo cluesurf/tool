@@ -1,4 +1,4 @@
-// Browser SSR/hydration host primitives for `@tree/display/view/native/browser/host`:
+// Browser SSR/hydration host primitives for `@tool/display/view/native/browser/host`:
 // `#term-root` management, SSR identity validation, atomic stage commits with live form
 // control preservation, head transaction reconciliation, and pending route mount registry.
 //

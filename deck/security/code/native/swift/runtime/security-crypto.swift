@@ -1,4 +1,4 @@
-// Swift cryptographic and HTML sanitization runtime shim for `@tree/security`.
+// Swift cryptographic and HTML sanitization runtime shim for `@tool/security`.
 // Prepended via `bind security-crypto, name 'global:security-crypto'`.
 import Foundation
 #if canImport(CryptoKit)

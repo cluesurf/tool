@@ -1,4 +1,4 @@
-// Kotlin cryptographic and HTML sanitization runtime shim for `@tree/security`.
+// Kotlin cryptographic and HTML sanitization runtime shim for `@tool/security`.
 // Prepended via `bind security-crypto, name 'global:security-crypto'`.
 object securityCrypto {
     private val expClaimRegex = Regex("\"exp\"\\s*:\\s*(-?\\d+(?:\\.\\d+)?)")

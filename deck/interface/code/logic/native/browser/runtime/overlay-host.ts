@@ -1,4 +1,4 @@
-// Browser overlay host primitives for `@tree/interface/logic/dismiss`:
+// Browser overlay host primitives for `@tool/interface/logic/dismiss`:
 // outside-click containment check, Tab/Shift+Tab keyboard focus trap,
 // and document.body portal mounting.
 //

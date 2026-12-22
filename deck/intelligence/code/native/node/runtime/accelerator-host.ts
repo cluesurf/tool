@@ -1,4 +1,4 @@
-// Thin Node runtime primitives for `@tree/intelligence` accelerator kernels.
+// Thin Node runtime primitives for `@tool/intelligence` accelerator kernels.
 // Bound via `bind accelerator-host, name 'global:accelerator-host'` in
 // `../../../language-model/native/accelerator.term`.
 const acceleratorHost = (() => {

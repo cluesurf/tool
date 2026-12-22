@@ -1,5 +1,5 @@
 // Browser WebGPU compute host and interactive 4-pass deferred voxel
-// explorer runtime for `@tree/graphics/3d/voxel`.
+// explorer runtime for `@tool/graphics/3d/voxel`.
 //
 // Bound via `bind voxel-webgpu-host, name 'global:voxel-webgpu-host'`
 // in `../voxel-host.term`.

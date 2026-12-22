@@ -1,5 +1,5 @@
 // Runtime SQL parameter boxing, decoding, and row access for browser.
-// Reached only through `@tree/database/value`.
+// Reached only through `@tool/database/value`.
 const databaseValue = {
   errorText: (problem: unknown): string => {
     if (problem && typeof problem === 'object') {

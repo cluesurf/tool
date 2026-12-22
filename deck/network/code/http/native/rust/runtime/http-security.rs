@@ -1,4 +1,4 @@
-// Rust HTTP security runtime shim for `@tree/network/http/native/security`.
+// Rust HTTP security runtime shim for `@tool/network/http/native/security`.
 // Wraps `cookie`, `subtle::ConstantTimeEq`, `base64` (`URL_SAFE_NO_PAD`),
 // and `hyper::header::{HeaderName, HeaderValue}`.
 // Bound via `bind http-security, name 'global:http-security'`.

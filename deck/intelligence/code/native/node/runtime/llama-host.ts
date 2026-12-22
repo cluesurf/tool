@@ -1,4 +1,4 @@
-// Thin Node runtime primitives for `@tree/intelligence` llama.cpp native bridge.
+// Thin Node runtime primitives for `@tool/intelligence` llama.cpp native bridge.
 // Bound via `bind llama-host, name 'global:llama-host'` in
 // `../../../language-model/native/llama.term`.
 const llamaHost = (() => {

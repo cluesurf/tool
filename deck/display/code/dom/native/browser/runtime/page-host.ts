@@ -1,5 +1,5 @@
 // Browser page address, head metadata staging, and guarded history navigation
-// helpers for `@tree/display/dom/native/browser/page`.
+// helpers for `@tool/display/dom/native/browser/page`.
 // Bound via `bind page-host, name 'global:page-host'` in `../page.term`.
 const pageHost = {
   hasDocument(): boolean {

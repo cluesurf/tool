@@ -1,4 +1,4 @@
-// Browser host primitives for `@tree/interface/component/math-view`:
+// Browser host primitives for `@tool/interface/component/math-view`:
 // copying canonical LaTeX and mounting Presentation MathML XML DOM.
 //
 // Bound via `bind math-host, name 'global:math-host'` in `../math-host.term`.

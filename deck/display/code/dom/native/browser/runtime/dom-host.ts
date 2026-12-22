@@ -1,5 +1,5 @@
 // Browser DOM mutation, template, SVG/MathML namespace, and attribute
-// sanitization helpers for `@tree/display/dom/native/browser/dom`.
+// sanitization helpers for `@tool/display/dom/native/browser/dom`.
 // Bound via `bind dom-host, name 'global:dom-host'` in `../dom.term`.
 const domHost = {
   listOf<T>(item: T): T[] {

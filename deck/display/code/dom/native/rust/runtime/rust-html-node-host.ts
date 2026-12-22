@@ -1,4 +1,4 @@
-// Node fallback helpers for `@tree/display/dom/native/rust/html` (used when
+// Node fallback helpers for `@tool/display/dom/native/rust/html` (used when
 // cross-env route compilation tests run under Node).
 // Bound via `bind rust-html-node-host, name 'global:rust-html-node-host'`.
 const rustHtmlNodeHost = {

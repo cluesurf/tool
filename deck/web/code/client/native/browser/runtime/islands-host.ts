@@ -1,4 +1,4 @@
-// Thin browser DOM scanner for `@tree/web/client/islands-runtime`.
+// Thin browser DOM scanner for `@tool/web/client/islands-runtime`.
 // Bound via `bind islands-host, name 'global:islands-host'` in `../islands.term`.
 const islandsHost = {
   bootBrowserIslands(
