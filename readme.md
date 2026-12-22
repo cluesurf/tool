@@ -14,7 +14,7 @@ Tree holds domain decks that plug into `@term/base` without inflating the core l
 - [`@tree/database`](deck/database/deck.term) holds SQL drivers, connection pools, migrations, queries, and outbox primitives.
 - [`@tree/display`](deck/display/deck.term) holds cross-target DOM, view, terminal, desktop, and mobile display bridges.
 - [`@tree/grammar`](deck/grammar/deck.term) holds extended binary (`blob/`), text (`text/`), and tree-dialect (`tree/`) format and language grammars built on `@term/grammar`.
-- [`@tree/graphics/base`](deck/graphics/deck.term) holds WebGPU and software 2D/3D rendering math, shaders, buffers, and render passes.
+- [`@tree/graphics`](deck/graphics/deck.term) holds the pure-Term 2D/3D graphics and multiscale world engine, including WebGPU and `wgpu` rendering, Slang shader compilation, OpenPBR materials, spatial streaming, physical nature modules, and a deterministic software device.
 - [`@tree/identity`](deck/identity/deck.term) holds authentication, sessions, authorization policies, and enterprise federation.
 - [`@tree/infrastructure`](deck/infrastructure/deck.term) holds declarative infrastructure stacks, OpenTofu JSON compiler, plan analyzer, and deploy rollback pipelines.
 - [`@tree/intelligence`](deck/intelligence/deck.term) holds classical ML, GBDT, clustering, anomaly detection, tensors, autograd, quantization, ONNX, LLM inference, RAG, structured outputs, evals, guardrails, agents, MCP client and server, NLP, computer vision, reinforcement learning, and ML operations.
@@ -31,11 +31,26 @@ Tree holds domain decks that plug into `@term/base` without inflating the core l
 - [`@tree/web`](deck/web/deck.term) holds web client routing, loaders, islands, progressive forms, offline sync, and request scopes.
 - [`@tree/workspace`](deck/workspace/deck.term) holds multi-tenant administration, billing, flags, retention, and isolation laws.
 
+## World Engine
+
+[`@tree/graphics`](deck/graphics/deck.term) includes a pure-Term 3D world and rendering engine designed to span planetary scales down to close-up botanical and geological detail. Shaders are authored as pure-Term ASTs in [`deck/graphics/code/shader/`](deck/graphics/code/shader/base.term) and compiled to Slang and WGSL for native `wgpu` (Metal, Vulkan, DirectX) and browser WebGPU, alongside a deterministic software renderer for headless tests.
+
+- [`engine/`](deck/graphics/code/engine/base.term) provides the scene graph, terrain grids, camera trajectories, and world export pipeline.
+- [`shader/`](deck/graphics/code/shader/base.term) compiles pure-Term shader modules into Slang and GLSL, including OpenPBR surface shading, directional and point shadows, atmospheric scattering, and night-sky rendering.
+- [`zone/`](deck/graphics/code/zone/base.term) implements multiscale spatial addressing (Uber H3 global cells paired with local 3D Morton and Hilbert keys), predictive neighborhood streaming, and the Range-streamable `.zone` binary world archive codec.
+- [`fire/`](deck/graphics/code/fire/base.term) models wood pyrolysis, ember beds, and volumetric combustion.
+- [`flow/`](deck/graphics/code/flow/base.term) models open-channel mountain river hydraulics, aeration, and whitewater foam.
+- [`star/`](deck/graphics/code/star/ephemeris.term) computes topocentric solar and lunar ephemeris, limb darkening, Hapke lunar regolith reflectance, and phase-coupled Earthshine.
+- [`life/`](deck/graphics/code/life/lichen.term) models forest-floor lichen growth forms, fungal morphologies, substrate attachment, and hydration optics.
+
+[`case/shasta/`](case/shasta/deck.term) is the reference scene for the engine, combining real airborne LiDAR terrain, NASA Gaia starfield data, scanned conifers and wildflowers, creek flow, and volumetric campfire combustion.
+
 ## Layout
 
 ```text
 deck.term          workspace manifest (@tree/code)
 deck/<name>/       domain packages (@tree/<name>)
+case/<name>/       runnable scenes and applications
 test/<name>/       verification suites
 ```
 
