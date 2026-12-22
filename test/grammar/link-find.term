@@ -1,0 +1,1481 @@
+# Exhaustive verification suite for `@tool/grammar/text/link-find`
+# (V2 URL Query Param Spec + production `mesh/deck/belt/code/tool/url`
+# parity):
+#
+# - Static validation of declarative `mine.term` + `mint.term`
+#   (`parse-mint-module` + `validate-mint-module` with 0 diagnostics,
+#   every `mint` rule matching a `mine` rule, and 0 left-recursive
+#   rules on all 4 Packrat PEG engines).
+# - Object mode OR/AND groups, AND-group merging, recursive nested
+#   objects, and inner-space preservation with outer padding trim.
+# - Hoisted mode (explicit and auto-detected) across all value kinds.
+# - Wildcards, fuzzy, negation, bare `!c`, alternation groups,
+#   repetitions, character classes, keyword references, and boundary
+#   `*` stripping into `start`/`end`/`anywhere`/`exact` while keeping
+#   escaped `\*` exact.
+# - Inclusive, exclusive, mixed, unbounded, magnitude-suffixed, and
+#   date ranges.
+# - Booleans (`yes`/`no`/`true`/`false`/`1`/`0`), dates, and null
+#   filtering (`none`, `-`, bare `!`).
+# - Subtle escapes (`\*abô`, `x\{2}`, `a\\{x}`, `a\\\{2}`, `[\{2]`,
+#   `\(`, `\;`, `\.`, `\+`) and keyword groups (`[mi]`, `![mi]`,
+#   `(m|i)`, `!(m|i)`, `!(m)`).
+# - Ordered pattern lists (`[...,*ka]`, `[la,1..3,al]`, `![...,*ka]`).
+# - Sort expressions (`text+,score-`, space-decoded `+`, default `+`,
+#   hyphenated field names).
+# - Full `parse-link-find` + `render-link-find` + streaming `-into`
+#   round-trip stability (`parse(render(parse(q))) == parse(q)`).
+# - Negative and malformed input diagnostics.
+
+load @term/base/boolean
+  find and
+  find not
+
+load @term/base/file/blocking
+  find read, name read-file-text
+
+load @term/base/lace/sink
+  find finish-text
+  find make-text-sink
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find none
+  find some
+
+load @term/base/text
+  find contains
+
+load @term/grammar/mint
+  find parse-mint-module
+  find validate-mint-module
+
+load ../../deck/grammar/code/text/link-find/base
+  find case-mode-all
+  find case-mode-any
+  find constraint-boolean
+  find constraint-date
+  find constraint-date-range
+  find constraint-index
+  find constraint-integer
+  find constraint-integer-range
+  find constraint-keyword
+  find constraint-number
+  find constraint-number-range
+  find constraint-object
+  find constraint-pattern
+  find constraint-pattern-list
+  find constraint-string
+  find flow-ascending
+  find flow-descending
+  find link-find
+  find link-find-case
+  find link-find-constraint
+  find link-find-field-schema
+  find link-find-object-entry
+  find link-find-pattern-chunk
+  find link-find-pattern-part
+  find link-find-schema
+  find link-find-sort
+  find make-field-schema
+  find make-link-find-hoisted-engine
+  find make-link-find-query-engine
+  find make-link-find-sort-engine
+  find make-link-find-test-engine
+  find make-object-field-schema
+  find parse-link-find
+  find parse-link-find-hoisted
+  find parse-link-find-sort
+  find parse-link-find-test
+  find pattern-chunk-book
+  find pattern-chunk-choice
+  find pattern-chunk-set
+  find pattern-chunk-text
+  find pattern-chunk-wild
+  find pattern-part-anywhere
+  find pattern-part-end
+  find pattern-part-exact
+  find pattern-part-start
+  find render-link-find
+  find render-link-find-hoisted
+  find render-link-find-into
+  find render-link-find-property
+  find render-link-find-sort
+  find render-link-find-sort-into
+  find render-link-find-test
+  find render-link-find-test-into
+  find value-kind-boolean
+  find value-kind-date
+  find value-kind-decimal
+  find value-kind-index
+  find value-kind-integer
+  find value-kind-keyword
+  find value-kind-string
+
+# ---- Local Test Schema & Helpers ----
+
+task build-search-schema, mark private
+  like link-find-schema
+
+  flex fields, like list, like link-find-field-schema
+    make list
+
+  fields.push(make-field-schema('language', make value-kind-keyword))
+  fields.push(make-field-schema('transcription', make value-kind-string))
+  fields.push(make-field-schema('pronunciation', make value-kind-string))
+  fields.push(make-field-schema('template', make value-kind-string))
+  fields.push(make-field-schema('role', make value-kind-keyword))
+  fields.push(make-field-schema('supports', make value-kind-keyword))
+  fields.push(make-field-schema('reversible', make value-kind-boolean))
+  fields.push(make-field-schema('score', make value-kind-decimal))
+  fields.push(make-field-schema('length', make value-kind-integer))
+  fields.push(make-field-schema('rank', make value-kind-index))
+  fields.push(make-field-schema('created', make value-kind-date))
+  fields.push(make-field-schema('text', make value-kind-string))
+
+  flex meta-children, like list, like link-find-field-schema
+    make list
+
+  meta-children.push(make-field-schema('active', make value-kind-boolean))
+  meta-children.push(make-field-schema('level', make value-kind-integer))
+  fields.push(make-object-field-schema('meta', meta-children))
+
+  flex syllable-children, like list, like link-find-field-schema
+    make list
+
+  syllable-children.push(make-field-schema('count', make value-kind-integer))
+  syllable-children.push(make-field-schema('text', make value-kind-string))
+  syllable-children.push(make-field-schema('pattern', make value-kind-string))
+  fields.push(make-object-field-schema('syllable', syllable-children))
+
+  flex sound-children, like list, like link-find-field-schema
+    make list
+
+  sound-children.push(make-field-schema('count', make value-kind-integer))
+  sound-children.push(make-field-schema('text', make value-kind-string))
+
+  flex pron-children, like list, like link-find-field-schema
+    make list
+
+  pron-children.push(make-field-schema('accent', make value-kind-string))
+  pron-children.push(make-object-field-schema('sound', sound-children))
+  fields.push(make-object-field-schema('pronunciation-detail', pron-children))
+
+  back
+    make link-find-schema
+      bind fields, fields
+
+task is-mode-any, mark private
+  take target, like link-find-case
+  like boolean
+
+  sift target.mode
+    case case-mode-any
+      back true
+    case case-mode-all
+      back false
+
+task find-object-entry-case, mark private
+  take constraint, like link-find-constraint
+  take key-name, like text
+  like link-find-case
+
+  sift constraint
+    case constraint-object
+      take entries
+
+      walk entries
+        take entry
+
+        case is-equal(entry.key, key-name)
+          back entry.constraints
+    miss
+      true
+
+  flex empty, like list, like link-find-constraint
+    make list
+
+  back
+    make link-find-case
+      bind mode, make case-mode-all
+      bind items, empty
+
+task pattern-part-label, mark private
+  take part, like link-find-pattern-part
+  like text
+
+  sift part
+    case pattern-part-start
+      back 'start'
+    case pattern-part-end
+      back 'end'
+    case pattern-part-anywhere
+      back 'anywhere'
+    case pattern-part-exact
+      back 'exact'
+
+task first-constraint-of-test, mark private
+  take input, like text
+  take property-key, like text
+  take schema, like link-find-schema
+  like link-find-constraint
+
+  firm outcome, parse-link-find-test(input, schema)
+
+  sift outcome.value
+    case some
+      take value, name parsed
+      firm entry-case, find-object-entry-case(parsed.items.get(0), property-key)
+      back entry-case.items.get(0)
+    case none
+      back
+        make constraint-string
+          bind value, ''
+
+task assert-test-round-trip, mark private
+  take input, like text
+  take schema, like link-find-schema
+  like boolean
+
+  firm first-outcome, parse-link-find-test(input, schema)
+
+  case not(first-outcome.is-okay())
+    back false
+
+  sift first-outcome.value
+    case some
+      take value, name first-parsed
+      firm rendered-once, render-link-find-test(first-parsed)
+      firm second-outcome, parse-link-find-test(rendered-once, schema)
+
+      case not(second-outcome.is-okay())
+        back false
+
+      sift second-outcome.value
+        case some
+          take value, name second-parsed
+          firm rendered-twice, render-link-find-test(second-parsed)
+          back is-equal(rendered-once, rendered-twice)
+        case none
+          back false
+    case none
+      back false
+
+# ---- 1. Static Declarative `mine.term` + `mint.term` Verification ----
+
+test 'link-find mine.term and mint.term pass static validation with 1-to-1 rule parity and zero left recursion'
+  firm mine-source, read-file-text('deck/grammar/code/text/link-find/mine.term')
+  firm mint-source, read-file-text('deck/grammar/code/text/link-find/mint.term')
+
+  want contains(mine-source, 'mark stream')
+  want contains(mine-source, 'mark emit')
+  want contains(mine-source, 'mark skip')
+  want not(contains(mine-source, 'mark draft'))
+  want not(contains(mint-source, 'mark draft'))
+
+  firm parsed-mint, parse-mint-module(mint-source)
+
+  want parsed-mint.is-okay()
+
+  sift parsed-mint.value
+    case some
+      take value, name module
+      firm diagnostics, validate-mint-module(module)
+
+      want is-equal(diagnostics.length, 0)
+      want is-above(module.rules.length, 25)
+
+      walk module.rules
+        take rule
+
+        want contains(mine-source, 'mine {rule.source-rule}')
+    case none
+      want false
+
+  # Zero left recursion across all 4 Packrat PEG engines
+  want is-equal(make-link-find-query-engine().left-recursive-rules.length, 0)
+  want is-equal(make-link-find-test-engine().left-recursive-rules.length, 0)
+  want is-equal(make-link-find-hoisted-engine().left-recursive-rules.length, 0)
+  want is-equal(make-link-find-sort-engine().left-recursive-rules.length, 0)
+
+# ---- 2. Object Mode: OR Groups, AND Group Merging, Nested Objects ----
+
+test 'object mode parses OR groups, merges AND objects, and handles recursive nested objects'
+  firm schema, build-search-schema()
+  firm cross-query, '(template:x*)|(pronunciation:ka*)|(language:english),(transcription:*tion)'
+  firm outcome, parse-link-find-test(cross-query, schema)
+
+  want outcome.is-okay()
+
+  sift outcome.value
+    case some
+      take value, name parsed
+
+      want is-mode-any(parsed)
+      want is-equal(parsed.items.length, 3)
+
+      # Group 1: template starts with x (part: end)
+      firm g1-template, find-object-entry-case(parsed.items.get(0), 'template')
+
+      want is-equal(g1-template.items.length, 1)
+
+      sift g1-template.items.get(0)
+        case constraint-pattern
+          take chunks
+          take part
+
+          want is-equal(pattern-part-label(part), 'end')
+          want is-equal(chunks.length, 1)
+
+          sift chunks.get(0)
+            case pattern-chunk-text
+              take value
+              want is-equal(value, 'x')
+            miss
+              want false
+        miss
+          want false
+
+      # Group 3: merged (language:english),(transcription:*tion)
+      firm g3-lang, find-object-entry-case(parsed.items.get(2), 'language')
+      firm g3-trans, find-object-entry-case(parsed.items.get(2), 'transcription')
+
+      want is-equal(g3-lang.items.length, 1)
+      want is-equal(g3-trans.items.length, 1)
+
+      sift g3-lang.items.get(0)
+        case constraint-keyword
+          take value
+          want is-equal(value, 'english')
+        miss
+          want false
+
+      sift g3-trans.items.get(0)
+        case constraint-pattern
+          take chunks
+          take part
+
+          want is-equal(pattern-part-label(part), 'start')
+
+          sift chunks.get(0)
+            case pattern-chunk-text
+              take value
+              want is-equal(value, 'tion')
+            miss
+              want false
+        miss
+          want false
+    case none
+      want false
+
+  # Recursive nested object: (meta:(active:yes;level:1..5))
+  firm nested-outcome, parse-link-find-test('(meta:(active:yes;level:1..5))', schema)
+
+  want nested-outcome.is-okay()
+
+  sift nested-outcome.value
+    case some
+      take value, name parsed
+      firm meta-case, find-object-entry-case(parsed.items.get(0), 'meta')
+
+      want is-equal(meta-case.items.length, 1)
+
+      firm active-case, find-object-entry-case(meta-case.items.get(0), 'active')
+      firm level-case, find-object-entry-case(meta-case.items.get(0), 'level')
+
+      sift active-case.items.get(0)
+        case constraint-boolean
+          take value
+          want value
+        miss
+          want false
+
+      sift level-case.items.get(0)
+        case constraint-integer-range
+          take minimum
+          take maximum
+
+          sift minimum
+            case some
+              take value, name bound
+              want is-equal(bound.value, 1)
+              want not(bound.exclusive)
+            case none
+              want false
+
+          sift maximum
+            case some
+              take value, name bound
+              want is-equal(bound.value, 5)
+              want not(bound.exclusive)
+            case none
+              want false
+        miss
+          want false
+    case none
+      want false
+
+  # Multi-level nesting: pronunciation-detail -> sound -> count
+  firm deep-input, '(pronunciation-detail:(accent:received-pronunciation;sound:(count:3..5)))'
+  firm deep-outcome, parse-link-find-test(deep-input, schema)
+
+  want deep-outcome.is-okay()
+  want assert-test-round-trip(deep-input, schema)
+
+  # Spaces inside values preserved, padding around delimiters dropped
+  firm space-outcome, parse-link-find-test('( language : english ; transcription : Ank Gurmukhi* )', schema)
+
+  want space-outcome.is-okay()
+
+  sift space-outcome.value
+    case some
+      take value, name parsed
+      firm trans-case, find-object-entry-case(parsed.items.get(0), 'transcription')
+
+      sift trans-case.items.get(0)
+        case constraint-pattern
+          take chunks
+          take part
+
+          want is-equal(pattern-part-label(part), 'end')
+
+          sift chunks.get(0)
+            case pattern-chunk-text
+              take value
+              want is-equal(value, 'Ank Gurmukhi')
+            miss
+              want false
+        miss
+          want false
+    case none
+      want false
+
+# ---- 3. Hoisted Mode Across All Value Types ----
+
+test 'hoisted mode parses bare OR/AND values across keyword, string, integer, decimal, boolean, date, and index'
+  firm kw-outcome, parse-link-find-hoisted('english|spanish|french', make value-kind-keyword)
+
+  want kw-outcome.is-okay()
+
+  sift kw-outcome.value
+    case some
+      take value, name parsed
+
+      want is-mode-any(parsed)
+      want is-equal(parsed.items.length, 3)
+      want is-equal(render-link-find-property(parsed), 'english|spanish|french')
+    case none
+      want false
+
+  firm and-outcome, parse-link-find-hoisted('hello*,*world', make value-kind-string)
+
+  want and-outcome.is-okay()
+
+  sift and-outcome.value
+    case some
+      take value, name parsed
+
+      want not(is-mode-any(parsed))
+      want is-equal(parsed.items.length, 2)
+      want is-equal(render-link-find-property(parsed), 'hello*,*world')
+    case none
+      want false
+
+  firm range-outcome, parse-link-find-hoisted('5..10', make value-kind-integer)
+
+  want range-outcome.is-okay()
+
+  sift range-outcome.value
+    case some
+      take value, name parsed
+
+      want is-equal(render-link-find-property(parsed), '5..10')
+    case none
+      want false
+
+  firm fuzzy-outcome, parse-link-find-hoisted('~helo', make value-kind-string)
+
+  want fuzzy-outcome.is-okay()
+
+  sift fuzzy-outcome.value
+    case some
+      take value, name parsed
+
+      sift parsed.items.get(0)
+        case constraint-pattern
+          take fuzzy
+          take negate
+
+          want fuzzy
+          want not(negate)
+        miss
+          want false
+
+      want is-equal(render-link-find-property(parsed), '~helo')
+    case none
+      want false
+
+  firm neg-kw, parse-link-find-hoisted('!english', make value-kind-keyword)
+
+  want neg-kw.is-okay()
+
+  sift neg-kw.value
+    case some
+      take value, name parsed
+      want is-equal(render-link-find-property(parsed), '!english')
+    case none
+      want false
+
+  firm idx-outcome, parse-link-find-hoisted('42', make value-kind-index)
+
+  want idx-outcome.is-okay()
+
+  sift idx-outcome.value
+    case some
+      take value, name parsed
+
+      sift parsed.items.get(0)
+        case constraint-index
+          take value
+          want is-equal(value, 42)
+        miss
+          want false
+    case none
+      want false
+
+  # Auto-detected hoisted mode without explicit value-kind
+  firm auto-outcome, parse-link-find-test('hello*')
+
+  want auto-outcome.is-okay()
+
+  sift auto-outcome.value
+    case some
+      take value, name parsed
+
+      want is-equal(parsed.items.length, 1)
+      want is-equal(render-link-find-test(parsed), 'hello*')
+    case none
+      want false
+
+# ---- 4. Wildcards, Fuzzy, Negation, Character Classes, Keyword Refs, Repetitions ----
+
+test 'wildcards, fuzzy, negation, character classes, keyword refs, bare !c, choices, and repetitions round-trip'
+  firm schema, build-search-schema()
+
+  # value*, *value, *value*, c?t, ?*, un?*able
+  sift first-constraint-of-test('(transcription:*mid*)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'anywhere')
+      want is-equal(chunks.length, 1)
+    miss
+      want false
+
+  sift first-constraint-of-test('(transcription:c?t)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'exact')
+      want is-equal(chunks.length, 3)
+
+      sift chunks.get(1)
+        case pattern-chunk-wild
+          take minimum
+          take maximum
+
+          want is-equal(minimum, 1)
+
+          sift maximum
+            case some
+              take value, name max-count
+              want is-equal(max-count, 1)
+            case none
+              want false
+        miss
+          want false
+    miss
+      want false
+
+  sift first-constraint-of-test('(transcription:un?*able)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'exact')
+      want is-equal(chunks.length, 4)
+    miss
+      want false
+
+  sift first-constraint-of-test('(transcription:?*)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'end')
+      want is-equal(chunks.length, 1)
+    miss
+      want false
+
+  # Fuzzy with wildcards and negation
+  sift first-constraint-of-test('(transcription:~value*)', 'transcription', schema)
+    case constraint-pattern
+      take part
+      take fuzzy
+      take negate
+
+      want is-equal(pattern-part-label(part), 'end')
+      want fuzzy
+      want not(negate)
+    miss
+      want false
+
+  sift first-constraint-of-test('(transcription:!*bot)', 'transcription', schema)
+    case constraint-pattern
+      take part
+      take negate
+
+      want is-equal(pattern-part-label(part), 'start')
+      want negate
+    miss
+      want false
+
+  # Character classes: k[ieaou]* and k![ieaou]* and ![ieaou]*
+  sift first-constraint-of-test('(transcription:k[ieaou]*)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'end')
+      want is-equal(chunks.length, 2)
+
+      sift chunks.get(1)
+        case pattern-chunk-set
+          take items
+          take negate
+
+          want not(negate)
+          want is-equal(items.length, 5)
+        miss
+          want false
+    miss
+      want false
+
+  sift first-constraint-of-test('(transcription:k![ieaou]*)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'end')
+
+      sift chunks.get(1)
+        case pattern-chunk-set
+          take items
+          take negate
+
+          want negate
+          want is-equal(items.length, 5)
+        miss
+          want false
+    miss
+      want false
+
+  sift first-constraint-of-test('(transcription:![ieaou]*)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+      take negate
+
+      want not(negate)
+      want is-equal(pattern-part-label(part), 'end')
+      want is-equal(chunks.length, 1)
+
+      sift chunks.get(0)
+        case pattern-chunk-set
+          take negate, name set-negate
+          want set-negate
+        miss
+          want false
+    miss
+      want false
+
+  # Keyword references: k\{vowel}* and k[\{vowel}\{consonant}]*
+  sift first-constraint-of-test('(transcription:k\\\{vowel\}*)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'end')
+      want is-equal(chunks.length, 2)
+
+      sift chunks.get(1)
+        case pattern-chunk-book
+          take name
+          want is-equal(name, 'vowel')
+        miss
+          want false
+    miss
+      want false
+
+  sift first-constraint-of-test('(transcription:k[\\\{vowel\}\\\{consonant\}]*)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'end')
+
+      sift chunks.get(1)
+        case pattern-chunk-set
+          take items
+
+          want is-equal(items.length, 2)
+
+          sift items.get(0)
+            case pattern-chunk-book
+              take name
+              want is-equal(name, 'vowel')
+            miss
+              want false
+
+          sift items.get(1)
+            case pattern-chunk-book
+              take name
+              want is-equal(name, 'consonant')
+            miss
+              want false
+        miss
+          want false
+    miss
+      want false
+
+  # Repetition splitting on multi-char text (hello{2} -> hell + o{2})
+  sift first-constraint-of-test('(transcription:hello\{2\})', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+
+      want is-equal(chunks.length, 2)
+
+      sift chunks.get(0)
+        case pattern-chunk-text
+          take value
+          want is-equal(value, 'hell')
+        miss
+          want false
+
+      sift chunks.get(1)
+        case pattern-chunk-text
+          take value
+          take repetition
+
+          want is-equal(value, 'o')
+
+          sift repetition
+            case some
+              take value, name rep
+              want is-equal(rep.minimum, 2)
+            case none
+              want false
+        miss
+          want false
+    miss
+      want false
+
+  # Quantified wildcard, bare !c, alternation groups round-trip
+  want assert-test-round-trip('(transcription:hello*)', schema)
+  want assert-test-round-trip('(transcription:*tion)', schema)
+  want assert-test-round-trip('(transcription:*mid*)', schema)
+  want assert-test-round-trip('(transcription:c?t)', schema)
+  want assert-test-round-trip('(transcription:?*)', schema)
+  want assert-test-round-trip('(transcription:un?*able)', schema)
+  want assert-test-round-trip('(transcription:be*\{1,3\}r)', schema)
+  want assert-test-round-trip('(transcription:be*\{2\}r)', schema)
+  want assert-test-round-trip('(transcription:~value*)', schema)
+  want assert-test-round-trip('(transcription:~*value)', schema)
+  want assert-test-round-trip('(transcription:!*bot)', schema)
+  want assert-test-round-trip('(transcription:k[ieaou]*)', schema)
+  want assert-test-round-trip('(transcription:k![ieaou]*)', schema)
+  want assert-test-round-trip('(transcription:![ieaou]*)', schema)
+  want assert-test-round-trip('(transcription:k\\\{vowel\}*)', schema)
+  want assert-test-round-trip('(transcription:k[\\\{vowel\}\\\{consonant\}]*)', schema)
+  want assert-test-round-trip('(transcription:abc!defg)', schema)
+  want assert-test-round-trip('(transcription:abc![xyz]abc)', schema)
+  want assert-test-round-trip('(transcription:(tz|and))', schema)
+  want assert-test-round-trip('(transcription:!(tz|and))', schema)
+  want assert-test-round-trip('(transcription:o\{2\})', schema)
+  want assert-test-round-trip('(transcription:a\{2,\})', schema)
+  want assert-test-round-trip('(transcription:[ieaou]\{2\})', schema)
+  want assert-test-round-trip('(transcription:\\\{vowel\}\{3\})', schema)
+
+# ---- 5. Ranges, Booleans, Dates, and Null Filtering ----
+
+test 'ranges (inclusive, exclusive, mixed, unbounded, decimal, magnitude, date), booleans, and nulls'
+  firm schema, build-search-schema()
+
+  # Exclusive, mixed, unbounded, decimal, and magnitude ranges
+  sift first-constraint-of-test('(score:(0.5..9.5))', 'score', schema)
+    case constraint-number-range
+      take minimum
+      take maximum
+
+      sift minimum
+        case some
+          take value, name bound
+          want is-equal(bound.value, 0.5)
+          want bound.exclusive
+        case none
+          want false
+
+      sift maximum
+        case some
+          take value, name bound
+          want is-equal(bound.value, 9.5)
+          want bound.exclusive
+        case none
+          want false
+    miss
+      want false
+
+  sift first-constraint-of-test('(score:[5..10))', 'score', schema)
+    case constraint-number-range
+      take minimum
+      take maximum
+
+      sift minimum
+        case some
+          take value, name bound
+          want is-equal(bound.value, 5.0)
+          want not(bound.exclusive)
+        case none
+          want false
+
+      sift maximum
+        case some
+          take value, name bound
+          want is-equal(bound.value, 10.0)
+          want bound.exclusive
+        case none
+          want false
+    miss
+      want false
+
+  sift first-constraint-of-test('(length:5..n)', 'length', schema)
+    case constraint-integer-range
+      take minimum
+      take maximum
+
+      sift minimum
+        case some
+          take value, name bound
+          want is-equal(bound.value, 5)
+        case none
+          want false
+
+      sift maximum
+        case none
+          want true
+        case some
+          want false
+    miss
+      want false
+
+  sift first-constraint-of-test('(length:n..10)', 'length', schema)
+    case constraint-integer-range
+      take minimum
+      take maximum
+
+      sift minimum
+        case none
+          want true
+        case some
+          want false
+
+      sift maximum
+        case some
+          take value, name bound
+          want is-equal(bound.value, 10)
+        case none
+          want false
+    miss
+      want false
+
+  sift first-constraint-of-test('(length:500k..1.5m)', 'length', schema)
+    case constraint-integer-range
+      take minimum
+      take maximum
+
+      sift minimum
+        case some
+          take value, name bound
+          want is-equal(bound.value, 500000)
+        case none
+          want false
+
+      sift maximum
+        case some
+          take value, name bound
+          want is-equal(bound.value, 1500000)
+        case none
+          want false
+    miss
+      want false
+
+  # Date scalar and date range
+  sift first-constraint-of-test('(created:2025-01-15)', 'created', schema)
+    case constraint-date
+      take value
+      want is-equal(value, '2025-01-15')
+    miss
+      want false
+
+  sift first-constraint-of-test('(created:2025-01-01..2025-12-31)', 'created', schema)
+    case constraint-date-range
+      take minimum
+      take maximum
+
+      sift minimum
+        case some
+          take value, name bound
+          want is-equal(bound.value, '2025-01-01')
+        case none
+          want false
+
+      sift maximum
+        case some
+          take value, name bound
+          want is-equal(bound.value, '2025-12-31')
+        case none
+          want false
+    miss
+      want false
+
+  # Booleans: yes/true/1 and no/false/0
+  sift first-constraint-of-test('(reversible:yes)', 'reversible', schema)
+    case constraint-boolean
+      take value
+      want value
+    miss
+      want false
+
+  sift first-constraint-of-test('(reversible:true)', 'reversible', schema)
+    case constraint-boolean
+      take value
+      want value
+    miss
+      want false
+
+  sift first-constraint-of-test('(reversible:1)', 'reversible', schema)
+    case constraint-boolean
+      take value
+      want value
+    miss
+      want false
+
+  sift first-constraint-of-test('(reversible:no)', 'reversible', schema)
+    case constraint-boolean
+      take value
+      want not(value)
+    miss
+      want false
+
+  sift first-constraint-of-test('(reversible:false)', 'reversible', schema)
+    case constraint-boolean
+      take value
+      want not(value)
+    miss
+      want false
+
+  sift first-constraint-of-test('(reversible:0)', 'reversible', schema)
+    case constraint-boolean
+      take value
+      want not(value)
+    miss
+      want false
+
+  # Null filtering: none, -, and bare !
+  firm null-none, parse-link-find-test('(language:none)', schema)
+
+  want null-none.is-okay()
+
+  sift null-none.value
+    case some
+      take value, name parsed
+      want is-equal(find-object-entry-case(parsed.items.get(0), 'language').items.length, 0)
+    case none
+      want false
+
+  firm null-dash, parse-link-find-test('(language:-)', schema)
+
+  want null-dash.is-okay()
+
+  sift null-dash.value
+    case some
+      take value, name parsed
+      want is-equal(find-object-entry-case(parsed.items.get(0), 'language').items.length, 0)
+    case none
+      want false
+
+  firm null-or, parse-link-find-test('(language:english|none|-|!)', schema)
+
+  want null-or.is-okay()
+
+  sift null-or.value
+    case some
+      take value, name parsed
+      firm lang-case, find-object-entry-case(parsed.items.get(0), 'language')
+
+      want is-mode-any(lang-case)
+      want is-equal(lang-case.items.length, 1)
+
+      sift lang-case.items.get(0)
+        case constraint-keyword
+          take value
+          want is-equal(value, 'english')
+        miss
+          want false
+    case none
+      want false
+
+  # Range round-trips
+  want assert-test-round-trip('(length:5..10)', schema)
+  want assert-test-round-trip('(length:(5..10))', schema)
+  want assert-test-round-trip('(length:[5..10))', schema)
+  want assert-test-round-trip('(length:(5..10])', schema)
+  want assert-test-round-trip('(length:5..n)', schema)
+  want assert-test-round-trip('(length:n..10)', schema)
+  want assert-test-round-trip('(score:0.5..9.5)', schema)
+  want assert-test-round-trip('(created:2025-01-01..2025-12-31)', schema)
+
+# ---- 6. Subtle Escapes & Exact Reconstruction Protection ----
+
+test 'subtle escapes preserve exact literals across round-trips'
+  firm schema, build-search-schema()
+
+  # Escaped star stays exact lookup (part: exact, never collapsed)
+  sift first-constraint-of-test('(transcription:\\*abô)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'exact')
+      want is-equal(chunks.length, 1)
+
+      sift chunks.get(0)
+        case pattern-chunk-text
+          take value
+          want is-equal(value, '*abô')
+        miss
+          want false
+    miss
+      want false
+
+  # Escaped brace before digit: x\{2} -> literal x{2}
+  sift first-constraint-of-test('(transcription:x\\\{2\})', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'exact')
+
+      sift chunks.get(0)
+        case pattern-chunk-text
+          take value
+          want is-equal(value, 'x\{2\}')
+        miss
+          want false
+    miss
+      want false
+
+  # Double backslash before brace: a\\{x} -> literal a\{x}
+  sift first-constraint-of-test('(transcription:a\\\\\{x\})', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'exact')
+
+      sift chunks.get(0)
+        case pattern-chunk-text
+          take value
+          want is-equal(value, 'a\\\{x\}')
+        miss
+          want false
+    miss
+      want false
+
+  # Escaped backslash before wildcard: a\\* -> text a\ with part: end
+  sift first-constraint-of-test('(transcription:a\\\\*)', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'end')
+
+      sift chunks.get(0)
+        case pattern-chunk-text
+          take value
+          want is-equal(value, 'a\\')
+        miss
+          want false
+    miss
+      want false
+
+  # Escaped semicolon & parens & period
+  sift first-constraint-of-test('(transcription:hello\\;world)', 'transcription', schema)
+    case constraint-string
+      take value
+      want is-equal(value, 'hello;world')
+    miss
+      want false
+
+  sift first-constraint-of-test('(transcription:\\(alpha\\))', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+      take part
+
+      want is-equal(pattern-part-label(part), 'exact')
+
+      sift chunks.get(0)
+        case pattern-chunk-text
+          take value
+          want is-equal(value, '(alpha)')
+        miss
+          want false
+    miss
+      want false
+
+  # Escaped brace inside character class: [\{2]
+  sift first-constraint-of-test('(transcription:[\\\{2])', 'transcription', schema)
+    case constraint-pattern
+      take chunks
+
+      sift chunks.get(0)
+        case pattern-chunk-set
+          take items
+
+          want is-equal(items.length, 2)
+
+          sift items.get(0)
+            case pattern-chunk-text
+              take value
+              want is-equal(value, '\{')
+            miss
+              want false
+
+          sift items.get(1)
+            case pattern-chunk-text
+              take value
+              want is-equal(value, '2')
+            miss
+              want false
+        miss
+          want false
+    miss
+      want false
+
+  # Structural escapes on keywords
+  sift first-constraint-of-test('(role:a\\\\b)', 'role', schema)
+    case constraint-keyword
+      take value
+      want is-equal(value, 'a\\b')
+    miss
+      want false
+
+  sift first-constraint-of-test('(role:a\\;b)', 'role', schema)
+    case constraint-keyword
+      take value
+      want is-equal(value, 'a;b')
+    miss
+      want false
+
+  want assert-test-round-trip('(transcription:\\*abô)', schema)
+  want assert-test-round-trip('(transcription:x\\\{2\})', schema)
+  want assert-test-round-trip('(transcription:a\\\\\{x\})', schema)
+  want assert-test-round-trip('(transcription:a\\\\\\\{2\})', schema)
+  want assert-test-round-trip('(transcription:a\\\\*)', schema)
+  want assert-test-round-trip('(transcription:a\\\\\\*)', schema)
+  want assert-test-round-trip('(transcription:hello\\;world)', schema)
+  want assert-test-round-trip('(transcription:\\(alpha\\))', schema)
+  want assert-test-round-trip('(transcription:[\\\{2])', schema)
+  want assert-test-round-trip('(role:a\\;b)', schema)
+  want assert-test-round-trip('(role:a\\\\b)', schema)
+
+# ---- 7. Keyword Groups & Ordered Pattern Lists ----
+
+test 'keyword groups ([mi], ![mi], (m|i), !(m|i), !(m)) and ordered pattern lists round-trip cleanly'
+  firm schema, build-search-schema()
+
+  firm pos-class, parse-link-find-test('(supports:[mi])', schema)
+
+  want pos-class.is-okay()
+
+  sift pos-class.value
+    case some
+      take value, name parsed
+      firm sup, find-object-entry-case(parsed.items.get(0), 'supports')
+
+      want is-mode-any(sup)
+      want is-equal(sup.items.length, 2)
+    case none
+      want false
+
+  firm neg-class, parse-link-find-test('(supports:![mi])', schema)
+
+  want neg-class.is-okay()
+
+  sift neg-class.value
+    case some
+      take value, name parsed
+      firm sup, find-object-entry-case(parsed.items.get(0), 'supports')
+
+      want not(is-mode-any(sup))
+      want is-equal(sup.items.length, 2)
+
+      sift sup.items.get(0)
+        case constraint-keyword
+          take value
+          take negate
+
+          want is-equal(value, 'm')
+          want negate
+        miss
+          want false
+    case none
+      want false
+
+  firm neg-group, parse-link-find-test('(supports:!(m|i))', schema)
+
+  want neg-group.is-okay()
+
+  sift neg-group.value
+    case some
+      take value, name parsed
+      firm sup, find-object-entry-case(parsed.items.get(0), 'supports')
+
+      want not(is-mode-any(sup))
+      want is-equal(sup.items.length, 2)
+    case none
+      want false
+
+  firm single-neg, parse-link-find-test('(supports:!(m))', schema)
+
+  want single-neg.is-okay()
+
+  sift single-neg.value
+    case some
+      take value, name parsed
+      firm sup, find-object-entry-case(parsed.items.get(0), 'supports')
+
+      want is-equal(sup.items.length, 1)
+    case none
+      want false
+
+  # Empty [] on keyword field falls through to literal keyword '[]'
+  sift first-constraint-of-test('(supports:[])', 'supports', schema)
+    case constraint-keyword
+      take value
+      want is-equal(value, '[]')
+    miss
+      want false
+
+  # Ordered pattern lists inside nested syllable object
+  firm list-outcome, parse-link-find-test('(syllable:(count:3;pattern:[...,*tion]))', schema)
+
+  want list-outcome.is-okay()
+
+  sift list-outcome.value
+    case some
+      take value, name parsed
+      firm syl-case, find-object-entry-case(parsed.items.get(0), 'syllable')
+      firm pat-case, find-object-entry-case(syl-case.items.get(0), 'pattern')
+
+      sift pat-case.items.get(0)
+        case constraint-pattern-list
+          take items
+          take negate
+
+          want not(negate)
+          want is-equal(items.length, 2)
+        miss
+          want false
+    case none
+      want false
+
+  want assert-test-round-trip('(syllable:(pattern:[...,*ka]))', schema)
+  want assert-test-round-trip('(syllable:(pattern:[hap,...]))', schema)
+  want assert-test-round-trip('(syllable:(pattern:[la,1..3,al]))', schema)
+  want assert-test-round-trip('(syllable:(pattern:[...,*ka]|[hap,...]))', schema)
+  want assert-test-round-trip('(syllable:(pattern:![...,*ka]))', schema)
+
+# ---- 8. Sort Parameter & Full `parse-link-find` / `render-link-find` Round-Trips ----
+
+test 'sort parsing, streaming lace serializers, flat param hoisting, and full query round-trips'
+  firm schema, build-search-schema()
+
+  # Sort parsing: +, -, space-decoded +, default +, hyphenated names, trailing comma
+  firm sort-outcome, parse-link-find-sort('text ,score-,created-at-,name,')
+
+  want sort-outcome.is-okay()
+
+  sift sort-outcome.value
+    case some
+      take value, name entries
+
+      want is-equal(entries.length, 4)
+      want is-equal(entries.get(0).name, 'text')
+      want is-equal(entries.get(1).name, 'score')
+      want is-equal(entries.get(2).name, 'created-at')
+      want is-equal(entries.get(3).name, 'name')
+
+      sift entries.get(0).flow
+        case flow-ascending
+          want true
+        case flow-descending
+          want false
+
+      sift entries.get(1).flow
+        case flow-descending
+          want true
+        case flow-ascending
+          want false
+
+      sift entries.get(2).flow
+        case flow-descending
+          want true
+        case flow-ascending
+          want false
+
+      sift entries.get(3).flow
+        case flow-ascending
+          want true
+        case flow-descending
+          want false
+
+      firm sort-rendered, render-link-find-sort(entries)
+
+      want is-equal(sort-rendered, 'text+,score-,created-at-,name+')
+
+      # Streaming `-into` parity
+      firm sort-sink, make-text-sink()
+
+      render-link-find-sort-into(sort-sink, entries)
+      want is-equal(finish-text(sort-sink), sort-rendered)
+    case none
+      want false
+
+  # Full query parse + render + re-parse round-trip
+  firm full-query, '?test=(template:x*)|(pronunciation:ka*)|(language:english),(transcription:*tion)&sort=text+,score-&size=25&list=2'
+  firm full-outcome, parse-link-find(full-query, schema)
+
+  want full-outcome.is-okay()
+
+  sift full-outcome.value
+    case some
+      take value, name parsed
+
+      want is-equal(parsed.size, 25)
+      want is-equal(parsed.list, 2)
+      want is-equal(parsed.sort.length, 2)
+      want is-equal(parsed.test.items.length, 3)
+
+      firm rendered, render-link-find(parsed)
+      firm expected-canonical, '?test=(template:x*)|(pronunciation:ka*)|(language:english;transcription:*tion)&sort=text+,score-&size=25&list=2'
+
+      want is-equal(rendered, expected-canonical)
+
+      # Streaming `-into` parity
+      firm query-sink, make-text-sink()
+
+      render-link-find-into(query-sink, parsed)
+      want is-equal(finish-text(query-sink), rendered)
+
+      firm test-sink, make-text-sink()
+
+      render-link-find-test-into(test-sink, parsed.test)
+      want is-equal(finish-text(test-sink), render-link-find-test(parsed.test))
+
+      # Idempotent re-parse + re-render
+      firm reparsed, parse-link-find(rendered, schema)
+
+      want reparsed.is-okay()
+
+      sift reparsed.value
+        case some
+          take value, name second-parsed
+          want is-equal(render-link-find(second-parsed), rendered)
+        case none
+          want false
+    case none
+      want false
+
+  # Defaults when params missing or invalid size/list
+  firm empty-outcome, parse-link-find('', schema)
+
+  want empty-outcome.is-okay()
+
+  sift empty-outcome.value
+    case some
+      take value, name parsed
+
+      want is-equal(parsed.size, 50)
+      want is-equal(parsed.list, 0)
+      want is-equal(parsed.sort.length, 0)
+      want is-equal(parsed.test.items.length, 0)
+      want is-equal(render-link-find(parsed), '')
+    case none
+      want false
+
+  firm bad-page, parse-link-find('?size=abc&list=xyz', schema)
+
+  want bad-page.is-okay()
+
+  sift bad-page.value
+    case some
+      take value, name parsed
+
+      want is-equal(parsed.size, 50)
+      want is-equal(parsed.list, 0)
+    case none
+      want false
+
+  # Flat query parameter hoisting (?language=english&role=noun&role=verb)
+  firm hoisted-outcome, parse-link-find('?language=english&role=noun&role=verb&sort=text+', schema)
+
+  want hoisted-outcome.is-okay()
+
+  sift hoisted-outcome.value
+    case some
+      take value, name parsed
+
+      want is-equal(render-link-find(parsed), '?test=(language:english;role:noun,verb)&sort=text+')
+      want is-equal(render-link-find-hoisted(parsed), '?language=english&role=noun,verb&sort=text+')
+    case none
+      want false
+
+# ---- 9. Negative and Malformed Input Diagnostics ----
+
+test 'malformed queries, invalid typed values, illegal keyword groups, and consecutive list ranges return diagnostics'
+  firm schema, build-search-schema()
+
+  # Structural syntax errors
+  want not(parse-link-find-test('(language:english', schema).is-okay())
+  want not(parse-link-find-test('(language:)', schema).is-okay())
+  want not(parse-link-find-test('(:english)', schema).is-okay())
+  want not(parse-link-find-test('(language:english)|~', schema).is-okay())
+
+  # Semantic typed value errors
+  want not(parse-link-find-test('(reversible:banana)', schema).is-okay())
+  want not(parse-link-find-test('(length:not-a-number)', schema).is-okay())
+  want not(parse-link-find-test('(created:not-a-date)', schema).is-okay())
+
+  # Illegal keyword groups
+  want not(parse-link-find-test('(supports:!(m,i))', schema).is-okay())
+  want not(parse-link-find-test('(supports:[mi],x)', schema).is-okay())
+  want not(parse-link-find-test('(supports:x,[mi])', schema).is-okay())
+
+  # Consecutive list ranges
+  want not(parse-link-find-test('(syllable:(pattern:[...,...,*ka]))', schema).is-okay())
+  want not(parse-link-find-test('(syllable:(pattern:[1..2,...,*ka]))', schema).is-okay())

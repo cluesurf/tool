@@ -1,0 +1,2606 @@
+# Declarative V2 URL query parameter (`link-find`) Packrat PEG
+# parser and AST shaper running `./grammar.term` (1-to-1 with
+# `./mine.term`) on `@term/grammar/engine` and shaping matched
+# trees per `./mint.term` into typed `link-find` records.
+mark stable
+
+load @term/base/boolean
+  find and
+  find not
+  find or
+
+load @term/base/bytes
+  find byte-at-or
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find slice, name slice-bytes
+  find to-text
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+  find none
+  find some
+
+load @term/base/text
+  find rune-at
+  find rune-count
+  find substring
+  find to-lower-case
+  find trim
+
+load @term/base/text/number
+  find parse-integer
+  find read-number
+
+load @term/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load @term/grammar/diagnostic
+  find make-parse-diagnostic
+  find make-parse-failure
+  find make-parse-okay
+  find make-source-span
+  find parse-diagnostic
+  find parse-outcome
+  find severity-error
+
+load @term/grammar/engine
+  find grammar-engine
+  find grammar-match
+  find run-grammar-engine
+
+load ./form
+  find case-mode-all
+  find case-mode-any
+  find constraint-boolean
+  find constraint-date
+  find constraint-date-range
+  find constraint-index
+  find constraint-integer
+  find constraint-integer-range
+  find constraint-keyword
+  find constraint-number
+  find constraint-number-range
+  find constraint-object
+  find constraint-pattern
+  find constraint-pattern-list
+  find constraint-string
+  find empty-link-find-case
+  find empty-link-find-schema
+  find flow-ascending
+  find flow-descending
+  find link-find
+  find link-find-book-entry
+  find link-find-case
+  find link-find-case-mode
+  find link-find-constraint
+  find link-find-date-bound
+  find link-find-field-schema
+  find link-find-flow
+  find link-find-integer-bound
+  find link-find-number-bound
+  find link-find-object-entry
+  find link-find-parameter
+  find link-find-pattern-chunk
+  find link-find-pattern-part
+  find link-find-repetition
+  find link-find-schema
+  find link-find-sort
+  find link-find-value-kind
+  find pattern-chunk-book
+  find pattern-chunk-choice
+  find pattern-chunk-set
+  find pattern-chunk-text
+  find pattern-chunk-wild
+  find pattern-part-anywhere
+  find pattern-part-end
+  find pattern-part-exact
+  find pattern-part-start
+  find value-kind-boolean
+  find value-kind-date
+  find value-kind-decimal
+  find value-kind-index
+  find value-kind-integer
+  find value-kind-keyword
+  find value-kind-object
+  find value-kind-string
+
+load ./grammar
+  find make-link-find-hoisted-engine
+  find make-link-find-query-engine
+  find make-link-find-sort-engine
+  find make-link-find-test-engine
+
+# ---- Cached Packrat PEG Engines ----
+
+firm engine-cache
+  like hash
+    like text
+    like grammar-engine
+  make hash
+
+task link-find-query-engine, mark roam
+  like grammar-engine
+
+  case engine-cache.has('query')
+    back engine-cache.get('query')
+
+  firm engine, make-link-find-query-engine()
+
+  engine-cache.set('query', engine)
+  back engine
+
+task link-find-test-engine, mark roam
+  like grammar-engine
+
+  case engine-cache.has('test')
+    back engine-cache.get('test')
+
+  firm engine, make-link-find-test-engine()
+
+  engine-cache.set('test', engine)
+  back engine
+
+task link-find-hoisted-engine, mark roam
+  like grammar-engine
+
+  case engine-cache.has('hoisted')
+    back engine-cache.get('hoisted')
+
+  firm engine, make-link-find-hoisted-engine()
+
+  engine-cache.set('hoisted', engine)
+  back engine
+
+task link-find-sort-engine, mark roam
+  like grammar-engine
+
+  case engine-cache.has('sort')
+    back engine-cache.get('sort')
+
+  firm engine, make-link-find-sort-engine()
+
+  engine-cache.set('sort', engine)
+  back engine
+
+# ---- Internal Shaping Support Types & Helpers ----
+
+form pattern-build-result, mark hide
+  link chunks, like list, like link-find-pattern-chunk
+  link has-pattern-syntax, like boolean
+  link plain-text, like text
+  link has-escape, like boolean
+
+form keyword-group-expansion, mark hide
+  link mode, like link-find-case-mode
+  link items, like list, like link-find-constraint
+
+task push-diagnostic, mark private
+  take diagnostics, like list, like parse-diagnostic
+  take code, like text
+  take message, like text
+  take offset, like number
+  like boolean
+
+  firm span
+    make-source-span
+      bind start-offset, offset
+      bind end-offset, offset
+      bind line, 1
+      bind column, add(offset, 1)
+
+  firm no-hint, like maybe, like text
+    make none
+
+  diagnostics.push
+    make-parse-diagnostic
+      bind code, code
+      bind message, message
+      bind span, span
+      bind severity, make severity-error
+      bind hint, no-hint
+
+  back true
+
+task collect-named-children
+  mark private
+  mark roam
+  take node, like grammar-match
+  take target-rule, like text
+  take output, like list, like grammar-match
+  like boolean
+
+  walk node.children
+    take child
+
+    fork
+      case is-equal(child.rule-name, target-rule)
+        output.push(child)
+      case is-equal(child.rule-name, '')
+        collect-named-children
+          bind node, child
+          bind target-rule, target-rule
+          bind output, output
+
+  back true
+
+task find-first-named-child
+  mark private
+  mark roam
+  take node, like grammar-match
+  take target-rule, like text
+  like maybe, like grammar-match
+
+  walk node.children
+    take child
+
+    case is-equal(child.rule-name, target-rule)
+      back make some, bind value, child
+
+    case is-equal(child.rule-name, '')
+      firm nested, find-first-named-child(child, target-rule)
+
+      sift nested
+        case some
+          back nested
+        case none
+          true
+
+  back make none
+
+task collect-ordered-children
+  mark private
+  mark roam
+  take node, like grammar-match
+  take output, like list, like grammar-match
+  like boolean
+
+  walk node.children
+    take child
+
+    fork
+      case is-equal(child.rule-name, '')
+        collect-ordered-children(child, output)
+      miss
+        output.push(child)
+
+  back true
+
+# ---- Percent-Decoding for Query Strings ----
+
+task hex-digit-value, mark private
+  take code, like number
+  like number
+
+  fork
+    case and(is-minimum(code, 48), is-maximum(code, 57))
+      back subtract(code, 48)
+    case and(is-minimum(code, 65), is-maximum(code, 70))
+      back subtract(code, 55)
+    case and(is-minimum(code, 97), is-maximum(code, 102))
+      back subtract(code, 87)
+    miss
+      back -1
+
+task decode-query-component, mark private
+  take raw-text, like text
+  like text
+
+  firm raw, from-text(raw-text)
+  firm total, bytes-length(raw)
+  flex output, like list, like number
+    make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw, index, 0)
+    flex previous-code, 0
+
+    case is-above(index, 0)
+      save previous-code, byte-at-or(raw, subtract(index, 1), 0)
+
+    fork
+      case and(is-equal(code, 43), is-unequal(previous-code, 92))
+        output.push(32)
+        save index, add(index, 1)
+      case and(is-equal(code, 37), is-maximum(add(index, 3), total))
+        firm high, hex-digit-value(byte-at-or(raw, add(index, 1), 0))
+        firm low, hex-digit-value(byte-at-or(raw, add(index, 2), 0))
+
+        fork
+          case and(is-minimum(high, 0), is-minimum(low, 0))
+            output.push(add(multiply(high, 16), low))
+            save index, add(index, 3)
+          miss
+            output.push(code)
+            save index, add(index, 1)
+      miss
+        output.push(code)
+        save index, add(index, 1)
+
+  back to-text(from-byte-list(output))
+
+# ---- Numeric, Magnitude, Date, and Escape Utilities ----
+
+task parse-decimal-with-magnitude, mark private
+  take raw-value, like text
+  like maybe, like float
+
+  firm trimmed, to-lower-case(raw-value.trim())
+
+  case or(is-equal(trimmed, ''), is-equal(trimmed, 'n'))
+    back make none
+
+  firm total, rune-count(trimmed)
+  firm last, rune-at(trimmed, subtract(total, 1))
+  flex scale, 1.0
+  flex body, trimmed
+
+  sift last
+    case 'k'
+      save scale, 1000.0
+      save body, substring(trimmed, 0, subtract(total, 1))
+    case 'm'
+      save scale, 1000000.0
+      save body, substring(trimmed, 0, subtract(total, 1))
+    case 'b'
+      save scale, 1000000000.0
+      save body, substring(trimmed, 0, subtract(total, 1))
+    miss
+      save scale, 1.0
+
+  sift read-number(body)
+    case some
+      take value, name parsed
+      back make some, bind value, multiply(parsed, scale)
+    case none
+      back make none
+
+task round-float-to-integer, mark private
+  take value, like float
+  like number
+
+  fork
+    case is-below(value, 0.0)
+      back to-number(subtract(value, 0.5))
+    miss
+      back to-number(add(value, 0.5))
+
+task parse-integer-with-magnitude, mark private
+  take raw-value, like text
+  like maybe, like number
+
+  sift parse-decimal-with-magnitude(raw-value)
+    case some
+      take value, name scaled
+      back make some, bind value, round-float-to-integer(scaled)
+    case none
+      back make none
+
+task is-ascii-digit-code, mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task is-valid-iso-date, mark private
+  take value, like text
+  like boolean
+
+  firm codes, to-runes(value)
+
+  case is-below(codes.length, 10)
+    back false
+
+  case not(and(is-ascii-digit-code(codes.get(0)), is-ascii-digit-code(codes.get(1))))
+    back false
+
+  case not(and(is-ascii-digit-code(codes.get(2)), is-ascii-digit-code(codes.get(3))))
+    back false
+
+  case is-unequal(codes.get(4), 45)
+    back false
+
+  case not(and(is-ascii-digit-code(codes.get(5)), is-ascii-digit-code(codes.get(6))))
+    back false
+
+  case is-unequal(codes.get(7), 45)
+    back false
+
+  case not(and(is-ascii-digit-code(codes.get(8)), is-ascii-digit-code(codes.get(9))))
+    back false
+
+  firm month, parse-integer(substring(value, 5, 7), 10)
+  firm day, parse-integer(substring(value, 8, 10), 10)
+
+  case or(is-below(month, 1), is-above(month, 12))
+    back false
+
+  case or(is-below(day, 1), is-above(day, 31))
+    back false
+
+  case is-equal(codes.length, 10)
+    back true
+
+  firm separator, codes.get(10)
+
+  back or(is-equal(separator, 84), is-equal(separator, 116), is-equal(separator, 32))
+
+task is-pattern-escape-rune, mark private
+  take escaped, like text
+  like boolean
+
+  sift escaped
+    case '!'
+      back true
+    case '*'
+      back true
+    case '?'
+      back true
+    case '['
+      back true
+    case ']'
+      back true
+    case '('
+      back true
+    case ')'
+      back true
+    case '\\'
+      back true
+    miss
+      back false
+
+task parse-repetition-node, mark private
+  take node, like grammar-match
+  like link-find-repetition
+
+  firm raw, node.matched-text
+  firm inner, substring(raw, 1, subtract(rune-count(raw), 1))
+  firm parts, inner.split(',')
+  firm minimum-value, parse-integer(parts.get(0), 10)
+
+  case is-equal(parts.length, 1)
+    back
+      make link-find-repetition
+        bind minimum, minimum-value
+        bind maximum
+          make some
+            bind value, minimum-value
+
+  firm upper-text, parts.get(1)
+
+  case is-equal(upper-text, '')
+    firm unbounded, like maybe, like number
+      make none
+
+    back
+      make link-find-repetition
+        bind minimum, minimum-value
+        bind maximum, unbounded
+
+  firm maximum-value, parse-integer(upper-text, 10)
+
+  back
+    make link-find-repetition
+      bind minimum, minimum-value
+      bind maximum
+        make some
+          bind value, maximum-value
+
+task find-optional-repetition, mark private
+  take node, like grammar-match
+  like maybe, like link-find-repetition
+
+  sift find-first-named-child(node, 'repetition')
+    case some
+      take value, name rep-node
+      back make some, bind value, parse-repetition-node(rep-node)
+    case none
+      back make none
+
+# ---- Schema Lookup ----
+
+task lookup-field-schema, mark private
+  take fields, like list, like link-find-field-schema
+  take name, like text
+  like maybe, like link-find-field-schema
+
+  walk fields
+    take field
+
+    case is-equal(field.name, name)
+      back make some, bind value, field
+
+  back make none
+
+# ---- Pattern Atom & Chunk Shaping ----
+
+task flush-text-buffer, mark private
+  take text-pieces, like list, like text
+  take chunks, like list, like link-find-pattern-chunk
+  like boolean
+
+  case is-equal(text-pieces.length, 0)
+    back false
+
+  firm combined, text-pieces.join('')
+  firm no-rep, like maybe, like link-find-repetition
+    make none
+
+  chunks.push
+    make pattern-chunk-text
+      bind value, combined
+      bind repetition, no-rep
+
+  walk case, is-above(text-pieces.length, 0)
+    text-pieces.pop()
+
+  back true
+
+task shape-set-items, mark private
+  take set-node, like grammar-match
+  like list, like link-find-pattern-chunk
+
+  flex item-nodes, like list, like grammar-match
+    make list
+
+  collect-named-children
+    bind node, set-node
+    bind target-rule, 'set-item'
+    bind output, item-nodes
+
+  flex items, like list, like link-find-pattern-chunk
+    make list
+
+  firm no-rep, like maybe, like link-find-repetition
+    make none
+
+  walk item-nodes
+    take item-node
+
+    flex children, like list, like grammar-match
+      make list
+
+    collect-ordered-children(item-node, children)
+
+    case is-above(children.length, 0)
+      firm leaf, children.get(0)
+
+      sift leaf.rule-name
+        case 'set-escaped-brace-digit'
+          firm digit-text, substring(leaf.matched-text, 2, 3)
+
+          items.push
+            make pattern-chunk-text
+              bind value, '\{'
+              bind repetition, no-rep
+          items.push
+            make pattern-chunk-text
+              bind value, digit-text
+              bind repetition, no-rep
+
+        case 'set-keyword-reference'
+          flex keyword-name, ''
+
+          sift find-first-named-child(leaf, 'keyword-ref-name')
+            case some
+              take value, name name-node
+              save keyword-name, name-node.matched-text
+            case none
+              true
+
+          items.push
+            make pattern-chunk-book
+              bind name, keyword-name
+              bind repetition, no-rep
+
+        case 'set-escaped-rune'
+          firm unescaped, substring(leaf.matched-text, 1, 2)
+
+          items.push
+            make pattern-chunk-text
+              bind value, unescaped
+              bind repetition, no-rep
+
+        miss
+          items.push
+            make pattern-chunk-text
+              bind value, leaf.matched-text
+              bind repetition, no-rep
+
+  back items
+
+task apply-repetition-to-last-chunk, mark private
+  take chunks, like list, like link-find-pattern-chunk
+  take rep, like link-find-repetition
+  like boolean
+
+  case is-equal(chunks.length, 0)
+    back false
+
+  firm last-index, subtract(chunks.length, 1)
+  firm last-chunk, chunks.get(last-index)
+  firm some-rep
+    make some
+      bind value, rep
+
+  sift last-chunk
+    case pattern-chunk-text
+      take value
+      firm count, rune-count(value)
+
+      fork
+        case is-above(count, 1)
+          firm prefix, substring(value, 0, subtract(count, 1))
+          firm tail-rune, rune-at(value, subtract(count, 1))
+          firm no-rep, like maybe, like link-find-repetition
+            make none
+
+          chunks.set
+            last-index
+            make pattern-chunk-text
+              bind value, prefix
+              bind repetition, no-rep
+          chunks.push
+            make pattern-chunk-text
+              bind value, tail-rune
+              bind repetition, some-rep
+        miss
+          chunks.set
+            last-index
+            make pattern-chunk-text
+              bind value, value
+              bind repetition, some-rep
+
+      back true
+
+    case pattern-chunk-wild
+      chunks.set
+        last-index
+        make pattern-chunk-wild
+          bind minimum, rep.minimum
+          bind maximum, rep.maximum
+
+      back true
+
+    case pattern-chunk-book
+      take name
+      chunks.set
+        last-index
+        make pattern-chunk-book
+          bind name, name
+          bind repetition, some-rep
+
+      back true
+
+    case pattern-chunk-set
+      take items
+      take negate
+      take bare
+      chunks.set
+        last-index
+        make pattern-chunk-set
+          bind items, items
+          bind negate, negate
+          bind bare, bare
+          bind repetition, some-rep
+
+      back true
+
+    case pattern-chunk-choice
+      take branches
+      take negate
+      chunks.set
+        last-index
+        make pattern-chunk-choice
+          bind branches, branches
+          bind negate, negate
+          bind repetition, some-rep
+
+      back true
+
+task shape-group-branch
+  mark private
+  mark roam
+  take branch-node, like grammar-match
+  like list, like link-find-pattern-chunk
+
+  flex atom-nodes, like list, like grammar-match
+    make list
+
+  collect-named-children
+    bind node, branch-node
+    bind target-rule, 'group-atom'
+    bind output, atom-nodes
+
+  firm built, shape-atom-list(atom-nodes)
+
+  back built.chunks
+
+task shape-pattern-group-chunk
+  mark private
+  mark roam
+  take group-node, like grammar-match
+  take is-negated, like boolean
+  like link-find-pattern-chunk
+
+  flex branch-nodes, like list, like grammar-match
+    make list
+
+  sift find-first-named-child(group-node, 'group-body')
+    case some
+      take value, name body-node
+      collect-named-children
+        bind node, body-node
+        bind target-rule, 'group-branch'
+        bind output, branch-nodes
+    case none
+      true
+
+  flex branches, like list, like list, like link-find-pattern-chunk
+    make list
+
+  walk branch-nodes
+    take branch-node
+
+    branches.push(shape-group-branch(branch-node))
+
+  back
+    make pattern-chunk-choice
+      bind branches, branches
+      bind negate, is-negated
+      bind repetition, find-optional-repetition(group-node)
+
+task shape-atom-list
+  mark private
+  mark roam
+  take nodes, like list, like grammar-match
+  like pattern-build-result
+
+  flex chunks, like list, like link-find-pattern-chunk
+    make list
+
+  flex text-pieces, like list, like text
+    make list
+
+  flex plain-pieces, like list, like text
+    make list
+
+  flex has-pattern-syntax, false
+  flex has-escape, false
+
+  firm no-rep, like maybe, like link-find-repetition
+    make none
+
+  walk nodes
+    take wrapper
+
+    fork
+      case is-equal(wrapper.rule-name, 'value-inner-space')
+        text-pieces.push(wrapper.matched-text)
+        plain-pieces.push(wrapper.matched-text)
+      miss
+        flex inner-list, like list, like grammar-match
+          make list
+
+        fork
+          case or(is-equal(wrapper.rule-name, 'value-atom'), is-equal(wrapper.rule-name, 'group-atom'), is-equal(wrapper.rule-name, 'negated-group-head'))
+            collect-ordered-children(wrapper, inner-list)
+          miss
+            inner-list.push(wrapper)
+
+        case is-above(inner-list.length, 0)
+          firm atom, inner-list.get(0)
+
+          sift atom.rule-name
+            case 'escaped-brace-digit'
+              firm digit-text, substring(atom.matched-text, 2, 3)
+              firm open-brace, '\{'
+              firm decoded, '{open-brace}{digit-text}'
+
+              text-pieces.push(decoded)
+              plain-pieces.push(decoded)
+              save has-pattern-syntax, true
+              save has-escape, true
+
+            case 'keyword-reference'
+              flush-text-buffer(text-pieces, chunks)
+
+              flex keyword-name, ''
+
+              sift find-first-named-child(atom, 'keyword-ref-name')
+                case some
+                  take value, name name-node
+                  save keyword-name, name-node.matched-text
+                case none
+                  true
+
+              chunks.push
+                make pattern-chunk-book
+                  bind name, keyword-name
+                  bind repetition, find-optional-repetition(atom)
+
+              plain-pieces.push(atom.matched-text)
+              save has-pattern-syntax, true
+
+            case 'escaped-rune'
+              firm unescaped, substring(atom.matched-text, 1, 2)
+
+              text-pieces.push(unescaped)
+              plain-pieces.push(unescaped)
+              save has-escape, true
+
+              case is-pattern-escape-rune(unescaped)
+                save has-pattern-syntax, true
+
+            case 'negated-char-class'
+              flush-text-buffer(text-pieces, chunks)
+              chunks.push
+                make pattern-chunk-set
+                  bind items, shape-set-items(atom)
+                  bind negate, true
+                  bind bare, false
+                  bind repetition, find-optional-repetition(atom)
+
+              plain-pieces.push(atom.matched-text)
+              save has-pattern-syntax, true
+
+            case 'char-class'
+              flush-text-buffer(text-pieces, chunks)
+              chunks.push
+                make pattern-chunk-set
+                  bind items, shape-set-items(atom)
+                  bind negate, false
+                  bind bare, false
+                  bind repetition, find-optional-repetition(atom)
+
+              plain-pieces.push(atom.matched-text)
+              save has-pattern-syntax, true
+
+            case 'negated-pattern-group'
+              flush-text-buffer(text-pieces, chunks)
+              chunks.push(shape-pattern-group-chunk(atom, true))
+              plain-pieces.push(atom.matched-text)
+              save has-pattern-syntax, true
+
+            case 'pattern-group'
+              flush-text-buffer(text-pieces, chunks)
+              chunks.push(shape-pattern-group-chunk(atom, false))
+              plain-pieces.push(atom.matched-text)
+              save has-pattern-syntax, true
+
+            case 'wildcard-many'
+              flush-text-buffer(text-pieces, chunks)
+              save has-pattern-syntax, true
+              plain-pieces.push(atom.matched-text)
+
+              sift find-optional-repetition(atom)
+                case some
+                  take value, name rep
+                  chunks.push
+                    make pattern-chunk-wild
+                      bind minimum, rep.minimum
+                      bind maximum, rep.maximum
+                case none
+                  firm unbounded, like maybe, like number
+                    make none
+
+                  chunks.push
+                    make pattern-chunk-wild
+                      bind minimum, 0
+                      bind maximum, unbounded
+
+            case 'wildcard-single'
+              flush-text-buffer(text-pieces, chunks)
+              save has-pattern-syntax, true
+              plain-pieces.push(atom.matched-text)
+
+              sift find-optional-repetition(atom)
+                case some
+                  take value, name rep
+                  chunks.push
+                    make pattern-chunk-wild
+                      bind minimum, rep.minimum
+                      bind maximum, rep.maximum
+                case none
+                  chunks.push
+                    make pattern-chunk-wild
+                      bind minimum, 1
+                      bind maximum
+                        make some
+                          bind value, 1
+
+            case 'bare-negated-rune'
+              flush-text-buffer(text-pieces, chunks)
+              save has-pattern-syntax, true
+              plain-pieces.push(atom.matched-text)
+
+              flex target-text, ''
+
+              sift find-first-named-child(atom, 'bare-negate-target')
+                case some
+                  take value, name target-node
+                  save target-text, target-node.matched-text
+                case none
+                  true
+
+              flex single-items, like list, like link-find-pattern-chunk
+                make list
+
+              single-items.push
+                make pattern-chunk-text
+                  bind value, target-text
+                  bind repetition, no-rep
+
+              chunks.push
+                make pattern-chunk-set
+                  bind items, single-items
+                  bind negate, true
+                  bind bare, true
+                  bind repetition, find-optional-repetition(atom)
+
+            case 'repetition'
+              flush-text-buffer(text-pieces, chunks)
+              firm rep, parse-repetition-node(atom)
+              firm applied, apply-repetition-to-last-chunk(chunks, rep)
+
+              fork
+                case applied
+                  save has-pattern-syntax, true
+                miss
+                  text-pieces.push(atom.matched-text)
+
+              plain-pieces.push(atom.matched-text)
+
+            miss
+              text-pieces.push(atom.matched-text)
+              plain-pieces.push(atom.matched-text)
+
+  flush-text-buffer(text-pieces, chunks)
+
+  back
+    make pattern-build-result
+      bind chunks, chunks
+      bind has-pattern-syntax, has-pattern-syntax
+      bind plain-text, plain-pieces.join('')
+      bind has-escape, has-escape
+
+task is-unbounded-star-chunk, mark private
+  take chunk, like link-find-pattern-chunk
+  like boolean
+
+  sift chunk
+    case pattern-chunk-wild
+      take minimum
+      take maximum
+
+      case is-unequal(minimum, 0)
+        back false
+
+      sift maximum
+        case none
+          back true
+        case some
+          back false
+    miss
+      back false
+
+task build-pattern-constraint, mark private
+  take raw-chunks, like list, like link-find-pattern-chunk
+  take fuzzy, like boolean
+  take negate, like boolean
+  like link-find-constraint
+
+  flex start-index, 0
+  flex end-index, raw-chunks.length
+  flex has-start, false
+  flex has-end, false
+
+  case and(is-above(subtract(end-index, start-index), 1), is-unbounded-star-chunk(raw-chunks.get(start-index)))
+    save start-index, add(start-index, 1)
+    save has-start, true
+
+  case and(is-above(subtract(end-index, start-index), 1), is-unbounded-star-chunk(raw-chunks.get(subtract(end-index, 1))))
+    save end-index, subtract(end-index, 1)
+    save has-end, true
+
+  flex trimmed, like list, like link-find-pattern-chunk
+    make list
+
+  flex index, start-index
+
+  walk case, is-below(index, end-index)
+    trimmed.push(raw-chunks.get(index))
+    save index, add(index, 1)
+
+  flex part, like link-find-pattern-part
+    make pattern-part-exact
+
+  fork
+    case and(has-start, has-end)
+      save part, make pattern-part-anywhere
+    case has-start
+      save part, make pattern-part-start
+    case has-end
+      save part, make pattern-part-end
+    miss
+      save part, make pattern-part-exact
+
+  back
+    make constraint-pattern
+      bind chunks, trimmed
+      bind part, part
+      bind fuzzy, fuzzy
+      bind negate, negate
+
+# ---- Keyword Group Expansion (`[mi]`, `![mi]`, `(m|i)`, `!(m|i)`) ----
+
+task try-expand-keyword-group, mark private
+  take sequence-nodes, like list, like grammar-match
+  take outer-negate, like boolean
+  take diagnostics, like list, like parse-diagnostic
+  like maybe, like keyword-group-expansion
+
+  case is-unequal(sequence-nodes.length, 1)
+    back make none
+
+  firm wrapper, sequence-nodes.get(0)
+  flex inner-list, like list, like grammar-match
+    make list
+
+  fork
+    case or(is-equal(wrapper.rule-name, 'value-atom'), is-equal(wrapper.rule-name, 'negated-group-head'))
+      collect-ordered-children(wrapper, inner-list)
+    miss
+      inner-list.push(wrapper)
+
+  case is-equal(inner-list.length, 0)
+    back make none
+
+  firm atom, inner-list.get(0)
+
+  fork
+    case or(is-equal(atom.rule-name, 'char-class'), is-equal(atom.rule-name, 'negated-char-class'))
+      firm is-negated, or(outer-negate, is-equal(atom.rule-name, 'negated-char-class'))
+      firm set-items, shape-set-items(atom)
+
+      case is-equal(set-items.length, 0)
+        back make none
+
+      flex keywords, like list, like link-find-constraint
+        make list
+
+      walk set-items
+        take item
+
+        sift item
+          case pattern-chunk-text
+            take value
+            keywords.push
+              make constraint-keyword
+                bind value, value
+                bind negate, is-negated
+          case pattern-chunk-book
+            take name
+            keywords.push
+              make constraint-keyword
+                bind value, name
+                bind negate, is-negated
+          miss
+            true
+
+      flex group-mode, like link-find-case-mode
+        make case-mode-any
+
+      case is-negated
+        save group-mode, make case-mode-all
+
+      back
+        make some
+          bind value
+            make keyword-group-expansion
+              bind mode, group-mode
+              bind items, keywords
+
+    case or(is-equal(atom.rule-name, 'pattern-group'), is-equal(atom.rule-name, 'negated-pattern-group'))
+      firm is-negated, or(outer-negate, is-equal(atom.rule-name, 'negated-pattern-group'))
+      flex separators, like list, like grammar-match
+        make list
+
+      flex branch-nodes, like list, like grammar-match
+        make list
+
+      sift find-first-named-child(atom, 'group-body')
+        case some
+          take value, name body-node
+          collect-named-children
+            bind node, body-node
+            bind target-rule, 'group-separator'
+            bind output, separators
+          collect-named-children
+            bind node, body-node
+            bind target-rule, 'group-branch'
+            bind output, branch-nodes
+        case none
+          true
+
+      walk separators
+        take separator
+
+        case is-equal(separator.matched-text, ',')
+          push-diagnostic
+            bind diagnostics, diagnostics
+            bind code, 'invalid-keyword-group-separator'
+            bind message, 'A parenthesised keyword group combines with "|", not ","'
+            bind offset, separator.start-offset
+
+          back make none
+
+      case is-equal(branch-nodes.length, 0)
+        back make none
+
+      flex keywords, like list, like link-find-constraint
+        make list
+
+      walk branch-nodes
+        take branch-node
+
+        keywords.push
+          make constraint-keyword
+            bind value, branch-node.matched-text
+            bind negate, is-negated
+
+      flex group-mode, like link-find-case-mode
+        make case-mode-any
+
+      case is-negated
+        save group-mode, make case-mode-all
+
+      back
+        make some
+          bind value
+            make keyword-group-expansion
+              bind mode, group-mode
+              bind items, keywords
+
+    miss
+      back make none
+
+# Locate the rune offset of `'..'` inside `source`, or -1 if absent.
+task find-dots-rune-offset, mark private
+  take source, like text
+  like number
+
+  firm total, rune-count(source)
+  flex index, 0
+
+  walk case, is-below(add(index, 1), total)
+    case and(is-equal(rune-at(source, index), '.'), is-equal(rune-at(source, add(index, 1)), '.'))
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+# ---- Range Shaping ----
+
+task shape-range-node, mark private
+  take range-node, like grammar-match
+  take value-kind, like link-find-value-kind
+  take min-exclusive, like boolean
+  take max-exclusive, like boolean
+  take diagnostics, like list, like parse-diagnostic
+  like maybe, like link-find-constraint
+
+  # Extract min and max bound text by comparing each `range-bound` start-offset against `'..'`.
+  flex min-text, like maybe, like text
+    make none
+  flex max-text, like maybe, like text
+    make none
+  firm dots-relative, find-dots-rune-offset(range-node.matched-text)
+  firm dots-absolute, add(range-node.start-offset, dots-relative)
+
+  flex ordered, like list, like grammar-match
+    make list
+
+  collect-ordered-children(range-node, ordered)
+
+  walk ordered
+    take child
+
+    case is-equal(child.rule-name, 'range-bound')
+      fork
+        case and(is-minimum(dots-relative, 0), is-above(child.start-offset, dots-absolute))
+          save max-text
+            make some
+              bind value, child.matched-text
+        miss
+          save min-text
+            make some
+              bind value, child.matched-text
+
+  # Determine whether this is a date, integer, or decimal range
+  flex is-date-range, false
+  flex is-integer-range, false
+
+  sift value-kind
+    case value-kind-date
+      save is-date-range, true
+    case value-kind-integer
+      save is-integer-range, true
+    case value-kind-index
+      save is-integer-range, true
+    miss
+      true
+
+  # Also detect ISO date range automatically in untyped hoisted mode
+  sift min-text
+    case some
+      take value, name text-value
+
+      case is-valid-iso-date(text-value)
+        save is-date-range, true
+    case none
+      true
+
+  sift max-text
+    case some
+      take value, name text-value
+
+      case is-valid-iso-date(text-value)
+        save is-date-range, true
+    case none
+      true
+
+  case is-date-range
+    flex min-date, like maybe, like link-find-date-bound
+      make none
+    flex max-date, like maybe, like link-find-date-bound
+      make none
+
+    sift min-text
+      case some
+        take value, name text-value
+
+        case is-unequal(to-lower-case(text-value), 'n')
+          save min-date
+            make some
+              bind value
+                make link-find-date-bound
+                  bind value, text-value
+                  bind exclusive, min-exclusive
+      case none
+        true
+
+    sift max-text
+      case some
+        take value, name text-value
+
+        case is-unequal(to-lower-case(text-value), 'n')
+          save max-date
+            make some
+              bind value
+                make link-find-date-bound
+                  bind value, text-value
+                  bind exclusive, max-exclusive
+      case none
+        true
+
+    back
+      make some
+        bind value
+          make constraint-date-range
+            bind minimum, min-date
+            bind maximum, max-date
+
+  case is-integer-range
+    flex min-int, like maybe, like link-find-integer-bound
+      make none
+    flex max-int, like maybe, like link-find-integer-bound
+      make none
+
+    sift min-text
+      case some
+        take value, name text-value
+
+        sift parse-integer-with-magnitude(text-value)
+          case some
+            take value, name parsed
+            save min-int
+              make some
+                bind value
+                  make link-find-integer-bound
+                    bind value, parsed
+                    bind exclusive, min-exclusive
+          case none
+            true
+      case none
+        true
+
+    sift max-text
+      case some
+        take value, name text-value
+
+        sift parse-integer-with-magnitude(text-value)
+          case some
+            take value, name parsed
+            save max-int
+              make some
+                bind value
+                  make link-find-integer-bound
+                    bind value, parsed
+                    bind exclusive, max-exclusive
+          case none
+            true
+      case none
+        true
+
+    back
+      make some
+        bind value
+          make constraint-integer-range
+            bind minimum, min-int
+            bind maximum, max-int
+
+  flex min-num, like maybe, like link-find-number-bound
+    make none
+  flex max-num, like maybe, like link-find-number-bound
+    make none
+
+  sift min-text
+    case some
+      take value, name text-value
+
+      sift parse-decimal-with-magnitude(text-value)
+        case some
+          take value, name parsed
+          save min-num
+            make some
+              bind value
+                make link-find-number-bound
+                  bind value, parsed
+                  bind exclusive, min-exclusive
+        case none
+          true
+    case none
+      true
+
+  sift max-text
+    case some
+      take value, name text-value
+
+      sift parse-decimal-with-magnitude(text-value)
+        case some
+          take value, name parsed
+          save max-num
+            make some
+              bind value
+                make link-find-number-bound
+                  bind value, parsed
+                  bind exclusive, max-exclusive
+        case none
+          true
+    case none
+      true
+
+  back
+    make some
+      bind value
+        make constraint-number-range
+          bind minimum, min-num
+          bind maximum, max-num
+
+task shape-bracketed-range, mark private
+  take node, like grammar-match
+  take value-kind, like link-find-value-kind
+  take diagnostics, like list, like parse-diagnostic
+  like maybe, like link-find-constraint
+
+  flex min-exclusive, false
+  flex max-exclusive, false
+
+  sift find-first-named-child(node, 'range-open-bracket')
+    case some
+      take value, name open-node
+
+      case is-equal(open-node.matched-text, '(')
+        save min-exclusive, true
+    case none
+      true
+
+  sift find-first-named-child(node, 'range-close-bracket')
+    case some
+      take value, name close-node
+
+      case is-equal(close-node.matched-text, ')')
+        save max-exclusive, true
+    case none
+      true
+
+  back
+    shape-range-node
+      bind range-node, node
+      bind value-kind, value-kind
+      bind min-exclusive, min-exclusive
+      bind max-exclusive, max-exclusive
+      bind diagnostics, diagnostics
+
+# ---- Scalar Value Conversion ----
+
+task is-null-word, mark private
+  take built, like pattern-build-result
+  take negate, like boolean
+  take fuzzy, like boolean
+  like boolean
+
+  case or(negate, fuzzy, built.has-escape, built.has-pattern-syntax)
+    back false
+
+  firm lowered, to-lower-case(built.plain-text)
+
+  back or(is-equal(lowered, 'none'), is-equal(built.plain-text, '-'))
+
+task convert-atoms-to-constraint
+  mark private
+  mark roam
+  take atom-nodes, like list, like grammar-match
+  take value-kind, like link-find-value-kind
+  take negate, like boolean
+  take fuzzy, like boolean
+  take offset, like number
+  take diagnostics, like list, like parse-diagnostic
+  like maybe, like link-find-constraint
+
+  firm built, shape-atom-list(atom-nodes)
+
+  case is-null-word(built, negate, fuzzy)
+    back make none
+
+  sift value-kind
+    case value-kind-boolean
+      firm lowered, to-lower-case(built.plain-text)
+
+      fork
+        case or(is-equal(lowered, 'yes'), is-equal(lowered, 'true'), is-equal(lowered, '1'))
+          back
+            make some
+              bind value
+                make constraint-boolean
+                  bind value, true
+                  bind negate, negate
+        case or(is-equal(lowered, 'no'), is-equal(lowered, 'false'), is-equal(lowered, '0'))
+          back
+            make some
+              bind value
+                make constraint-boolean
+                  bind value, false
+                  bind negate, negate
+        miss
+          push-diagnostic
+            bind diagnostics, diagnostics
+            bind code, 'invalid-boolean'
+            bind message, 'A boolean value must be "yes", "no", "true", "false", "1", or "0", not "{built.plain-text}"'
+            bind offset, offset
+
+          back make none
+
+    case value-kind-integer
+      sift parse-integer-with-magnitude(built.plain-text)
+        case some
+          take value, name parsed
+          back
+            make some
+              bind value
+                make constraint-integer
+                  bind value, parsed
+                  bind negate, negate
+        case none
+          push-diagnostic
+            bind diagnostics, diagnostics
+            bind code, 'invalid-integer'
+            bind message, 'Expected integer value, got "{built.plain-text}"'
+            bind offset, offset
+
+          back make none
+
+    case value-kind-index
+      sift parse-integer-with-magnitude(built.plain-text)
+        case some
+          take value, name parsed
+          back
+            make some
+              bind value
+                make constraint-index
+                  bind value, parsed
+                  bind negate, negate
+        case none
+          push-diagnostic
+            bind diagnostics, diagnostics
+            bind code, 'invalid-index'
+            bind message, 'Expected index value, got "{built.plain-text}"'
+            bind offset, offset
+
+          back make none
+
+    case value-kind-decimal
+      sift parse-decimal-with-magnitude(built.plain-text)
+        case some
+          take value, name parsed
+          back
+            make some
+              bind value
+                make constraint-number
+                  bind value, parsed
+                  bind negate, negate
+        case none
+          push-diagnostic
+            bind diagnostics, diagnostics
+            bind code, 'invalid-number'
+            bind message, 'Expected decimal number, got "{built.plain-text}"'
+            bind offset, offset
+
+          back make none
+
+    case value-kind-keyword
+      back
+        make some
+          bind value
+            make constraint-keyword
+              bind value, built.plain-text
+              bind negate, negate
+
+    case value-kind-date
+      case not(is-valid-iso-date(built.plain-text))
+        push-diagnostic
+          bind diagnostics, diagnostics
+          bind code, 'invalid-date'
+          bind message, 'Expected ISO date (YYYY-MM-DD), got "{built.plain-text}"'
+          bind offset, offset
+
+        back make none
+
+      back
+        make some
+          bind value
+            make constraint-date
+              bind value, built.plain-text
+              bind negate, negate
+
+    miss
+      case or(built.has-pattern-syntax, fuzzy, negate)
+        back
+          make some
+            bind value
+              build-pattern-constraint
+                bind raw-chunks, built.chunks
+                bind fuzzy, fuzzy
+                bind negate, negate
+
+      back
+        make some
+          bind value
+            make constraint-string
+              bind value, built.plain-text
+
+# ---- List Constraint Shaping ----
+
+task collect-sequence-atoms, mark private
+  take node, like grammar-match
+  like list, like grammar-match
+
+  flex raw-children, like list, like grammar-match
+    make list
+
+  collect-ordered-children(node, raw-children)
+
+  flex atoms, like list, like grammar-match
+    make list
+
+  walk raw-children
+    take child
+
+    case or(is-equal(child.rule-name, 'value-atom'), is-equal(child.rule-name, 'value-inner-space'), is-equal(child.rule-name, 'negated-group-head'))
+      atoms.push(child)
+
+  back atoms
+
+task shape-list-constraint
+  mark private
+  mark roam
+  take node, like grammar-match
+  take value-kind, like link-find-value-kind
+  take diagnostics, like list, like parse-diagnostic
+  like maybe, like link-find-constraint
+
+  flex is-negated, false
+
+  sift find-first-named-child(node, 'list-negate')
+    case some
+      save is-negated, true
+    case none
+      true
+
+  flex items, like list, like link-find-constraint
+    make list
+
+  flex entry-nodes, like list, like grammar-match
+    make list
+
+  sift find-first-named-child(node, 'list-body')
+    case some
+      take value, name body-node
+
+      sift find-first-named-child(body-node, 'list-with-comma')
+        case some
+          take value, name comma-node
+          collect-named-children
+            bind node, comma-node
+            bind target-rule, 'list-entry'
+            bind output, entry-nodes
+        case none
+          sift find-first-named-child(body-node, 'list-single-spread')
+            case some
+              take value, name spread-wrap
+              entry-nodes.push(spread-wrap)
+            case none
+              true
+    case none
+      true
+
+  flex last-was-range, false
+
+  walk entry-nodes
+    take entry-node
+
+    flex children, like list, like grammar-match
+      make list
+
+    collect-ordered-children(entry-node, children)
+
+    case is-above(children.length, 0)
+      firm leaf, children.get(0)
+
+      sift leaf.rule-name
+        case 'spread-token'
+          case last-was-range
+            push-diagnostic
+              bind diagnostics, diagnostics
+              bind code, 'consecutive-list-ranges'
+              bind message, 'Cannot have consecutive range items in list'
+              bind offset, leaf.start-offset
+
+          firm zero-bound
+            make link-find-integer-bound
+              bind value, 0
+              bind exclusive, false
+
+          firm no-max, like maybe, like link-find-integer-bound
+            make none
+
+          items.push
+            make constraint-integer-range
+              bind minimum
+                make some
+                  bind value, zero-bound
+              bind maximum, no-max
+
+          save last-was-range, true
+
+        case 'bare-range'
+          case last-was-range
+            push-diagnostic
+              bind diagnostics, diagnostics
+              bind code, 'consecutive-list-ranges'
+              bind message, 'Cannot have consecutive range items in list'
+              bind offset, leaf.start-offset
+
+          firm integer-kind, make value-kind-integer
+
+          sift shape-range-node(leaf, integer-kind, false, false, diagnostics)
+            case some
+              take value, name range-constraint
+              items.push(range-constraint)
+            case none
+              true
+
+          save last-was-range, true
+
+        case 'negated-group-value'
+          firm atoms, collect-sequence-atoms(leaf)
+
+          sift value-kind
+            case value-kind-keyword
+              sift try-expand-keyword-group(atoms, false, diagnostics)
+                case some
+                  push-diagnostic
+                    bind diagnostics, diagnostics
+                    bind code, 'keyword-group-in-list'
+                    bind message, 'A keyword group cannot appear inside a list'
+                    bind offset, leaf.start-offset
+                case none
+                  sift convert-atoms-to-constraint(atoms, value-kind, false, false, leaf.start-offset, diagnostics)
+                    case some
+                      take value, name converted
+                      items.push(converted)
+                    case none
+                      true
+            miss
+              sift convert-atoms-to-constraint(atoms, value-kind, false, false, leaf.start-offset, diagnostics)
+                case some
+                  take value, name converted
+                  items.push(converted)
+                case none
+                  true
+
+          save last-was-range, false
+
+        case 'value-prefix-term'
+          flex item-negate, false
+          flex item-fuzzy, false
+
+          sift find-first-named-child(leaf, 'value-negate')
+            case some
+              save item-negate, true
+            case none
+              true
+
+          sift find-first-named-child(leaf, 'value-fuzzy')
+            case some
+              save item-fuzzy, true
+            case none
+              true
+
+          sift find-first-named-child(leaf, 'value-atom-sequence')
+            case some
+              take value, name seq-node
+              firm atoms, collect-sequence-atoms(seq-node)
+
+              sift value-kind
+                case value-kind-keyword
+                  sift try-expand-keyword-group(atoms, item-negate, diagnostics)
+                    case some
+                      push-diagnostic
+                        bind diagnostics, diagnostics
+                        bind code, 'keyword-group-in-list'
+                        bind message, 'A keyword group cannot appear inside a list'
+                        bind offset, leaf.start-offset
+                    case none
+                      sift convert-atoms-to-constraint(atoms, value-kind, item-negate, item-fuzzy, leaf.start-offset, diagnostics)
+                        case some
+                          take value, name converted
+                          items.push(converted)
+                        case none
+                          true
+                miss
+                  sift convert-atoms-to-constraint(atoms, value-kind, item-negate, item-fuzzy, leaf.start-offset, diagnostics)
+                    case some
+                      take value, name converted
+                      items.push(converted)
+                    case none
+                      true
+            case none
+              true
+
+          save last-was-range, false
+
+        miss
+          save last-was-range, false
+
+  back
+    make some
+      bind value
+        make constraint-pattern-list
+          bind items, items
+          bind negate, is-negated
+
+# ---- Value Expression and Object Mode Shaping ----
+
+task shape-value-expression
+  mark private
+  mark roam
+  take expr-node, like grammar-match
+  take value-kind, like link-find-value-kind
+  take child-fields, like list, like link-find-field-schema
+  take diagnostics, like list, like parse-diagnostic
+  like link-find-case
+
+  flex item-nodes, like list, like grammar-match
+    make list
+
+  collect-named-children
+    bind node, expr-node
+    bind target-rule, 'value-item'
+    bind output, item-nodes
+
+  flex separator-nodes, like list, like grammar-match
+    make list
+
+  collect-named-children
+    bind node, expr-node
+    bind target-rule, 'value-separator'
+    bind output, separator-nodes
+
+  flex case-mode, like link-find-case-mode
+    make case-mode-all
+
+  walk separator-nodes
+    take separator
+
+    case is-equal(separator.matched-text, '|')
+      save case-mode, make case-mode-any
+
+  flex items, like list, like link-find-constraint
+    make list
+
+  firm is-single-item, is-equal(item-nodes.length, 1)
+
+  walk item-nodes
+    take item-node
+
+    flex children, like list, like grammar-match
+      make list
+
+    collect-ordered-children(item-node, children)
+
+    case is-above(children.length, 0)
+      firm leaf, children.get(0)
+
+      sift leaf.rule-name
+        case 'object-constraint'
+          items.push(shape-object-constraint(leaf, child-fields, diagnostics))
+
+        case 'bracketed-range'
+          sift shape-bracketed-range(leaf, value-kind, diagnostics)
+            case some
+              take value, name constraint
+              items.push(constraint)
+            case none
+              true
+
+        case 'list-constraint'
+          sift shape-list-constraint(leaf, value-kind, diagnostics)
+            case some
+              take value, name constraint
+              items.push(constraint)
+            case none
+              true
+
+        case 'bare-range'
+          sift shape-range-node(leaf, value-kind, false, false, diagnostics)
+            case some
+              take value, name constraint
+              items.push(constraint)
+            case none
+              true
+
+        case 'negated-group-value'
+          firm atoms, collect-sequence-atoms(leaf)
+
+          sift value-kind
+            case value-kind-keyword
+              sift try-expand-keyword-group(atoms, false, diagnostics)
+                case some
+                  take value, name group
+
+                  fork
+                    case not(is-single-item)
+                      push-diagnostic
+                        bind diagnostics, diagnostics
+                        bind code, 'mixed-keyword-group'
+                        bind message, 'A keyword group must be the whole value'
+                        bind offset, leaf.start-offset
+                    miss
+                      save case-mode, group.mode
+
+                      walk group.items
+                        take keyword-item
+
+                        items.push(keyword-item)
+                case none
+                  sift convert-atoms-to-constraint(atoms, value-kind, false, false, leaf.start-offset, diagnostics)
+                    case some
+                      take value, name constraint
+                      items.push(constraint)
+                    case none
+                      true
+            miss
+              sift convert-atoms-to-constraint(atoms, value-kind, false, false, leaf.start-offset, diagnostics)
+                case some
+                  take value, name constraint
+                  items.push(constraint)
+                case none
+                  true
+
+        case 'value-prefix-term'
+          flex item-negate, false
+          flex item-fuzzy, false
+
+          sift find-first-named-child(leaf, 'value-negate')
+            case some
+              save item-negate, true
+            case none
+              true
+
+          sift find-first-named-child(leaf, 'value-fuzzy')
+            case some
+              save item-fuzzy, true
+            case none
+              true
+
+          sift find-first-named-child(leaf, 'value-atom-sequence')
+            case some
+              take value, name seq-node
+              firm atoms, collect-sequence-atoms(seq-node)
+
+              sift value-kind
+                case value-kind-keyword
+                  sift try-expand-keyword-group(atoms, item-negate, diagnostics)
+                    case some
+                      take value, name group
+
+                      fork
+                        case not(is-single-item)
+                          push-diagnostic
+                            bind diagnostics, diagnostics
+                            bind code, 'mixed-keyword-group'
+                            bind message, 'A keyword group must be the whole value'
+                            bind offset, leaf.start-offset
+                        miss
+                          save case-mode, group.mode
+
+                          walk group.items
+                            take keyword-item
+
+                            items.push(keyword-item)
+                    case none
+                      sift convert-atoms-to-constraint(atoms, value-kind, item-negate, item-fuzzy, leaf.start-offset, diagnostics)
+                        case some
+                          take value, name constraint
+                          items.push(constraint)
+                        case none
+                          true
+                miss
+                  sift convert-atoms-to-constraint(atoms, value-kind, item-negate, item-fuzzy, leaf.start-offset, diagnostics)
+                    case some
+                      take value, name constraint
+                      items.push(constraint)
+                    case none
+                      true
+            case none
+              true
+
+        case 'bare-null-bang'
+          true
+
+        miss
+          true
+
+  back
+    make link-find-case
+      bind mode, case-mode
+      bind items, items
+
+task shape-object-constraint
+  mark private
+  mark roam
+  take object-node, like grammar-match
+  take fields, like list, like link-find-field-schema
+  take diagnostics, like list, like parse-diagnostic
+  like link-find-constraint
+
+  flex entry-nodes, like list, like grammar-match
+    make list
+
+  sift find-first-named-child(object-node, 'object-entries')
+    case some
+      take value, name entries-node
+      collect-named-children
+        bind node, entries-node
+        bind target-rule, 'object-entry'
+        bind output, entry-nodes
+    case none
+      true
+
+  flex entries, like list, like link-find-object-entry
+    make list
+
+  walk entry-nodes
+    take entry-node
+
+    flex property-key, ''
+
+    sift find-first-named-child(entry-node, 'property-name')
+      case some
+        take value, name name-node
+        save property-key, name-node.matched-text
+      case none
+        true
+
+    flex field-kind, like link-find-value-kind
+      make value-kind-string
+
+    flex child-fields, like list, like link-find-field-schema
+      make list
+
+    sift lookup-field-schema(fields, property-key)
+      case some
+        take value, name field-schema
+        save field-kind, field-schema.value-kind
+        save child-fields, field-schema.children
+      case none
+        true
+
+    flex constraints, empty-link-find-case()
+
+    sift find-first-named-child(entry-node, 'value-expression')
+      case some
+        take value, name value-node
+        save constraints
+          shape-value-expression
+            bind expr-node, value-node
+            bind value-kind, field-kind
+            bind child-fields, child-fields
+            bind diagnostics, diagnostics
+      case none
+        true
+
+    entries.push
+      make link-find-object-entry
+        bind key, property-key
+        bind constraints, constraints
+
+  back
+    make constraint-object
+      bind entries, entries
+
+task merge-and-group-objects
+  mark private
+  mark roam
+  take group-node, like grammar-match
+  take fields, like list, like link-find-field-schema
+  take diagnostics, like list, like parse-diagnostic
+  like link-find-constraint
+
+  flex object-nodes, like list, like grammar-match
+    make list
+
+  collect-named-children
+    bind node, group-node
+    bind target-rule, 'object-constraint'
+    bind output, object-nodes
+
+  flex merged-entries, like list, like link-find-object-entry
+    make list
+
+  flex key-positions
+    like hash
+      like text
+      like number
+    make hash
+
+  walk object-nodes
+    take object-node
+
+    firm parsed-object, shape-object-constraint(object-node, fields, diagnostics)
+
+    sift parsed-object
+      case constraint-object
+        take entries
+
+        walk entries
+          take entry
+
+          fork
+            case key-positions.has(entry.key)
+              firm existing-index, key-positions.get(entry.key)
+              firm existing-entry, merged-entries.get(existing-index)
+              flex combined-items, like list, like link-find-constraint
+                make list
+
+              walk existing-entry.constraints.items
+                take old-item
+
+                combined-items.push(old-item)
+
+              walk entry.constraints.items
+                take new-item
+
+                combined-items.push(new-item)
+
+              merged-entries.set
+                existing-index
+                make link-find-object-entry
+                  bind key, entry.key
+                  bind constraints
+                    make link-find-case
+                      bind mode, existing-entry.constraints.mode
+                      bind items, combined-items
+            miss
+              key-positions.set(entry.key, merged-entries.length)
+              merged-entries.push(entry)
+      miss
+        true
+
+  back
+    make constraint-object
+      bind entries, merged-entries
+
+task shape-object-or-expression
+  mark private
+  mark roam
+  take or-node, like grammar-match
+  take fields, like list, like link-find-field-schema
+  take diagnostics, like list, like parse-diagnostic
+  like link-find-case
+
+  flex group-nodes, like list, like grammar-match
+    make list
+
+  collect-named-children
+    bind node, or-node
+    bind target-rule, 'object-and-group'
+    bind output, group-nodes
+
+  flex groups, like list, like link-find-constraint
+    make list
+
+  walk group-nodes
+    take group-node
+
+    groups.push(merge-and-group-objects(group-node, fields, diagnostics))
+
+  back
+    make link-find-case
+      bind mode, make case-mode-any
+      bind items, groups
+
+# ---- Public Parse Entry Points ----
+
+# Parse a `?sort=` parameter (`text+,score-,name`) via the
+# declarative Packrat PEG grammar engine.
+task parse-link-find-sort, mark roam
+  take source, like text
+  like parse-outcome, like list, like link-find-sort
+
+  case is-equal(source.trim(), '')
+    flex empty-sorts, like list, like link-find-sort
+      make list
+
+    back make-parse-okay(empty-sorts)
+
+  firm outcome, run-grammar-engine(link-find-sort-engine(), source)
+
+  sift outcome.value
+    case some
+      take value, name root-match
+
+      case is-above(outcome.diagnostics.length, 0)
+        back make-parse-failure(outcome.diagnostics)
+
+      flex entry-nodes, like list, like grammar-match
+        make list
+
+      sift find-first-named-child(root-match, 'sort-field-list')
+        case some
+          take value, name list-node
+          collect-named-children
+            bind node, list-node
+            bind target-rule, 'sort-entry'
+            bind output, entry-nodes
+        case none
+          true
+
+      flex entries, like list, like link-find-sort
+        make list
+
+      walk entry-nodes
+        take entry-node
+
+        flex field-name, ''
+
+        sift find-first-named-child(entry-node, 'sort-field-name')
+          case some
+            take value, name name-node
+            save field-name, name-node.matched-text.trim()
+          case none
+            true
+
+        flex direction, like link-find-flow
+          make flow-ascending
+
+        sift find-first-named-child(entry-node, 'sort-direction')
+          case some
+            take value, name direction-node
+
+            case is-equal(direction-node.matched-text, '-')
+              save direction, make flow-descending
+          case none
+            true
+
+        case is-unequal(field-name, '')
+          entries.push
+            make link-find-sort
+              bind name, field-name
+              bind flow, direction
+
+      back make-parse-okay(entries)
+
+    case none
+      back make-parse-failure(outcome.diagnostics)
+
+# Parse an explicit Hoisted mode bare value expression
+# (`english|spanish`, `hello*,*world`, `5..10`, `~helo`, `yes`)
+# with a given `link-find-value-kind`.
+task parse-link-find-hoisted, mark roam
+  take source, like text
+  take value-kind, like link-find-value-kind
+  like parse-outcome, like link-find-case
+
+  firm trimmed, source.trim()
+
+  case is-equal(trimmed, '')
+    back make-parse-okay(empty-link-find-case())
+
+  firm outcome, run-grammar-engine(link-find-hoisted-engine(), trimmed)
+
+  sift outcome.value
+    case some
+      take value, name root-match
+
+      case is-above(outcome.diagnostics.length, 0)
+        back make-parse-failure(outcome.diagnostics)
+
+      flex diagnostics, like list, like parse-diagnostic
+        make list
+
+      flex empty-children, like list, like link-find-field-schema
+        make list
+
+      firm shaped
+        shape-value-expression
+          bind expr-node, root-match
+          bind value-kind, value-kind
+          bind child-fields, empty-children
+          bind diagnostics, diagnostics
+
+      case is-above(diagnostics.length, 0)
+        back make-parse-failure(diagnostics)
+
+      back make-parse-okay(shaped)
+
+    case none
+      back make-parse-failure(outcome.diagnostics)
+
+# Parse a `?test=` constraint string in either Object mode
+# (auto-detected when object-shaped) or Hoisted mode.
+task parse-link-find-test, mark roam
+  take source, like text
+  take schema, like link-find-schema
+    fall empty-link-find-schema()
+  like parse-outcome, like link-find-case
+
+  case is-equal(source.trim(), '')
+    back make-parse-okay(empty-link-find-case())
+
+  firm outcome, run-grammar-engine(link-find-test-engine(), source)
+
+  sift outcome.value
+    case some
+      take value, name root-match
+
+      case is-above(outcome.diagnostics.length, 0)
+        back make-parse-failure(outcome.diagnostics)
+
+      flex diagnostics, like list, like parse-diagnostic
+        make list
+
+      sift find-first-named-child(root-match, 'test-body')
+        case some
+          take value, name body-node
+
+          sift find-first-named-child(body-node, 'object-or-expression')
+            case some
+              take value, name or-node
+              firm shaped
+                shape-object-or-expression
+                  bind or-node, or-node
+                  bind fields, schema.fields
+                  bind diagnostics, diagnostics
+
+              case is-above(diagnostics.length, 0)
+                back make-parse-failure(diagnostics)
+
+              back make-parse-okay(shaped)
+
+            case none
+              sift find-first-named-child(body-node, 'value-expression')
+                case some
+                  take value, name value-node
+                  firm shaped
+                    shape-value-expression
+                      bind expr-node, value-node
+                      bind value-kind, make value-kind-string
+                      bind child-fields, schema.fields
+                      bind diagnostics, diagnostics
+
+                  case is-above(diagnostics.length, 0)
+                    back make-parse-failure(diagnostics)
+
+                  back make-parse-okay(shaped)
+
+                case none
+                  back make-parse-okay(empty-link-find-case())
+
+        case none
+          back make-parse-okay(empty-link-find-case())
+
+    case none
+      back make-parse-failure(outcome.diagnostics)
+
+# ---- Flat Parameter Hoisting & Full URL Query Parsing ----
+
+task is-reserved-parameter, mark private
+  take name, like text
+  like boolean
+
+  sift name
+    case 'test'
+      back true
+    case 'sort'
+      back true
+    case 'size'
+      back true
+    case 'list'
+      back true
+    case 'page'
+      back true
+    miss
+      back false
+
+# Hoist flat URL query parameters (`?family=indo-european&sounds=p,t`)
+# into a single `test=(family:indo-european;sounds:p,t)` parameter
+# when `test` is not already present, collapsing repeated keys with `,`.
+task hoist-link-find-parameters, mark roam
+  take parameters, like list, like link-find-parameter
+  like list, like link-find-parameter
+
+  walk parameters
+    take parameter
+
+    case and(is-equal(parameter.key, 'test'), is-unequal(parameter.value, ''))
+      back parameters
+
+  flex grouped-keys, like list, like text
+    make list
+
+  flex grouped-values
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk parameters
+    take parameter
+
+    case and(not(is-reserved-parameter(parameter.key)), is-unequal(parameter.value, ''))
+      fork
+        case grouped-values.has(parameter.key)
+          firm bucket, grouped-values.get(parameter.key)
+          bucket.push(parameter.value)
+        miss
+          flex created, like list, like text
+            make list
+
+          created.push(parameter.value)
+          grouped-values.set(parameter.key, created)
+          grouped-keys.push(parameter.key)
+
+  case is-equal(grouped-keys.length, 0)
+    back parameters
+
+  flex segments, like list, like text
+    make list
+
+  walk grouped-keys
+    take key
+
+    firm values, grouped-values.get(key)
+    firm joined-values, values.join(',')
+    segments.push('{key}:{joined-values}')
+
+  flex result, like list, like link-find-parameter
+    make list
+
+  firm joined-segments, segments.join(';')
+
+  result.push
+    make link-find-parameter
+      bind key, 'test'
+      bind value, '({joined-segments})'
+
+  walk parameters
+    take parameter
+
+    case and(is-reserved-parameter(parameter.key), is-unequal(parameter.key, 'test'), is-unequal(parameter.value, ''))
+      result.push(parameter)
+
+  back result
+
+task parse-positive-or-zero-integer, mark private
+  take raw-value, like text
+  take fallback-value, like number
+  like number
+
+  firm trimmed, raw-value.trim()
+
+  case is-equal(trimmed, '')
+    back fallback-value
+
+  sift read-number(trimmed)
+    case some
+      take value, name parsed
+      firm whole, to-number(parsed)
+
+      case is-equal(parsed, to-decimal(whole))
+        back whole
+
+      back fallback-value
+    case none
+      back fallback-value
+
+# Parse a list of decoded query parameters into a `link-find` record.
+task parse-link-find-parameters, mark roam
+  take parameters, like list, like link-find-parameter
+  take schema, like link-find-schema
+    fall empty-link-find-schema()
+  like parse-outcome, like link-find
+
+  firm hoisted, hoist-link-find-parameters(parameters)
+
+  flex test-input, ''
+  flex sort-input, ''
+  flex size-input, ''
+  flex list-input, ''
+
+  walk hoisted
+    take parameter
+
+    sift parameter.key
+      case 'test'
+        save test-input, parameter.value
+      case 'sort'
+        save sort-input, parameter.value
+      case 'size'
+        save size-input, parameter.value
+      case 'list'
+        save list-input, parameter.value
+      miss
+        true
+
+  flex test-case, empty-link-find-case()
+
+  case is-unequal(test-input, '')
+    firm test-outcome, parse-link-find-test(test-input, schema)
+
+    case not(test-outcome.is-okay())
+      back make-parse-failure(test-outcome.diagnostics)
+
+    sift test-outcome.value
+      case some
+        take value, name parsed-test
+        save test-case, parsed-test
+      case none
+        true
+
+  flex sort-entries, like list, like link-find-sort
+    make list
+
+  case is-unequal(sort-input, '')
+    firm sort-outcome, parse-link-find-sort(sort-input)
+
+    case not(sort-outcome.is-okay())
+      back make-parse-failure(sort-outcome.diagnostics)
+
+    sift sort-outcome.value
+      case some
+        take value, name parsed-sort
+        save sort-entries, parsed-sort
+      case none
+        true
+
+  firm size-value, parse-positive-or-zero-integer(size-input, 50)
+  firm list-value, parse-positive-or-zero-integer(list-input, 0)
+
+  flex empty-book, like list, like link-find-book-entry
+    make list
+
+  back
+    make-parse-okay
+      make link-find
+        bind size, size-value
+        bind list, list-value
+        bind test, test-case
+        bind sort, sort-entries
+        bind book, empty-book
+
+# Parse a full URL query string (`?test=...&sort=...&size=25&list=2`
+# or hoisted flat params `?family=indo-european&sounds=p,t`) via
+# the declarative Packrat PEG grammar engine.
+task parse-link-find, mark roam
+  take query-string, like text
+  take schema, like link-find-schema
+    fall empty-link-find-schema()
+  like parse-outcome, like link-find
+
+  case or(is-equal(query-string, ''), is-equal(query-string, '?'))
+    flex empty-parameters, like list, like link-find-parameter
+      make list
+
+    back parse-link-find-parameters(empty-parameters, schema)
+
+  firm outcome, run-grammar-engine(link-find-query-engine(), query-string)
+
+  sift outcome.value
+    case some
+      take value, name root-match
+
+      case is-above(outcome.diagnostics.length, 0)
+        back make-parse-failure(outcome.diagnostics)
+
+      flex pair-nodes, like list, like grammar-match
+        make list
+
+      sift find-first-named-child(root-match, 'query-pair-list')
+        case some
+          take value, name list-node
+          collect-named-children
+            bind node, list-node
+            bind target-rule, 'query-pair'
+            bind output, pair-nodes
+        case none
+          true
+
+      flex parameters, like list, like link-find-parameter
+        make list
+
+      walk pair-nodes
+        take pair-node
+
+        flex raw-key, ''
+        flex raw-value, ''
+
+        sift find-first-named-child(pair-node, 'query-key')
+          case some
+            take value, name key-node
+            save raw-key, key-node.matched-text
+          case none
+            true
+
+        sift find-first-named-child(pair-node, 'query-value')
+          case some
+            take value, name value-node
+            save raw-value, value-node.matched-text
+          case none
+            true
+
+        parameters.push
+          make link-find-parameter
+            bind key, decode-query-component(raw-key)
+            bind value, decode-query-component(raw-value)
+
+      back parse-link-find-parameters(parameters, schema)
+
+    case none
+      back make-parse-failure(outcome.diagnostics)

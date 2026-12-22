@@ -1,0 +1,148 @@
+# Unit and adversarial tests for `@tool/data/format/common`.
+
+load @term/base/bytes
+  find allocate
+  find equals, name bytes-equals
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+
+load @term/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+
+load @term/base/list
+  find list
+
+load ../../deck/data/code/format/common
+  find align-up-safe
+  find build-split-block-bloom
+  find compare-bytes-lex
+  find compress-zstd-canonical
+  find compute-xxh64
+  find decode-uleb128-u32
+  find decompress-zstd-exact
+  find empty-xxh64
+  find encode-be-key-8
+  find is-valid-key-kind-pairing
+  find make-word-64
+  find split-block-bloom-contains
+  find word-64-add
+  find word-64-compare
+  find word-64-equal
+  find word-64-from-number
+  find word-64-subtract
+  find word-64-to-safe-number
+  find write-uleb128-u32
+  find zigzag-decode-64
+  find zigzag-encode-64
+
+test 'format common: word-64 arithmetic, zigzag64 bijection, and safe >4GiB alignment'
+  firm a, make-word-64(1, 4294967295)
+  firm b, make-word-64(0, 1)
+  firm sum, word-64-add(a, b)
+  want is-equal(sum.high, 2)
+  want is-equal(sum.low, 0)
+
+  firm diff, word-64-subtract(sum, b)
+  want word-64-equal(diff, a)
+
+  # ZigZag64 exact edge vectors: 0 -> 0, -1 -> 1, +1 -> 2, -2 -> 3, i64::MIN -> u64::MAX
+  firm zero-64, make-word-64(0, 0)
+  firm minus-one, make-word-64(4294967295, 4294967295)
+  firm plus-one, make-word-64(0, 1)
+  firm i64-min, make-word-64(2147483648, 0)
+  firm u64-max, make-word-64(4294967295, 4294967295)
+
+  want word-64-equal(zigzag-encode-64(zero-64), zero-64)
+  want word-64-equal(zigzag-encode-64(minus-one), plus-one)
+  want word-64-equal(zigzag-encode-64(plus-one), make-word-64(0, 2))
+  want word-64-equal(zigzag-encode-64(i64-min), u64-max)
+  want word-64-equal(zigzag-decode-64(zigzag-encode-64(minus-one)), minus-one)
+  want word-64-equal(zigzag-decode-64(zigzag-encode-64(i64-min)), i64-min)
+
+  # Safe alignment above 4 GiB (where 32-bit JS bitwise masks corrupt offsets).
+  firm five-gib-plus-one, add(5368709120, 1)
+  want is-equal(align-up-safe(five-gib-plus-one, 256), add(5368709120, 256))
+  want is-equal(align-up-safe(5368709120, 256), 5368709120)
+
+  # Exceeding 2^53 - 1 fails safe conversion.
+  want is-equal(word-64-to-safe-number(make-word-64(2097152, 0)), -1)
+  want is-equal(word-64-to-safe-number(word-64-from-number(5368709120)), 5368709120)
+
+test 'format common: XXH64(empty, 0), canonical ULEB128, and overlong rejection'
+  firm empty-digest, compute-xxh64(allocate(0))
+  want word-64-equal(empty-digest, empty-xxh64())
+
+  # Canonical ULEB128 roundtrip on boundary values.
+  firm sink, make-byte-sink()
+  write-uleb128-u32(sink, 0)
+  write-uleb128-u32(sink, 127)
+  write-uleb128-u32(sink, 128)
+  write-uleb128-u32(sink, 16384)
+  write-uleb128-u32(sink, 4294967295)
+  firm encoded, finish-bytes(sink)
+  firm limit, bytes-length(encoded)
+
+  firm r0, decode-uleb128-u32(encoded, 0, limit)
+  want r0.valid
+  want is-equal(r0.value, 0)
+  firm r1, decode-uleb128-u32(encoded, r0.next-offset, limit)
+  want r1.valid
+  want is-equal(r1.value, 127)
+  firm r2, decode-uleb128-u32(encoded, r1.next-offset, limit)
+  want r2.valid
+  want is-equal(r2.value, 128)
+  firm r3, decode-uleb128-u32(encoded, r2.next-offset, limit)
+  want r3.valid
+  want is-equal(r3.value, 16384)
+  firm r4, decode-uleb128-u32(encoded, r3.next-offset, limit)
+  want r4.valid
+  want is-equal(r4.value, 4294967295)
+  want is-equal(r4.next-offset, limit)
+
+  # Overlong ULEB128 (`0x81 0x00` for value 1) MUST be rejected.
+  flex overlong-list, make list
+  overlong-list.push(129)
+  overlong-list.push(0)
+  firm bad-res, decode-uleb128-u32(from-byte-list(overlong-list), 0, 2)
+  want not(bad-res.valid)
+
+test 'format common: Split-Block Bloom filter, BE key compare, and Zstd single-frame guard'
+  flex keys, make list
+  keys.push(encode-be-key-8(word-64-from-number(10)))
+  keys.push(encode-be-key-8(word-64-from-number(255)))
+  keys.push(encode-be-key-8(word-64-from-number(4294967296)))
+
+  want is-equal(compare-bytes-lex(keys.get(0), keys.get(1)), -1)
+  want is-equal(compare-bytes-lex(keys.get(1), keys.get(2)), -1)
+  want is-equal(compare-bytes-lex(keys.get(2), keys.get(2)), 0)
+
+  firm bloom, build-split-block-bloom(keys, 4, 4)
+  want is-equal(bytes-length(bloom.blocks), 128)
+  want split-block-bloom-contains(bloom, keys.get(0))
+  want split-block-bloom-contains(bloom, keys.get(1))
+  want split-block-bloom-contains(bloom, keys.get(2))
+
+  # Key-kind pairing matrix.
+  want is-valid-key-kind-pairing(0, 8)
+  want not(is-valid-key-kind-pairing(0, 16))
+  want is-valid-key-kind-pairing(1, 16)
+  want is-valid-key-kind-pairing(3, 16)
+  want not(is-valid-key-kind-pairing(3, 8))
+  want not(is-valid-key-kind-pairing(7, 8))
+
+  # Deterministic Zstd roundtrip and skippable-frame rejection.
+  firm payload, from-text('Pinus ponderosa Mount Shasta volcanic slope 4322m Pinus ponderosa Mount Shasta')
+  firm compressed, compress-zstd-canonical(payload)
+  firm ok-res, decompress-zstd-exact(compressed, bytes-length(payload), 1048576)
+  want ok-res.valid
+  want bytes-equals(ok-res.payload, payload)
+
+  # Wrong declared length fails closed.
+  firm wrong-len, decompress-zstd-exact(compressed, add(bytes-length(payload), 1), 1048576)
+  want not(wrong-len.valid)
+
+  # Cap exceeded fails closed before decoding.
+  firm over-cap, decompress-zstd-exact(compressed, bytes-length(payload), 8)
+  want not(over-cap.valid)
