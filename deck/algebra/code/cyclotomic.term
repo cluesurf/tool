@@ -1,0 +1,715 @@
+# Exact cyclotomic fields `Q(zeta_n)` and localized rings
+# `Z[zeta_n][1/k]` modulo the exact `n`-th cyclotomic polynomial
+# `Phi_n(x)`.
+#
+# Every element is represented canonically as a `rational-polynomial`
+# reduced modulo `Phi_n(x)` (strictly below degree `phi(n)`).
+# Supports exact addition, subtraction, multiplication, integer
+# powers, Galois automorphisms, complex conjugation, algebraic
+# field norm and trace, exact ring-unit inversion via extended
+# Euclidean Bezout cofactors, and exact localization membership
+# checks (such as `Z[zeta_9][1/6]` modulo `Phi_9(x) = x^6 + x^3 + 1`).
+mark stable
+
+load @term/base/exception
+  find defect
+
+load @term/base/integer/big
+  find big-from-number
+  find big-integer
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load ./polynomial
+  find integer-polynomial
+  find integer-polynomial-divide-exact
+  find integer-polynomial-multiply
+  find integer-polynomial-one
+  find integer-polynomial-to-rational
+  find make-integer-polynomial
+  find make-rational-polynomial
+  find rational-polynomial
+  find rational-polynomial-add
+  find rational-polynomial-coefficient
+  find rational-polynomial-constant
+  find rational-polynomial-degree
+  find rational-polynomial-equal
+  find rational-polynomial-extended-greatest-common-divisor
+  find rational-polynomial-from-integers
+  find rational-polynomial-is-zero
+  find rational-polynomial-monomial
+  find rational-polynomial-multiply
+  find rational-polynomial-negate
+  find rational-polynomial-one
+  find rational-polynomial-remainder
+  find rational-polynomial-scale
+  find rational-polynomial-subtract
+  find rational-polynomial-zero
+
+load ./rational
+  find big-integer-equal
+  find big-integer-is-negative
+  find big-integer-is-zero
+  find big-integer-one
+  find big-integer-zero
+  find exact-rational
+  find rational-denominator-divides-power
+  find rational-one
+  find rational-zero
+
+# ---- Types ----
+
+# Specification of a cyclotomic field `Q(zeta_n)` (`localization = 0`)
+# or localized ring `Z[zeta_n][1/k]` (`localization = k >= 1`).
+form cyclotomic-ring
+  link conductor, like number
+  link localization, like big-integer
+  link minimal-polynomial, like rational-polynomial
+  link degree, like number
+
+# An exact element of `ring`, canonically reduced modulo
+# `ring.minimal-polynomial`.
+form cyclotomic-element
+  link ring, like cyclotomic-ring
+  link polynomial, like rational-polynomial
+
+# ---- Private integer helpers ----
+
+task small-greatest-common-divisor
+  mark private
+  take first, like number
+  take second, like number
+  like number
+
+  flex left-value
+    fork
+      case is-below(first, 0)
+        subtract(0, first)
+      miss
+        first
+
+  flex right-value
+    fork
+      case is-below(second, 0)
+        subtract(0, second)
+      miss
+        second
+
+  walk case, is-above(right-value, 0)
+    firm remainder-value, modulo(left-value, right-value)
+
+    save left-value, right-value
+    save right-value, remainder-value
+
+  back left-value
+
+task make-power-minus-one
+  mark private
+  take exponent, like number
+  like integer-polynomial
+
+  flex coefficients, like list, like big-integer
+    make list
+
+  coefficients.push(big-from-number(-1))
+
+  flex index, 1
+
+  walk case, is-below(index, exponent)
+    coefficients.push(big-integer-zero())
+    save index, add(index, 1)
+
+  coefficients.push(big-integer-one())
+
+  back make-integer-polynomial(coefficients)
+
+task ensure-matching-ring
+  mark private
+  take left, like cyclotomic-ring
+  take right, like cyclotomic-ring
+  like void
+
+  case is-unequal(left.conductor, right.conductor)
+    halt defect
+      bind thing, 'cyclotomic-ring'
+      bind expected, 'elements from cyclotomic rings with the same conductor'
+
+  case not(big-integer-equal(left.localization, right.localization))
+    halt defect
+      bind thing, 'cyclotomic-ring'
+      bind expected, 'elements from cyclotomic rings with the same localization'
+
+# ---- Euler totient and exact cyclotomic polynomials ----
+
+# Compute Euler's totient `phi(conductor)` for any positive whole
+# number `conductor >= 1`.
+task euler-totient
+  take conductor, like number
+  like number
+
+  case is-below(conductor, 1)
+    halt defect
+      bind thing, 'conductor'
+      bind expected, 'positive integer conductor'
+
+  flex total, conductor
+  flex remaining, conductor
+  flex factor, 2
+
+  walk case, is-maximum(multiply(factor, factor), remaining)
+    case is-equal(modulo(remaining, factor), 0)
+      walk case, is-equal(modulo(remaining, factor), 0)
+        save remaining, divide(remaining, factor)
+
+      save total, subtract(total, divide(total, factor))
+
+    save factor, add(factor, 1)
+
+  case is-above(remaining, 1)
+    save total, subtract(total, divide(total, remaining))
+
+  back total
+
+# Compute the exact `conductor`-th cyclotomic polynomial
+# `Phi_n(x)` in `Z[x]` via exact integer polynomial division of
+# `x^d - 1` by the product of all lower divisor cyclotomics.
+task cyclotomic-polynomial
+  take conductor, like number
+  like integer-polynomial
+
+  case is-below(conductor, 1)
+    halt defect
+      bind thing, 'conductor'
+      bind expected, 'positive integer conductor'
+
+  flex divisors, like list, like number
+    make list
+
+  flex factors, like list, like integer-polynomial
+    make list
+
+  flex candidate, 1
+
+  walk case, is-maximum(candidate, conductor)
+    case is-equal(modulo(conductor, candidate), 0)
+      flex proper-product, integer-polynomial-one()
+      flex prior-index, 0
+
+      walk case, is-below(prior-index, divisors.length)
+        firm prior-divisor, divisors.get(prior-index)
+
+        case is-equal(modulo(candidate, prior-divisor), 0)
+          save proper-product
+            integer-polynomial-multiply(proper-product, factors.get(prior-index))
+
+        save prior-index, add(prior-index, 1)
+
+      firm dividend, make-power-minus-one(candidate)
+      firm quotient-option, integer-polynomial-divide-exact(dividend, proper-product)
+
+      sift quotient-option
+        case some
+          take exact-factor
+
+          divisors.push(candidate)
+          factors.push(exact-factor)
+        case none
+          halt defect
+            bind thing, 'cyclotomic-polynomial'
+            bind expected, 'exact cyclotomic factorization over Z[x]'
+
+    save candidate, add(candidate, 1)
+
+  back factors.get(subtract(factors.length, 1))
+
+# Compute the exact `conductor`-th cyclotomic polynomial
+# `Phi_n(x)` embedded in `Q[x]`.
+task cyclotomic-polynomial-rational
+  take conductor, like number
+  like rational-polynomial
+
+  back integer-polynomial-to-rational(cyclotomic-polynomial(conductor))
+
+# ---- Ring and field constructors ----
+
+# Construct the full cyclotomic field `Q(zeta_n)` (`localization = 0`).
+task make-cyclotomic-field
+  take conductor, like number
+  like cyclotomic-ring
+
+  firm minimal, cyclotomic-polynomial-rational(conductor)
+
+  back
+    make cyclotomic-ring
+      bind conductor, conductor
+      bind localization, big-integer-zero()
+      bind minimal-polynomial, minimal
+      bind degree, rational-polynomial-degree(minimal)
+
+# Construct the localized cyclotomic ring `Z[zeta_n][1/k]` when
+# `localization >= 1`, or the full field `Q(zeta_n)` when
+# `localization = 0`.
+task make-cyclotomic-ring
+  take conductor, like number
+  take localization, like big-integer
+  like cyclotomic-ring
+
+  case big-integer-is-negative(localization)
+    halt defect
+      bind thing, 'localization'
+      bind expected, 'non-negative localization integer'
+
+  firm minimal, cyclotomic-polynomial-rational(conductor)
+
+  back
+    make cyclotomic-ring
+      bind conductor, conductor
+      bind localization, localization
+      bind minimal-polynomial, minimal
+      bind degree, rational-polynomial-degree(minimal)
+
+# Construct the exact localized cyclotomic ring `Z[zeta_9][1/6]`
+# modulo `Phi_9(x) = x^6 + x^3 + 1`.
+task make-cyclotomic-ninth-sixth-ring
+  like cyclotomic-ring
+
+  back make-cyclotomic-ring(9, big-from-number(6))
+
+# ---- Membership and element constructors ----
+
+# Verify whether every reduced coefficient of `element` lies
+# inside its ring's localization (`Z[1/k]` when `localization >= 1`,
+# or unconstrained `Q` when `localization = 0`).
+task cyclotomic-element-in-ring
+  take element, like cyclotomic-element
+  like boolean
+
+  case big-integer-is-zero(element.ring.localization)
+    back true
+
+  walk element.polynomial.coefficients
+    take coefficient
+
+    case not(rational-denominator-divides-power(coefficient, element.ring.localization))
+      back false
+
+  back true
+
+# Construct an element in `ring` by reducing `polynomial` modulo
+# `Phi_n(x)` and verifying ring localization membership.
+task cyclotomic-from-polynomial
+  take ring, like cyclotomic-ring
+  take polynomial, like rational-polynomial
+  like cyclotomic-element
+
+  firm reduced, rational-polynomial-remainder(polynomial, ring.minimal-polynomial)
+
+  firm candidate
+    make cyclotomic-element
+      bind ring, ring
+      bind polynomial, reduced
+
+  case not(cyclotomic-element-in-ring(candidate))
+    halt defect
+      bind thing, 'polynomial'
+      bind expected, 'coefficients inside the localized cyclotomic ring'
+
+  back candidate
+
+# Checked constructor returning `none` if the reduced element
+# violates the ring's localization denominator constraint.
+task try-cyclotomic-from-polynomial
+  take ring, like cyclotomic-ring
+  take polynomial, like rational-polynomial
+  like maybe, like cyclotomic-element
+
+  firm reduced, rational-polynomial-remainder(polynomial, ring.minimal-polynomial)
+
+  firm candidate
+    make cyclotomic-element
+      bind ring, ring
+      bind polynomial, reduced
+
+  case not(cyclotomic-element-in-ring(candidate))
+    firm rejected, like maybe, like cyclotomic-element
+      make none
+
+    back rejected
+
+  back make some, bind value, candidate
+
+# Construct a cyclotomic element from ascending rational
+# coefficients `[c_0, c_1, ...]`.
+task cyclotomic-from-rationals
+  take ring, like cyclotomic-ring
+  take coefficients, like list, like exact-rational
+  like cyclotomic-element
+
+  back cyclotomic-from-polynomial(ring, make-rational-polynomial(coefficients))
+
+# Construct a cyclotomic element from ascending integer
+# coefficients `[c_0, c_1, ...]`.
+task cyclotomic-from-integers
+  take ring, like cyclotomic-ring
+  take coefficients, like list, like number
+  like cyclotomic-element
+
+  back cyclotomic-from-polynomial(ring, rational-polynomial-from-integers(coefficients))
+
+# Return the additive identity `0` in `ring`.
+task cyclotomic-zero
+  take ring, like cyclotomic-ring
+  like cyclotomic-element
+
+  back
+    make cyclotomic-element
+      bind ring, ring
+      bind polynomial, rational-polynomial-zero()
+
+# Return the multiplicative identity `1` in `ring`.
+task cyclotomic-one
+  take ring, like cyclotomic-ring
+  like cyclotomic-element
+
+  back
+    make cyclotomic-element
+      bind ring, ring
+      bind polynomial, rational-polynomial-one()
+
+# Embed an exact rational `scalar` into `ring`.
+task cyclotomic-scalar
+  take ring, like cyclotomic-ring
+  take scalar, like exact-rational
+  like cyclotomic-element
+
+  back cyclotomic-from-polynomial(ring, rational-polynomial-constant(scalar))
+
+# Return the primitive root generator `zeta_n` in `ring`.
+task cyclotomic-generator
+  take ring, like cyclotomic-ring
+  like cyclotomic-element
+
+  back cyclotomic-generator-power(ring, 1)
+
+# Return `zeta_n^exponent` in `ring` for any integer `exponent`
+# (positive, zero, or negative).
+task cyclotomic-generator-power
+  take ring, like cyclotomic-ring
+  take exponent, like number
+  like cyclotomic-element
+
+  firm raw-remainder, modulo(exponent, ring.conductor)
+
+  firm reduced-exponent
+    fork
+      case is-below(raw-remainder, 0)
+        add(raw-remainder, ring.conductor)
+      miss
+        raw-remainder
+
+  firm monomial, rational-polynomial-monomial(rational-one(), reduced-exponent)
+
+  back cyclotomic-from-polynomial(ring, monomial)
+
+# Return the fixed-length basis coordinate list
+# `[c_0, c_1, ..., c_{phi(n)-1}]` of `element`.
+task cyclotomic-coefficient-list
+  take element, like cyclotomic-element
+  like list, like exact-rational
+
+  flex coordinates, like list, like exact-rational
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, element.ring.degree)
+    coordinates.push(rational-polynomial-coefficient(element.polynomial, index))
+    save index, add(index, 1)
+
+  back coordinates
+
+# ---- Ring operations ----
+
+# Test exact equality between two cyclotomic elements.
+task cyclotomic-equal
+  take left, like cyclotomic-element
+  take right, like cyclotomic-element
+  like boolean
+
+  case is-unequal(left.ring.conductor, right.ring.conductor)
+    back false
+
+  back rational-polynomial-equal(left.polynomial, right.polynomial)
+
+# Test whether `element` equals zero.
+task cyclotomic-is-zero
+  take element, like cyclotomic-element
+  like boolean
+
+  back rational-polynomial-is-zero(element.polynomial)
+
+# Test whether `element` equals one.
+task cyclotomic-is-one
+  take element, like cyclotomic-element
+  like boolean
+
+  back rational-polynomial-equal(element.polynomial, rational-polynomial-one())
+
+# Negate `element` in its cyclotomic ring.
+task cyclotomic-negate
+  take element, like cyclotomic-element
+  like cyclotomic-element
+
+  back
+    make cyclotomic-element
+      bind ring, element.ring
+      bind polynomial, rational-polynomial-negate(element.polynomial)
+
+# Multiply `element` by an exact rational `scalar`, verifying
+# ring localization membership.
+task cyclotomic-scale
+  take element, like cyclotomic-element
+  take scalar, like exact-rational
+  like cyclotomic-element
+
+  firm scaled, rational-polynomial-scale(element.polynomial, scalar)
+
+  back cyclotomic-from-polynomial(element.ring, scaled)
+
+# Add two elements of the same cyclotomic ring.
+task cyclotomic-add
+  take left, like cyclotomic-element
+  take right, like cyclotomic-element
+  like cyclotomic-element
+
+  ensure-matching-ring(left.ring, right.ring)
+
+  firm summed, rational-polynomial-add(left.polynomial, right.polynomial)
+
+  back
+    make cyclotomic-element
+      bind ring, left.ring
+      bind polynomial, summed
+
+# Subtract `right` from `left` in the same cyclotomic ring.
+task cyclotomic-subtract
+  take left, like cyclotomic-element
+  take right, like cyclotomic-element
+  like cyclotomic-element
+
+  ensure-matching-ring(left.ring, right.ring)
+
+  firm difference, rational-polynomial-subtract(left.polynomial, right.polynomial)
+
+  back
+    make cyclotomic-element
+      bind ring, left.ring
+      bind polynomial, difference
+
+# Multiply two elements of the same cyclotomic ring modulo
+# `Phi_n(x)`.
+task cyclotomic-multiply
+  take left, like cyclotomic-element
+  take right, like cyclotomic-element
+  like cyclotomic-element
+
+  ensure-matching-ring(left.ring, right.ring)
+
+  firm raw-product, rational-polynomial-multiply(left.polynomial, right.polynomial)
+  firm reduced, rational-polynomial-remainder(raw-product, left.ring.minimal-polynomial)
+
+  back
+    make cyclotomic-element
+      bind ring, left.ring
+      bind polynomial, reduced
+
+# Compute the exact inverse of `element` in the ambient field
+# `Q(zeta_n)` via the extended Euclidean algorithm modulo `Phi_n`,
+# returning `none` for zero.
+task cyclotomic-field-inverse
+  take element, like cyclotomic-element
+  like maybe, like cyclotomic-element
+
+  case cyclotomic-is-zero(element)
+    firm missing, like maybe, like cyclotomic-element
+      make none
+
+    back missing
+
+  firm extended
+    rational-polynomial-extended-greatest-common-divisor
+      element.polynomial
+      element.ring.minimal-polynomial
+
+  case not(rational-polynomial-equal(extended.greatest-common-divisor, rational-polynomial-one()))
+    firm not-invertible, like maybe, like cyclotomic-element
+      make none
+
+    back not-invertible
+
+  firm reduced-inverse
+    rational-polynomial-remainder(extended.left-bezout, element.ring.minimal-polynomial)
+
+  firm ambient-field, make-cyclotomic-field(element.ring.conductor)
+
+  back
+    make some
+      bind value
+        make cyclotomic-element
+          bind ring, ambient-field
+          bind polynomial, reduced-inverse
+
+# Compute the exact multiplicative inverse of `element` inside
+# its own ring `element.ring`, returning `none` if `element` is
+# zero or not a unit of the localized ring.
+task cyclotomic-inverse
+  take element, like cyclotomic-element
+  like maybe, like cyclotomic-element
+
+  firm field-inverse, cyclotomic-field-inverse(element)
+
+  sift field-inverse
+    case none
+      firm missing, like maybe, like cyclotomic-element
+        make none
+
+      back missing
+    case some
+      take inverse-in-field
+
+      back try-cyclotomic-from-polynomial(element.ring, inverse-in-field.polynomial)
+
+# Raise `element` to any integer `exponent` (positive, zero, or
+# negative for ring units) using exact binary exponentiation.
+task cyclotomic-power
+  take element, like cyclotomic-element
+  take exponent, like number
+  like cyclotomic-element
+
+  case is-equal(exponent, 0)
+    back cyclotomic-one(element.ring)
+
+  case is-below(exponent, 0)
+    firm inverse-option, cyclotomic-inverse(element)
+
+    sift inverse-option
+      case none
+        halt defect
+          bind thing, 'element'
+          bind expected, 'invertible cyclotomic unit for negative exponent'
+      case some
+        take inverted
+
+        back cyclotomic-power(inverted, subtract(0, exponent))
+
+  flex accumulator, cyclotomic-one(element.ring)
+  flex factor, element
+  flex remaining, exponent
+
+  walk case, is-above(remaining, 0)
+    case is-equal(modulo(remaining, 2), 1)
+      save accumulator, cyclotomic-multiply(accumulator, factor)
+
+    save remaining, divide(remaining, 2)
+
+    case is-above(remaining, 0)
+      save factor, cyclotomic-multiply(factor, factor)
+
+  back accumulator
+
+# ---- Galois automorphisms, conjugation, norm, and trace ----
+
+# Apply the Galois automorphism `sigma_multiplier: zeta_n -> zeta_n^multiplier`
+# for any integer `multiplier` coprime to `element.ring.conductor`.
+task cyclotomic-galois-automorphism
+  take element, like cyclotomic-element
+  take multiplier, like number
+  like cyclotomic-element
+
+  case is-unequal(small-greatest-common-divisor(multiplier, element.ring.conductor), 1)
+    halt defect
+      bind thing, 'multiplier'
+      bind expected, 'integer coprime to cyclotomic conductor'
+
+  case cyclotomic-is-zero(element)
+    back element
+
+  firm mapped-generator, cyclotomic-generator-power(element.ring, multiplier)
+  flex accumulator, cyclotomic-zero(element.ring)
+  flex index, subtract(element.polynomial.coefficients.length, 1)
+
+  walk case, is-minimum(index, 0)
+    firm multiplied, cyclotomic-multiply(accumulator, mapped-generator)
+    firm term, cyclotomic-scalar(element.ring, element.polynomial.coefficients.get(index))
+
+    save accumulator, cyclotomic-add(multiplied, term)
+    save index, subtract(index, 1)
+
+  back accumulator
+
+# Compute the exact complex conjugate `zeta_n -> zeta_n^{-1}`.
+task cyclotomic-conjugate
+  take element, like cyclotomic-element
+  like cyclotomic-element
+
+  back cyclotomic-galois-automorphism(element, -1)
+
+# Compute the exact real squared modulus `element * conjugate(element)`.
+task cyclotomic-squared-modulus
+  take element, like cyclotomic-element
+  like cyclotomic-element
+
+  back cyclotomic-multiply(element, cyclotomic-conjugate(element))
+
+# Test whether `element` is fixed by complex conjugation (lies in
+# the maximal real subfield `Q(zeta_n + zeta_n^{-1})`).
+task cyclotomic-is-real
+  take element, like cyclotomic-element
+  like boolean
+
+  back cyclotomic-equal(element, cyclotomic-conjugate(element))
+
+# Compute the exact algebraic field norm
+# `N_{Q(zeta_n)/Q}(element) = prod_{gcd(k, n) = 1} sigma_k(element)`.
+task cyclotomic-field-norm
+  take element, like cyclotomic-element
+  like exact-rational
+
+  case cyclotomic-is-zero(element)
+    back rational-zero()
+
+  flex product, cyclotomic-one(element.ring)
+  flex multiplier, 1
+
+  walk case, is-maximum(multiplier, element.ring.conductor)
+    case is-equal(small-greatest-common-divisor(multiplier, element.ring.conductor), 1)
+      firm image, cyclotomic-galois-automorphism(element, multiplier)
+
+      save product, cyclotomic-multiply(product, image)
+
+    save multiplier, add(multiplier, 1)
+
+  back rational-polynomial-coefficient(product.polynomial, 0)
+
+# Compute the exact algebraic field trace
+# `Tr_{Q(zeta_n)/Q}(element) = sum_{gcd(k, n) = 1} sigma_k(element)`.
+task cyclotomic-field-trace
+  take element, like cyclotomic-element
+  like exact-rational
+
+  flex total, cyclotomic-zero(element.ring)
+  flex multiplier, 1
+
+  walk case, is-maximum(multiplier, element.ring.conductor)
+    case is-equal(small-greatest-common-divisor(multiplier, element.ring.conductor), 1)
+      firm image, cyclotomic-galois-automorphism(element, multiplier)
+
+      save total, cyclotomic-add(total, image)
+
+    save multiplier, add(multiplier, 1)
+
+  back rational-polynomial-coefficient(total.polynomial, 0)
