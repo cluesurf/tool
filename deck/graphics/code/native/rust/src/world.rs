@@ -9,6 +9,7 @@ use crate::assets::{
     InstanceRaw, LoadedGltfAsset, Vertex,
 };
 use crate::camera::{CameraKeyframe, CameraPreset};
+use crate::land_resolver::resolve_asset_path;
 use crate::render_graph::MaterialUniform;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -573,7 +574,8 @@ fn build_manifest_massif(
     defaults: &DefaultTextures,
     massif: &MassifManifest,
 ) -> Result<(GpuMeshPrimitive, GpuMaterial)> {
-    let (w, h, grid) = load_binary_dem(Path::new(&massif.dem_path))?;
+    let dem_resolved = resolve_asset_path(&massif.dem_path)?;
+    let (w, h, grid) = load_binary_dem(&dem_resolved)?;
 
     let height_at = |gx: usize, gz: usize| -> f32 {
         let u = (gx as f32) / ((w - 1) as f32);
@@ -869,12 +871,13 @@ impl WorldScene {
             } else {
                 Some(spec.mesh_indices.as_slice())
             };
+            let resolved_model = resolve_asset_path(&spec.model_path)?;
             assets.push(load_gltf_asset(
                 device,
                 queue,
                 material_bgl,
                 defaults,
-                Path::new(&spec.model_path),
+                &resolved_model,
                 filter,
             )?);
             asset_cast_far_shadow.push(spec.cast_far_shadow);

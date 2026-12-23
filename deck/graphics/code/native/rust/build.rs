@@ -19,22 +19,84 @@ fn locate_slangc() -> PathBuf {
     PathBuf::from("slangc")
 }
 
+fn locate_term_binary() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("TERM_BIN") {
+        let candidate = PathBuf::from(explicit);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let local_candidate = PathBuf::from(home).join(".base/@term/code/call/term");
+        if local_candidate.is_file() {
+            return Some(local_candidate);
+        }
+    }
+    None
+}
+
 fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Path) {
     fs::create_dir_all(slang_out_directory).expect("Create generated slang directory");
 
-    let term_cli = graphics_deck_root
-        .join("../../../term/host/line.js")
-        .canonicalize()
-        .expect("Locate repo Term 4.0 compiler host/line.js");
+    let term_line_js = env::var("TERM_LINE_JS")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let candidates = [
+                graphics_deck_root.join("../../../term/host/line.js"),
+                graphics_deck_root.join("../../../../term/host/line.js"),
+                graphics_deck_root.join("../../../../../term/host/line.js"),
+                graphics_deck_root.join("../../../deck/term/host/line.js"),
+                graphics_deck_root.join("../../../../deck/term/host/line.js"),
+            ];
+            candidates.into_iter().find_map(|p| p.canonicalize().ok())
+        });
 
-    let output = Command::new("node")
-        .arg(&term_cli)
-        .arg("run")
-        .arg("code/shader/engine/emit.term")
-        .current_dir(graphics_deck_root)
-        .env("SHADER_OUTPUT_DIRECTORY", slang_out_directory)
-        .output()
-        .expect("Execute pure-Term shader emitter emit.term");
+    if let Some(tool_root) = graphics_deck_root.parent().and_then(|p| p.parent()) {
+        let local_link = graphics_deck_root.join("link");
+        let root_link = tool_root.join("link");
+        if root_link.is_dir() {
+            let _ = fs::create_dir_all(&local_link);
+            for scope in ["@tool", "@term"] {
+                let dst = local_link.join(scope);
+                let src = root_link.join(scope);
+                if !dst.exists() && src.exists() {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                }
+            }
+        }
+    }
+
+    let (run_dir, emit_target) = (graphics_deck_root.to_path_buf(), "code/shader/engine/emit.term");
+
+    let output = if let Some(ref line_js) = term_line_js {
+        Command::new("node")
+            .arg(line_js)
+            .arg("run")
+            .arg(emit_target)
+            .current_dir(&run_dir)
+            .env("SHADER_OUTPUT_DIRECTORY", slang_out_directory)
+            .output()
+            .expect("Execute pure-Term shader emitter via host/line.js")
+    } else {
+        let term_bin = locate_term_binary().unwrap_or_else(|| PathBuf::from("term"));
+        Command::new(&term_bin)
+            .arg("run")
+            .arg("--environment")
+            .arg("node")
+            .arg(emit_target)
+            .current_dir(&run_dir)
+            .env("SHADER_OUTPUT_DIRECTORY", slang_out_directory)
+            .output()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "Execute pure-Term shader emitter via {}: {error}",
+                    term_bin.display()
+                )
+            })
+    };
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout);
