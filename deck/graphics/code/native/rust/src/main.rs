@@ -2,6 +2,7 @@ mod assets;
 mod audit;
 mod camera;
 mod ibl;
+mod land_resolver;
 mod render_graph;
 mod renderer_2d;
 mod renderer_3d;
