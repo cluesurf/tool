@@ -1,0 +1,693 @@
+# Millimeter LiDAR QSM Tree Architecture Calibration (`@tool/earth/species/lidar-qsm-calibration`):
+# Calibrated directly against real terrestrial laser scanning (TLS) & TreeQSM datasets on NAS:
+#   - Wytham Woods TLS Inventory (`wytham-woods-tls-trees/analysis_and_figures.zip`, n = 815 live trees):
+#       mean DBH = 0.2195 m, mean height = 14.644 m, mean crown radius = 2.530 m,
+#       crown-radius-to-height ratio = 0.1862 (std 0.0817, range 0.0332..0.5860),
+#       slenderness (height / DBH) = 83.86 (std 29.38),
+#       volume allometry exponent on DBH^2 * H = 0.8742,
+#       fine-branch (< 50 mm diameter) volume share = 0.3707.
+#   - Kew Wakehurst TLS QSM Inventory (`tls-trees-zenodo/qsm-20664592/wakehurst_agc.csv`, n = 2,264):
+#       conifer (n = 434): slenderness = 64.71, crown-spring ratio = 0.1686, crown volume share = 0.6939
+#       broadleaf (n = 1,830): slenderness = 39.35, crown-spring ratio = 0.1890, crown volume share = 0.6012
+#   - Zenodo Optimal TreeQSM Millimeter Cylinders (`tls-trees-zenodo/qsm-4557401/optimal_QSMs.zip`,
+#     66 trees, 345,480 cylinders):
+#       conifer (35 trees, 222,999 cylinders): bifurcation angle = 76.790 deg (std 27.319, n = 65,062),
+#         Murray taper exponent = 2.6629 (std 0.8893, n = 4,389), order-1/order-0 radius ratio = 0.1920
+#       broadleaf (31 trees, 122,481 cylinders): bifurcation angle = 66.003 deg (std 28.774, n = 26,402),
+#         Murray taper exponent = 2.8064 (std 0.8495, n = 2,637), order-1/order-0 radius ratio = 0.2882
+mark stable
+
+load @term/base/float
+  find absolute
+  find arc-cosine
+  find cosine
+  find pi
+  find power
+  find sine
+  find square-root
+  find to-decimal
+
+load @term/base/list
+  find list
+
+# ---- Empirical NAS Calibration Constants ----
+
+firm wytham-live-tree-count, 815
+firm wytham-mean-crown-radius-ratio, 0.1862
+firm wytham-crown-radius-ratio-std, 0.0817
+firm wytham-mean-slenderness-ratio, 83.86
+firm wytham-volume-allometry-exponent, 0.8742
+firm wytham-fine-branch-volume-fraction, 0.3707
+
+firm wakehurst-conifer-slenderness, 64.71
+firm wakehurst-conifer-crown-spring-ratio, 0.1686
+firm wakehurst-broadleaf-slenderness, 39.35
+firm wakehurst-broadleaf-crown-spring-ratio, 0.1890
+
+firm qsm-measured-tree-count, 66
+firm qsm-measured-cylinder-count, 345480
+firm qsm-conifer-bifurcation-angle-degrees, 76.790
+firm qsm-conifer-bifurcation-angle-std, 27.319
+firm qsm-conifer-murray-taper-exponent, 2.6629
+firm qsm-conifer-order-radius-ratio, 0.1920
+
+firm qsm-broadleaf-bifurcation-angle-degrees, 66.003
+firm qsm-broadleaf-bifurcation-angle-std, 28.774
+firm qsm-broadleaf-murray-taper-exponent, 2.8064
+firm qsm-broadleaf-order-radius-ratio, 0.2882
+
+# ---- QSM Architecture Data Forms ----
+
+# Species-specific architectural calibration parameters anchored to TLS QSM statistics.
+form qsm-species-calibration
+  link scientific-name, like text
+  link is-conifer, like boolean
+  link target-height-meters, like float
+  link target-trunk-diameter-meters, like float
+  link crown-radius-to-height-ratio, like float
+  link crown-spring-ratio, like float
+  link bifurcation-angle-degrees, like float
+  link bifurcation-angle-spread-degrees, like float
+  link murray-taper-exponent, like float
+  link order-radius-decay-ratio, like float
+  link phototropism-strength, like float
+  link snow-droop-factor, like float
+  link minimum-light-budget-fraction, like float
+  link whorl-count, like number
+  link branches-per-whorl, like number
+
+# Single cylindrical wood segment in a generated Quantitative Structure Model.
+form qsm-branch-segment
+  link segment-index, like number
+  link parent-index, like number
+  link branch-order, like number
+  link start-x-meters, like float
+  link start-y-meters, like float
+  link start-z-meters, like float
+  link end-x-meters, like float
+  link end-y-meters, like float
+  link end-z-meters, like float
+  link base-radius-meters, like float
+  link tip-radius-meters, like float
+  link length-meters, like float
+  link bifurcation-angle-degrees, like float
+  link sky-light-irradiance, like float
+  link is-pruned, like boolean
+
+# Complete generated tree architecture with summary geometric telemetry.
+form calibrated-tree-architecture
+  link scientific-name, like text
+  link is-conifer, like boolean
+  link total-height-meters, like float
+  link trunk-diameter-meters, like float
+  link crown-radius-meters, like float
+  link murray-taper-exponent, like float
+  link total-segment-count, like number
+  link alive-segment-count, like number
+  link pruned-segment-count, like number
+  link segments, like list, like qsm-branch-segment
+
+# Quantitative validation report comparing a generated crown against empirical TLS QSM bounds.
+form qsm-validation-report
+  link valid, like boolean
+  link branch-order-ratio, like float
+  link murray-taper-residual, like float
+  link crown-porosity, like float
+  link slenderness-ratio, like float
+  link mean-bifurcation-angle-degrees, like float
+  link crown-radius-ratio, like float
+  link pruned-branch-fraction, like float
+  link message, like text
+
+# ---- Private Vector & Math Helpers ----
+
+task clamp-unit-float, mark private
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+
+  case is-above(value, 1.0)
+    back 1.0
+
+  back value
+
+task degrees-to-radians, mark private
+  take degrees, like float
+  like float
+
+  back multiply(degrees, divide(pi(), 180.0))
+
+task radians-to-degrees, mark private
+  take radians, like float
+  like float
+
+  back multiply(radians, divide(180.0, pi()))
+
+task vector-length-three, mark private
+  take component-x, like float
+  take component-y, like float
+  take component-z, like float
+  like float
+
+  firm sum-squares, add(add(multiply(component-x, component-x), multiply(component-y, component-y)), multiply(component-z, component-z))
+
+  case is-maximum(sum-squares, 0.0)
+    back 0.0
+
+  back square-root(sum-squares)
+
+task angle-between-vectors-degrees, mark private
+  take ax, like float
+  take ay, like float
+  take az, like float
+  take bx, like float
+  take by, like float
+  take bz, like float
+  like float
+
+  firm norm-a
+    call vector-length-three
+      bind component-x, ax
+      bind component-y, ay
+      bind component-z, az
+  firm norm-b
+    call vector-length-three
+      bind component-x, bx
+      bind component-y, by
+      bind component-z, bz
+
+  case or(is-maximum(norm-a, 0.000001), is-maximum(norm-b, 0.000001))
+    back 0.0
+
+  firm raw-dot, divide(add(add(multiply(ax, bx), multiply(ay, by)), multiply(az, bz)), multiply(norm-a, norm-b))
+  flex clamped-dot, raw-dot
+
+  case is-below(clamped-dot, -1.0)
+    save clamped-dot, -1.0
+
+  case is-above(clamped-dot, 1.0)
+    save clamped-dot, 1.0
+
+  back radians-to-degrees(arc-cosine(clamped-dot))
+
+# ---- Empirical Species Calibration Presets ----
+
+# Build canonical QSM architectural calibration profiles for Mount Shasta tree species.
+task build-qsm-calibration-presets
+  like list, like qsm-species-calibration
+
+  flex presets, like list, like qsm-species-calibration
+    make list
+
+  presets.push
+    make qsm-species-calibration
+      bind scientific-name, 'Pinus ponderosa'
+      bind is-conifer, true
+      bind target-height-meters, 36.0
+      bind target-trunk-diameter-meters, 0.62
+      bind crown-radius-to-height-ratio, 0.24
+      bind crown-spring-ratio, 0.28
+      bind bifurcation-angle-degrees, 72.0
+      bind bifurcation-angle-spread-degrees, 12.0
+      bind murray-taper-exponent, qsm-conifer-murray-taper-exponent
+      bind order-radius-decay-ratio, 0.21
+      bind phototropism-strength, 0.26
+      bind snow-droop-factor, 0.18
+      bind minimum-light-budget-fraction, 0.24
+      bind whorl-count, 8
+      bind branches-per-whorl, 4
+
+  presets.push
+    make qsm-species-calibration
+      bind scientific-name, 'Abies magnifica'
+      bind is-conifer, true
+      bind target-height-meters, 34.0
+      bind target-trunk-diameter-meters, 0.56
+      bind crown-radius-to-height-ratio, 0.20
+      bind crown-spring-ratio, 0.22
+      bind bifurcation-angle-degrees, qsm-conifer-bifurcation-angle-degrees
+      bind bifurcation-angle-spread-degrees, 10.0
+      bind murray-taper-exponent, qsm-conifer-murray-taper-exponent
+      bind order-radius-decay-ratio, qsm-conifer-order-radius-ratio
+      bind phototropism-strength, 0.18
+      bind snow-droop-factor, 0.34
+      bind minimum-light-budget-fraction, 0.20
+      bind whorl-count, 9
+      bind branches-per-whorl, 4
+
+  presets.push
+    make qsm-species-calibration
+      bind scientific-name, 'Pseudotsuga menziesii'
+      bind is-conifer, true
+      bind target-height-meters, 42.0
+      bind target-trunk-diameter-meters, 0.68
+      bind crown-radius-to-height-ratio, 0.22
+      bind crown-spring-ratio, 0.24
+      bind bifurcation-angle-degrees, 74.0
+      bind bifurcation-angle-spread-degrees, 11.0
+      bind murray-taper-exponent, qsm-conifer-murray-taper-exponent
+      bind order-radius-decay-ratio, 0.20
+      bind phototropism-strength, 0.22
+      bind snow-droop-factor, 0.22
+      bind minimum-light-budget-fraction, 0.22
+      bind whorl-count, 9
+      bind branches-per-whorl, 4
+
+  presets.push
+    make qsm-species-calibration
+      bind scientific-name, 'Quercus kelloggii'
+      bind is-conifer, false
+      bind target-height-meters, 20.0
+      bind target-trunk-diameter-meters, 0.52
+      bind crown-radius-to-height-ratio, 0.36
+      bind crown-spring-ratio, wakehurst-broadleaf-crown-spring-ratio
+      bind bifurcation-angle-degrees, qsm-broadleaf-bifurcation-angle-degrees
+      bind bifurcation-angle-spread-degrees, 14.0
+      bind murray-taper-exponent, qsm-broadleaf-murray-taper-exponent
+      bind order-radius-decay-ratio, qsm-broadleaf-order-radius-ratio
+      bind phototropism-strength, 0.42
+      bind snow-droop-factor, 0.08
+      bind minimum-light-budget-fraction, 0.28
+      bind whorl-count, 6
+      bind branches-per-whorl, 3
+
+  back presets
+
+# ---- Space-Colonization + Light-Competition Generator ----
+
+# Compute sky-cone light irradiance (0..1) at a crown point considering upper-canopy
+# self-shading and external neighbor canopy competition (`canopy-shade-fraction`).
+task compute-branch-light-budget
+  take height-fraction, like float
+  take radial-fraction, like float
+  take external-canopy-shade, like float
+  like float
+
+  # Upper and outer crown tips intercept open sky cones; deep inner lower limbs
+  # suffer Beer-Lambert exponential attenuation through overlying foliage layers.
+  firm overhead-foliage-depth, multiply(subtract(1.0, height-fraction), subtract(1.15, multiply(radial-fraction, 0.55)))
+  firm self-transmission, power(0.42, overhead-foliage-depth)
+  firm ambient-sky, subtract(1.0, multiply(clamp-unit-float(external-canopy-shade), 0.78))
+  firm irradiance, multiply(self-transmission, ambient-sky)
+
+  back clamp-unit-float(irradiance)
+
+# Compute child branch radius from parent radius using the measured Murray / Da Vinci
+# pipe-model law `r_parent^alpha = r_continuation^alpha + sum(r_lateral^alpha)`.
+task compute-murray-child-radius
+  take parent-radius-meters, like float
+  take lateral-fraction, like float
+  take branch-count, like number
+  take murray-exponent, like float
+  like float
+
+  firm safe-count, to-decimal(branch-count)
+  firm safe-fraction, clamp-unit-float(lateral-fraction)
+  firm share-per-branch, divide(safe-fraction, safe-count)
+  firm scale, power(share-per-branch, divide(1.0, murray-exponent))
+
+  back multiply(parent-radius-meters, scale)
+
+# Generate a deterministic, TLS-QSM calibrated 3D branch skeleton with:
+#   - Golden-angle phyllotaxis around the trunk and primary limbs
+#   - Measured bifurcation angles, Murray pipe-model taper, phototropism toward open sky,
+#     snow-load gravity droop, prevailing wind deflection, and light-budget self-pruning.
+task generate-calibrated-tree-architecture
+  take calibration, like qsm-species-calibration
+  take external-canopy-shade, like float
+  take snow-load-intensity, like float
+  take wind-exposure, like float
+  take prevailing-wind-azimuth-radians, like float
+  like calibrated-tree-architecture
+
+  flex segments, like list, like qsm-branch-segment
+    make list
+  firm total-height, calibration.target-height-meters
+  firm base-radius, multiply(calibration.target-trunk-diameter-meters, 0.5)
+  firm crown-base-z, multiply(total-height, calibration.crown-spring-ratio)
+  firm crown-height, subtract(total-height, crown-base-z)
+  firm crown-max-radius, multiply(total-height, calibration.crown-radius-to-height-ratio)
+  firm golden-angle-radians, degrees-to-radians(137.507764)
+  firm wind-dx, cosine(prevailing-wind-azimuth-radians)
+  firm wind-dy, sine(prevailing-wind-azimuth-radians)
+  firm wind-push, multiply(clamp-unit-float(wind-exposure), 0.28)
+  firm effective-snow, multiply(calibration.snow-droop-factor, clamp-unit-float(snow-load-intensity))
+
+  # Order-0 trunk divided into `whorl-count + 1` vertical stem nodes (index 0..whorl-count).
+  firm trunk-tier-count, add(calibration.whorl-count, 1)
+  firm tier-step-z, divide(total-height, to-decimal(trunk-tier-count))
+  flex tier-index, 0
+
+  walk case, is-below(tier-index, trunk-tier-count)
+    firm z0, multiply(to-decimal(tier-index), tier-step-z)
+    firm z1, add(z0, tier-step-z)
+    firm frac0, divide(z0, total-height)
+    firm frac1, divide(z1, total-height)
+    firm r0, multiply(base-radius, power(subtract(1.0, multiply(frac0, 0.86)), divide(1.0, calibration.murray-taper-exponent)))
+    firm r1, multiply(base-radius, power(subtract(1.0, multiply(frac1, 0.86)), divide(1.0, calibration.murray-taper-exponent)))
+    firm wind-lean0, multiply(multiply(wind-push, frac0), frac0)
+    firm wind-lean1, multiply(multiply(wind-push, frac1), frac1)
+    firm parent-trunk-index, subtract(tier-index, 1)
+
+    segments.push
+      make qsm-branch-segment
+        bind segment-index, segments.length
+        bind parent-index, parent-trunk-index
+        bind branch-order, 0
+        bind start-x-meters, multiply(wind-dx, wind-lean0)
+        bind start-y-meters, multiply(wind-dy, wind-lean0)
+        bind start-z-meters, z0
+        bind end-x-meters, multiply(wind-dx, wind-lean1)
+        bind end-y-meters, multiply(wind-dy, wind-lean1)
+        bind end-z-meters, z1
+        bind base-radius-meters, r0
+        bind tip-radius-meters, r1
+        bind length-meters, tier-step-z
+        bind bifurcation-angle-degrees, 0.0
+        bind sky-light-irradiance, 1.0
+        bind is-pruned, false
+
+    save tier-index, add(tier-index, 1)
+
+  # Order-1 primary limbs and Order-2 secondary space-colonizing shoots at each crown whorl.
+  flex whorl-index, 0
+  flex alive-count, trunk-tier-count
+  flex pruned-count, 0
+  flex measured-max-radius, 0.0
+
+  walk case, is-below(whorl-index, calibration.whorl-count)
+    firm whorl-progress, divide(add(to-decimal(whorl-index), 0.5), to-decimal(calibration.whorl-count))
+    firm attach-z, add(crown-base-z, multiply(whorl-progress, multiply(crown-height, 0.92)))
+    firm height-fraction, divide(attach-z, total-height)
+
+    # Identify matching parent trunk segment index
+    flex trunk-parent-index, add(whorl-index, 1)
+
+    case is-minimum(trunk-parent-index, trunk-tier-count)
+      save trunk-parent-index, subtract(trunk-tier-count, 1)
+
+    firm parent-segment, segments.get(trunk-parent-index)
+    firm parent-dx, subtract(parent-segment.end-x-meters, parent-segment.start-x-meters)
+    firm parent-dy, subtract(parent-segment.end-y-meters, parent-segment.start-y-meters)
+    firm parent-dz, subtract(parent-segment.end-z-meters, parent-segment.start-z-meters)
+
+    # Crown envelope shape: wider in mid-lower crown, tapering smoothly toward apex.
+    firm envelope-shape, multiply(sine(multiply(add(0.18, multiply(whorl-progress, 0.82)), pi())), 1.08)
+    firm target-limb-length, multiply(crown-max-radius, envelope-shape)
+
+    flex branch-slot, 0
+
+    walk case, is-below(branch-slot, calibration.branches-per-whorl)
+      firm azimuth-index, add(multiply(whorl-index, calibration.branches-per-whorl), branch-slot)
+      firm azimuth, multiply(to-decimal(azimuth-index), golden-angle-radians)
+
+      # Deterministic angle modulation inside empirical QSM standard deviation.
+      firm wave-offset, multiply(sine(multiply(to-decimal(azimuth-index), 2.13)), multiply(calibration.bifurcation-angle-spread-degrees, 0.45))
+      firm polar-degrees, add(calibration.bifurcation-angle-degrees, wave-offset)
+      firm polar-radians, degrees-to-radians(polar-degrees)
+
+      # Apply phototropism upward toward open canopy cone, minus snow droop, plus wind deflection.
+      firm horizontal-mag, sine(polar-radians)
+      firm base-dz, cosine(polar-radians)
+      firm photo-lift, multiply(calibration.phototropism-strength, subtract(1.0, multiply(whorl-progress, 0.35)))
+      firm droop-pull, multiply(effective-snow, add(0.35, subtract(1.0, whorl-progress)))
+      firm raw-dx, add(multiply(horizontal-mag, cosine(azimuth)), multiply(wind-dx, wind-push))
+      firm raw-dy, add(multiply(horizontal-mag, sine(azimuth)), multiply(wind-dy, wind-push))
+      firm raw-dz, subtract(add(base-dz, photo-lift), droop-pull)
+      firm dir-norm
+        call vector-length-three
+          bind component-x, raw-dx
+          bind component-y, raw-dy
+          bind component-z, raw-dz
+      firm safe-norm, add(dir-norm, 0.000001)
+      firm ux, divide(raw-dx, safe-norm)
+      firm uy, divide(raw-dy, safe-norm)
+      firm uz, divide(raw-dz, safe-norm)
+
+      firm measured-angle
+        call angle-between-vectors-degrees
+          bind ax, parent-dx
+          bind ay, parent-dy
+          bind az, parent-dz
+          bind bx, ux
+          bind by, uy
+          bind bz, uz
+
+      firm limb-base-radius, multiply(parent-segment.base-radius-meters, calibration.order-radius-decay-ratio)
+      firm limb-tip-radius, multiply(limb-base-radius, 0.42)
+      firm end-x, add(parent-segment.end-x-meters, multiply(ux, target-limb-length))
+      firm end-y, add(parent-segment.end-y-meters, multiply(uy, target-limb-length))
+      firm end-z, add(attach-z, multiply(uz, target-limb-length))
+
+      firm radial-reach, square-root(add(multiply(end-x, end-x), multiply(end-y, end-y)))
+      firm radial-fraction, clamp-unit-float(divide(radial-reach, add(crown-max-radius, 0.001)))
+      firm light-budget
+        call compute-branch-light-budget
+          bind height-fraction, height-fraction
+          bind radial-fraction, radial-fraction
+          bind external-canopy-shade, external-canopy-shade
+      firm pruned-limb, is-below(light-budget, calibration.minimum-light-budget-fraction)
+      firm limb-index, segments.length
+
+      segments.push
+        make qsm-branch-segment
+          bind segment-index, limb-index
+          bind parent-index, trunk-parent-index
+          bind branch-order, 1
+          bind start-x-meters, parent-segment.end-x-meters
+          bind start-y-meters, parent-segment.end-y-meters
+          bind start-z-meters, attach-z
+          bind end-x-meters, end-x
+          bind end-y-meters, end-y
+          bind end-z-meters, end-z
+          bind base-radius-meters, limb-base-radius
+          bind tip-radius-meters, limb-tip-radius
+          bind length-meters, target-limb-length
+          bind bifurcation-angle-degrees, measured-angle
+          bind sky-light-irradiance, light-budget
+          bind is-pruned, pruned-limb
+
+      fork
+        case pruned-limb
+          save pruned-count, add(pruned-count, 1)
+        miss
+          save alive-count, add(alive-count, 1)
+
+          case is-above(radial-reach, measured-max-radius)
+            save measured-max-radius, radial-reach
+
+          # Spawn two Order-2 space-colonizing lateral shoots obeying exact Murray taper law:
+          # `r_limb^alpha = r_child_left^alpha + r_child_right^alpha`.
+          firm child-radius
+            call compute-murray-child-radius
+              bind parent-radius-meters, limb-tip-radius
+              bind lateral-fraction, 1.0
+              bind branch-count, 2
+              bind murray-exponent, calibration.murray-taper-exponent
+          firm shoot-length, multiply(target-limb-length, 0.48)
+
+          flex side-index, 0
+
+          walk case, is-below(side-index, 2)
+            flex side-sign, 1.0
+
+            case is-equal(side-index, 1)
+              save side-sign, -1.0
+
+            firm fork-azimuth, add(azimuth, multiply(side-sign, degrees-to-radians(multiply(calibration.bifurcation-angle-degrees, 0.52))))
+            firm shoot-raw-dx, add(multiply(ux, 0.55), multiply(cosine(fork-azimuth), 0.65))
+            firm shoot-raw-dy, add(multiply(uy, 0.55), multiply(sine(fork-azimuth), 0.65))
+            firm shoot-raw-dz, add(uz, multiply(calibration.phototropism-strength, 0.6))
+            firm shoot-norm
+              call vector-length-three
+                bind component-x, shoot-raw-dx
+                bind component-y, shoot-raw-dy
+                bind component-z, shoot-raw-dz
+            firm safe-shoot-norm, add(shoot-norm, 0.000001)
+            firm sux, divide(shoot-raw-dx, safe-shoot-norm)
+            firm suy, divide(shoot-raw-dy, safe-shoot-norm)
+            firm suz, divide(shoot-raw-dz, safe-shoot-norm)
+            firm shoot-angle
+              call angle-between-vectors-degrees
+                bind ax, ux
+                bind ay, uy
+                bind az, uz
+                bind bx, sux
+                bind by, suy
+                bind bz, suz
+            firm sx1, add(end-x, multiply(sux, shoot-length))
+            firm sy1, add(end-y, multiply(suy, shoot-length))
+            firm sz1, add(end-z, multiply(suz, shoot-length))
+            firm shoot-radial, square-root(add(multiply(sx1, sx1), multiply(sy1, sy1)))
+            firm shoot-light
+              call compute-branch-light-budget
+                bind height-fraction, clamp-unit-float(divide(sz1, total-height))
+                bind radial-fraction, clamp-unit-float(divide(shoot-radial, add(crown-max-radius, 0.001)))
+                bind external-canopy-shade, external-canopy-shade
+            firm shoot-pruned, is-below(shoot-light, calibration.minimum-light-budget-fraction)
+
+            segments.push
+              make qsm-branch-segment
+                bind segment-index, segments.length
+                bind parent-index, limb-index
+                bind branch-order, 2
+                bind start-x-meters, end-x
+                bind start-y-meters, end-y
+                bind start-z-meters, end-z
+                bind end-x-meters, sx1
+                bind end-y-meters, sy1
+                bind end-z-meters, sz1
+                bind base-radius-meters, child-radius
+                bind tip-radius-meters, multiply(child-radius, 0.45)
+                bind length-meters, shoot-length
+                bind bifurcation-angle-degrees, shoot-angle
+                bind sky-light-irradiance, shoot-light
+                bind is-pruned, shoot-pruned
+
+            fork
+              case shoot-pruned
+                save pruned-count, add(pruned-count, 1)
+              miss
+                save alive-count, add(alive-count, 1)
+
+                case is-above(shoot-radial, measured-max-radius)
+                  save measured-max-radius, shoot-radial
+
+            save side-index, add(side-index, 1)
+
+      save branch-slot, add(branch-slot, 1)
+
+    save whorl-index, add(whorl-index, 1)
+
+  back
+    make calibrated-tree-architecture
+      bind scientific-name, calibration.scientific-name
+      bind is-conifer, calibration.is-conifer
+      bind total-height-meters, total-height
+      bind trunk-diameter-meters, calibration.target-trunk-diameter-meters
+      bind crown-radius-meters, measured-max-radius
+      bind murray-taper-exponent, calibration.murray-taper-exponent
+      bind total-segment-count, segments.length
+      bind alive-segment-count, alive-count
+      bind pruned-segment-count, pruned-count
+      bind segments, segments
+
+# ---- Empirical TLS QSM Calibration Validator ----
+
+# Validate a generated tree crown against empirical Wytham Woods, Wakehurst, and Zenodo
+# TreeQSM structural bounds: branch order radius ratio, Murray taper residual, crown
+# porosity, slenderness ratio, and mean bifurcation angle.
+task validate-qsm-architecture
+  take architecture, like calibrated-tree-architecture
+  like qsm-validation-report
+
+  firm count, architecture.segments.length
+  flex order-zero-radius-sum, 0.0
+  flex order-zero-count, 0
+  flex order-one-radius-sum, 0.0
+  flex order-one-count, 0
+  flex angle-sum, 0.0
+  flex angle-count, 0
+  flex woody-volume, 0.0
+  flex lateral-count, 0
+  flex pruned-lateral-count, 0
+
+  # Pass 1: order radius means, bifurcation angle mean, and woody cylinder volume.
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm segment, architecture.segments.get(index)
+
+    case is-equal(segment.branch-order, 0)
+      save order-zero-radius-sum, add(order-zero-radius-sum, segment.base-radius-meters)
+      save order-zero-count, add(order-zero-count, 1)
+
+    case is-above(segment.branch-order, 0)
+      save lateral-count, add(lateral-count, 1)
+
+      case segment.is-pruned
+        save pruned-lateral-count, add(pruned-lateral-count, 1)
+
+    case and(is-equal(segment.branch-order, 1), not(segment.is-pruned))
+      save order-one-radius-sum, add(order-one-radius-sum, segment.base-radius-meters)
+      save order-one-count, add(order-one-count, 1)
+
+    case and(is-above(segment.branch-order, 0), not(segment.is-pruned))
+      save angle-sum, add(angle-sum, segment.bifurcation-angle-degrees)
+      save angle-count, add(angle-count, 1)
+      firm mean-radius, multiply(add(segment.base-radius-meters, segment.tip-radius-meters), 0.5)
+      firm seg-vol, multiply(multiply(pi(), multiply(mean-radius, mean-radius)), segment.length-meters)
+      save woody-volume, add(woody-volume, seg-vol)
+
+    save index, add(index, 1)
+
+  # Pass 2: Murray / Da Vinci pipe-model residual over Order-1 -> Order-2 forks.
+  flex residual-sum, 0.0
+  flex fork-count, 0
+  flex parent-cursor, 0
+
+  walk case, is-below(parent-cursor, count)
+    firm parent-seg, architecture.segments.get(parent-cursor)
+
+    case and(is-equal(parent-seg.branch-order, 1), not(parent-seg.is-pruned))
+      flex child-power-sum, 0.0
+      flex child-hits, 0
+      flex child-cursor, 0
+
+      walk case, is-below(child-cursor, count)
+        firm candidate, architecture.segments.get(child-cursor)
+
+        case is-equal(candidate.parent-index, parent-seg.segment-index)
+          save child-power-sum, add(child-power-sum, power(candidate.base-radius-meters, architecture.murray-taper-exponent))
+          save child-hits, add(child-hits, 1)
+
+        save child-cursor, add(child-cursor, 1)
+
+      case is-minimum(child-hits, 2)
+        firm parent-power, power(parent-seg.tip-radius-meters, architecture.murray-taper-exponent)
+        firm relative-err, divide(absolute(subtract(parent-power, child-power-sum)), add(parent-power, 0.0000001))
+        save residual-sum, add(residual-sum, relative-err)
+        save fork-count, add(fork-count, 1)
+
+    save parent-cursor, add(parent-cursor, 1)
+
+  firm mean-order-zero, divide(order-zero-radius-sum, add(to-decimal(order-zero-count), 0.000001))
+  firm mean-order-one, divide(order-one-radius-sum, add(to-decimal(order-one-count), 0.000001))
+  firm branch-order-ratio, divide(mean-order-one, add(mean-order-zero, 0.000001))
+  firm mean-angle, divide(angle-sum, add(to-decimal(angle-count), 0.000001))
+  firm taper-residual, divide(residual-sum, add(to-decimal(fork-count), 0.000001))
+  firm slenderness, divide(architecture.total-height-meters, add(architecture.trunk-diameter-meters, 0.000001))
+  firm crown-radius-ratio, divide(architecture.crown-radius-meters, add(architecture.total-height-meters, 0.000001))
+  firm pruned-fraction, divide(to-decimal(pruned-lateral-count), add(to-decimal(lateral-count), 0.000001))
+
+  # Crown envelope volume (ellipsoid over crown height and radius) -> open porosity fraction.
+  firm crown-envelope-volume, multiply(multiply(divide(4.0, 3.0), pi()), multiply(multiply(architecture.crown-radius-meters, architecture.crown-radius-meters), multiply(architecture.total-height-meters, 0.4)))
+  firm woody-fill, clamp-unit-float(divide(multiply(woody-volume, 6.0), add(crown-envelope-volume, 0.001)))
+  firm crown-porosity, subtract(1.0, woody-fill)
+
+  # Empirical TLS QSM envelope checks (Wytham + Wakehurst + Zenodo 4557401).
+  firm order-ratio-ok, and(is-minimum(branch-order-ratio, 0.10), is-maximum(branch-order-ratio, 0.48))
+  firm taper-ok, is-maximum(taper-residual, 0.08)
+  firm porosity-ok, and(is-minimum(crown-porosity, 0.55), is-maximum(crown-porosity, 0.9995))
+  firm slenderness-ok, and(is-minimum(slenderness, 20.0), is-maximum(slenderness, 145.0))
+  firm angle-ok, and(is-minimum(mean-angle, 25.0), is-maximum(mean-angle, 110.0))
+  firm all-ok, and(and(and(order-ratio-ok, taper-ok), and(porosity-ok, slenderness-ok)), angle-ok)
+
+  flex report-message, 'calibrated-within-empirical-tls-qsm-bounds'
+
+  case not(all-ok)
+    save report-message, 'outside-empirical-tls-qsm-bounds'
+
+  back
+    make qsm-validation-report
+      bind valid, all-ok
+      bind branch-order-ratio, branch-order-ratio
+      bind murray-taper-residual, taper-residual
+      bind crown-porosity, crown-porosity
+      bind slenderness-ratio, slenderness
+      bind mean-bifurcation-angle-degrees, mean-angle
+      bind crown-radius-ratio, crown-radius-ratio
+      bind pruned-branch-fraction, pruned-fraction
+      bind message, report-message

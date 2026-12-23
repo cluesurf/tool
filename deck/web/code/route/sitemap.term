@@ -1,23 +1,32 @@
-# Sitemap XML and `robots.txt` generators for `@tool/web/route`.
+# Sitemap AST -> XML AST -> XML `lace` pipeline and `robots.txt` emitter for `@tool/web/route`.
 #
-# Emits standards-compliant `<urlset>` XML containing only public,
-# indexable, static routes and clean `robots.txt` policies referencing
-# `<origin>/<sitemap-filename>` (default `sitemap.xml`).
+# Never builds XML by hand string concatenation:
+#   1. Build a minimal typed Sitemap AST (`sitemap-document` / `sitemap-index`).
+#   2. Transform the Sitemap AST into a typed W3C XML AST (`@tool/grammar/text/xml/form`).
+#   3. Serialize the XML AST via `@tool/grammar/text/xml/lace`.
 mark stable
 
 load @term/base/list
   find list
 
+load @term/base/maybe
+  find maybe
+
 load @term/base/text
   find contains
-  find replace-all
   find rune-at
   find rune-count
   find starts-with
   find substring
 
-load @term/base/text-builder
-  find make-text-builder
+load @tool/grammar/text/xml/form
+  find xml-attribute
+  find xml-attribute-value
+  find xml-document
+  find xml-node
+
+load @tool/grammar/text/xml/lace
+  find render-xml-pretty
 
 load ./manifest
   find cache-link
@@ -25,6 +34,34 @@ load ./manifest
   find route-cache-class
   find route-entry
   find route-manifest
+
+firm sitemap-xml-namespace, 'http://www.sitemaps.org/schemas/sitemap/0.9'
+
+# ---- Stage 1: Clean Minimal Sitemap AST ----
+
+# One `<url>` entry inside a Sitemap 0.9 `<urlset>`.
+form sitemap-url
+  link location, like text
+  link last-modified, like maybe, like text
+    fall make none
+  link change-frequency, like maybe, like text
+    fall make none
+  link priority, like maybe, like text
+    fall make none
+
+# Clean minimal AST for a Sitemap 0.9 `<urlset>` document.
+form sitemap-document
+  link urls, like list, like sitemap-url
+
+# One `<sitemap>` shard entry inside a Sitemap 0.9 `<sitemapindex>`.
+form sitemap-index-entry
+  link location, like text
+  link last-modified, like maybe, like text
+    fall make none
+
+# Clean minimal AST for a Sitemap 0.9 `<sitemapindex>` document.
+form sitemap-index
+  link sitemaps, like list, like sitemap-index-entry
 
 # Remove any trailing `/` characters from an origin URL.
 task trim-trailing-slash, mark private
@@ -43,17 +80,6 @@ task trim-trailing-slash, mark private
 
   back substring(origin, 0, last-non-slash)
 
-# Escape XML special characters inside a `<loc>` element.
-task escape-xml-text, mark private
-  take value, like text
-  like text
-
-  firm escaped-ampersand, replace-all(value, '&', '&amp;')
-  firm escaped-less-than, replace-all(escaped-ampersand, '<', '&lt;')
-  firm escaped-greater-than, replace-all(escaped-less-than, '>', '&gt;')
-  firm escaped-double-quote, replace-all(escaped-greater-than, '"', '&quot;')
-  back replace-all(escaped-double-quote, '\'', '&apos;')
-
 # Return true when `cache-class` is eligible for public sitemap indexing.
 task is-indexable-cache-class, mark private
   take cache-class, like route-cache-class
@@ -67,7 +93,7 @@ task is-indexable-cache-class, mark private
     miss back true
 
 # Return true when `entry` is static, indexable, and publicly cacheable.
-task is-sitemap-eligible, mark private
+task is-sitemap-eligible
   take entry, like route-entry
   like boolean
 
@@ -83,49 +109,313 @@ task is-sitemap-eligible, mark private
 
   back is-indexable-cache-class(entry.cache-class)
 
-# Emit a valid Sitemap 0.9 XML document for all eligible static routes.
+# Build a single `sitemap-url` AST node from a canonical location URL.
+task make-sitemap-url
+  take location, like text
+  like sitemap-url
+
+  back
+    make sitemap-url
+      bind location, location
+
+# Build a clean minimal `sitemap-document` AST from a `route-manifest`.
+task build-sitemap-document
+  take manifest, like route-manifest
+  like sitemap-document
+
+  firm origin, trim-trailing-slash(manifest.origin)
+  flex urls, like list, like sitemap-url
+    make list
+
+  walk manifest.routes
+    take entry
+
+    case is-sitemap-eligible(entry)
+      urls.push(make-sitemap-url('{origin}{entry.pattern}'))
+
+  back
+    make sitemap-document
+      bind urls, urls
+
+# Build a clean minimal `sitemap-document` AST directly from an origin and route path list.
+task build-sitemap-document-from-paths
+  take origin, like text
+  take paths, like list, like text
+  like sitemap-document
+
+  firm clean-origin, trim-trailing-slash(origin)
+  flex urls, like list, like sitemap-url
+    make list
+
+  walk paths
+    take route-path
+
+    fork
+      case starts-with(route-path, 'http://')
+        urls.push(make-sitemap-url(route-path))
+      case starts-with(route-path, 'https://')
+        urls.push(make-sitemap-url(route-path))
+      case starts-with(route-path, '/')
+        urls.push(make-sitemap-url('{clean-origin}{route-path}'))
+      miss
+        urls.push(make-sitemap-url('{clean-origin}/{route-path}'))
+
+  back
+    make sitemap-document
+      bind urls, urls
+
+# Build a clean minimal `sitemap-index` AST from an origin and shard URLs/paths.
+task build-sitemap-index
+  take origin, like text
+  take shard-paths, like list, like text
+  like sitemap-index
+
+  firm clean-origin, trim-trailing-slash(origin)
+  flex sitemaps, like list, like sitemap-index-entry
+    make list
+
+  walk shard-paths
+    take shard-path
+    flex location, '{clean-origin}/{shard-path}'
+
+    fork
+      case or(starts-with(shard-path, 'http://'), starts-with(shard-path, 'https://'))
+        save location, shard-path
+      case starts-with(shard-path, '/')
+        save location, '{clean-origin}{shard-path}'
+
+    sitemaps.push
+      make sitemap-index-entry
+        bind location, location
+
+  back
+    make sitemap-index
+      bind sitemaps, sitemaps
+
+# ---- Stage 2: Sitemap AST -> W3C XML AST Transform ----
+
+task xml-text-element, mark private
+  take tag-name, like text
+  take text-value, like text
+  like xml-node
+
+  flex no-attributes, like list, like xml-attribute
+    make list
+  flex children, like list, like xml-node
+    make list
+
+  children.push
+    make xml-node.xml-text
+      bind value, text-value
+
+  back
+    make xml-node.xml-element
+      bind name, tag-name
+      bind attributes, no-attributes
+      bind children, children
+      bind self-closing, false
+
+task xml-declaration-node, mark private
+  like xml-node
+
+  back
+    make xml-node.xml-processing
+      bind target, 'xml'
+      bind data, 'version="1.0" encoding="UTF-8"'
+
+task xml-namespace-attributes, mark private
+  like list, like xml-attribute
+
+  flex attributes, like list, like xml-attribute
+    make list
+
+  attributes.push
+    make xml-attribute
+      bind name, 'xmlns'
+      bind value
+        make xml-attribute-value.xml-attribute-text
+          bind value, sitemap-xml-namespace
+
+  back attributes
+
+task sitemap-url-to-xml-node, mark private
+  take item, like sitemap-url
+  like xml-node
+
+  flex no-attributes, like list, like xml-attribute
+    make list
+  flex children, like list, like xml-node
+    make list
+
+  children.push(xml-text-element('loc', item.location))
+
+  sift item.last-modified
+    case some
+      take stamp
+      children.push(xml-text-element('lastmod', stamp))
+    case none
+      firm no-lastmod, 0
+
+  sift item.change-frequency
+    case some
+      take frequency
+      children.push(xml-text-element('changefreq', frequency))
+    case none
+      firm no-changefreq, 0
+
+  sift item.priority
+    case some
+      take weight
+      children.push(xml-text-element('priority', weight))
+    case none
+      firm no-priority, 0
+
+  back
+    make xml-node.xml-element
+      bind name, 'url'
+      bind attributes, no-attributes
+      bind children, children
+      bind self-closing, false
+
+task sitemap-index-entry-to-xml-node, mark private
+  take entry, like sitemap-index-entry
+  like xml-node
+
+  flex no-attributes, like list, like xml-attribute
+    make list
+  flex children, like list, like xml-node
+    make list
+
+  children.push(xml-text-element('loc', entry.location))
+
+  sift entry.last-modified
+    case some
+      take stamp
+      children.push(xml-text-element('lastmod', stamp))
+    case none
+      firm no-lastmod, 0
+
+  back
+    make xml-node.xml-element
+      bind name, 'sitemap'
+      bind attributes, no-attributes
+      bind children, children
+      bind self-closing, false
+
+# Transform a minimal `sitemap-document` AST into a typed W3C `xml-document` AST.
+task sitemap-to-xml
+  take document, like sitemap-document
+  like xml-document
+
+  flex url-nodes, like list, like xml-node
+    make list
+
+  walk document.urls
+    take item
+    url-nodes.push(sitemap-url-to-xml-node(item))
+
+  firm urlset
+    make xml-node.xml-element
+      bind name, 'urlset'
+      bind attributes, xml-namespace-attributes()
+      bind children, url-nodes
+      bind self-closing, false
+
+  flex nodes, like list, like xml-node
+    make list
+
+  nodes.push(xml-declaration-node())
+  nodes.push(urlset)
+
+  back
+    make xml-document
+      bind ok, true
+      bind source, ''
+      bind nodes, nodes
+      bind problems, make list
+
+# Transform a minimal `sitemap-index` AST into a typed W3C `xml-document` AST.
+task sitemap-index-to-xml
+  take index, like sitemap-index
+  like xml-document
+
+  flex entry-nodes, like list, like xml-node
+    make list
+
+  walk index.sitemaps
+    take entry
+    entry-nodes.push(sitemap-index-entry-to-xml-node(entry))
+
+  firm root-index
+    make xml-node.xml-element
+      bind name, 'sitemapindex'
+      bind attributes, xml-namespace-attributes()
+      bind children, entry-nodes
+      bind self-closing, false
+
+  flex nodes, like list, like xml-node
+    make list
+
+  nodes.push(xml-declaration-node())
+  nodes.push(root-index)
+
+  back
+    make xml-document
+      bind ok, true
+      bind source, ''
+      bind nodes, nodes
+      bind problems, make list
+
+# ---- Stage 3: XML AST -> XML String via `@tool/grammar/text/xml/lace` ----
+
+# Render a `sitemap-document` AST to Sitemap 0.9 XML via `sitemap-to-xml` + XML `lace`.
+task render-sitemap-xml
+  take document, like sitemap-document
+  like text
+
+  back render-xml-pretty(sitemap-to-xml(document))
+
+# Render a `sitemap-index` AST to Sitemap 0.9 `<sitemapindex>` XML via `sitemap-index-to-xml` + XML `lace`.
+task render-sitemap-index-xml
+  take index, like sitemap-index
+  like text
+
+  back render-xml-pretty(sitemap-index-to-xml(index))
+
+# Emit a valid Sitemap 0.9 XML document from a `route-manifest` through the 3-stage AST pipeline.
 task generate-sitemap-xml
   take manifest, like route-manifest
   like text
 
-  firm origin, trim-trailing-slash(manifest.origin)
-  firm output, make-text-builder()
+  back render-sitemap-xml(build-sitemap-document(manifest))
 
-  output.append-line('<?xml version="1.0" encoding="UTF-8"?>')
-  output.append-line('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">')
+# ---- Declarative `robots.txt` `lace` Emitter ----
 
-  walk list, manifest.routes
-    take entry
+lace robots-txt-document
+  take disallow-prefixes, like list, like text
+  take sitemap-url, like text
 
-    case is-sitemap-eligible(entry)
-      firm location, escape-xml-text('{origin}{entry.pattern}')
-      output.append-line('  <url><loc>{location}</loc></url>')
-
-  output.append-line('</urlset>')
-  back output.finish()
+  'User-agent: *\n'
+  walk disallow-prefixes
+    take prefix
+    'Disallow: {prefix}\n'
+  'Allow: /\n'
+  'Sitemap: {sitemap-url}\n'
 
 # Emit a clean `robots.txt` document with `Disallow:` lines and Sitemap link.
 task generate-robots-txt
   take manifest, like route-manifest
   take disallow-prefixes, like list, like text
   take sitemap-filename, like text
-    fall text 'sitemap.xml'
+    fall 'sitemap.xml'
   like text
 
   firm origin, trim-trailing-slash(manifest.origin)
-  firm output, make-text-builder()
+  firm sitemap-url
+    fork
+      case starts-with(sitemap-filename, '/')
+        '{origin}{sitemap-filename}'
+      miss
+        '{origin}/{sitemap-filename}'
 
-  output.append-line('User-agent: *')
-
-  walk list, disallow-prefixes
-    take prefix
-
-    output.append-line('Disallow: {prefix}')
-
-  fork
-    case starts-with(sitemap-filename, '/')
-      output.append-line('Sitemap: {origin}{sitemap-filename}')
-    miss
-      output.append-line('Sitemap: {origin}/{sitemap-filename}')
-
-  back output.finish()
+  back lace robots-txt-document(disallow-prefixes, sitemap-url)

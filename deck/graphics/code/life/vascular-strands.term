@@ -1,0 +1,1094 @@
+# Vascular Pipe-Model Strands & GPU Skeleton-to-Surface Packing
+# (`@tool/graphics/life/vascular-strands`):
+#   - Wires directly to `@tool/graphics/life/organism-graph`
+#   - Implements hydraulic pipe-model strand bundles (EcoSysLab / Da Vinci):
+#     terminal shoots/leaves carry unit hydraulic area `a_0`, and every
+#     parent organ satisfies `r_parent^p = sum(r_child^p)` (`p in [2.0, 2.5]`)
+#     plus bark-thickness offset
+#   - Computes fluted root-flare lobe amplitude and branch-collar swelling
+#     radius at attachment `t`
+#   - Enforces zero detached organs: every child anchor resolves strictly
+#     onto its parent spline centerline position and orthonormal frame
+#   - Packs compact 16-float GPU skeleton nodes ready for `.slab`/`.rack`
+#     streaming and generalized-cylinder expansion without LOD pop-in
+mark stable
+
+load @term/base/float
+  find absolute
+  find cosine
+  find exponent
+  find pi
+  find power
+  find sine
+  find square-root
+  find tau
+  find to-decimal
+
+load @term/base/list
+  find list
+
+load @tool/graphics/life/organism-graph
+  find evaluated-organ-state
+  find evaluate-organ-at-year
+  find organ-flower-floret
+  find organ-inflorescence-axis
+  find organ-kind
+  find organ-leaf-blade
+  find organ-lichen-thallus
+  find organ-mushroom-cap
+  find organ-mushroom-gill
+  find organ-mushroom-stem
+  find organ-needle-bundle
+  find organ-node
+  find organ-primary-branch
+  find organ-root
+  find organ-secondary-branch
+  find organ-trunk
+  find organ-twig
+  find organism-scale-band
+  find persistent-organism
+  find select-organism-scale-band
+
+load @tool/graphics/math
+  find clamp-float
+  find interpolate-float
+  find vector-3
+
+# Hydraulic pipe-model and bark/flare/collar geometry parameters.
+form vascular-pipe-configuration
+  link unit-hydraulic-area-square-meters, like float
+  link pipe-exponent, like float
+  link bark-thickness-ratio, like float
+  link bark-thickness-minimum-meters, like float
+  link root-flare-lobe-count, like number
+  link root-flare-amplitude-ratio, like float
+  link root-flare-decay-rate, like float
+  link branch-collar-swelling-ratio, like float
+  link branch-collar-width, like float
+
+# Computed vascular strand bundle state for one persistent organ.
+form organ-strand-state
+  link organ-identifier, like number
+  link parent-identifier, like number
+  link kind, like organ-kind
+  link active, like boolean
+  link terminal-strand-count, like number
+  link hydraulic-area-square-meters, like float
+  link hydraulic-radius-meters, like float
+  link bark-thickness-meters, like float
+  link start-radius-meters, like float
+  link end-radius-meters, like float
+  link root-flare-amplitude-meters, like float
+  link flute-lobe-count, like number
+  link flute-phase-radians, like float
+
+# Orthonormal Bishop/Frenet frame along a quadratic centerline spline.
+form spline-frame
+  link position, like vector-3
+  link tangent, like vector-3
+  link normal, like vector-3
+  link binormal, like vector-3
+
+# World-space organ segment strictly anchored to its parent spline.
+form resolved-organ-segment
+  link organ-identifier, like number
+  link parent-identifier, like number
+  link parent-index, like number
+  link kind, like organ-kind
+  link start-position, like vector-3
+  link control-position, like vector-3
+  link end-position, like vector-3
+  link start-frame, like spline-frame
+  link end-frame, like spline-frame
+  link start-radius-meters, like float
+  link end-radius-meters, like float
+  link length-meters, like float
+  link strand-count, like number
+  link flute-lobe-count, like number
+  link flute-amplitude-meters, like float
+  link flute-phase-radians, like float
+  link material-identifier, like number
+  link attachment-t, like float
+  link attachment-gap-meters, like float
+
+# Compact GPU skeleton node ready for `.slab`/`.rack` streaming and
+# distance-band generalized-cylinder expansion without LOD pop-in.
+form skeleton-gpu-node
+  link organ-identifier, like number
+  link parent-index, like number
+  link start-x, like float
+  link start-y, like float
+  link start-z, like float
+  link end-x, like float
+  link end-y, like float
+  link end-z, like float
+  link start-radius-meters, like float
+  link end-radius-meters, like float
+  link strand-count, like number
+  link flute-phase-radians, like float
+  link material-identifier, like number
+  link scale-band-level, like number
+  link coverage-boost-factor, like float
+
+# Golden angle in radians (137.507764 degrees) for branch azimuth layout.
+firm branch-golden-angle-radians, 2.399963229728653
+
+# Canonical default hydraulic pipe-model configuration for woody conifers.
+task make-default-pipe-configuration
+  like vascular-pipe-configuration
+
+  back
+    make vascular-pipe-configuration
+      bind unit-hydraulic-area-square-meters, 0.000018
+      bind pipe-exponent, 2.15
+      bind bark-thickness-ratio, 0.065
+      bind bark-thickness-minimum-meters, 0.0012
+      bind root-flare-lobe-count, 6
+      bind root-flare-amplitude-ratio, 0.28
+      bind root-flare-decay-rate, 6.5
+      bind branch-collar-swelling-ratio, 0.22
+      bind branch-collar-width, 0.075
+
+# Unit hydraulic strand count carried by a terminal organ kind.
+task compute-terminal-strand-weight
+  take kind, like organ-kind
+  like number
+
+  sift kind
+    case organ-needle-bundle
+      back 1
+    case organ-leaf-blade
+      back 1
+    case organ-flower-floret
+      back 1
+    case organ-twig
+      back 2
+    case organ-inflorescence-axis
+      back 2
+    case organ-secondary-branch
+      back 4
+    case organ-primary-branch
+      back 8
+    case organ-trunk
+      back 12
+    case organ-root
+      back 4
+    case organ-lichen-thallus
+      back 1
+    case organ-mushroom-stem
+      back 1
+    case organ-mushroom-cap
+      back 1
+    case organ-mushroom-gill
+      back 1
+
+# Deterministic hash fraction in [0.0, 1.0) from an integer shape seed.
+task seed-unit-fraction, mark private
+  take shape-seed, like number
+  like float
+
+  firm mixed, modulo(add(multiply(shape-seed, 1103515245), 12345), 65536)
+  flex positive-mixed, mixed
+
+  case is-below(positive-mixed, 0)
+    save positive-mixed, add(positive-mixed, 65536)
+
+  back divide(to-decimal(positive-mixed), 65536.0)
+
+# Compute fluted root-flare radius at height fraction `t` and azimuth angle.
+# Uses exponential basal decay modulated by `lobe-count` radial buttresses.
+task compute-fluted-root-flare-radius
+  take base-radius-meters, like float
+  take height-fraction-t, like float
+  take azimuth-radians, like float
+  take lobe-count, like number
+  take amplitude-ratio, like float
+  take decay-rate, like float
+  take phase-radians, like float
+  like float
+
+  firm clamped-t
+    clamp-float
+      bind value, height-fraction-t
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm decay, exponent(multiply(-1.0, multiply(decay-rate, clamped-t)))
+
+  firm lobe-angle
+    add(multiply(to-decimal(lobe-count), azimuth-radians), phase-radians)
+
+  firm lobe-wave, add(0.55, multiply(0.45, cosine(lobe-angle)))
+  firm radial-multiplier
+    add(1.0, multiply(amplitude-ratio, multiply(decay, lobe-wave)))
+
+  back multiply(base-radius-meters, radial-multiplier)
+
+# Compute branch-collar swelling radius along a parent segment near child
+# attachment coordinate `attachment-t`.
+task compute-branch-collar-swelling-radius
+  take parent-radius-meters, like float
+  take sample-t, like float
+  take attachment-t, like float
+  take child-radius-meters, like float
+  take swelling-ratio, like float
+  take collar-width, like float
+  like float
+
+  flex safe-parent, parent-radius-meters
+
+  case is-below(safe-parent, 0.00001)
+    save safe-parent, 0.00001
+
+  flex safe-width, collar-width
+
+  case is-below(safe-width, 0.001)
+    save safe-width, 0.001
+
+  firm delta-t, subtract(sample-t, attachment-t)
+  firm normalized-delta, divide(delta-t, safe-width)
+  firm gaussian
+    exponent(multiply(-0.5, multiply(normalized-delta, normalized-delta)))
+
+  firm child-ratio
+    clamp-float
+      bind value, divide(child-radius-meters, safe-parent)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm collar-boost
+    multiply multiply(safe-parent, swelling-ratio)
+      multiply(child-ratio, gaussian)
+
+  back add(parent-radius-meters, collar-boost)
+
+# Construct a deterministic orthonormal frame from a unit tangent vector.
+task build-orthonormal-frame, mark private
+  take position, like vector-3
+  take raw-tangent, like vector-3
+  like spline-frame
+
+  firm tangent, raw-tangent.normalize()
+
+  flex reference-axis
+    make vector-3
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+
+  case is-above(absolute(tangent.y), 0.92)
+    save reference-axis
+      make vector-3
+        bind x, 1.0
+        bind y, 0.0
+        bind z, 0.0
+
+  firm normal, reference-axis.cross(tangent).normalize()
+  firm binormal, tangent.cross(normal).normalize()
+
+  back
+    make spline-frame
+      bind position, position
+      bind tangent, tangent
+      bind normal, normal
+      bind binormal, binormal
+
+# Evaluate quadratic Bezier centerline position and orthonormal frame at `t`.
+task evaluate-quadratic-spline-frame
+  take start-position, like vector-3
+  take control-position, like vector-3
+  take end-position, like vector-3
+  take parameter-t, like float
+  like spline-frame
+
+  firm clamped-t
+    clamp-float
+      bind value, parameter-t
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm one-minus-t, subtract(1.0, clamped-t)
+  firm weight-start, multiply(one-minus-t, one-minus-t)
+  firm weight-control, multiply(2.0, multiply(one-minus-t, clamped-t))
+  firm weight-end, multiply(clamped-t, clamped-t)
+
+  firm position-part-a, start-position.scale(weight-start)
+  firm position-part-b, control-position.scale(weight-control)
+  firm position-part-c, end-position.scale(weight-end)
+  firm position
+    position-part-a.add-vector(position-part-b).add-vector(position-part-c)
+
+  firm chord-a, control-position.subtract-vector(start-position)
+  firm chord-b, end-position.subtract-vector(control-position)
+  firm tangent-a, chord-a.scale(multiply(2.0, one-minus-t))
+  firm tangent-b, chord-b.scale(multiply(2.0, clamped-t))
+  firm raw-tangent, tangent-a.add-vector(tangent-b)
+
+  back
+    build-orthonormal-frame
+      bind position, position
+      bind raw-tangent, raw-tangent
+
+# Return whether an organ kind exhibits basal fluted root flare.
+task organ-has-root-flare, mark private
+  take kind, like organ-kind
+  like boolean
+
+  sift kind
+    case organ-trunk
+      back true
+    case organ-root
+      back true
+    miss back false
+
+# Clamp pipe exponent cleanly into the physical Da Vinci range [2.0, 2.5].
+task clamp-pipe-exponent, mark private
+  take pipe-exponent, like float
+  like float
+
+  back
+    clamp-float
+      bind value, pipe-exponent
+      bind minimum-value, 2.0
+      bind maximum-value, 2.5
+
+# Solve hydraulic pipe-model strand counts and Da Vinci radii across all organs
+# of a persistent organism at `target-year`.
+# Guarantees `r_parent^p = sum(r_child^p)` for every active internal organ.
+task solve-vascular-pipe-strands
+  take organism, like persistent-organism
+  take target-year, like float
+  take configuration, like vascular-pipe-configuration
+  like list, like organ-strand-state
+
+  firm organ-count, organism.organs.length
+  firm clamped-exponent, clamp-pipe-exponent(configuration.pipe-exponent)
+  firm inverse-exponent, divide(1.0, clamped-exponent)
+
+  flex evaluated-list, like list, like evaluated-organ-state
+    make list
+
+  flex child-counts, like list, like number
+    make list
+
+  flex strand-counts, like list, like number
+    make list
+
+  flex hydraulic-radii, like list, like float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, organ-count)
+    firm organ, organism.organs.get(index)
+    firm evaluated
+      evaluate-organ-at-year
+        bind organ, organ
+        bind history, organism.history
+        bind target-year, target-year
+
+    evaluated-list.push(evaluated)
+    child-counts.push(0)
+    strand-counts.push(0)
+    hydraulic-radii.push(0.0)
+    save index, add(index, 1)
+
+  # Count active direct children per organ.
+  flex child-index, 0
+
+  walk case, is-below(child-index, organ-count)
+    firm child-organ, organism.organs.get(child-index)
+    firm child-evaluated, evaluated-list.get(child-index)
+
+    case
+      and
+        child-evaluated.active
+        is-above(child-organ.parent-identifier, 0)
+
+      flex parent-scan, 0
+
+      walk case, is-below(parent-scan, organ-count)
+        firm parent-organ, organism.organs.get(parent-scan)
+
+        case
+          is-equal(parent-organ.organ-identifier, child-organ.parent-identifier)
+          child-counts.set parent-scan, add(child-counts.get(parent-scan), 1)
+
+        save parent-scan, add(parent-scan, 1)
+
+    save child-index, add(child-index, 1)
+
+  # Seed terminal active organs with unit hydraulic area `a_0 * strand-weight`.
+  flex seed-index, 0
+
+  walk case, is-below(seed-index, organ-count)
+    firm organ, organism.organs.get(seed-index)
+    firm evaluated, evaluated-list.get(seed-index)
+
+    case
+      and
+        evaluated.active
+        is-equal(child-counts.get(seed-index), 0)
+
+      firm weight, compute-terminal-strand-weight(organ.kind)
+
+      firm terminal-area
+        multiply to-decimal(weight)
+          configuration.unit-hydraulic-area-square-meters
+
+      firm terminal-radius, square-root(divide(terminal-area, pi()))
+
+      strand-counts.set(seed-index, weight)
+      hydraulic-radii.set(seed-index, terminal-radius)
+
+    save seed-index, add(seed-index, 1)
+
+  # Relax bottom-up across the hierarchy (`organ-count` passes guarantees full
+  # convergence regardless of organ list ordering).
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, organ-count)
+    flex parent-index, 0
+
+    walk case, is-below(parent-index, organ-count)
+      firm parent-organ, organism.organs.get(parent-index)
+      firm parent-evaluated, evaluated-list.get(parent-index)
+
+      case
+        and
+          parent-evaluated.active
+          is-above(child-counts.get(parent-index), 0)
+
+        flex summed-strands, 0
+        flex summed-radius-power, 0.0
+        flex scan-index, 0
+
+        walk case, is-below(scan-index, organ-count)
+          firm candidate-organ, organism.organs.get(scan-index)
+          firm candidate-evaluated, evaluated-list.get(scan-index)
+
+          case
+            and
+              candidate-evaluated.active
+              is-equal(candidate-organ.parent-identifier, parent-organ.organ-identifier)
+
+            save summed-strands, add(summed-strands, strand-counts.get(scan-index))
+            firm child-radius, hydraulic-radii.get(scan-index)
+
+            case is-above(child-radius, 0.0)
+              save summed-radius-power
+                add(summed-radius-power, power(child-radius, clamped-exponent))
+
+          save scan-index, add(scan-index, 1)
+
+        strand-counts.set(parent-index, summed-strands)
+
+        case is-above(summed-radius-power, 0.0)
+          hydraulic-radii.set parent-index
+            power(summed-radius-power, inverse-exponent)
+
+      save parent-index, add(parent-index, 1)
+
+    save pass-index, add(pass-index, 1)
+
+  # Assemble final per-organ vascular strand state including bark and root flare.
+  flex states, like list, like organ-strand-state
+    make list
+
+  flex build-index, 0
+
+  walk case, is-below(build-index, organ-count)
+    firm organ, organism.organs.get(build-index)
+    firm evaluated, evaluated-list.get(build-index)
+    firm strands, strand-counts.get(build-index)
+    firm hydraulic-radius, hydraulic-radii.get(build-index)
+    firm hydraulic-area
+      multiply to-decimal(strands)
+        configuration.unit-hydraulic-area-square-meters
+
+    firm raw-bark
+      multiply(hydraulic-radius, configuration.bark-thickness-ratio)
+    flex bark-thickness, raw-bark
+
+    fork
+      case not(evaluated.active)
+        save bark-thickness, 0.0
+      case is-below(raw-bark, configuration.bark-thickness-minimum-meters)
+        save bark-thickness, configuration.bark-thickness-minimum-meters
+
+    firm has-flare, organ-has-root-flare(organ.kind)
+    flex flare-amplitude, 0.0
+
+    case and(evaluated.active, has-flare)
+      save flare-amplitude
+        multiply(hydraulic-radius, configuration.root-flare-amplitude-ratio)
+
+    flex flute-lobes, 0
+
+    case has-flare
+      save flute-lobes, configuration.root-flare-lobe-count
+
+    firm flute-phase, multiply(seed-unit-fraction(organ.shape-seed), tau())
+    flex start-radius, 0.0
+
+    case evaluated.active
+      save start-radius, add(hydraulic-radius, bark-thickness)
+
+    flex end-radius, 0.0
+
+    fork
+      case not(evaluated.active)
+        save end-radius, 0.0
+      case is-equal(child-counts.get(build-index), 0)
+        save end-radius
+          add(multiply(hydraulic-radius, 0.45), multiply(bark-thickness, 0.5))
+      miss
+        save end-radius
+          add(multiply(hydraulic-radius, 0.82), multiply(bark-thickness, 0.85))
+
+    states.push
+      make organ-strand-state
+        bind organ-identifier, organ.organ-identifier
+        bind parent-identifier, organ.parent-identifier
+        bind kind, organ.kind
+        bind active, evaluated.active
+        bind terminal-strand-count, strands
+        bind hydraulic-area-square-meters, hydraulic-area
+        bind hydraulic-radius-meters, hydraulic-radius
+        bind bark-thickness-meters, bark-thickness
+        bind start-radius-meters, start-radius
+        bind end-radius-meters, end-radius
+        bind root-flare-amplitude-meters, flare-amplitude
+        bind flute-lobe-count, flute-lobes
+        bind flute-phase-radians, flute-phase
+
+    save build-index, add(build-index, 1)
+
+  back states
+
+# Characteristic branching elevation angle (radians from parent tangent).
+task default-branch-divergence-radians, mark private
+  take kind, like organ-kind
+  like float
+
+  sift kind
+    case organ-root
+      back 2.15
+    case organ-trunk
+      back 0.0
+    case organ-primary-branch
+      back 0.92
+    case organ-secondary-branch
+      back 0.78
+    case organ-twig
+      back 0.64
+    case organ-needle-bundle
+      back 0.48
+    case organ-leaf-blade
+      back 0.55
+    case organ-inflorescence-axis
+      back 0.32
+    case organ-flower-floret
+      back 0.72
+    miss back 0.5
+
+# Resolve every active organ in `organism` into a continuous world-space
+# quadratic spline segment anchored strictly onto its parent spline.
+task resolve-attached-skeleton
+  take organism, like persistent-organism
+  take target-year, like float
+  take configuration, like vascular-pipe-configuration
+  take root-origin, like vector-3
+  like list, like resolved-organ-segment
+
+  firm strand-states
+    solve-vascular-pipe-strands
+      bind organism, organism
+      bind target-year, target-year
+      bind configuration, configuration
+
+  firm organ-count, organism.organs.length
+
+  flex evaluated-list, like list, like evaluated-organ-state
+    make list
+
+  flex resolved-flags, like list, like boolean
+    make list
+
+  flex segment-index-by-organ, like list, like number
+    make list
+
+  flex init-index, 0
+
+  walk case, is-below(init-index, organ-count)
+    firm organ, organism.organs.get(init-index)
+    firm evaluated
+      evaluate-organ-at-year
+        bind organ, organ
+        bind history, organism.history
+        bind target-year, target-year
+
+    evaluated-list.push(evaluated)
+    resolved-flags.push(false)
+    segment-index-by-organ.push(-1)
+    save init-index, add(init-index, 1)
+
+  flex segments, like list, like resolved-organ-segment
+    make list
+
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, organ-count)
+    flex organ-index, 0
+
+    walk case, is-below(organ-index, organ-count)
+      firm already-resolved, resolved-flags.get(organ-index)
+      firm evaluated, evaluated-list.get(organ-index)
+
+      case and(not(already-resolved), evaluated.active)
+        firm organ, organism.organs.get(organ-index)
+        firm strand, strand-states.get(organ-index)
+        firm seed-fraction, seed-unit-fraction(organ.shape-seed)
+
+        fork
+          case is-equal(organ.parent-identifier, 0)
+            firm lean-angle, multiply(subtract(seed-fraction, 0.5), 0.14)
+            firm azimuth
+              multiply(to-decimal(organ.shape-seed), branch-golden-angle-radians)
+            firm direction
+              make vector-3
+                bind x, multiply(sine(lean-angle), cosine(azimuth))
+                bind y, cosine(lean-angle)
+                bind z, multiply(sine(lean-angle), sine(azimuth))
+
+            firm normalized-direction, direction.normalize()
+            firm end-position
+              root-origin.add-vector
+                normalized-direction.scale(evaluated.current-length-meters)
+
+            firm midpoint, root-origin.lerp(end-position, 0.5)
+            firm sway-offset
+              make vector-3
+                bind x
+                  multiply cosine(azimuth)
+                    multiply(evaluated.current-length-meters, 0.03)
+                bind y, 0.0
+                bind z
+                  multiply sine(azimuth)
+                    multiply(evaluated.current-length-meters, 0.03)
+
+            firm control-position, midpoint.add-vector(sway-offset)
+            firm start-frame
+              evaluate-quadratic-spline-frame
+                bind start-position, root-origin
+                bind control-position, control-position
+                bind end-position, end-position
+                bind parameter-t, 0.0
+
+            firm end-frame
+              evaluate-quadratic-spline-frame
+                bind start-position, root-origin
+                bind control-position, control-position
+                bind end-position, end-position
+                bind parameter-t, 1.0
+
+            firm new-index, segments.length
+
+            segments.push
+              make resolved-organ-segment
+                bind organ-identifier, organ.organ-identifier
+                bind parent-identifier, 0
+                bind parent-index, -1
+                bind kind, organ.kind
+                bind start-position, root-origin
+                bind control-position, control-position
+                bind end-position, end-position
+                bind start-frame, start-frame
+                bind end-frame, end-frame
+                bind start-radius-meters, strand.start-radius-meters
+                bind end-radius-meters, strand.end-radius-meters
+                bind length-meters, evaluated.current-length-meters
+                bind strand-count, strand.terminal-strand-count
+                bind flute-lobe-count, strand.flute-lobe-count
+                bind flute-amplitude-meters, strand.root-flare-amplitude-meters
+                bind flute-phase-radians, strand.flute-phase-radians
+                bind material-identifier, organ.material-identifier
+                bind attachment-t, 0.0
+                bind attachment-gap-meters, 0.0
+
+            resolved-flags.set(organ-index, true)
+            segment-index-by-organ.set(organ-index, new-index)
+
+          miss
+            flex parent-segment-index, -1
+            flex scan-index, 0
+
+            walk case, is-below(scan-index, organ-count)
+              firm candidate, organism.organs.get(scan-index)
+
+              case is-equal(candidate.organ-identifier, organ.parent-identifier)
+                case resolved-flags.get(scan-index)
+                  save parent-segment-index, segment-index-by-organ.get(scan-index)
+
+              save scan-index, add(scan-index, 1)
+
+            case is-minimum(parent-segment-index, 0)
+              firm parent-segment, segments.get(parent-segment-index)
+              firm clamped-attachment
+                clamp-float
+                  bind value, organ.attachment-t
+                  bind minimum-value, 0.0
+                  bind maximum-value, 1.0
+
+              firm anchor-frame
+                evaluate-quadratic-spline-frame
+                  bind start-position, parent-segment.start-position
+                  bind control-position, parent-segment.control-position
+                  bind end-position, parent-segment.end-position
+                  bind parameter-t, clamped-attachment
+
+              firm start-position, anchor-frame.position
+              firm azimuth
+                multiply(to-decimal(organ.shape-seed), branch-golden-angle-radians)
+              firm divergence, default-branch-divergence-radians(organ.kind)
+              firm normal-part, anchor-frame.normal.scale(cosine(azimuth))
+              firm binormal-part, anchor-frame.binormal.scale(sine(azimuth))
+              firm radial-direction, normal-part.add-vector(binormal-part)
+              firm tangent-part, anchor-frame.tangent.scale(cosine(divergence))
+              firm lateral-part, radial-direction.scale(sine(divergence))
+              firm raw-branch-direction, tangent-part.add-vector(lateral-part)
+              firm branch-direction, raw-branch-direction.normalize()
+
+              firm end-position
+                start-position.add-vector
+                  branch-direction.scale(evaluated.current-length-meters)
+
+              firm midpoint, start-position.lerp(end-position, 0.5)
+              firm phototropic-lift
+                make vector-3
+                  bind x, 0.0
+                  bind y, multiply(evaluated.current-length-meters, 0.08)
+                  bind z, 0.0
+
+              firm control-position, midpoint.add-vector(phototropic-lift)
+              firm start-frame
+                evaluate-quadratic-spline-frame
+                  bind start-position, start-position
+                  bind control-position, control-position
+                  bind end-position, end-position
+                  bind parameter-t, 0.0
+
+              firm end-frame
+                evaluate-quadratic-spline-frame
+                  bind start-position, start-position
+                  bind control-position, control-position
+                  bind end-position, end-position
+                  bind parameter-t, 1.0
+
+              firm gap-distance
+                start-position.subtract-vector(anchor-frame.position).length()
+
+              firm new-index, segments.length
+
+              segments.push
+                make resolved-organ-segment
+                  bind organ-identifier, organ.organ-identifier
+                  bind parent-identifier, organ.parent-identifier
+                  bind parent-index, parent-segment-index
+                  bind kind, organ.kind
+                  bind start-position, start-position
+                  bind control-position, control-position
+                  bind end-position, end-position
+                  bind start-frame, start-frame
+                  bind end-frame, end-frame
+                  bind start-radius-meters, strand.start-radius-meters
+                  bind end-radius-meters, strand.end-radius-meters
+                  bind length-meters, evaluated.current-length-meters
+                  bind strand-count, strand.terminal-strand-count
+                  bind flute-lobe-count, strand.flute-lobe-count
+                  bind flute-amplitude-meters, strand.root-flare-amplitude-meters
+                  bind flute-phase-radians, strand.flute-phase-radians
+                  bind material-identifier, organ.material-identifier
+                  bind attachment-t, clamped-attachment
+                  bind attachment-gap-meters, gap-distance
+
+              resolved-flags.set(organ-index, true)
+              segment-index-by-organ.set(organ-index, new-index)
+
+      save organ-index, add(organ-index, 1)
+
+    save pass-index, add(pass-index, 1)
+
+  back segments
+
+# Independently verify that zero child segments are detached from their parent
+# spline beyond `tolerance-meters`.
+task verify-zero-detached-organs
+  take segments, like list, like resolved-organ-segment
+  take tolerance-meters, like float
+  like boolean
+
+  flex all-attached, true
+  flex index, 0
+
+  walk case, is-below(index, segments.length)
+    firm segment, segments.get(index)
+
+    case is-minimum(segment.parent-index, 0)
+      fork
+        case is-maximum(segments.length, segment.parent-index)
+          save all-attached, false
+        miss
+          firm parent, segments.get(segment.parent-index)
+          firm parent-frame
+            evaluate-quadratic-spline-frame
+              bind start-position, parent.start-position
+              bind control-position, parent.control-position
+              bind end-position, parent.end-position
+              bind parameter-t, segment.attachment-t
+
+          firm gap
+            segment.start-position.subtract-vector(parent-frame.position).length()
+
+          case is-above(gap, tolerance-meters)
+            save all-attached, false
+
+    save index, add(index, 1)
+
+  back all-attached
+
+# Pack resolved skeleton segments into compact GPU skeleton nodes for the
+# scale band corresponding to `camera-distance-meters`, conserving aggregate
+# canopy silhouette coverage on parent nodes when fine twigs are culled.
+task pack-gpu-skeleton-nodes
+  take segments, like list, like resolved-organ-segment
+  take camera-distance-meters, like float
+  like list, like skeleton-gpu-node
+
+  firm scale-band, select-organism-scale-band(camera-distance-meters)
+  firm segment-count, segments.length
+
+  flex included, like list, like boolean
+    make list
+
+  flex remapped-index, like list, like number
+    make list
+
+  flex absorbed-area, like list, like float
+    make list
+
+  flex scan-index, 0
+
+  walk case, is-below(scan-index, segment-count)
+    firm segment, segments.get(scan-index)
+    firm keep-node
+      or
+        is-below(segment.parent-index, 0)
+        is-minimum(segment.start-radius-meters, scale-band.minimum-organ-radius-meters)
+
+    included.push(keep-node)
+    remapped-index.push(-1)
+    absorbed-area.push(0.0)
+    save scan-index, add(scan-index, 1)
+
+  # Transfer projected silhouette area of culled children up to nearest kept
+  # ancestor when `preserve-aggregate-coverage` is active (prevents LOD pop-in).
+  case scale-band.preserve-aggregate-coverage
+    flex cull-index, 0
+
+    walk case, is-below(cull-index, segment-count)
+      case not(included.get(cull-index))
+        firm culled, segments.get(cull-index)
+        firm culled-area
+          multiply culled.length-meters, multiply(culled.start-radius-meters, 2.0)
+
+        flex ancestor, culled.parent-index
+        flex guard, 0
+
+        walk case
+          and
+            is-minimum(ancestor, 0)
+            is-below(guard, segment-count)
+
+          case included.get(ancestor)
+            absorbed-area.set ancestor
+              add(absorbed-area.get(ancestor), culled-area)
+
+            save ancestor, -1
+
+          case is-minimum(ancestor, 0)
+            save ancestor, segments.get(ancestor).parent-index
+
+          save guard, add(guard, 1)
+
+      save cull-index, add(cull-index, 1)
+
+  flex packed, like list, like skeleton-gpu-node
+    make list
+
+  flex write-index, 0
+
+  walk case, is-below(write-index, segment-count)
+    case included.get(write-index)
+      firm segment, segments.get(write-index)
+      firm own-area
+        multiply segment.length-meters
+          multiply(segment.start-radius-meters, 2.0)
+
+      firm extra-area, absorbed-area.get(write-index)
+      flex coverage-boost, 1.0
+
+      case
+        and
+          is-above(own-area, 0.000001)
+          is-above(extra-area, 0.0)
+
+        save coverage-boost
+          clamp-float
+            bind value, square-root(add(1.0, divide(extra-area, own-area)))
+            bind minimum-value, 1.0
+            bind maximum-value, 2.25
+
+      flex packed-parent, -1
+
+      case is-minimum(segment.parent-index, 0)
+        save packed-parent, remapped-index.get(segment.parent-index)
+
+      remapped-index.set(write-index, packed.length)
+
+      packed.push
+        make skeleton-gpu-node
+          bind organ-identifier, segment.organ-identifier
+          bind parent-index, packed-parent
+          bind start-x, segment.start-position.x
+          bind start-y, segment.start-position.y
+          bind start-z, segment.start-position.z
+          bind end-x, segment.end-position.x
+          bind end-y, segment.end-position.y
+          bind end-z, segment.end-position.z
+          bind start-radius-meters
+            multiply(segment.start-radius-meters, coverage-boost)
+          bind end-radius-meters
+            multiply(segment.end-radius-meters, coverage-boost)
+          bind strand-count, segment.strand-count
+          bind flute-phase-radians, segment.flute-phase-radians
+          bind material-identifier, segment.material-identifier
+          bind scale-band-level, scale-band.level-index
+          bind coverage-boost-factor, coverage-boost
+
+    save write-index, add(write-index, 1)
+
+  back packed
+
+# Pack a list of `skeleton-gpu-node` structs into a flat 16-float-per-node
+# storage buffer (64 bytes per node) ready for `.slab`/`.rack` GPU upload.
+task pack-skeleton-gpu-floats
+  take nodes, like list, like skeleton-gpu-node
+  like list, like float
+
+  flex buffer, like list, like float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, nodes.length)
+    firm node, nodes.get(index)
+
+    buffer.push(to-decimal(node.parent-index))
+    buffer.push(node.start-x)
+    buffer.push(node.start-y)
+    buffer.push(node.start-z)
+    buffer.push(node.end-x)
+    buffer.push(node.end-y)
+    buffer.push(node.end-z)
+    buffer.push(node.start-radius-meters)
+    buffer.push(node.end-radius-meters)
+    buffer.push(to-decimal(node.strand-count))
+    buffer.push(node.flute-phase-radians)
+    buffer.push(to-decimal(node.material-identifier))
+    buffer.push(to-decimal(node.scale-band-level))
+    buffer.push(node.coverage-boost-factor)
+    buffer.push(to-decimal(node.organ-identifier))
+    buffer.push(0.0)
+    save index, add(index, 1)
+
+  back buffer
+
+# Expand one generalized-cylinder cross-section ring at parameter `t` along a
+# resolved organ segment, applying fluted root-flare and branch-collar swelling.
+task expand-generalized-cylinder-ring
+  take segment, like resolved-organ-segment
+  take parameter-t, like float
+  take radial-segments, like number
+  take collar-child-radius-meters, like float
+  take collar-attachment-t, like float
+  take configuration, like vascular-pipe-configuration
+  like list, like vector-3
+
+  firm clamped-t
+    clamp-float
+      bind value, parameter-t
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm frame
+    evaluate-quadratic-spline-frame
+      bind start-position, segment.start-position
+      bind control-position, segment.control-position
+      bind end-position, segment.end-position
+      bind parameter-t, clamped-t
+
+  firm base-radius
+    interpolate-float
+      bind start, segment.start-radius-meters
+      bind finish, segment.end-radius-meters
+      bind progress, clamped-t
+
+  flex collared-radius, base-radius
+
+  case is-above(collar-child-radius-meters, 0.0)
+    save collared-radius
+      compute-branch-collar-swelling-radius
+        bind parent-radius-meters, base-radius
+        bind sample-t, clamped-t
+        bind attachment-t, collar-attachment-t
+        bind child-radius-meters, collar-child-radius-meters
+        bind swelling-ratio, configuration.branch-collar-swelling-ratio
+        bind collar-width, configuration.branch-collar-width
+
+  flex safe-segments, radial-segments
+
+  case is-below(safe-segments, 3)
+    save safe-segments, 3
+
+  flex ring, like list, like vector-3
+    make list
+
+  flex step, 0
+
+  walk case, is-below(step, safe-segments)
+    firm azimuth
+      divide(multiply(to-decimal(step), tau()), to-decimal(safe-segments))
+    flex final-radius, collared-radius
+
+    case is-above(segment.flute-lobe-count, 0)
+      save final-radius
+        compute-fluted-root-flare-radius
+          bind base-radius-meters, collared-radius
+          bind height-fraction-t, clamped-t
+          bind azimuth-radians, azimuth
+          bind lobe-count, segment.flute-lobe-count
+          bind amplitude-ratio, configuration.root-flare-amplitude-ratio
+          bind decay-rate, configuration.root-flare-decay-rate
+          bind phase-radians, segment.flute-phase-radians
+
+    firm normal-offset
+      frame.normal.scale(multiply(final-radius, cosine(azimuth)))
+    firm binormal-offset
+      frame.binormal.scale(multiply(final-radius, sine(azimuth)))
+    firm radial-offset, normal-offset.add-vector(binormal-offset)
+
+    ring.push(frame.position.add-vector(radial-offset))
+    save step, add(step, 1)
+
+  back ring

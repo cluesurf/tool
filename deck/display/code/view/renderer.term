@@ -1,0 +1,390 @@
+# Backend-independent 2D GPU/Vello/Canvas draw-list compiler for `@tool/display/view`.
+#
+# Flattens any generic `view-node` scene tree into an ordered `list<draw-command>`
+# without touching HTML DOM, enabling native Vello/wgpu, Canvas 2D, Skia, PDF, and
+# headless raster renderers to share the exact same `view` scene tree as the DOM renderer.
+mark stable
+
+load @term/base/list
+  find list
+
+load ./scene
+  find is-non-identity-transform
+  find paint-none
+  find view-box
+  find view-node
+  find view-paint
+  find view-primitive
+  find view-stroke
+  find view-transform
+
+# Pluggable backend renderer families supported underneath `@tool/display/view`.
+form view-renderer-kind
+  case renderer-dom
+  case renderer-vello-gpu
+  case renderer-canvas-2d
+  case renderer-svg
+  case renderer-terminal
+  case renderer-pdf
+
+# Flat 2D draw command stream consumed by Vello, wgpu, Canvas 2D, or PDF backends.
+form draw-command
+  case cmd-push-transform
+    link transform, like view-transform
+  case cmd-pop-transform
+  case cmd-push-clip
+    link box, like view-box
+  case cmd-pop-clip
+  case cmd-fill-rect
+    link x, like float
+    link y, like float
+    link width, like float
+    link height, like float
+    link radius, like float
+    link paint, like view-paint
+  case cmd-stroke-rect
+    link x, like float
+    link y, like float
+    link width, like float
+    link height, like float
+    link radius, like float
+    link stroke, like view-stroke
+  case cmd-fill-circle
+    link cx, like float
+    link cy, like float
+    link radius, like float
+    link paint, like view-paint
+  case cmd-stroke-circle
+    link cx, like float
+    link cy, like float
+    link radius, like float
+    link stroke, like view-stroke
+  case cmd-stroke-line
+    link x1, like float
+    link y1, like float
+    link x2, like float
+    link y2, like float
+    link stroke, like view-stroke
+  case cmd-draw-path
+    link data, like text
+    link fill, like view-paint
+    link stroke, like view-stroke
+  case cmd-draw-text
+    link content, like text
+    link font-family, like text
+    link font-size, like float
+    link font-weight, like number
+    link paint, like view-paint
+  case cmd-draw-image
+    link source, like text
+    link width, like float
+    link height, like float
+
+task is-paint-visible, mark private
+  take paint, like view-paint
+  like boolean
+
+  sift paint
+    case paint-none
+      back false
+    miss back true
+
+task is-stroke-visible, mark private
+  take stroke, like view-stroke
+  like boolean
+
+  back and(is-above(stroke.width, 0.0), is-paint-visible(stroke.paint))
+
+task emit-draw-commands-into, mark private
+  mark roam
+  take node, like view-node
+  take out, like list, like draw-command
+
+  firm pushed-transform, is-non-identity-transform(node.transform)
+
+  case pushed-transform
+    out.push
+      make draw-command.cmd-push-transform
+        bind transform, node.transform
+
+  sift node.primitive
+    case view-block
+      take class-name
+      take box
+      take fill
+      take stroke
+      take radius
+      take clip
+      take children
+
+      case and(is-paint-visible(fill), and(is-above(box.width, 0.0), is-above(box.height, 0.0)))
+        out.push
+          make draw-command.cmd-fill-rect
+            bind x, box.x
+            bind y, box.y
+            bind width, box.width
+            bind height, box.height
+            bind radius, radius
+            bind paint, fill
+
+      case and(is-stroke-visible(stroke), and(is-above(box.width, 0.0), is-above(box.height, 0.0)))
+        out.push
+          make draw-command.cmd-stroke-rect
+            bind x, box.x
+            bind y, box.y
+            bind width, box.width
+            bind height, box.height
+            bind radius, radius
+            bind stroke, stroke
+
+      case clip
+        out.push
+          make draw-command.cmd-push-clip
+            bind box, box
+
+      walk children
+        take child
+        emit-draw-commands-into(child, out)
+
+      case clip
+        out.push(make draw-command.cmd-pop-clip)
+
+    case view-flow
+      take class-name
+      take children
+
+      walk children
+        take child
+        emit-draw-commands-into(child, out)
+
+    case view-link
+      take path
+      take class-name
+      take children
+
+      walk children
+        take child
+        emit-draw-commands-into(child, out)
+
+    case view-text
+      take content
+      take font-family
+      take font-size
+      take font-weight
+      take fill
+
+      out.push
+        make draw-command.cmd-draw-text
+          bind content, content
+          bind font-family, font-family
+          bind font-size, font-size
+          bind font-weight, font-weight
+          bind paint, fill
+
+    case view-image
+      take source
+      take alternative
+      take width
+      take height
+
+      out.push
+        make draw-command.cmd-draw-image
+          bind source, source
+          bind width, width
+          bind height, height
+
+    case view-control
+      take kind
+      take name
+      take value
+      take placeholder
+      take disabled
+      take label
+
+      case is-present(label)
+        out.push
+          make draw-command.cmd-draw-text
+            bind content, label
+            bind font-family, 'CrowMark Text, system-ui, sans-serif'
+            bind font-size, 14.0
+            bind font-weight, 500
+            bind paint, make paint-none
+
+    case view-group
+      take clip
+      take children
+
+      walk children
+        take child
+        emit-draw-commands-into(child, out)
+
+    case view-rectangle
+      take x
+      take y
+      take width
+      take height
+      take radius
+      take fill
+      take stroke
+
+      case is-paint-visible(fill)
+        out.push
+          make draw-command.cmd-fill-rect
+            bind x, x
+            bind y, y
+            bind width, width
+            bind height, height
+            bind radius, radius
+            bind paint, fill
+
+      case is-stroke-visible(stroke)
+        out.push
+          make draw-command.cmd-stroke-rect
+            bind x, x
+            bind y, y
+            bind width, width
+            bind height, height
+            bind radius, radius
+            bind stroke, stroke
+
+    case view-circle
+      take cx
+      take cy
+      take radius
+      take fill
+      take stroke
+
+      case is-paint-visible(fill)
+        out.push
+          make draw-command.cmd-fill-circle
+            bind cx, cx
+            bind cy, cy
+            bind radius, radius
+            bind paint, fill
+
+      case is-stroke-visible(stroke)
+        out.push
+          make draw-command.cmd-stroke-circle
+            bind cx, cx
+            bind cy, cy
+            bind radius, radius
+            bind stroke, stroke
+
+    case view-line
+      take x1
+      take y1
+      take x2
+      take y2
+      take stroke
+
+      case is-stroke-visible(stroke)
+        out.push
+          make draw-command.cmd-stroke-line
+            bind x1, x1
+            bind y1, y1
+            bind x2, x2
+            bind y2, y2
+            bind stroke, stroke
+
+    case view-path
+      take data
+      take fill
+      take stroke
+
+      out.push
+        make draw-command.cmd-draw-path
+          bind data, data
+          bind fill, fill
+          bind stroke, stroke
+
+    case view-canvas
+      take width
+      take height
+      take pixel-scale
+      take surface-id
+      take children
+
+      out.push
+        make draw-command.cmd-push-clip
+          bind box
+            make view-box
+              bind x, 0.0
+              bind y, 0.0
+              bind width, width
+              bind height, height
+
+      walk children
+        take child
+        emit-draw-commands-into(child, out)
+
+      out.push(make draw-command.cmd-pop-clip)
+
+  case pushed-transform
+    out.push(make draw-command.cmd-pop-transform)
+
+# Compile any generic 2D `view-node` tree into a flat GPU/Vello/Canvas2D draw command stream.
+task compile-view-draw-list
+  take root, like view-node
+  like list, like draw-command
+
+  flex commands, like list, like draw-command
+    make list
+
+  emit-draw-commands-into(root, commands)
+  back commands
+
+# Count total nodes in a generic `view-node` tree.
+task count-view-nodes, mark roam
+  take root, like view-node
+  like number
+
+  flex total, 1
+
+  sift root.primitive
+    case view-block
+      take class-name
+      take box
+      take fill
+      take stroke
+      take radius
+      take clip
+      take children
+
+      walk children
+        take child
+        save total, add(total, count-view-nodes(child))
+    case view-flow
+      take class-name
+      take children
+
+      walk children
+        take child
+        save total, add(total, count-view-nodes(child))
+    case view-link
+      take path
+      take class-name
+      take children
+
+      walk children
+        take child
+        save total, add(total, count-view-nodes(child))
+    case view-group
+      take clip
+      take children
+
+      walk children
+        take child
+        save total, add(total, count-view-nodes(child))
+    case view-canvas
+      take width
+      take height
+      take pixel-scale
+      take surface-id
+      take children
+
+      walk children
+        take child
+        save total, add(total, count-view-nodes(child))
+    miss firm leaf, 0
+
+  back total

@@ -1,0 +1,562 @@
+# Declarative `dock` route tree, unified page `route-head` metadata (built straight
+# into the page/view instead of a disconnected metadata object), and automatic
+# `route-manifest` + `sitemap-document` derivation for `@tool/web/route`.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find ends-with
+  find starts-with
+  find substring
+  find rune-count
+
+load @tool/grammar/text/xml/form
+  find xml-attribute
+  find xml-attribute-value
+  find xml-node
+
+load @tool/grammar/text/xml/lace
+  find render-xml-node
+
+load ./manifest
+  find cache-data
+  find cache-link
+  find cache-live
+  find cache-private
+  find cache-static
+  find make-route-manifest
+  find route-cache-class
+  find route-entry
+  find route-manifest
+
+load ./match
+  find match-route
+  find route-match
+
+load ./sitemap
+  find build-sitemap-document
+  find render-sitemap-xml
+  find sitemap-document
+
+# Built-in page head metadata declared directly inside a `view` (via `host head`)
+# or on a `dock` node, so loader data flows once into both head tags and body HTML.
+form route-head
+  link title, like text
+    fall ''
+  link note, like text
+    fall ''
+  link canonical, like text
+    fall ''
+  link status, like number
+    fall 200
+  link cache-class, like route-cache-class
+    fall make cache-static
+  link indexable, like boolean
+    fall true
+  link robots, like text
+    fall ''
+  link open-graph-image, like text
+    fall ''
+
+# How a `dock` route mounts its target.
+form dock-mount-mode
+  case dock-work
+  case dock-load
+  case dock-redirect
+    link location, like text
+    link status, like number
+  case dock-feed
+    link content-type, like text
+
+# One node in a declarative nested `dock` tree (e.g. `dock /research` -> `dock /standards`).
+form dock-node
+  link segment, like text
+  link mount-mode, like dock-mount-mode
+    fall make dock-load
+  link target, like text
+    fall ''
+  link head, like route-head
+    fall make route-head
+  link has-loader, like boolean
+    fall false
+  link has-action, like boolean
+    fall false
+  link children, like list, like dock-node
+    fall make list
+
+# Flattened leaf route produced by walking a nested `dock-node` tree.
+form resolved-dock-route
+  link full-path, like text
+  link mount-mode, like dock-mount-mode
+  link target, like text
+  link head, like route-head
+  link has-loader, like boolean
+  link has-action, like boolean
+
+# Result of matching an incoming URL path against a declarative `dock` tree.
+form dock-dispatch-match
+  link matched, like boolean
+  link route, like maybe, like resolved-dock-route
+  link params
+    like hash
+      like text
+      like text
+  link cache-control, like text
+  link robots-header, like text
+
+# Join a parent path and nested child `dock` segment cleanly without double slashes.
+task join-dock-path
+  take parent-path, like text
+  take child-segment, like text
+  like text
+
+  case
+    or
+      is-absent(parent-path)
+      is-equal(parent-path, '/')
+
+    case starts-with(child-segment, '/')
+      back child-segment
+
+    back '/{child-segment}'
+
+  case is-absent(child-segment)
+    back parent-path
+
+  case is-equal(child-segment, '/')
+    back parent-path
+
+  firm clean-parent
+    fork
+      case ends-with(parent-path, '/')
+        substring(parent-path, 0, subtract(rune-count(parent-path), 1))
+      miss
+        parent-path
+
+  case starts-with(child-segment, '/')
+    back '{clean-parent}{child-segment}'
+
+  back '{clean-parent}/{child-segment}'
+
+# Merge a parent layout `route-head` with a child page `route-head`.
+# Non-empty child fields override parent defaults while preserving inherited fields.
+task merge-route-head
+  take parent, like route-head
+  take child, like route-head
+  like route-head
+
+  firm merged-title
+    fork
+      case is-present(child.title)
+        child.title
+      miss
+        parent.title
+
+  firm merged-note
+    fork
+      case is-present(child.note)
+        child.note
+      miss
+        parent.note
+
+  firm merged-canonical
+    fork
+      case is-present(child.canonical)
+        child.canonical
+      miss
+        parent.canonical
+
+  firm merged-robots
+    fork
+      case is-present(child.robots)
+        child.robots
+      miss
+        parent.robots
+
+  firm merged-image
+    fork
+      case is-present(child.open-graph-image)
+        child.open-graph-image
+      miss
+        parent.open-graph-image
+
+  firm merged-status
+    fork
+      case is-unequal(child.status, 200)
+        child.status
+      miss
+        parent.status
+
+  back
+    make route-head
+      bind title, merged-title
+      bind note, merged-note
+      bind canonical, merged-canonical
+      bind status, merged-status
+      bind cache-class, child.cache-class
+      bind indexable, and(parent.indexable, child.indexable)
+      bind robots, merged-robots
+      bind open-graph-image, merged-image
+
+# Canonical HTTP `Cache-Control` header for a `route-cache-class`.
+task cache-control-header-for
+  take cache-class, like route-cache-class
+  like text
+
+  sift cache-class
+    case cache-static
+      back 'public, max-age=300, s-maxage=86400, stale-while-revalidate=604800'
+    case cache-data
+      back 'public, max-age=60, s-maxage=300, stale-while-revalidate=3600'
+    case cache-private
+      back 'private, no-store'
+    case cache-link
+      back 'private, no-store'
+    case cache-live
+      back 'no-store'
+
+# Canonical `X-Robots-Tag` header (`noindex, nofollow` when non-indexable or private/link).
+task robots-header-for
+  take head, like route-head
+  like text
+
+  case is-present(head.robots)
+    back head.robots
+
+  case not(head.indexable)
+    back 'noindex, nofollow'
+
+  sift head.cache-class
+    case cache-private
+      back 'noindex, nofollow'
+    case cache-link
+      back 'noindex, nofollow'
+    miss back ''
+
+# Construct a `dock-node` using `work <target>` (eagerly mounted view/handler).
+task dock-work-node
+  take segment, like text
+  take target, like text
+  take head, like route-head
+    fall make route-head
+  take children, like list, like dock-node
+    fall make list
+  like dock-node
+
+  back
+    make dock-node
+      bind segment, segment
+      bind mount-mode, make dock-work
+      bind target, target
+      bind head, head
+      bind has-loader, false
+      bind has-action, false
+      bind children, children
+
+# Construct a `dock-node` using `load <target>` (route module with loader + view).
+task dock-load-node
+  take segment, like text
+  take target, like text
+  take head, like route-head
+    fall make route-head
+  take children, like list, like dock-node
+    fall make list
+  like dock-node
+
+  back
+    make dock-node
+      bind segment, segment
+      bind mount-mode, make dock-load
+      bind target, target
+      bind head, head
+      bind has-loader, true
+      bind has-action, false
+      bind children, children
+
+# Construct a `dock-node` permanent/temporary redirect.
+task dock-redirect-node
+  take segment, like text
+  take location, like text
+  take status, like number
+    fall 301
+  like dock-node
+
+  firm redirect-head
+    make route-head
+      bind status, status
+      bind cache-class, make cache-static
+      bind indexable, false
+
+  back
+    make dock-node
+      bind segment, segment
+      bind mount-mode
+        make dock-redirect
+          bind location, location
+          bind status, status
+      bind target, ''
+      bind head, redirect-head
+      bind has-loader, false
+      bind has-action, false
+      bind children, make list
+
+task collect-dock-routes, mark private
+  mark roam
+  take nodes, like list, like dock-node
+  take parent-path, like text
+  take parent-head, like route-head
+  take out, like list, like resolved-dock-route
+
+  walk nodes
+    take node
+    firm full-path, join-dock-path(parent-path, node.segment)
+    firm merged-head, merge-route-head(parent-head, node.head)
+
+    case
+      or
+        is-present(node.target)
+        is-redirect-or-feed(node.mount-mode)
+
+      out.push
+        make resolved-dock-route
+          bind full-path, full-path
+          bind mount-mode, node.mount-mode
+          bind target, node.target
+          bind head, merged-head
+          bind has-loader, node.has-loader
+          bind has-action, node.has-action
+
+    case is-above(node.children.length, 0)
+      collect-dock-routes
+        bind nodes, node.children
+        bind parent-path, full-path
+        bind parent-head, merged-head
+        bind out, out
+
+task is-redirect-or-feed, mark private
+  take mode, like dock-mount-mode
+  like boolean
+
+  sift mode
+    case dock-redirect
+      back true
+    case dock-feed
+      back true
+    miss back false
+
+# Flatten a nested declarative `dock-node` tree into canonical resolved routes.
+task flatten-dock-tree
+  take roots, like list, like dock-node
+  like list, like resolved-dock-route
+
+  flex out, like list, like resolved-dock-route
+    make list
+
+  collect-dock-routes
+    bind nodes, roots
+    bind parent-path, ''
+    bind parent-head, make route-head
+    bind out, out
+
+  back out
+
+# Build a `@tool/web/route/manifest` `route-manifest` automatically from a `dock-node` tree.
+task manifest-from-dock-tree
+  take origin, like text
+  take roots, like list, like dock-node
+  like route-manifest
+
+  firm manifest, make-route-manifest(origin)
+  firm resolved, flatten-dock-tree(roots)
+
+  walk resolved
+    take item
+    flex methods, like list, like text
+      make list
+
+    methods.push('GET')
+
+    case item.has-action
+      methods.push('POST')
+
+    manifest.add-route
+      make route-entry
+        bind pattern, item.full-path
+        bind title, item.head.title
+        bind cache-class, item.head.cache-class
+        bind methods, methods
+        bind indexable, item.head.indexable
+        bind has-loader, item.has-loader
+        bind has-action, item.has-action
+        bind has-error-boundary, true
+
+  back manifest
+
+# Derive a minimal `sitemap-document` AST directly from a `dock-node` tree.
+task sitemap-from-dock-tree
+  take origin, like text
+  take roots, like list, like dock-node
+  like sitemap-document
+
+  back build-sitemap-document(manifest-from-dock-tree(origin, roots))
+
+# Render Sitemap 0.9 XML directly from a `dock-node` tree (Dock -> Sitemap AST -> XML AST -> XML `lace`).
+task render-dock-tree-sitemap-xml
+  take origin, like text
+  take roots, like list, like dock-node
+  like text
+
+  back render-sitemap-xml(sitemap-from-dock-tree(origin, roots))
+
+# Match an incoming URL path against a declarative `dock-node` tree.
+task match-dock-tree
+  take origin, like text
+  take roots, like list, like dock-node
+  take request-path, like text
+  like dock-dispatch-match
+
+  firm manifest, manifest-from-dock-tree(origin, roots)
+  firm resolved, flatten-dock-tree(roots)
+  firm found, match-route(manifest, request-path)
+
+  sift found
+    case none
+      back
+        make dock-dispatch-match
+          bind matched, false
+          bind route, make none
+          bind params, make hash
+          bind cache-control, 'no-store'
+          bind robots-header, 'noindex, nofollow'
+    case some
+      take hit
+      flex matched-route, make none
+
+      walk resolved
+        take candidate
+
+        case is-equal(candidate.full-path, hit.route.pattern)
+          save matched-route, make some, candidate
+
+      sift matched-route
+        case some
+          take resolved-hit
+          back
+            make dock-dispatch-match
+              bind matched, true
+              bind route, make some, resolved-hit
+              bind params, hit.params
+              bind cache-control, cache-control-header-for(resolved-hit.head.cache-class)
+              bind robots-header, robots-header-for(resolved-hit.head)
+        case none
+          back
+            make dock-dispatch-match
+              bind matched, false
+              bind route, make none
+              bind params, make hash
+              bind cache-control, 'no-store'
+              bind robots-header, 'noindex, nofollow'
+
+task xml-attr, mark private
+  take name, like text
+  take value, like text
+  like xml-attribute
+
+  back
+    make xml-attribute
+      bind name, name
+      bind value
+        make xml-attribute-value.xml-attribute-text
+          bind value, value
+
+# Convert a `route-head` into typed `@tool/grammar/text/xml` AST nodes (`<title>`, `<meta>`, `<link>`).
+task route-head-to-xml-nodes
+  take head, like route-head
+  like list, like xml-node
+
+  flex nodes, like list, like xml-node
+    make list
+
+  case is-present(head.title)
+    flex title-children, like list, like xml-node
+      make list
+
+    title-children.push
+      make xml-node.xml-text
+        bind value, head.title
+
+    nodes.push
+      make xml-node.xml-element
+        bind name, 'title'
+        bind attributes, make list
+        bind children, title-children
+        bind self-closing, false
+
+  case is-present(head.note)
+    flex desc-attrs, like list, like xml-attribute
+      make list
+
+    desc-attrs.push(xml-attr('name', 'description'))
+    desc-attrs.push(xml-attr('content', head.note))
+
+    nodes.push
+      make xml-node.xml-element
+        bind name, 'meta'
+        bind attributes, desc-attrs
+        bind children, make list
+        bind self-closing, true
+
+  case is-present(head.canonical)
+    flex canon-attrs, like list, like xml-attribute
+      make list
+
+    canon-attrs.push(xml-attr('rel', 'canonical'))
+    canon-attrs.push(xml-attr('href', head.canonical))
+
+    nodes.push
+      make xml-node.xml-element
+        bind name, 'link'
+        bind attributes, canon-attrs
+        bind children, make list
+        bind self-closing, true
+
+  firm robots-value, robots-header-for(head)
+
+  case is-present(robots-value)
+    flex robots-attrs, like list, like xml-attribute
+      make list
+
+    robots-attrs.push(xml-attr('name', 'robots'))
+    robots-attrs.push(xml-attr('content', robots-value))
+
+    nodes.push
+      make xml-node.xml-element
+        bind name, 'meta'
+        bind attributes, robots-attrs
+        bind children, make list
+        bind self-closing, true
+
+  back nodes
+
+# Serialize a `route-head` into escaped HTML/XML head tags via `@tool/grammar/text/xml/lace`.
+task render-route-head-tags
+  take head, like route-head
+  like text
+
+  firm nodes, route-head-to-xml-nodes(head)
+  flex rendered, like list, like text
+    make list
+
+  walk nodes
+    take node
+    rendered.push(render-xml-node(node))
+
+  back rendered.join('\n')
