@@ -1,0 +1,891 @@
+# Deterministic Lean 4 dotted identifier to canonical kebab-case
+# Term 4.0 identifier and module path mapper, plus the core
+# Lean-to-Term concept alignment table (`Nat`, `Int`, `Bool`,
+# `String`, `List`, `Option`, `Prod`, `Sum`, `Eq`, `And`, `Or`,
+# `Not`, `Iff`, `Exists`, `BitVec`, `ByteArray`, `Fin`, and
+# standard operators).
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find split
+
+load @term/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+# ---- Concept Alignment Types ----
+
+# Single entry mapping a Lean 4 constant to its canonical Term
+# 4.0 type or operator spelling, owning stdlib module, and
+# optional `role math` infix operator symbol.
+form lean-concept-alignment
+  link lean-name, like text
+  link term-name, like text
+  link term-module, like text
+  link math-operator, like text
+  link is-infix-math, like boolean
+
+# Result of mapping a dotted Lean declaration identifier into a
+# Term module path and local kebab-case declaration name.
+form lean-mapped-symbol
+  link lean-name, like text
+  link module-path, like text
+  link local-name, like text
+  link qualified-name, like text
+
+# ---- Internal Character & Hygiene Helpers ----
+
+# Test whether ASCII code point `code` is uppercase (`A`..`Z`).
+task is-ascii-upper
+  mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 65), is-maximum(code, 90))
+
+# Test whether ASCII code point `code` is lowercase (`a`..`z`).
+task is-ascii-lower
+  mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 97), is-maximum(code, 122))
+
+# Test whether ASCII code point `code` is a decimal digit
+# (`0`..`9`).
+task is-ascii-digit
+  mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+# Transliterate common Greek mathematical binder letters used in
+# Lean (`α`, `β`, `γ`, ...) into ASCII kebab-safe names, or
+# return `''` for non-Greek scalars.
+task transliterate-greek-rune
+  mark private
+  take code, like number
+  like text
+
+  sift code
+    case 945
+      back 'alpha'
+    case 946
+      back 'beta'
+    case 947
+      back 'gamma'
+    case 948
+      back 'delta'
+    case 949
+      back 'epsilon'
+    case 950
+      back 'zeta'
+    case 951
+      back 'eta'
+    case 952
+      back 'theta'
+    case 953
+      back 'iota'
+    case 954
+      back 'kappa'
+    case 955
+      back 'lambda'
+    case 956
+      back 'mu'
+    case 957
+      back 'nu'
+    case 958
+      back 'xi'
+    case 960
+      back 'pi'
+    case 961
+      back 'rho'
+    case 963
+      back 'sigma'
+    case 964
+      back 'tau'
+    case 965
+      back 'upsilon'
+    case 966
+      back 'phi'
+    case 967
+      back 'chi'
+    case 968
+      back 'psi'
+    case 969
+      back 'omega'
+    case 915
+      back 'gamma'
+    case 916
+      back 'delta'
+    case 920
+      back 'theta'
+    case 923
+      back 'lambda'
+    case 928
+      back 'pi'
+    case 931
+      back 'sigma'
+    case 934
+      back 'phi'
+    case 936
+      back 'psi'
+    case 937
+      back 'omega'
+    miss
+      back ''
+
+# Test whether `word` is a Term 4.0 reserved keyword that must
+# be disambiguated when emitted as a local identifier or binder.
+task is-term-reserved-keyword
+  mark private
+  take word, like text
+  like boolean
+
+  sift word
+    case 'form'
+      back true
+    case 'task'
+      back true
+    case 'rule'
+      back true
+    case 'take'
+      back true
+    case 'link'
+      back true
+    case 'suit'
+      back true
+    case 'like'
+      back true
+    case 'case'
+      back true
+    case 'sift'
+      back true
+    case 'fork'
+      back true
+    case 'miss'
+      back true
+    case 'walk'
+      back true
+    case 'hold'
+      back true
+    case 'lead'
+      back true
+    case 'land'
+      back true
+    case 'fall'
+      back true
+    case 'show'
+      back true
+    case 'back'
+      back true
+    case 'firm'
+      back true
+    case 'flex'
+      back true
+    case 'save'
+      back true
+    case 'make'
+      back true
+    case 'bind'
+      back true
+    case 'load'
+      back true
+    case 'find'
+      back true
+    case 'bear'
+      back true
+    case 'halt'
+      back true
+    case 'mark'
+      back true
+    case 'math'
+      back true
+    case 'lace'
+      back true
+    case 'mine'
+      back true
+    case 'mint'
+      back true
+    case 'test'
+      back true
+    case 'want'
+      back true
+    case 'have'
+      back true
+    case 'lack'
+      back true
+    case 'true'
+      back true
+    case 'false'
+      back true
+    case 'none'
+      back true
+    case 'some'
+      back true
+    miss
+      back false
+
+# Apply Term canonical word substitutions (`cell` -> `block`,
+# `root` -> `base`) on a single kebab-case segment.
+task normalize-term-segment-word
+  mark private
+  take word, like text
+  like text
+
+  sift word
+    case 'cell'
+      back 'block'
+    case 'root'
+      back 'base'
+    miss
+      back word
+
+# Strip Lean 4 macro hygiene suffixes (`_@._internal._hyg.0`,
+# `_@.Init.Prelude...`) from a dotted Lean name while keeping
+# the meaningful human prefix.
+task strip-lean-hygiene-suffix
+  take raw-name, like text
+  like text
+
+  firm parts, split(raw-name, '.')
+
+  flex kept, like list, like text
+    make list
+
+  flex stopped, false
+
+  walk parts
+    take segment
+
+    case or(is-equal(segment, '_@'), segment.starts-with('_hyg'))
+      save stopped, true
+
+    case and(not(stopped), is-unequal(segment, ''))
+      kept.push(segment)
+
+  case is-equal(kept.length, 0)
+    back 'value'
+
+  back kept.join('.')
+
+# Convert one Lean identifier segment (camelCase, snake_case,
+# primes `'`, or Greek letters) into canonical lowercase
+# kebab-case in a single O(N) pass over Unicode scalar values.
+task lean-segment-to-kebab
+  take raw-segment, like text
+  like text
+
+  firm runes, to-runes(raw-segment)
+  firm total, runes.length
+
+  flex pieces, like list, like text
+    make list
+
+  flex previous-was-dash, true
+  flex previous-was-lower-or-digit, false
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, runes.get(index)
+    firm greek, transliterate-greek-rune(code)
+
+    fork
+      case is-unequal(greek, '')
+        case not(previous-was-dash)
+          pieces.push('-')
+
+        pieces.push(greek)
+        save previous-was-dash, false
+        save previous-was-lower-or-digit, true
+      case is-ascii-upper(code)
+        firm next-is-lower
+          and
+            is-below(add(index, 1), total)
+            is-ascii-lower(runes.get(add(index, 1)))
+
+        case and(not(previous-was-dash), or(previous-was-lower-or-digit, next-is-lower))
+          pieces.push('-')
+
+        pieces.push(rune-to-text(add(code, 32)))
+        save previous-was-dash, false
+        save previous-was-lower-or-digit, false
+      case is-ascii-lower(code)
+        pieces.push(rune-to-text(code))
+        save previous-was-dash, false
+        save previous-was-lower-or-digit, true
+      case is-ascii-digit(code)
+        pieces.push(rune-to-text(code))
+        save previous-was-dash, false
+        save previous-was-lower-or-digit, true
+      case is-equal(code, 39)
+        case not(previous-was-dash)
+          pieces.push('-')
+
+        pieces.push('prime')
+        save previous-was-dash, false
+        save previous-was-lower-or-digit, true
+      miss
+        case not(previous-was-dash)
+          pieces.push('-')
+          save previous-was-dash, true
+
+        save previous-was-lower-or-digit, false
+
+    save index, add(index, 1)
+
+  firm joined, pieces.join('')
+  firm raw-words, split(joined, '-')
+
+  flex clean-words, like list, like text
+    make list
+
+  walk raw-words
+    take word
+
+    case is-unequal(word, '')
+      clean-words.push(normalize-term-segment-word(word))
+
+  case is-equal(clean-words.length, 0)
+    back 'value'
+
+  firm result, clean-words.join('-')
+  firm result-runes, to-runes(result)
+
+  case and(is-above(result-runes.length, 0), is-ascii-digit(result-runes.get(0)))
+    back 'item-{result}'
+
+  back result
+
+# ---- Core Concept Alignment Table ----
+
+# Helper to wrap one `lean-concept-alignment` entry in `some`.
+task some-concept-alignment
+  mark private
+  take lean-name, like text
+  take term-name, like text
+  take term-module, like text
+  take math-operator, like text
+  take is-infix-math, like boolean
+  like maybe, like lean-concept-alignment
+
+  firm entry
+    make lean-concept-alignment
+      bind lean-name, lean-name
+      bind term-name, term-name
+      bind term-module, term-module
+      bind math-operator, math-operator
+      bind is-infix-math, is-infix-math
+
+  back make some, bind value, entry
+
+# Look up the canonical Term 4.0 concept alignment for a Lean 4
+# constant name (`Nat`, `Int`, `Bool`, `String`, `List`,
+# `Option`, `Prod`, `Sum`, `Eq`, `And`, `Or`, `Not`, `Iff`,
+# `Exists`, `BitVec`, `ByteArray`, `Fin`, and core arithmetic
+# and order constants).
+task lookup-lean-concept-alignment
+  take lean-name, like text
+  like maybe, like lean-concept-alignment
+
+  sift lean-name
+    case 'Nat'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat'
+          bind term-name, 'natural'
+          bind term-module, '@term/base/natural'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Int'
+      back
+        some-concept-alignment
+          bind lean-name, 'Int'
+          bind term-name, 'integer'
+          bind term-module, '@term/base/integer'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Bool'
+      back
+        some-concept-alignment
+          bind lean-name, 'Bool'
+          bind term-name, 'boolean'
+          bind term-module, '@term/base/boolean'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'String'
+      back
+        some-concept-alignment
+          bind lean-name, 'String'
+          bind term-name, 'text'
+          bind term-module, '@term/base/text'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'List'
+      back
+        some-concept-alignment
+          bind lean-name, 'List'
+          bind term-name, 'list'
+          bind term-module, '@term/base/list'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Option'
+      back
+        some-concept-alignment
+          bind lean-name, 'Option'
+          bind term-name, 'maybe'
+          bind term-module, '@term/base/maybe'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Prod'
+      back
+        some-concept-alignment
+          bind lean-name, 'Prod'
+          bind term-name, 'pair'
+          bind term-module, '@term/base/pair'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'PProd'
+      back
+        some-concept-alignment
+          bind lean-name, 'PProd'
+          bind term-name, 'pair'
+          bind term-module, '@term/base/pair'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Sum'
+      back
+        some-concept-alignment
+          bind lean-name, 'Sum'
+          bind term-name, 'either'
+          bind term-module, '@term/base/either'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Eq'
+      back
+        some-concept-alignment
+          bind lean-name, 'Eq'
+          bind term-name, 'is-equal'
+          bind term-module, '@term/base/equality'
+          bind math-operator, '='
+          bind is-infix-math, true
+    case 'Ne'
+      back
+        some-concept-alignment
+          bind lean-name, 'Ne'
+          bind term-name, 'is-unequal'
+          bind term-module, '@term/base/equality'
+          bind math-operator, '!='
+          bind is-infix-math, true
+    case 'And'
+      back
+        some-concept-alignment
+          bind lean-name, 'And'
+          bind term-name, 'and'
+          bind term-module, '@term/base/boolean'
+          bind math-operator, 'and'
+          bind is-infix-math, true
+    case 'Or'
+      back
+        some-concept-alignment
+          bind lean-name, 'Or'
+          bind term-name, 'or'
+          bind term-module, '@term/base/boolean'
+          bind math-operator, 'or'
+          bind is-infix-math, true
+    case 'Not'
+      back
+        some-concept-alignment
+          bind lean-name, 'Not'
+          bind term-name, 'not'
+          bind term-module, '@term/base/boolean'
+          bind math-operator, 'not'
+          bind is-infix-math, false
+    case 'Iff'
+      back
+        some-concept-alignment
+          bind lean-name, 'Iff'
+          bind term-name, 'iff'
+          bind term-module, '@term/base/logic'
+          bind math-operator, '<->'
+          bind is-infix-math, true
+    case 'Exists'
+      back
+        some-concept-alignment
+          bind lean-name, 'Exists'
+          bind term-name, 'have'
+          bind term-module, '@term/base/logic'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'BitVec'
+      back
+        some-concept-alignment
+          bind lean-name, 'BitVec'
+          bind term-name, 'bit-vector'
+          bind term-module, '@term/base/bit'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'ByteArray'
+      back
+        some-concept-alignment
+          bind lean-name, 'ByteArray'
+          bind term-name, 'bytes'
+          bind term-module, '@term/base/bytes'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Fin'
+      back
+        some-concept-alignment
+          bind lean-name, 'Fin'
+          bind term-name, 'finite-natural'
+          bind term-module, '@term/base/natural'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Unit'
+      back
+        some-concept-alignment
+          bind lean-name, 'Unit'
+          bind term-name, 'void'
+          bind term-module, '@term/base/void'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'PUnit'
+      back
+        some-concept-alignment
+          bind lean-name, 'PUnit'
+          bind term-name, 'void'
+          bind term-module, '@term/base/void'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'True'
+      back
+        some-concept-alignment
+          bind lean-name, 'True'
+          bind term-name, 'true'
+          bind term-module, '@term/base/boolean'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'False'
+      back
+        some-concept-alignment
+          bind lean-name, 'False'
+          bind term-name, 'false'
+          bind term-module, '@term/base/boolean'
+          bind math-operator, ''
+          bind is-infix-math, false
+    case 'Nat.add'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.add'
+          bind term-name, 'add'
+          bind term-module, '@term/base/natural'
+          bind math-operator, '+'
+          bind is-infix-math, true
+    case 'HAdd.hAdd'
+      back
+        some-concept-alignment
+          bind lean-name, 'HAdd.hAdd'
+          bind term-name, 'add'
+          bind term-module, '@term/base/math'
+          bind math-operator, '+'
+          bind is-infix-math, true
+    case 'Add.add'
+      back
+        some-concept-alignment
+          bind lean-name, 'Add.add'
+          bind term-name, 'add'
+          bind term-module, '@term/base/math'
+          bind math-operator, '+'
+          bind is-infix-math, true
+    case 'Nat.sub'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.sub'
+          bind term-name, 'subtract'
+          bind term-module, '@term/base/natural'
+          bind math-operator, '-'
+          bind is-infix-math, true
+    case 'HSub.hSub'
+      back
+        some-concept-alignment
+          bind lean-name, 'HSub.hSub'
+          bind term-name, 'subtract'
+          bind term-module, '@term/base/math'
+          bind math-operator, '-'
+          bind is-infix-math, true
+    case 'Nat.mul'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.mul'
+          bind term-name, 'multiply'
+          bind term-module, '@term/base/natural'
+          bind math-operator, '*'
+          bind is-infix-math, true
+    case 'HMul.hMul'
+      back
+        some-concept-alignment
+          bind lean-name, 'HMul.hMul'
+          bind term-name, 'multiply'
+          bind term-module, '@term/base/math'
+          bind math-operator, '*'
+          bind is-infix-math, true
+    case 'Nat.div'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.div'
+          bind term-name, 'divide'
+          bind term-module, '@term/base/natural'
+          bind math-operator, '/'
+          bind is-infix-math, true
+    case 'HDiv.hDiv'
+      back
+        some-concept-alignment
+          bind lean-name, 'HDiv.hDiv'
+          bind term-name, 'divide'
+          bind term-module, '@term/base/math'
+          bind math-operator, '/'
+          bind is-infix-math, true
+    case 'Nat.mod'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.mod'
+          bind term-name, 'modulo'
+          bind term-module, '@term/base/natural'
+          bind math-operator, 'mod'
+          bind is-infix-math, true
+    case 'HMod.hMod'
+      back
+        some-concept-alignment
+          bind lean-name, 'HMod.hMod'
+          bind term-name, 'modulo'
+          bind term-module, '@term/base/math'
+          bind math-operator, 'mod'
+          bind is-infix-math, true
+    case 'LT.lt'
+      back
+        some-concept-alignment
+          bind lean-name, 'LT.lt'
+          bind term-name, 'is-below'
+          bind term-module, '@term/base/ordering'
+          bind math-operator, '<'
+          bind is-infix-math, true
+    case 'Nat.lt'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.lt'
+          bind term-name, 'is-below'
+          bind term-module, '@term/base/natural'
+          bind math-operator, '<'
+          bind is-infix-math, true
+    case 'LE.le'
+      back
+        some-concept-alignment
+          bind lean-name, 'LE.le'
+          bind term-name, 'is-minimum'
+          bind term-module, '@term/base/ordering'
+          bind math-operator, '<='
+          bind is-infix-math, true
+    case 'Nat.le'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.le'
+          bind term-name, 'is-minimum'
+          bind term-module, '@term/base/natural'
+          bind math-operator, '<='
+          bind is-infix-math, true
+    case 'GT.gt'
+      back
+        some-concept-alignment
+          bind lean-name, 'GT.gt'
+          bind term-name, 'is-above'
+          bind term-module, '@term/base/ordering'
+          bind math-operator, '>'
+          bind is-infix-math, true
+    case 'GE.ge'
+      back
+        some-concept-alignment
+          bind lean-name, 'GE.ge'
+          bind term-name, 'is-maximum'
+          bind term-module, '@term/base/ordering'
+          bind math-operator, '>='
+          bind is-infix-math, true
+    case 'Nat.succ'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.succ'
+          bind term-name, 'next'
+          bind term-module, '@term/base/natural'
+          bind math-operator, '+ 1'
+          bind is-infix-math, false
+    case 'Nat.zero'
+      back
+        some-concept-alignment
+          bind lean-name, 'Nat.zero'
+          bind term-name, '0'
+          bind term-module, '@term/base/natural'
+          bind math-operator, '0'
+          bind is-infix-math, false
+    miss
+      firm missing, like maybe, like lean-concept-alignment
+        make none
+
+      back missing
+
+# ---- Public Identifier & Module Mapping Functions ----
+
+# Convert a Lean binder name into a safe Term 4.0 kebab-case
+# variable identifier (stripping hygiene suffixes and avoiding
+# reserved Term keywords).
+task lean-binder-to-term-name
+  take raw-name, like text
+  like text
+
+  firm cleaned, strip-lean-hygiene-suffix(raw-name)
+  firm parts, split(cleaned, '.')
+  firm leaf, parts.get(subtract(parts.length, 1))
+  firm kebab, lean-segment-to-kebab(leaf)
+
+  case is-term-reserved-keyword(kebab)
+    back '{kebab}-value'
+
+  back kebab
+
+# Convert a dotted Lean declaration identifier (such as
+# `Nat.add_succ` or `Real.sin_sq_add_cos_sq`) into a canonical
+# flattened kebab-case Term 4.0 symbol name.
+task lean-identifier-to-term-name
+  take raw-name, like text
+  like text
+
+  sift lookup-lean-concept-alignment(raw-name)
+    case some
+      take value, name aligned
+
+      back aligned.term-name
+    case none
+      firm cleaned, strip-lean-hygiene-suffix(raw-name)
+      firm parts, split(cleaned, '.')
+
+      flex converted, like list, like text
+        make list
+
+      walk parts
+        take part
+
+        case is-unequal(part, '')
+          converted.push(lean-segment-to-kebab(part))
+
+      case is-equal(converted.length, 0)
+        back 'unnamed-declaration'
+
+      firm joined, converted.join('-')
+
+      case is-term-reserved-keyword(joined)
+        back '{joined}-declaration'
+
+      back joined
+
+# Map a dotted Lean declaration identifier into both its Term
+# module path (`mathlib/data/nat/basic`) and local kebab-case
+# declaration name (`add-succ`).
+task map-lean-symbol
+  take raw-name, like text
+  like lean-mapped-symbol
+
+  firm cleaned, strip-lean-hygiene-suffix(raw-name)
+  firm parts, split(cleaned, '.')
+
+  flex segments, like list, like text
+    make list
+
+  walk parts
+    take part
+
+    case is-unequal(part, '')
+      segments.push(lean-segment-to-kebab(part))
+
+  case is-equal(segments.length, 0)
+    back
+      make lean-mapped-symbol
+        bind lean-name, raw-name
+        bind module-path, 'lean'
+        bind local-name, 'unnamed-declaration'
+        bind qualified-name, 'unnamed-declaration'
+
+  case is-equal(segments.length, 1)
+    firm single, segments.get(0)
+
+    firm safe-single
+      fork
+        case is-term-reserved-keyword(single)
+          '{single}-declaration'
+        miss
+          single
+
+    back
+      make lean-mapped-symbol
+        bind lean-name, raw-name
+        bind module-path, 'lean'
+        bind local-name, safe-single
+        bind qualified-name, safe-single
+
+  flex directory-segments, like list, like text
+    make list
+
+  flex index, 0
+  firm last-index, subtract(segments.length, 1)
+
+  walk case, is-below(index, last-index)
+    directory-segments.push(segments.get(index))
+    save index, add(index, 1)
+
+  firm raw-local, segments.get(last-index)
+
+  firm safe-local
+    fork
+      case is-term-reserved-keyword(raw-local)
+        '{raw-local}-declaration'
+      miss
+        raw-local
+
+  back
+    make lean-mapped-symbol
+      bind lean-name, raw-name
+      bind module-path, directory-segments.join('/')
+      bind local-name, safe-local
+      bind qualified-name, lean-identifier-to-term-name(raw-name)
+
+# Map a dotted Lean module namespace (`Mathlib.Data.Nat.Basic`)
+# to its canonical slash-separated kebab-case Term module path
+# (`mathlib/data/nat/basic`).
+task lean-module-to-term-path
+  take module-name, like text
+  like text
+
+  firm trimmed, module-name.trim()
+
+  case is-equal(trimmed, '')
+    back 'lean/module'
+
+  firm parts, split(trimmed, '.')
+
+  flex segments, like list, like text
+    make list
+
+  walk parts
+    take part
+
+    case is-unequal(part, '')
+      segments.push(lean-segment-to-kebab(part))
+
+  case is-equal(segments.length, 0)
+    back 'lean/module'
+
+  back segments.join('/')
