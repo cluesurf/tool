@@ -1,0 +1,893 @@
+# Pure-Term Planetary Columnar Tables over `term/slab` and `term/rack`
+# (`@tool/earth/table`):
+#   - 256-byte GPU-aligned elevation tile `.slab` codec using lossless
+#     2D Le Gall CDF-5/3 wavelets (`encoding = 11`) packaged into
+#     H3-indexed (`key_kind = 2`) immutable `.rack` archives
+#   - Taxonomic-inheritance botany species trait `.slab` codec using
+#     `string_id_u32` dictionary, `sparse_inherit` (`encoding = 8`), and
+#     lossless `alp_float` (`encoding = 10`)
+#   - Mineral & volcanic rock spectral reflectance `.slab` codec using
+#     8-band VIS-NIR `alp_float` columns (`450..900 nm`)
+mark stable
+
+load @term/base/bytes
+  find allocate
+  find bytes
+  find from-text
+
+load @term/base/float
+  find round
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find none
+  find some
+
+load ./address
+  find region-key
+
+load ./elevation
+  find elevation-grid
+  find make-elevation-grid
+
+load ../../data/code/format/common
+  find compare-bytes-lex
+  find compute-xxh64
+  find encode-be-key-8
+  find make-word-64
+  find word-64
+  find word-64-from-number
+  find word-64-to-safe-number
+
+load ../../data/code/format/slab
+  find decode-slab
+  find default-slab-encode-options
+  find encode-slab
+  find encode-slab-canonical
+  find make-slab-column-input
+  find make-slab-float
+  find make-slab-inherited
+  find make-slab-integer
+  find make-slab-signed
+  find make-slab-text
+  find make-slab-wavelet-tile
+  find make-slab-word
+  find slab-cell-value
+  find slab-column-input
+  find slab-encode-options
+  find slab-float
+  find slab-integer
+  find slab-text
+  find word-64-to-signed-safe
+
+load ../../data/code/format/rack
+  find decode-rack
+  find encode-rack
+  find make-default-rack-build-options
+  find rack-build-options
+  find rack-document
+  find rack-encode-result
+  find rack-entry-input
+  find rack-get
+  find serialize-rack-spatial-domain-metadata
+
+# ---- Elevation Tile Forms ----
+
+# Named H3-anchored digital elevation tile ready for `.rack` packaging.
+form earth-elevation-tile
+  link h3-cell-key, like region-key
+  link resolution, like number
+  link grid, like elevation-grid
+
+# Decoded elevation tile result (fail-closed).
+form earth-elevation-tile-result
+  link valid, like boolean
+  link grid, like elevation-grid
+  link elevation-scale-millimeters, like number
+  link message, like text
+
+# ---- Botany Taxonomic-Inheritance Forms ----
+
+# Single species or clade row with optional parent-row taxonomic inheritance.
+# Set `parent-row-index = 4294967295` for root clade rows; set
+# `inherit-biome = true` or `inherit-foliage = true` so child species inherit
+# parent values via `.slab` `sparse_inherit` (`encoding = 8`).
+form botany-species-record
+  link taxon-identifier, like number
+  link parent-row-index, like number
+  link scientific-name, like text
+  link family-name, like text
+  link biome-code, like number
+  link inherit-biome, like boolean
+  link foliage-code, like number
+  link inherit-foliage, like boolean
+  link maximum-height-meters, like float
+  link wood-density-kilograms-per-cubic-meter, like float
+  link crown-radius-ratio, like float
+
+form botany-species-decode-result
+  link valid, like boolean
+  link records, like list, like botany-species-record
+  link message, like text
+
+# ---- Mineral & Volcanic Rock Spectral Forms ----
+
+# 8-band VIS-NIR (450, 500, 550, 600, 650, 700, 800, 900 nm) mineral reflectance row.
+form mineral-spectral-record
+  link mineral-name, like text
+  link rock-class, like text
+  link density-kilograms-per-cubic-meter, like float
+  link surface-roughness, like float
+  link reflectance-450-nanometers, like float
+  link reflectance-500-nanometers, like float
+  link reflectance-550-nanometers, like float
+  link reflectance-600-nanometers, like float
+  link reflectance-650-nanometers, like float
+  link reflectance-700-nanometers, like float
+  link reflectance-800-nanometers, like float
+  link reflectance-900-nanometers, like float
+
+form mineral-spectral-decode-result
+  link valid, like boolean
+  link records, like list, like mineral-spectral-record
+  link message, like text
+
+# ---- Private Cell Extractors & Sorting Helpers ----
+
+task extract-slab-unsigned, mark private
+  take cell, like slab-cell-value
+  like number
+
+  sift cell
+    case slab-integer
+      take value
+      back word-64-to-safe-number(value)
+    miss
+      back 0
+
+task extract-slab-signed, mark private
+  take cell, like slab-cell-value
+  like number
+
+  sift cell
+    case slab-integer
+      take value
+      back word-64-to-signed-safe(value)
+    miss
+      back 0
+
+task extract-slab-float, mark private
+  take cell, like slab-cell-value
+  like float
+
+  sift cell
+    case slab-float
+      take value
+      back value
+    miss
+      back 0.0
+
+task extract-slab-text, mark private
+  take cell, like slab-cell-value
+  like text
+
+  sift cell
+    case slab-text
+      take value
+      back value
+    miss
+      back ''
+
+task compare-rack-inputs, mark private
+  take left, like rack-entry-input
+  take right, like rack-entry-input
+  like number
+
+  firm key-order, compare-bytes-lex(left.key, right.key)
+
+  case is-unequal(key-order, 0)
+    back key-order
+
+  fork
+    case is-below(left.level, right.level)
+      back -1
+    case is-above(left.level, right.level)
+      back 1
+    miss
+      back 0
+
+task sort-rack-inputs, mark private
+  take entries, like list, like rack-entry-input
+  like list, like rack-entry-input
+
+  firm count, entries.length
+
+  case is-maximum(count, 1)
+    back entries
+
+  flex current, like list, like rack-entry-input
+    make list
+
+  walk entries
+    take item
+    current.push(item)
+
+  flex width, 1
+
+  walk case, is-below(width, count)
+    flex next-buffer, like list, like rack-entry-input
+      make list
+    flex left-start, 0
+
+    walk case, is-below(left-start, count)
+      flex middle, add(left-start, width)
+
+      case is-above(middle, count)
+        save middle, count
+
+      flex right-end, add(left-start, multiply(width, 2))
+
+      case is-above(right-end, count)
+        save right-end, count
+
+      flex left-cursor, left-start
+      flex right-cursor, middle
+
+      walk case, and(is-below(left-cursor, middle), is-below(right-cursor, right-end))
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+
+        fork
+          case is-maximum(compare-rack-inputs(left-item, right-item), 0)
+            next-buffer.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next-buffer.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, middle)
+        next-buffer.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next-buffer.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, add(left-start, multiply(width, 2))
+
+    save current, next-buffer
+    save width, multiply(width, 2)
+
+  back current
+
+# ---- 1. Planetary Elevation Tile `.slab` (`wavelet_cdf53` + 256 B GPU Alignment) ----
+
+# Encode an `elevation-grid` into a 256-byte GPU-aligned `.slab` using
+# lossless 2D Le Gall CDF-5/3 wavelets (`encoding = 11`, `i16` decimeter
+# offsets relative to `valley-floor-elevation-meters` for exact 0.1 m relief
+# across [-3,276.8 m .. +3,276.7 m] per tile) plus grid metadata columns.
+task encode-elevation-tile-slab
+  take grid, like elevation-grid
+  take wavelet-levels, like number
+  like bytes
+
+  firm sample-count, multiply(grid.width, grid.height)
+  flex height-deltas, like list, like slab-cell-value
+    make list
+  flex meta-integers, like list, like slab-cell-value
+    make list
+  flex meta-floats, like list, like slab-cell-value
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, sample-count)
+    firm sample-meters, grid.samples.get(index)
+    firm delta-meters, subtract(sample-meters, grid.valley-floor-elevation-meters)
+    firm decimeters, to-number(round(multiply(delta-meters, 10.0)))
+
+    height-deltas.push(make-slab-signed(decimeters))
+
+    fork
+      case is-equal(index, 0)
+        meta-integers.push(make-slab-integer(grid.width))
+        meta-floats.push(make-slab-float(grid.west-meters))
+      case is-equal(index, 1)
+        meta-integers.push(make-slab-integer(grid.height))
+        meta-floats.push(make-slab-float(grid.south-meters))
+      case is-equal(index, 2)
+        meta-integers.push(make-slab-integer(100))
+        meta-floats.push(make-slab-float(grid.cell-size-meters))
+      case is-equal(index, 3)
+        meta-integers.push(make-slab-integer(wavelet-levels))
+        meta-floats.push(make-slab-float(grid.valley-floor-elevation-meters))
+      miss
+        meta-integers.push(make-slab-integer(0))
+        meta-floats.push(make-slab-float(0.0))
+
+    save index, add(index, 1)
+
+  # Column 0: 2D `wavelet_cdf53` (`encoding = 11`, `physical-type = 4` i16).
+  flex elevation-column, make-slab-column-input('elevation_decimeters', 4, false, height-deltas)
+  save elevation-column.forced-encoding, 11
+  save elevation-column.forced-outer-codec, 1
+  firm wavelet-option
+    make some
+      bind value, make-slab-wavelet-tile(grid.width, grid.height, wavelet-levels, 0)
+  save elevation-column.wavelet-tile, wavelet-option
+
+  # Column 1: grid dimension/scale metadata (`rle_bp` collapses trailing zeros).
+  flex integer-column, make-slab-column-input('tile_metadata_u32', 5, false, meta-integers)
+  save integer-column.forced-encoding, 2
+  save integer-column.forced-outer-codec, 0
+
+  # Column 2: metric origin/cell-size/valley-floor (`alp_float`).
+  flex float-column, make-slab-column-input('tile_metadata_f64', 11, false, meta-floats)
+  save float-column.forced-encoding, 10
+  save float-column.forced-outer-codec, 0
+
+  flex columns, like list, like slab-column-input
+    make list
+  columns.push(elevation-column)
+  columns.push(integer-column)
+  columns.push(float-column)
+
+  firm base-options, default-slab-encode-options()
+  firm gpu-options
+    make slab-encode-options
+      bind canonical, false
+      bind alignment-shift, 8
+      bind rows-per-group, 0
+      bind schema-version, 1
+      bind include-zone-maps, true
+      bind include-bloom-filters, false
+      bind zero-copy-aligned, true
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+
+  back encode-slab(columns, gpu-options)
+
+# Decode a 256-byte GPU-aligned elevation tile `.slab` back into an `elevation-grid`.
+task decode-elevation-tile-slab
+  take slab-bytes, like bytes
+  like earth-elevation-tile-result
+
+  flex empty-samples, like list, like float
+    make list
+  firm empty-grid, make-elevation-grid(0, 0, 0.0, 0.0, 1.0, 0.0, empty-samples)
+  firm decoded, decode-slab(slab-bytes)
+
+  case not(decoded.valid)
+    back
+      make earth-elevation-tile-result
+        bind valid, false
+        bind grid, empty-grid
+        bind elevation-scale-millimeters, 0
+        bind message, decoded.message
+
+  sift decoded.document
+    case some
+      take document
+      case is-below(document.columns.length, 3)
+        back
+          make earth-elevation-tile-result
+            bind valid, false
+            bind grid, empty-grid
+            bind elevation-scale-millimeters, 0
+            bind message, 'Elevation tile slab requires 3 columns'
+
+      firm delta-values, document.columns.get(0).values
+      firm int-meta, document.columns.get(1).values
+      firm float-meta, document.columns.get(2).values
+
+      case is-below(int-meta.length, 4)
+        back
+          make earth-elevation-tile-result
+            bind valid, false
+            bind grid, empty-grid
+            bind elevation-scale-millimeters, 0
+            bind message, 'Elevation tile slab requires at least 4 samples'
+
+      firm width, extract-slab-unsigned(int-meta.get(0))
+      firm height, extract-slab-unsigned(int-meta.get(1))
+      firm scale-mm, extract-slab-unsigned(int-meta.get(2))
+      firm west-meters, extract-slab-float(float-meta.get(0))
+      firm south-meters, extract-slab-float(float-meta.get(1))
+      firm cell-size-meters, extract-slab-float(float-meta.get(2))
+      firm valley-floor, extract-slab-float(float-meta.get(3))
+
+      flex samples, like list, like float
+        make list
+      flex index, 0
+
+      walk case, is-below(index, delta-values.length)
+        firm decimeters, extract-slab-signed(delta-values.get(index))
+        firm elevation-meters, add(valley-floor, multiply(to-decimal(decimeters), 0.1))
+
+        samples.push(elevation-meters)
+        save index, add(index, 1)
+
+      back
+        make earth-elevation-tile-result
+          bind valid, true
+          bind grid, make-elevation-grid(width, height, west-meters, south-meters, cell-size-meters, valley-floor, samples)
+          bind elevation-scale-millimeters, scale-mm
+          bind message, ''
+    case none
+      back
+        make earth-elevation-tile-result
+          bind valid, false
+          bind grid, empty-grid
+          bind elevation-scale-millimeters, 0
+          bind message, 'Missing elevation tile slab document'
+
+# Package H3-indexed elevation tile `.slab` payloads into a single 256 B GPU-aligned `.rack`
+# (`key_kind = 2` `h3_cell`, `payload_kind = 1` `slab_v1`).
+task encode-elevation-tiles-rack
+  take tiles, like list, like earth-elevation-tile
+  take wavelet-levels, like number
+  like rack-encode-result
+
+  flex entries, like list, like rack-entry-input
+    make list
+
+  walk tiles
+    take tile
+    firm key-bytes, encode-be-key-8(make-word-64(tile.h3-cell-key.high, tile.h3-cell-key.low))
+    firm slab-payload, encode-elevation-tile-slab(tile.grid, wavelet-levels)
+
+    entries.push
+      make rack-entry-input
+        bind key, key-bytes
+        bind secondary-key, make-word-64(0, 0)
+        bind level, tile.resolution
+        bind payload-kind, 1
+        bind tombstone, false
+        bind has-checksum, true
+        bind is-key-run, false
+        bind user-flags, 0
+        bind error-or-metadata, 0
+        bind payload, slab-payload
+
+  firm sorted-entries, sort-rack-inputs(entries)
+  firm base-options, make-default-rack-build-options(2, 8)
+  firm spatial-metadata, serialize-rack-spatial-domain-metadata(1000, 21, 23, 4326)
+  firm rack-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 2
+      bind key-bytes, 8
+      bind alignment-shift, 8
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, true
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 64
+      bind target-internal-entries, 64
+      bind generator-version, 1
+      bind world-seed, make-word-64(0, 0)
+      bind schema-hash, make-word-64(0, 0)
+      bind compacted-through-sequence, make-word-64(0, 0)
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+      bind domain-metadata, spatial-metadata
+      bind lineage-root-xxh64, make-word-64(0, 0)
+
+  back encode-rack(sorted-entries, rack-options)
+
+# Point-lookup an H3 elevation tile from a `.rack` and decode its wavelet `.slab`.
+task lookup-elevation-tile-rack
+  take document, like rack-document
+  take h3-cell-key, like region-key
+  take resolution, like number
+  like earth-elevation-tile-result
+
+  flex empty-samples, like list, like float
+    make list
+  firm empty-grid, make-elevation-grid(0, 0, 0.0, 0.0, 1.0, 0.0, empty-samples)
+  firm key-bytes, encode-be-key-8(make-word-64(h3-cell-key.high, h3-cell-key.low))
+  firm lookup, rack-get(document, key-bytes, resolution)
+
+  case or(not(lookup.valid), not(lookup.found))
+    back
+      make earth-elevation-tile-result
+        bind valid, false
+        bind grid, empty-grid
+        bind elevation-scale-millimeters, 0
+        bind message, 'Elevation tile not found in rack'
+
+  back decode-elevation-tile-slab(lookup.payload)
+
+# ---- 2. Botany Species Taxonomic-Inheritance `.slab` Table ----
+
+# Encode botanical species/clade rows into a canonical `.slab` using:
+#   - `parent_row_index` (`u32`, sentinel `0xFFFFFFFF` for roots)
+#   - `scientific_name` & `family_name` (`string_id_u32` prefix-coded String Pool)
+#   - `biome_code` & `foliage_code` (`sparse_inherit` `encoding = 8` on parent column 0)
+#   - `max_height_m`, `wood_density`, `crown_ratio` (`alp_float` `encoding = 10`)
+task encode-species-traits-slab
+  take records, like list, like botany-species-record
+  like bytes
+
+  flex parent-values, like list, like slab-cell-value
+    make list
+  flex taxon-values, like list, like slab-cell-value
+    make list
+  flex scientific-values, like list, like slab-cell-value
+    make list
+  flex family-values, like list, like slab-cell-value
+    make list
+  flex biome-values, like list, like slab-cell-value
+    make list
+  flex foliage-values, like list, like slab-cell-value
+    make list
+  flex height-values, like list, like slab-cell-value
+    make list
+  flex density-values, like list, like slab-cell-value
+    make list
+  flex crown-values, like list, like slab-cell-value
+    make list
+
+  walk records
+    take record
+    parent-values.push(make-slab-word(make-word-64(0, record.parent-row-index)))
+    taxon-values.push(make-slab-integer(record.taxon-identifier))
+    scientific-values.push(make-slab-text(record.scientific-name))
+    family-values.push(make-slab-text(record.family-name))
+
+    fork
+      case record.inherit-biome
+        biome-values.push(make-slab-inherited())
+      miss
+        biome-values.push(make-slab-integer(record.biome-code))
+
+    fork
+      case record.inherit-foliage
+        foliage-values.push(make-slab-inherited())
+      miss
+        foliage-values.push(make-slab-integer(record.foliage-code))
+
+    height-values.push(make-slab-float(record.maximum-height-meters))
+    density-values.push(make-slab-float(record.wood-density-kilograms-per-cubic-meter))
+    crown-values.push(make-slab-float(record.crown-radius-ratio))
+
+  firm col-parent, make-slab-column-input('parent_row_index', 5, false, parent-values)
+  flex col-taxon, make-slab-column-input('taxon_identifier', 5, false, taxon-values)
+  save col-taxon.forced-encoding, 5
+  save col-taxon.forced-outer-codec, 1
+
+  flex col-scientific, make-slab-column-input('scientific_name', 12, false, scientific-values)
+  save col-scientific.forced-encoding, 3
+  save col-scientific.forced-outer-codec, 1
+
+  flex col-family, make-slab-column-input('family_name', 12, false, family-values)
+  save col-family.forced-encoding, 2
+  save col-family.forced-outer-codec, 0
+
+  flex col-biome, make-slab-column-input('biome_code', 5, false, biome-values)
+  save col-biome.parent-column-index, 0
+  save col-biome.default-scalar-bits, make-word-64(0, 1)
+  save col-biome.forced-encoding, 8
+  save col-biome.forced-outer-codec, 0
+
+  flex col-foliage, make-slab-column-input('foliage_code', 5, false, foliage-values)
+  save col-foliage.parent-column-index, 0
+  save col-foliage.default-scalar-bits, make-word-64(0, 1)
+  save col-foliage.forced-encoding, 8
+  save col-foliage.forced-outer-codec, 0
+
+  flex col-height, make-slab-column-input('maximum_height_meters', 11, false, height-values)
+  save col-height.forced-encoding, 10
+  save col-height.forced-outer-codec, 1
+
+  flex col-density, make-slab-column-input('wood_density_kg_m3', 11, false, density-values)
+  save col-density.forced-encoding, 10
+  save col-density.forced-outer-codec, 1
+
+  flex col-crown, make-slab-column-input('crown_radius_ratio', 11, false, crown-values)
+  save col-crown.forced-encoding, 10
+  save col-crown.forced-outer-codec, 1
+
+  flex columns, like list, like slab-column-input
+    make list
+  columns.push(col-parent)
+  columns.push(col-taxon)
+  columns.push(col-scientific)
+  columns.push(col-family)
+  columns.push(col-biome)
+  columns.push(col-foliage)
+  columns.push(col-height)
+  columns.push(col-density)
+  columns.push(col-crown)
+
+  back encode-slab-canonical(columns, 0)
+
+# Decode a taxonomic-inheritance species trait `.slab` with all parent chains resolved.
+task decode-species-traits-slab
+  take slab-bytes, like bytes
+  like botany-species-decode-result
+
+  flex records, like list, like botany-species-record
+    make list
+  firm decoded, decode-slab(slab-bytes)
+
+  case not(decoded.valid)
+    back
+      make botany-species-decode-result
+        bind valid, false
+        bind records, records
+        bind message, decoded.message
+
+  sift decoded.document
+    case some
+      take document
+      case is-below(document.columns.length, 9)
+        back
+          make botany-species-decode-result
+            bind valid, false
+            bind records, records
+            bind message, 'Species traits slab requires 9 columns'
+
+      firm row-count, document.columns.get(0).values.length
+      flex index, 0
+
+      walk case, is-below(index, row-count)
+        records.push
+          make botany-species-record
+            bind taxon-identifier, extract-slab-unsigned(document.columns.get(1).values.get(index))
+            bind parent-row-index, extract-slab-unsigned(document.columns.get(0).values.get(index))
+            bind scientific-name, extract-slab-text(document.columns.get(2).values.get(index))
+            bind family-name, extract-slab-text(document.columns.get(3).values.get(index))
+            bind biome-code, extract-slab-unsigned(document.columns.get(4).values.get(index))
+            bind inherit-biome, false
+            bind foliage-code, extract-slab-unsigned(document.columns.get(5).values.get(index))
+            bind inherit-foliage, false
+            bind maximum-height-meters, extract-slab-float(document.columns.get(6).values.get(index))
+            bind wood-density-kilograms-per-cubic-meter, extract-slab-float(document.columns.get(7).values.get(index))
+            bind crown-radius-ratio, extract-slab-float(document.columns.get(8).values.get(index))
+        save index, add(index, 1)
+
+      back
+        make botany-species-decode-result
+          bind valid, true
+          bind records, records
+          bind message, ''
+    case none
+      back
+        make botany-species-decode-result
+          bind valid, false
+          bind records, records
+          bind message, 'Missing species traits slab document'
+
+# ---- 3. Mineral & Volcanic Rock Spectral Reflectance `.slab` Table ----
+
+# Encode rock/mineral VIS-NIR spectral reflectance curves into a canonical `.slab`
+# using `string_id_u32` dictionary + `alp_float` (`encoding = 10`) across all 8 bands.
+task encode-mineral-spectra-slab
+  take records, like list, like mineral-spectral-record
+  like bytes
+
+  flex name-vals, like list, like slab-cell-value
+    make list
+  flex class-vals, like list, like slab-cell-value
+    make list
+  flex density-vals, like list, like slab-cell-value
+    make list
+  flex roughness-vals, like list, like slab-cell-value
+    make list
+  flex r450-vals, like list, like slab-cell-value
+    make list
+  flex r500-vals, like list, like slab-cell-value
+    make list
+  flex r550-vals, like list, like slab-cell-value
+    make list
+  flex r600-vals, like list, like slab-cell-value
+    make list
+  flex r650-vals, like list, like slab-cell-value
+    make list
+  flex r700-vals, like list, like slab-cell-value
+    make list
+  flex r800-vals, like list, like slab-cell-value
+    make list
+  flex r900-vals, like list, like slab-cell-value
+    make list
+
+  walk records
+    take record
+    name-vals.push(make-slab-text(record.mineral-name))
+    class-vals.push(make-slab-text(record.rock-class))
+    density-vals.push(make-slab-float(record.density-kilograms-per-cubic-meter))
+    roughness-vals.push(make-slab-float(record.surface-roughness))
+    r450-vals.push(make-slab-float(record.reflectance-450-nanometers))
+    r500-vals.push(make-slab-float(record.reflectance-500-nanometers))
+    r550-vals.push(make-slab-float(record.reflectance-550-nanometers))
+    r600-vals.push(make-slab-float(record.reflectance-600-nanometers))
+    r650-vals.push(make-slab-float(record.reflectance-650-nanometers))
+    r700-vals.push(make-slab-float(record.reflectance-700-nanometers))
+    r800-vals.push(make-slab-float(record.reflectance-800-nanometers))
+    r900-vals.push(make-slab-float(record.reflectance-900-nanometers))
+
+  flex columns, like list, like slab-column-input
+    make list
+
+  flex col-name, make-slab-column-input('mineral_name', 12, false, name-vals)
+  save col-name.forced-encoding, 3
+  columns.push(col-name)
+
+  flex col-class, make-slab-column-input('rock_class', 12, false, class-vals)
+  save col-class.forced-encoding, 2
+  columns.push(col-class)
+
+  flex col-density, make-slab-column-input('density_kg_m3', 11, false, density-vals)
+  save col-density.forced-encoding, 10
+  save col-density.forced-outer-codec, 1
+  columns.push(col-density)
+
+  flex col-roughness, make-slab-column-input('surface_roughness', 11, false, roughness-vals)
+  save col-roughness.forced-encoding, 10
+  save col-roughness.forced-outer-codec, 1
+  columns.push(col-roughness)
+
+  flex col-450, make-slab-column-input('reflectance_450nm', 11, false, r450-vals)
+  save col-450.forced-encoding, 10
+  save col-450.forced-outer-codec, 1
+  columns.push(col-450)
+
+  flex col-500, make-slab-column-input('reflectance_500nm', 11, false, r500-vals)
+  save col-500.forced-encoding, 10
+  save col-500.forced-outer-codec, 1
+  columns.push(col-500)
+
+  flex col-550, make-slab-column-input('reflectance_550nm', 11, false, r550-vals)
+  save col-550.forced-encoding, 10
+  save col-550.forced-outer-codec, 1
+  columns.push(col-550)
+
+  flex col-600, make-slab-column-input('reflectance_600nm', 11, false, r600-vals)
+  save col-600.forced-encoding, 10
+  save col-600.forced-outer-codec, 1
+  columns.push(col-600)
+
+  flex col-650, make-slab-column-input('reflectance_650nm', 11, false, r650-vals)
+  save col-650.forced-encoding, 10
+  save col-650.forced-outer-codec, 1
+  columns.push(col-650)
+
+  flex col-700, make-slab-column-input('reflectance_700nm', 11, false, r700-vals)
+  save col-700.forced-encoding, 10
+  save col-700.forced-outer-codec, 1
+  columns.push(col-700)
+
+  flex col-800, make-slab-column-input('reflectance_800nm', 11, false, r800-vals)
+  save col-800.forced-encoding, 10
+  save col-800.forced-outer-codec, 1
+  columns.push(col-800)
+
+  flex col-900, make-slab-column-input('reflectance_900nm', 11, false, r900-vals)
+  save col-900.forced-encoding, 10
+  save col-900.forced-outer-codec, 1
+  columns.push(col-900)
+
+  back encode-slab-canonical(columns, 0)
+
+# Decode a mineral spectral reflectance `.slab` back into typed records.
+task decode-mineral-spectra-slab
+  take slab-bytes, like bytes
+  like mineral-spectral-decode-result
+
+  flex records, like list, like mineral-spectral-record
+    make list
+  firm decoded, decode-slab(slab-bytes)
+
+  case not(decoded.valid)
+    back
+      make mineral-spectral-decode-result
+        bind valid, false
+        bind records, records
+        bind message, decoded.message
+
+  sift decoded.document
+    case some
+      take document
+      case is-below(document.columns.length, 12)
+        back
+          make mineral-spectral-decode-result
+            bind valid, false
+            bind records, records
+            bind message, 'Mineral spectra slab requires 12 columns'
+
+      firm row-count, document.columns.get(0).values.length
+      flex index, 0
+
+      walk case, is-below(index, row-count)
+        records.push
+          make mineral-spectral-record
+            bind mineral-name, extract-slab-text(document.columns.get(0).values.get(index))
+            bind rock-class, extract-slab-text(document.columns.get(1).values.get(index))
+            bind density-kilograms-per-cubic-meter, extract-slab-float(document.columns.get(2).values.get(index))
+            bind surface-roughness, extract-slab-float(document.columns.get(3).values.get(index))
+            bind reflectance-450-nanometers, extract-slab-float(document.columns.get(4).values.get(index))
+            bind reflectance-500-nanometers, extract-slab-float(document.columns.get(5).values.get(index))
+            bind reflectance-550-nanometers, extract-slab-float(document.columns.get(6).values.get(index))
+            bind reflectance-600-nanometers, extract-slab-float(document.columns.get(7).values.get(index))
+            bind reflectance-650-nanometers, extract-slab-float(document.columns.get(8).values.get(index))
+            bind reflectance-700-nanometers, extract-slab-float(document.columns.get(9).values.get(index))
+            bind reflectance-800-nanometers, extract-slab-float(document.columns.get(10).values.get(index))
+            bind reflectance-900-nanometers, extract-slab-float(document.columns.get(11).values.get(index))
+        save index, add(index, 1)
+
+      back
+        make mineral-spectral-decode-result
+          bind valid, true
+          bind records, records
+          bind message, ''
+    case none
+      back
+        make mineral-spectral-decode-result
+          bind valid, false
+          bind records, records
+          bind message, 'Missing mineral spectra slab document'
+
+# Package planetary botany traits `.slab` and mineral spectra `.slab` alongside
+# H3 elevation tiles into one hash-keyed planetary reference `.rack` (`key_kind = 4`).
+task encode-planetary-reference-rack
+  take species-records, like list, like botany-species-record
+  take mineral-records, like list, like mineral-spectral-record
+  like rack-encode-result
+
+  firm species-slab, encode-species-traits-slab(species-records)
+  firm mineral-slab, encode-mineral-spectra-slab(mineral-records)
+
+  flex entries, like list, like rack-entry-input
+    make list
+
+  entries.push
+    make rack-entry-input
+      bind key, encode-be-key-8(compute-xxh64(from-text('earth/botany/species-traits')))
+      bind secondary-key, make-word-64(0, 0)
+      bind level, 0
+      bind payload-kind, 1
+      bind tombstone, false
+      bind has-checksum, true
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, species-records.length
+      bind payload, species-slab
+
+  entries.push
+    make rack-entry-input
+      bind key, encode-be-key-8(compute-xxh64(from-text('earth/geology/mineral-spectra')))
+      bind secondary-key, make-word-64(0, 0)
+      bind level, 0
+      bind payload-kind, 1
+      bind tombstone, false
+      bind has-checksum, true
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, mineral-records.length
+      bind payload, mineral-slab
+
+  firm sorted-entries, sort-rack-inputs(entries)
+  firm options, make-default-rack-build-options(4, 8)
+
+  back encode-rack(sorted-entries, options)
+
+# Look up a named `.slab` table inside a planetary reference `.rack`.
+task lookup-planetary-reference-table
+  take document, like rack-document
+  take table-key, like text
+  like bytes
+
+  firm key-bytes, encode-be-key-8(compute-xxh64(from-text(table-key)))
+  firm lookup, rack-get(document, key-bytes, 0)
+
+  case and(lookup.valid, lookup.found)
+    back lookup.payload
+
+  back allocate(0)

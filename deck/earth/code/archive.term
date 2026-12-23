@@ -13,8 +13,10 @@ load @term/base/bit
   find unsigned-shift-right
 
 load @term/base/bytes
+  find allocate
   find byte-at
   find bytes
+  find from-text
   find length, name bytes-length
   find slice, name bytes-slice
 
@@ -33,6 +35,75 @@ load ./address
   find make-region-key
   find region-key
   find region-key-compare
+
+load ./h3
+  find micrometer-address
+
+load ../../data/code/format/common
+  find compare-bytes-lex
+  find compute-xxh64
+  find encode-be-key-16
+  find encode-be-key-8
+  find has-magic-4
+  find make-word-64
+  find word-64
+  find word-64-add
+  find word-64-from-number
+  find word-64-subtract
+  find word-64-to-safe-number
+
+load ../../data/code/format/rack
+  find decode-rack
+  find encode-rack
+  find make-default-rack-build-options
+  find plan-rack-http-ranges
+  find rack-build-options
+  find rack-document
+  find rack-encode-result
+  find rack-entry-input
+  find rack-http-range
+  find rack-leaf-entry
+  find rack-get
+  find rack-scan
+  find serialize-rack-spatial-domain-metadata
+
+load ../../data/code/format/roll
+  find append-roll-frame
+  find build-roll-segment
+  find compact-roll-segment
+  find decode-roll-segment
+  find default-roll-frame-write-options
+  find encode-empty-roll-segment
+  find make-roll-frame-batch
+  find make-roll-record-patch-beam
+  find make-roll-record-put
+  find make-roll-record-remove
+  find make-roll-stream-header
+  find recover-roll-segment
+  find roll-compaction-result
+  find roll-frame-batch
+  find roll-frame-write-options
+  find roll-lookup-backward
+  find roll-record
+  find roll-recovery-result
+  find roll-stream-flags
+  find roll-stream-header
+
+load ../../data/code/format/beam
+  find beam-bytes
+  find beam-bytes-value
+  find beam-map
+  find beam-map-entry
+  find beam-map-value
+  find beam-text
+  find beam-text-value
+  find beam-unsigned
+  find beam-unsigned-from-number
+  find beam-value
+  find canonical-beam-codec-options
+  find decode-beam-value
+  find encode-beam-canonical
+  find make-beam-table-state
 
 # Sparse persistent modification record (`Delta` in `W = G(S, V) + Delta`).
 form zone-edit-kind
@@ -522,3 +593,877 @@ task decode-zone-archive-edits
   firm header, decode-zone-header(data)
 
   back decode-edit-records-at(data, header.edit-delta-offset, header.edit-delta-count)
+
+# ==============================================================================
+# Wave 2A: 64-Bit Spatial `term/rack` + `term/roll` Delta Overlay + Dual-Read
+# ==============================================================================
+
+# 128-bit H3-plus-local-Hilbert region block for `key_kind = 3` (`h3_micro_128`).
+form earth-h3-micro-block
+  link address, like micrometer-address
+  link level, like number
+  link occupancy-mask, like number
+  link geometric-error-micrometers, like number
+  link payload, like bytes
+
+# 64-bit safe (>4 GiB) HTTP Range lookup result from an Earth `.rack` directory entry.
+form earth-rack-range-lookup
+  link found, like boolean
+  link start-byte-word, like word-64
+  link end-byte-word, like word-64
+  link byte-length-word, like word-64
+  link start-byte, like number
+  link end-byte, like number
+  link byte-length, like number
+  link geometric-error-micrometers, like number
+  link payload, like bytes
+
+# Unified dual-read result for either `term/rack` v1 or legacy `ZONE` v1 archives.
+form earth-archive-dual-read-result
+  link valid, like boolean
+  link format-kind, like text
+  link world-seed-high, like number
+  link world-seed-low, like number
+  link generator-version, like number
+  link region-count, like number
+  link legacy-entries, like list, like zone-directory-entry
+  link legacy-edits, like list, like zone-edit-record
+  link rack-document, like rack-document
+  link message, like text
+
+# Resolved `W = G(S, V) + Delta` region lookup combining base `.rack` + companion `.roll`.
+form earth-region-overlay-result
+  link valid, like boolean
+  link found, like boolean
+  link removed, like boolean
+  link from-roll-put, like boolean
+  link payload, like bytes
+  link applied-edits, like list, like zone-edit-record
+  link message, like text
+
+# Compaction outcome folding companion `.roll` mutations into a fresh immutable `.rack`.
+form earth-rack-compaction-result
+  link valid, like boolean
+  link rack-bytes, like bytes
+  link compacted-through-sequence, like word-64
+  link slot-count, like number
+  link message, like text
+
+task compare-earth-rack-inputs, mark private
+  take left, like rack-entry-input
+  take right, like rack-entry-input
+  like number
+
+  firm key-order, compare-bytes-lex(left.key, right.key)
+
+  case is-unequal(key-order, 0)
+    back key-order
+
+  fork
+    case is-below(left.level, right.level)
+      back -1
+    case is-above(left.level, right.level)
+      back 1
+    miss
+      back 0
+
+task sort-earth-rack-inputs, mark private
+  take entries, like list, like rack-entry-input
+  like list, like rack-entry-input
+
+  firm count, entries.length
+
+  case is-maximum(count, 1)
+    back entries
+
+  flex current, like list, like rack-entry-input
+    make list
+
+  walk entries
+    take item
+    current.push(item)
+
+  flex width, 1
+
+  walk case, is-below(width, count)
+    flex next-buffer, like list, like rack-entry-input
+      make list
+    flex left-start, 0
+
+    walk case, is-below(left-start, count)
+      flex middle, add(left-start, width)
+
+      case is-above(middle, count)
+        save middle, count
+
+      flex right-end, add(left-start, multiply(width, 2))
+
+      case is-above(right-end, count)
+        save right-end, count
+
+      flex left-cursor, left-start
+      flex right-cursor, middle
+
+      walk case, and(is-below(left-cursor, middle), is-below(right-cursor, right-end))
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+
+        fork
+          case is-maximum(compare-earth-rack-inputs(left-item, right-item), 0)
+            next-buffer.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next-buffer.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, middle)
+        next-buffer.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next-buffer.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, add(left-start, multiply(width, 2))
+
+    save current, next-buffer
+    save width, multiply(width, 2)
+
+  back current
+
+# Check whether `data` starts with canonical `term/rack` (`RACK`) magic bytes.
+task is-earth-rack-archive
+  take data, like bytes
+  like boolean
+
+  case is-below(bytes-length(data), 128)
+    back false
+
+  back has-magic-4(data, 0, 82, 65, 67, 75)
+
+# Convert a 64-bit `region-key` into an 8-byte big-endian sortable `.rack`/`.roll` key.
+task region-key-to-rack-bytes
+  take key, like region-key
+  like bytes
+
+  back encode-be-key-8(make-word-64(key.high, key.low))
+
+# Convert a 160-bit `micrometer-address` into a 16-byte `h3_micro_128` big-endian key.
+task micrometer-address-to-rack-bytes
+  take address, like micrometer-address
+  like bytes
+
+  back
+    encode-be-key-16
+      make-word-64(address.base-cell-key.high, address.base-cell-key.low)
+      make-word-64(address.local-hilbert-key.high, address.local-hilbert-key.low)
+
+# Compute 64-bit safe inclusive HTTP `Range` offsets (>4 GiB safe) from any `rack-leaf-entry`.
+task make-earth-range-from-rack-entry
+  take entry, like rack-leaf-entry
+  take payload, like bytes
+  like earth-rack-range-lookup
+
+  firm zero-word, make-word-64(0, 0)
+  firm one-word, make-word-64(0, 1)
+  flex end-word, entry.payload-offset
+
+  case or(is-above(entry.payload-length.high, 0), is-above(entry.payload-length.low, 0))
+    save end-word, word-64-subtract(word-64-add(entry.payload-offset, entry.payload-length), one-word)
+
+  back
+    make earth-rack-range-lookup
+      bind found, true
+      bind start-byte-word, entry.payload-offset
+      bind end-byte-word, end-word
+      bind byte-length-word, entry.payload-length
+      bind start-byte, word-64-to-safe-number(entry.payload-offset)
+      bind end-byte, word-64-to-safe-number(end-word)
+      bind byte-length, word-64-to-safe-number(entry.payload-length)
+      bind geometric-error-micrometers, entry.error-or-metadata
+      bind payload, payload
+
+# Encode a spatial `zone-archive-document` onto immutable `term/rack` (`key_kind = 1`
+# `hilbert_3d`, 64-bit `u64` offsets, secondary Morton key, 256-byte GPU alignment,
+# columnar SoA leaves with ZigZag64 delta offsets).
+task encode-earth-rack-archive
+  take document, like zone-archive-document
+  like rack-encode-result
+
+  flex entries, like list, like rack-entry-input
+    make list
+
+  walk document.regions
+    take region
+    entries.push
+      make rack-entry-input
+        bind key, region-key-to-rack-bytes(region.hilbert-key)
+        bind secondary-key, make-word-64(region.morton-key.high, region.morton-key.low)
+        bind level, region.level
+        bind payload-kind, 0
+        bind tombstone, false
+        bind has-checksum, true
+        bind is-key-run, false
+        bind user-flags, bitwise-and(region.occupancy-mask, 15)
+        bind error-or-metadata, region.geometric-error-micrometers
+        bind payload, region.payload
+
+  firm sorted, sort-earth-rack-inputs(entries)
+  firm base-options, make-default-rack-build-options(1, 8)
+  firm spatial-metadata, serialize-rack-spatial-domain-metadata(1, 21, 23, 4326)
+  firm world-seed-word, make-word-64(document.world-seed-high, document.world-seed-low)
+  firm lineage-word, compute-xxh64(encode-be-key-8(world-seed-word))
+  firm options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 1
+      bind key-bytes, 8
+      bind alignment-shift, 8
+      bind root-directory-zstd, false
+      bind has-secondary-key, true
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, true
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 64
+      bind target-internal-entries, 64
+      bind generator-version, document.generator-version
+      bind world-seed, world-seed-word
+      bind schema-hash, compute-xxh64(from-text('cluesurf.earth.zone-rack.v1'))
+      bind compacted-through-sequence, make-word-64(0, 0)
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+      bind domain-metadata, spatial-metadata
+      bind lineage-root-xxh64, lineage-word
+
+  back encode-rack(sorted, options)
+
+# Encode 128-bit `h3_micro_128` (`key_kind = 3`, `key_bytes = 16`) spatial blocks onto `term/rack`.
+task encode-earth-h3-micro-rack
+  take blocks, like list, like earth-h3-micro-block
+  take world-seed-high, like number
+  take world-seed-low, like number
+  take generator-version, like number
+  like rack-encode-result
+
+  flex entries, like list, like rack-entry-input
+    make list
+
+  walk blocks
+    take block
+    entries.push
+      make rack-entry-input
+        bind key, micrometer-address-to-rack-bytes(block.address)
+        bind secondary-key, make-word-64(block.address.local-morton-key.high, block.address.local-morton-key.low)
+        bind level, block.level
+        bind payload-kind, 0
+        bind tombstone, false
+        bind has-checksum, true
+        bind is-key-run, false
+        bind user-flags, bitwise-and(block.occupancy-mask, 15)
+        bind error-or-metadata, block.geometric-error-micrometers
+        bind payload, block.payload
+
+  firm sorted, sort-earth-rack-inputs(entries)
+  firm base-options, make-default-rack-build-options(3, 16)
+  firm spatial-metadata, serialize-rack-spatial-domain-metadata(1, 21, 23, 4326)
+  firm world-seed-word, make-word-64(world-seed-high, world-seed-low)
+  firm options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 3
+      bind key-bytes, 16
+      bind alignment-shift, 8
+      bind root-directory-zstd, false
+      bind has-secondary-key, true
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, true
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 64
+      bind target-internal-entries, 64
+      bind generator-version, generator-version
+      bind world-seed, world-seed-word
+      bind schema-hash, compute-xxh64(from-text('cluesurf.earth.h3-micro-rack.v1'))
+      bind compacted-through-sequence, make-word-64(0, 0)
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+      bind domain-metadata, spatial-metadata
+      bind lineage-root-xxh64, compute-xxh64(encode-be-key-8(world-seed-word))
+
+  back encode-rack(sorted, options)
+
+# Point-lookup a `hilbert_3d` region in an Earth `.rack` with 64-bit safe Range offsets.
+task lookup-earth-rack-region
+  take document, like rack-document
+  take hilbert-key, like region-key
+  take level, like number
+  like earth-rack-range-lookup
+
+  firm key-bytes, region-key-to-rack-bytes(hilbert-key)
+  firm lookup, rack-get(document, key-bytes, level)
+
+  case and(lookup.valid, and(lookup.found, not(lookup.entry.tombstone)))
+    back make-earth-range-from-rack-entry(lookup.entry, lookup.payload)
+
+  firm zero-word, make-word-64(0, 0)
+
+  back
+    make earth-rack-range-lookup
+      bind found, false
+      bind start-byte-word, zero-word
+      bind end-byte-word, zero-word
+      bind byte-length-word, zero-word
+      bind start-byte, 0
+      bind end-byte, 0
+      bind byte-length, 0
+      bind geometric-error-micrometers, 0
+      bind payload, allocate(0)
+
+# Point-lookup a 128-bit `h3_micro_128` region in an Earth `.rack`.
+task lookup-earth-rack-h3-micro
+  take document, like rack-document
+  take address, like micrometer-address
+  take level, like number
+  like earth-rack-range-lookup
+
+  firm key-bytes, micrometer-address-to-rack-bytes(address)
+  firm lookup, rack-get(document, key-bytes, level)
+
+  case and(lookup.valid, and(lookup.found, not(lookup.entry.tombstone)))
+    back make-earth-range-from-rack-entry(lookup.entry, lookup.payload)
+
+  firm zero-word, make-word-64(0, 0)
+
+  back
+    make earth-rack-range-lookup
+      bind found, false
+      bind start-byte-word, zero-word
+      bind end-byte-word, zero-word
+      bind byte-length-word, zero-word
+      bind start-byte, 0
+      bind end-byte, 0
+      bind byte-length, 0
+      bind geometric-error-micrometers, 0
+      bind payload, allocate(0)
+
+# Plan coalesced HTTP `Range` requests directly from Earth `.rack` leaf entries (>4 GiB safe).
+task plan-earth-rack-http-ranges
+  take entries, like list, like rack-leaf-entry
+  take maximum-gap-bytes, like number
+  take maximum-range-bytes, like number
+  like list, like rack-http-range
+
+  back plan-rack-http-ranges(entries, maximum-gap-bytes, maximum-range-bytes)
+
+# Dual-read decoder accepting BOTH `term/rack` (`RACK` v1) and legacy `.zone` (`ZONE` v1).
+task decode-legacy-zone-archive
+  take data, like bytes
+  like earth-archive-dual-read-result
+
+  flex empty-entries, like list, like zone-directory-entry
+    make list
+  flex empty-edits, like list, like zone-edit-record
+    make list
+  firm empty-rack, decode-rack(allocate(0))
+
+  case is-earth-rack-archive(data)
+    firm decoded-rack, decode-rack(data)
+
+    case not(decoded-rack.valid)
+      back
+        make earth-archive-dual-read-result
+          bind valid, false
+          bind format-kind, 'rack'
+          bind world-seed-high, 0
+          bind world-seed-low, 0
+          bind generator-version, 0
+          bind region-count, 0
+          bind legacy-entries, empty-entries
+          bind legacy-edits, empty-edits
+          bind rack-document, empty-rack.document
+          bind message, decoded-rack.message
+
+    back
+      make earth-archive-dual-read-result
+        bind valid, true
+        bind format-kind, 'rack'
+        bind world-seed-high, decoded-rack.document.header.world-seed.high
+        bind world-seed-low, decoded-rack.document.header.world-seed.low
+        bind generator-version, decoded-rack.document.header.generator-version
+        bind region-count, word-64-to-safe-number(decoded-rack.document.header.slot-count)
+        bind legacy-entries, empty-entries
+        bind legacy-edits, empty-edits
+        bind rack-document, decoded-rack.document
+        bind message, ''
+
+  case is-valid-zone-archive(data)
+    firm header, decode-zone-header(data)
+    firm directory, decode-zone-directory(data)
+    firm edits, decode-zone-archive-edits(data)
+
+    back
+      make earth-archive-dual-read-result
+        bind valid, true
+        bind format-kind, 'legacy-zone'
+        bind world-seed-high, header.world-seed-high
+        bind world-seed-low, header.world-seed-low
+        bind generator-version, header.generator-version
+        bind region-count, header.directory-count
+        bind legacy-entries, directory
+        bind legacy-edits, edits
+        bind rack-document, empty-rack.document
+        bind message, ''
+
+  back
+    make earth-archive-dual-read-result
+      bind valid, false
+      bind format-kind, 'unknown'
+      bind world-seed-high, 0
+      bind world-seed-low, 0
+      bind generator-version, 0
+      bind region-count, 0
+      bind legacy-entries, empty-entries
+      bind legacy-edits, empty-edits
+      bind rack-document, empty-rack.document
+      bind message, 'Unrecognized spatial archive magic (expected RACK or legacy ZONE)'
+
+# ---- Sparse Persistent `W = G(S, V) + Delta` over `term/roll` + `term/beam` ----
+
+task encode-zone-edit-beam, mark private
+  take edit, like zone-edit-record
+  like bytes
+
+  flex entries, like list, like beam-map-entry
+    make list
+
+  # Keys strictly sorted in UTF-8 lexicographic order for Canonical Beam Profile.
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('k')
+      bind value, beam-unsigned-from-number(edit-kind-to-code(edit.kind))
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('lx')
+      bind value, beam-unsigned-from-number(edit.local-x)
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('ly')
+      bind value, beam-unsigned-from-number(edit.local-y)
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('lz')
+      bind value, beam-unsigned-from-number(edit.local-z)
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('p')
+      bind value, beam-bytes-value(edit.payload)
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('rh')
+      bind value, beam-unsigned-from-number(edit.region.high)
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('rl')
+      bind value, beam-unsigned-from-number(edit.region.low)
+  entries.push
+    make beam-map-entry
+      bind key, beam-text-value('s')
+      bind value, beam-unsigned-from-number(edit.object-seed)
+
+  firm encoded, encode-beam-canonical(beam-map-value(entries))
+
+  back encoded.encoded
+
+task extract-beam-unsigned-field, mark private
+  take value, like beam-value
+  like number
+
+  sift value
+    case beam-unsigned
+      take raw-word
+      back word-64-to-safe-number(raw-word)
+    miss
+      back 0
+
+task extract-beam-bytes-field, mark private
+  take value, like beam-value
+  like bytes
+
+  sift value
+    case beam-bytes
+      take raw-bytes
+      back raw-bytes
+    miss
+      back allocate(0)
+
+task decode-zone-edit-beam, mark private
+  take payload, like bytes
+  like zone-edit-record
+
+  firm decoded, decode-beam-value(payload, 0, bytes-length(payload), make-beam-table-state(), canonical-beam-codec-options())
+  flex kind-code, 5
+  flex region-high, 0
+  flex region-low, 0
+  flex local-x, 0
+  flex local-y, 0
+  flex local-z, 0
+  flex object-seed, 0
+  flex edit-payload, allocate(0)
+
+  case decoded.valid
+    sift decoded.value
+      case beam-map
+        take entries
+        walk entries
+          take entry
+          sift entry.key
+            case beam-text
+              take key-name
+              fork
+                case is-equal(key-name, 'k')
+                  save kind-code, extract-beam-unsigned-field(entry.value)
+                case is-equal(key-name, 'lx')
+                  save local-x, extract-beam-unsigned-field(entry.value)
+                case is-equal(key-name, 'ly')
+                  save local-y, extract-beam-unsigned-field(entry.value)
+                case is-equal(key-name, 'lz')
+                  save local-z, extract-beam-unsigned-field(entry.value)
+                case is-equal(key-name, 'p')
+                  save edit-payload, extract-beam-bytes-field(entry.value)
+                case is-equal(key-name, 'rh')
+                  save region-high, extract-beam-unsigned-field(entry.value)
+                case is-equal(key-name, 'rl')
+                  save region-low, extract-beam-unsigned-field(entry.value)
+                case is-equal(key-name, 's')
+                  save object-seed, extract-beam-unsigned-field(entry.value)
+            miss
+              save kind-code, kind-code
+      miss
+        save kind-code, kind-code
+
+  back
+    make zone-edit-record
+      bind kind, edit-kind-from-code(kind-code)
+      bind region, make-region-key(region-high, region-low)
+      bind local-x, local-x
+      bind local-y, local-y
+      bind local-z, local-z
+      bind object-seed, object-seed
+      bind payload, edit-payload
+
+# Initialize an empty 64-byte hash-chained `term/roll` edit journal anchored to an Earth `.rack`.
+task create-earth-edit-roll
+  take base-rack, like rack-document
+  like bytes
+
+  firm flags
+    make roll-stream-flags
+      bind hash-chained, true
+      bind has-lineage-root, true
+      bind canonical, false
+      bind has-segment-index, false
+
+  flex lineage, base-rack.header.lineage-root-xxh64
+
+  case and(is-equal(lineage.high, 0), is-equal(lineage.low, 0))
+    save lineage, base-rack.header.header-xxh64
+
+  firm header
+    make-roll-stream-header
+      flags
+      base-rack.header.key-kind
+      base-rack.header.key-bytes
+      0
+      lineage
+      word-64-add(base-rack.header.compacted-through-sequence, make-word-64(0, 1))
+      base-rack.header.schema-hash
+      make-word-64(0, 0)
+      make-word-64(0, 0)
+
+  back encode-empty-roll-segment(header)
+
+# Append a batch of `zone-edit-record` sparse deltas (`patch_beam`) to an Earth `.roll` journal.
+task append-earth-edit-roll
+  take roll-bytes, like bytes
+  take edits, like list, like zone-edit-record
+  take level, like number
+  like bytes
+
+  flex records, like list, like roll-record
+    make list
+
+  walk edits
+    take edit
+    firm key-bytes, region-key-to-rack-bytes(edit.region)
+    firm beam-payload, encode-zone-edit-beam(edit)
+
+    records.push(make-roll-record-patch-beam(level, 0, key-bytes, make-word-64(0, 0), edit.object-seed, beam-payload))
+
+  firm appended, append-roll-frame(roll-bytes, records, default-roll-frame-write-options())
+
+  case appended.valid
+    back appended.segment-bytes
+
+  back roll-bytes
+
+# Append a full region replacement (`put`) or deletion (`remove`) frame to an Earth `.roll` journal.
+task append-earth-region-mutation-roll
+  take roll-bytes, like bytes
+  take hilbert-key, like region-key
+  take morton-key, like region-key
+  take level, like number
+  take remove-region, like boolean
+  take payload, like bytes
+  like bytes
+
+  flex records, like list, like roll-record
+    make list
+  firm key-bytes, region-key-to-rack-bytes(hilbert-key)
+
+  fork
+    case remove-region
+      records.push(make-roll-record-remove(level, key-bytes))
+    miss
+      records.push(make-roll-record-put(level, 0, 0, key-bytes, make-word-64(morton-key.high, morton-key.low), 0, payload))
+
+  firm appended, append-roll-frame(roll-bytes, records, default-roll-frame-write-options())
+
+  case appended.valid
+    back appended.segment-bytes
+
+  back roll-bytes
+
+# Recover an Earth `.roll` edit journal (clean / torn-tail / mid-log-corruption).
+task recover-earth-edit-roll
+  take roll-bytes, like bytes
+  like roll-recovery-result
+
+  back recover-roll-segment(roll-bytes)
+
+# Resolve `W = G(S, V) + Delta`: read latest `.roll` overlay for `(hilbert-key, level)` and
+# merge over the immutable base `.rack` payload.
+task resolve-earth-region-with-delta
+  take base-rack, like rack-document
+  take roll-bytes, like bytes
+  take hilbert-key, like region-key
+  take level, like number
+  like earth-region-overlay-result
+
+  flex decoded-edits, like list, like zone-edit-record
+    make list
+  firm key-bytes, region-key-to-rack-bytes(hilbert-key)
+  firm lookup
+    roll-lookup-backward
+      roll-bytes
+      key-bytes
+      level
+      base-rack.header.compacted-through-sequence
+      base-rack.header.schema-hash
+
+  case is-equal(lookup.status-code, 'error')
+    back
+      make earth-region-overlay-result
+        bind valid, false
+        bind found, false
+        bind removed, false
+        bind from-roll-put, false
+        bind payload, allocate(0)
+        bind applied-edits, decoded-edits
+        bind message, lookup.message
+
+  walk lookup.patches
+    take patch-record
+    decoded-edits.push(decode-zone-edit-beam(patch-record.payload))
+
+  case is-equal(lookup.status-code, 'remove')
+    back
+      make earth-region-overlay-result
+        bind valid, true
+        bind found, false
+        bind removed, true
+        bind from-roll-put, false
+        bind payload, allocate(0)
+        bind applied-edits, decoded-edits
+        bind message, ''
+
+  case is-equal(lookup.status-code, 'put')
+    back
+      make earth-region-overlay-result
+        bind valid, true
+        bind found, true
+        bind removed, false
+        bind from-roll-put, true
+        bind payload, lookup.record.payload
+        bind applied-edits, decoded-edits
+        bind message, ''
+
+  firm base-lookup, rack-get(base-rack, key-bytes, level)
+
+  case not(base-lookup.valid)
+    back
+      make earth-region-overlay-result
+        bind valid, false
+        bind found, false
+        bind removed, false
+        bind from-roll-put, false
+        bind payload, allocate(0)
+        bind applied-edits, decoded-edits
+        bind message, base-lookup.message
+
+  case and(base-lookup.found, not(base-lookup.entry.tombstone))
+    back
+      make earth-region-overlay-result
+        bind valid, true
+        bind found, true
+        bind removed, false
+        bind from-roll-put, false
+        bind payload, base-lookup.payload
+        bind applied-edits, decoded-edits
+        bind message, ''
+
+  back
+    make earth-region-overlay-result
+      bind valid, true
+      bind found, false
+      bind removed, false
+      bind from-roll-put, false
+      bind payload, allocate(0)
+      bind applied-edits, decoded-edits
+      bind message, ''
+
+# Compact an immutable base Earth `.rack` with a companion `.roll` mutation log into a
+# new immutable `.rack` with `compacted-through-sequence` stamped and lineage preserved.
+task compact-earth-rack-with-roll
+  take base-rack, like rack-document
+  take roll-bytes, like bytes
+  like earth-rack-compaction-result
+
+  firm compaction, compact-roll-segment(roll-bytes, true)
+
+  case not(compaction.valid)
+    back
+      make earth-rack-compaction-result
+        bind valid, false
+        bind rack-bytes, allocate(0)
+        bind compacted-through-sequence, make-word-64(0, 0)
+        bind slot-count, 0
+        bind message, compaction.message
+
+  # Scan all existing entries from base rack.
+  firm min-key, encode-be-key-8(make-word-64(0, 0))
+  firm max-key, encode-be-key-8(make-word-64(4294967295, 4294967295))
+  firm base-scan, rack-scan(base-rack, min-key, max-key)
+
+  case not(base-scan.valid)
+    back
+      make earth-rack-compaction-result
+        bind valid, false
+        bind rack-bytes, allocate(0)
+        bind compacted-through-sequence, make-word-64(0, 0)
+        bind slot-count, 0
+        bind message, base-scan.message
+
+  flex merged, like list, like rack-entry-input
+    make list
+
+  # Keep untouched base entries not superseded by a compacted `.roll` entry.
+  walk base-scan.matches
+    take base-match
+    flex overridden, false
+
+    walk compaction.entries
+      take delta
+      case and(is-equal(compare-bytes-lex(delta.key, base-match.entry.key), 0), is-equal(delta.level, base-match.entry.level))
+        save overridden, true
+
+    case not(overridden)
+      merged.push
+        make rack-entry-input
+          bind key, base-match.entry.key
+          bind secondary-key, base-match.entry.secondary-key
+          bind level, base-match.entry.level
+          bind payload-kind, base-match.entry.payload-kind
+          bind tombstone, base-match.entry.tombstone
+          bind has-checksum, base-match.entry.has-checksum
+          bind is-key-run, base-match.entry.is-key-run
+          bind user-flags, base-match.entry.user-flags
+          bind error-or-metadata, base-match.entry.error-or-metadata
+          bind payload, base-match.payload
+
+  # Append compacted `.roll` puts and tombstones.
+  walk compaction.entries
+    take delta
+    fork
+      case delta.alive
+        merged.push
+          make rack-entry-input
+            bind key, delta.key
+            bind secondary-key, delta.secondary-key
+            bind level, delta.level
+            bind payload-kind, delta.payload-kind
+            bind tombstone, false
+            bind has-checksum, true
+            bind is-key-run, false
+            bind user-flags, delta.record-flags
+            bind error-or-metadata, delta.error-or-metadata
+            bind payload, delta.payload
+      miss
+        merged.push
+          make rack-entry-input
+            bind key, delta.key
+            bind secondary-key, make-word-64(0, 0)
+            bind level, delta.level
+            bind payload-kind, 0
+            bind tombstone, true
+            bind has-checksum, false
+            bind is-key-run, false
+            bind user-flags, 0
+            bind error-or-metadata, 0
+            bind payload, allocate(0)
+
+  firm sorted, sort-earth-rack-inputs(merged)
+  firm options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, base-rack.header.key-kind
+      bind key-bytes, base-rack.header.key-bytes
+      bind alignment-shift, base-rack.header.alignment-shift
+      bind root-directory-zstd, false
+      bind has-secondary-key, base-rack.header.flags.has-secondary-key
+      bind has-slot-checksums, base-rack.header.flags.has-slot-checksums
+      bind leaf-columnar-soa, base-rack.header.flags.leaf-columnar-soa
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 64
+      bind target-internal-entries, 64
+      bind generator-version, base-rack.header.generator-version
+      bind world-seed, base-rack.header.world-seed
+      bind schema-hash, base-rack.header.schema-hash
+      bind compacted-through-sequence, compaction.compacted-through-sequence
+      bind zstd-dictionary-identifier, base-rack.header.zstd-dictionary-identifier
+      bind domain-metadata, base-rack.header.domain-metadata
+      bind lineage-root-xxh64, base-rack.header.lineage-root-xxh64
+
+  firm rebuilt, encode-rack(sorted, options)
+
+  case not(rebuilt.valid)
+    back
+      make earth-rack-compaction-result
+        bind valid, false
+        bind rack-bytes, allocate(0)
+        bind compacted-through-sequence, compaction.compacted-through-sequence
+        bind slot-count, 0
+        bind message, rebuilt.message
+
+  back
+    make earth-rack-compaction-result
+      bind valid, true
+      bind rack-bytes, rebuilt.data
+      bind compacted-through-sequence, compaction.compacted-through-sequence
+      bind slot-count, sorted.length
+      bind message, ''
