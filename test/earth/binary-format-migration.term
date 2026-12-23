@@ -1,0 +1,414 @@
+# End-to-end verification of Track B binary-format migration across:
+#   - Wave 2A: @tool/earth/archive (term/rack + term/roll W = G(S,V) + Delta + legacy dual-read)
+#   - Wave 2B: @tool/earth/table (planetary botany sparse_inherit + mineral spectra .slab/.rack)
+#   - Wave 2B: @tool/graphics/world-archive (256-byte GPU-aligned world instance .slab inside .rack)
+#   - Wave 2B: @tool/sound/bank (acoustic presets + modal resonances + HRTF .slab/.rack)
+#   - Wave 2C: @tool/storage/rack-store (lex_prefix_128 + hash_64 dedup + HTTP Range + strong ETag)
+#   - Wave 2F: @tool/farm/journal (crash-safe .roll torn-tail recovery + .slab compaction + .beam RPC)
+load @term/base/bytes
+  find allocate
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @term/base/list
+  find list
+
+load ../../deck/earth/code/address
+  find make-region-key
+
+load ../../deck/earth/code/archive
+  find append-earth-edit-roll
+  find append-earth-region-mutation-roll
+  find compact-earth-rack-with-roll
+  find create-earth-edit-roll
+  find encode-earth-rack-archive
+  find encode-zone-archive
+  find is-earth-rack-archive
+  find make-earth-range-from-rack-entry
+  find recover-earth-edit-roll
+  find resolve-earth-region-with-delta
+  find zone-archive-document
+  find zone-edit-place
+  find zone-edit-record
+  find zone-region-block
+
+load ../../deck/earth/code/table
+  find botany-species-record
+  find decode-mineral-spectra-slab
+  find decode-species-traits-slab
+  find encode-planetary-reference-rack
+  find lookup-planetary-reference-table
+  find mineral-spectral-record
+
+load ../../deck/sound/code/bank
+  find acoustic-preset-record
+  find decode-sound-bank-rack
+  find encode-sound-bank-rack
+  find hrtf-parameter-record
+  find modal-resonance-record
+
+load ../../deck/storage/code/rack-store
+  find build-rack-store-archive
+  find is-rack-store-strong-etag
+  find list-rack-store-prefix
+  find lookup-rack-store-file
+  find rack-store-file-input
+
+load ../../deck/farm/code/journal
+  find append-farm-journal-events
+  find compact-farm-journal-to-slab
+  find create-farm-journal
+  find decode-farm-telemetry-beam
+  find decode-farm-telemetry-slab
+  find encode-farm-telemetry-beam
+  find farm-telemetry-event
+  find replay-farm-journal
+
+load ../../deck/graphics/code/world-archive
+  find encode-world-scene-archive
+  find lookup-world-scene-tile
+  find world-scene-instance
+  find world-scene-tile
+
+load ../../deck/data/code/format/rack
+  find decode-rack
+  find rack-leaf-entry
+
+load ../../deck/data/code/format/common
+  find make-word-64
+
+test 'Wave 2A: Earth .rack + .roll W = G(S,V) + Delta overlay and compaction'
+  flex regions, like list, like zone-region-block
+    make list
+  regions.push
+    make zone-region-block
+      bind morton-key, make-region-key(1, 100)
+      bind hilbert-key, make-region-key(1, 100)
+      bind level, 5
+      bind occupancy-mask, 255
+      bind flags, 1
+      bind geometric-error-micrometers, 1000
+      bind payload, from-text('shasta-tile-base-payload')
+
+  flex edits, like list, like zone-edit-record
+    make list
+  firm doc
+    make zone-archive-document
+      bind world-seed-high, 42
+      bind world-seed-low, 99
+      bind generator-version, 2
+      bind regions, regions
+      bind edits, edits
+
+  firm legacy-bytes, encode-zone-archive(doc)
+  want not(is-earth-rack-archive(legacy-bytes))
+
+  firm rack-built, encode-earth-rack-archive(doc)
+  want rack-built.valid
+  firm rack-bytes, rack-built.data
+  want is-earth-rack-archive(rack-bytes)
+
+  # Verify >4 GiB 64-bit safe range arithmetic (8 GiB + 512 bytes)
+  firm huge-entry
+    make rack-leaf-entry
+      bind key, allocate(8)
+      bind secondary-key, make-word-64(0, 0)
+      bind level, 5
+      bind payload-kind, 0
+      bind tombstone, false
+      bind has-checksum, true
+      bind is-key-run, false
+      bind flags-raw, 0
+      bind user-flags, 0
+      bind error-or-metadata, 100
+      bind payload-offset, make-word-64(2, 512)
+      bind payload-length, make-word-64(0, 4096)
+      bind payload-xxh64, make-word-64(0, 0)
+  firm huge-range, make-earth-range-from-rack-entry(huge-entry, allocate(0))
+  want huge-range.found
+  want is-equal(huge-range.start-byte, 8589935104)
+  want is-equal(huge-range.end-byte, 8589939199)
+
+  firm decoded-rack, decode-rack(rack-bytes)
+  want decoded-rack.valid
+
+  firm roll-init, create-earth-edit-roll(decoded-rack.document)
+  flex delta-edits, like list, like zone-edit-record
+    make list
+  delta-edits.push
+    make zone-edit-record
+      bind kind, make zone-edit-place
+      bind region, make-region-key(1, 100)
+      bind local-x, 1200
+      bind local-y, 3400
+      bind local-z, 500
+      bind object-seed, 777
+      bind payload, from-text('placed-boulder-01')
+
+  firm roll-bytes, append-earth-edit-roll(roll-init, delta-edits, 5)
+  firm rec, recover-earth-edit-roll(roll-bytes)
+  want is-equal(rec.status-code, 'clean')
+
+  firm resolved, resolve-earth-region-with-delta(decoded-rack.document, roll-bytes, make-region-key(1, 100), 5)
+  want is-equal(resolved.message, '')
+  want resolved.valid
+  want resolved.found
+  want is-equal(to-text(resolved.payload), 'shasta-tile-base-payload')
+  want is-equal(resolved.applied-edits.length, 1)
+
+  firm mut-roll, append-earth-region-mutation-roll(roll-init, make-region-key(1, 100), make-region-key(1, 100), 5, false, from-text('shasta-tile-compacted-v2'))
+  firm compacted, compact-earth-rack-with-roll(decoded-rack.document, mut-roll)
+  want compacted.valid
+  want is-above(bytes-length(compacted.rack-bytes), 128)
+
+test 'Wave 2B: Earth planetary botany taxonomic inheritance and mineral spectra .rack/.slab'
+  flex species, like list, like botany-species-record
+    make list
+  species.push
+    make botany-species-record
+      bind taxon-identifier, 100
+      bind parent-row-index, 4294967295
+      bind scientific-name, 'Pinus'
+      bind family-name, 'Pinaceae'
+      bind biome-code, 4
+      bind inherit-biome, false
+      bind foliage-code, 2
+      bind inherit-foliage, false
+      bind maximum-height-meters, 45.0
+      bind wood-density-kilograms-per-cubic-meter, 420.0
+      bind crown-radius-ratio, 0.28
+  species.push
+    make botany-species-record
+      bind taxon-identifier, 101
+      bind parent-row-index, 0
+      bind scientific-name, 'Pinus ponderosa'
+      bind family-name, 'Pinaceae'
+      bind biome-code, 0
+      bind inherit-biome, true
+      bind foliage-code, 0
+      bind inherit-foliage, true
+      bind maximum-height-meters, 52.5
+      bind wood-density-kilograms-per-cubic-meter, 400.0
+      bind crown-radius-ratio, 0.25
+
+  flex minerals, like list, like mineral-spectral-record
+    make list
+  minerals.push
+    make mineral-spectral-record
+      bind mineral-name, 'Andesite'
+      bind rock-class, 'Volcanic'
+      bind density-kilograms-per-cubic-meter, 2650.0
+      bind surface-roughness, 0.78
+      bind reflectance-450-nanometers, 0.14
+      bind reflectance-500-nanometers, 0.16
+      bind reflectance-550-nanometers, 0.18
+      bind reflectance-600-nanometers, 0.2
+      bind reflectance-650-nanometers, 0.21
+      bind reflectance-700-nanometers, 0.22
+      bind reflectance-800-nanometers, 0.24
+      bind reflectance-900-nanometers, 0.25
+
+  firm built, encode-planetary-reference-rack(species, minerals)
+  want built.valid
+
+  firm open-rack, decode-rack(built.data)
+  want open-rack.valid
+
+  firm sp-slab, lookup-planetary-reference-table(open-rack.document, 'earth/botany/species-traits')
+  firm sp-decoded, decode-species-traits-slab(sp-slab)
+  want sp-decoded.valid
+  want is-equal(sp-decoded.records.length, 2)
+  want is-equal(sp-decoded.records.get(1).biome-code, 4)
+  want is-equal(sp-decoded.records.get(1).foliage-code, 2)
+
+  firm min-slab, lookup-planetary-reference-table(open-rack.document, 'earth/geology/mineral-spectra')
+  firm min-decoded, decode-mineral-spectra-slab(min-slab)
+  want min-decoded.valid
+  want is-equal(min-decoded.records.length, 1)
+  want is-equal(min-decoded.records.get(0).mineral-name, 'Andesite')
+
+test 'Wave 2B: Sound bank acoustic presets modal resonances and HRTF .rack/.slab'
+  flex presets, like list, like acoustic-preset-record
+    make list
+  presets.push
+    make acoustic-preset-record
+      bind preset-name, 'shasta-basalt'
+      bind material-category, 'volcanic-rock'
+      bind absorption-coefficient, 0.08
+      bind transmission-loss-decibels, 48.0
+      bind low-pass-cutoff-hertz, 6200.0
+      bind scattering-coefficient, 0.42
+      bind density-kilograms-per-cubic-meter, 2900.0
+
+  flex resonances, like list, like modal-resonance-record
+    make list
+  resonances.push
+    make modal-resonance-record
+      bind surface-name, 'ponderosa-log'
+      bind mode-index, 0
+      bind frequency-hertz, 185.5
+      bind decay-seconds, 0.34
+      bind relative-gain, 0.92
+      bind quality-factor, 18.0
+
+  flex hrtf, like list, like hrtf-parameter-record
+    make list
+  hrtf.push
+    make hrtf-parameter-record
+      bind profile-name, 'cipic-003'
+      bind azimuth-degrees, 30.0
+      bind elevation-degrees, 0.0
+      bind interaural-time-delay-microseconds, 260.0
+      bind left-gain, 0.94
+      bind right-gain, 0.72
+      bind head-shadow-cutoff-hertz, 3800.0
+      bind impulse-response-bytes, from-text('hrtf-ir-pcm-sample')
+
+  firm built, encode-sound-bank-rack(presets, resonances, hrtf)
+  want built.valid
+
+  firm decoded, decode-sound-bank-rack(built.data)
+  want decoded.valid
+  want is-equal(decoded.presets.length, 1)
+  want is-equal(decoded.presets.get(0).preset-name, 'shasta-basalt')
+  want is-equal(decoded.resonances.length, 1)
+  want is-equal(decoded.hrtf-entries.length, 1)
+
+test 'Wave 2B: Graphics 256-byte GPU-aligned world scene .slab inside H3 .rack'
+  flex insts, like list, like world-scene-instance
+    make list
+  insts.push
+    make world-scene-instance
+      bind species-or-rock-identifier, 'pinus-ponderosa'
+      bind position-x, 124.5
+      bind position-y, 1820.25
+      bind position-z, -48.75
+      bind scale-factor, 1.15
+      bind yaw-radians, 1.57
+      bind age-or-weathering, 0.82
+  insts.push
+    make world-scene-instance
+      bind species-or-rock-identifier, 'andesite-boulder'
+      bind position-x, 128.0
+      bind position-y, 1819.5
+      bind position-z, -46.25
+      bind scale-factor, 0.65
+      bind yaw-radians, 0.45
+      bind age-or-weathering, 0.91
+
+  flex tiles, like list, like world-scene-tile
+    make list
+  tiles.push
+    make world-scene-tile
+      bind tile-key-high, 10
+      bind tile-key-low, 2048
+      bind detail-level, 9
+      bind instances, insts
+
+  firm built, encode-world-scene-archive(tiles)
+  want built.valid
+  want is-equal(built.tile-count, 1)
+  want is-equal(built.total-instance-count, 2)
+
+  firm loaded, lookup-world-scene-tile(built.rack-bytes, 10, 2048, 9)
+  want loaded.valid
+  want loaded.found
+  want loaded.gpu-aligned
+  want is-equal(loaded.instances.length, 2)
+  want is-equal(loaded.instances.get(0).species-or-rock-identifier, 'pinus-ponderosa')
+  want is-equal(loaded.instances.get(1).species-or-rock-identifier, 'andesite-boulder')
+
+test 'Wave 2C: Storage content-addressed .rack store dedup prefix scan and strong ETag'
+  flex files, like list, like rack-store-file-input
+    make list
+  firm shared-doc, from-text('mark stable\ntask hello\n  back 42\n')
+  files.push
+    make rack-store-file-input
+      bind path, 'code/alpha.term'
+      bind content-type, 'text/plain'
+      bind content, shared-doc
+  files.push
+    make rack-store-file-input
+      bind path, 'code/beta.term'
+      bind content-type, 'text/plain'
+      bind content, shared-doc
+  files.push
+    make rack-store-file-input
+      bind path, 'note/readme.md'
+      bind content-type, 'text/markdown'
+      bind content, from-text('# Package Readme\n')
+
+  firm built, build-rack-store-archive(files)
+  want built.valid
+  want is-equal(built.file-count, 3)
+  want is-equal(built.unique-blob-count, 2)
+  want is-rack-store-strong-etag(built.entity-tag)
+
+  firm hit, lookup-rack-store-file(built.rack-bytes, 'code/beta.term')
+  want hit.valid
+  want hit.found
+  want is-equal(to-text(hit.content), to-text(shared-doc))
+
+  firm listed, list-rack-store-prefix(built.rack-bytes, 'code/')
+  want is-equal(listed.length, 2)
+
+test 'Wave 2F: Farm .roll telemetry journal torn-tail recovery .beam RPC and .slab compaction'
+  firm ev1
+    make farm-telemetry-event
+      bind timestamp-milliseconds, 1797938400000
+      bind zone-identifier, 'greenhouse-north'
+      bind sensor-identifier, 'soil-01'
+      bind metric-name, 'moisture_pct'
+      bind numeric-value, 42.5
+      bind alert-active, false
+  firm ev2
+    make farm-telemetry-event
+      bind timestamp-milliseconds, 1797938460000
+      bind zone-identifier, 'greenhouse-north'
+      bind sensor-identifier, 'temp-01'
+      bind metric-name, 'air_temp_c'
+      bind numeric-value, 31.25
+      bind alert-active, true
+
+  firm beam-raw, encode-farm-telemetry-beam(ev2)
+  firm beam-dec, decode-farm-telemetry-beam(beam-raw)
+  want beam-dec.valid
+  want is-equal(beam-dec.event.sensor-identifier, 'temp-01')
+  want beam-dec.event.alert-active
+
+  flex batch1, like list, like farm-telemetry-event
+    make list
+  batch1.push(ev1)
+  flex batch2, like list, like farm-telemetry-event
+    make list
+  batch2.push(ev2)
+
+  firm j0, create-farm-journal(0)
+  firm j1, append-farm-journal-events(j0, batch1, false)
+  firm j2, append-farm-journal-events(j1, batch2, true)
+
+  # Clean replay recovers both events and checkpoint
+  firm clean-replay, replay-farm-journal(j2)
+  want clean-replay.valid
+  want is-equal(clean-replay.status, 'clean')
+  want is-equal(clean-replay.events.length, 2)
+  want is-equal(clean-replay.checkpoint-count, 1)
+
+  # Simulate crash mid-write (truncated trailing frame) -> torn-tail recovers batch1 cleanly
+  firm torn, bytes-slice(j2, 0, subtract(bytes-length(j2), 12))
+  firm torn-replay, replay-farm-journal(torn)
+  want torn-replay.valid
+  want is-equal(torn-replay.status, 'torn-tail')
+  want is-equal(torn-replay.events.length, 1)
+  want is-equal(torn-replay.events.get(0).sensor-identifier, 'soil-01')
+
+  # Compact clean journal into columnar .slab daily archive
+  firm daily-slab, compact-farm-journal-to-slab(j2)
+  firm slab-dec, decode-farm-telemetry-slab(daily-slab)
+  want slab-dec.valid
+  want is-equal(slab-dec.events.length, 2)
+  want is-equal(slab-dec.events.get(1).zone-identifier, 'greenhouse-north')
+  want slab-dec.events.get(1).alert-active
