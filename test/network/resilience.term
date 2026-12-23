@@ -1,0 +1,356 @@
+# Verification suite for `@tool/network/http/{circuit-breaker,admission,rate-limit}`:
+# closed/open/half-open circuit breaker transitions, admission control + Server-Timing +
+# request-ID + forwarded proxy normalization, and sliding-window + token-bucket limiters.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/text
+  find contains
+
+load @tool/network/http/admission
+  find admission-options
+  find attach-request-identifier
+  find attach-server-timing
+  find extract-forwarded-client-context
+  find format-server-timing-header
+  find make-admission-controller
+  find make-overloaded-response
+  find make-server-timing-collector
+  find normalize-edge-address
+  find normalize-forwarded-host
+  find normalize-forwarded-protocol
+  find record-server-timing
+  find release-admission
+  find resolve-request-identifier
+  find try-admit-request
+
+load @tool/network/http/circuit-breaker
+  find circuit-allow
+  find circuit-breaker-options
+  find circuit-phase-name
+  find circuit-record-failure
+  find circuit-record-success
+  find circuit-rejected-response
+  find circuit-reset
+  find circuit-retry-after-seconds
+  find circuit-snapshot-of
+  find make-circuit-breaker
+
+load @tool/network/http/http
+  find request
+  find response
+
+load @tool/network/http/rate-limit
+  find apply-rate-limit-headers
+  find check-sliding-window
+  find check-token-bucket
+  find evict-expired-sliding-windows
+  find make-rate-limited-response
+  find make-sliding-window-limiter
+  find make-token-bucket-limiter
+
+test 'circuit breaker transitions closed to open to half-open to closed with deterministic clock'
+  firm options
+    make circuit-breaker-options
+      bind failure-threshold, 2
+      bind success-threshold, 2
+      bind cooldown-milliseconds, 5000
+      bind maximum-half-open-probes, 1
+  firm breaker, make-circuit-breaker('search-service', options)
+
+  firm initial, circuit-allow(breaker, 1000)
+
+  want initial.allowed
+  want is-equal(circuit-phase-name(initial.phase), 'closed')
+
+  # Two consecutive failures trip the circuit open.
+  circuit-record-failure(breaker, 1010)
+  want is-equal(circuit-phase-name(circuit-snapshot-of(breaker).phase), 'closed')
+  circuit-record-failure(breaker, 1020)
+  want is-equal(circuit-phase-name(circuit-snapshot-of(breaker).phase), 'open')
+
+  # Calls during cooldown are rejected with Retry-After and 503 JSON response.
+  firm rejected, circuit-allow(breaker, 2500)
+
+  want not(rejected.allowed)
+  want is-equal(rejected.retry-after-milliseconds, 3520)
+  want is-equal(circuit-retry-after-seconds(rejected), 4)
+
+  firm unavailable, circuit-rejected-response(breaker, rejected)
+
+  want is-equal(unavailable.status, 503)
+  want contains(unavailable.body, 'search-service')
+
+  sift unavailable.header('retry-after')
+    case some
+      take retry-header
+      want is-equal(retry-header, '4')
+    case none
+      halt 'expected Retry-After header on circuit breaker 503 response'
+
+  # After cooldown, first probe transitions open -> half-open, second concurrent probe is blocked.
+  firm first-probe, circuit-allow(breaker, 6500)
+  firm concurrent-probe, circuit-allow(breaker, 6505)
+
+  want first-probe.allowed
+  want is-equal(circuit-phase-name(first-probe.phase), 'half-open')
+  want not(concurrent-probe.allowed)
+  want is-equal(concurrent-probe.reason, 'half-open-probe-limit')
+
+  # A failure during half-open immediately re-opens the circuit.
+  circuit-record-failure(breaker, 6510)
+  want is-equal(circuit-phase-name(circuit-snapshot-of(breaker).phase), 'open')
+
+  # After second cooldown, two probe successes close the circuit cleanly.
+  firm recovery-one, circuit-allow(breaker, 12000)
+
+  want recovery-one.allowed
+  circuit-record-success(breaker, 12010)
+  want is-equal(circuit-phase-name(circuit-snapshot-of(breaker).phase), 'half-open')
+
+  firm recovery-two, circuit-allow(breaker, 12020)
+
+  want recovery-two.allowed
+  circuit-record-success(breaker, 12030)
+  want is-equal(circuit-phase-name(circuit-snapshot-of(breaker).phase), 'closed')
+
+  circuit-reset(breaker)
+  want is-equal(circuit-snapshot-of(breaker).consecutive-failures, 0)
+
+test 'admission controller enforces concurrency caps, formats Server-Timing, and normalizes forwarded proxy headers'
+  firm controller
+    make-admission-controller
+      make admission-options
+        bind maximum-in-flight, 2
+        bind retry-after-seconds, 3
+
+  firm ticket-one, try-admit-request(controller)
+  firm ticket-two, try-admit-request(controller)
+  firm ticket-three, try-admit-request(controller)
+
+  want ticket-one.accepted
+  want ticket-two.accepted
+  want not(ticket-three.accepted)
+  want is-equal(ticket-three.retry-after-seconds, 3)
+
+  firm overloaded, make-overloaded-response(ticket-three.retry-after-seconds)
+
+  want is-equal(overloaded.status, 503)
+  want contains(overloaded.body, 'server-overloaded')
+
+  release-admission(controller)
+
+  firm ticket-four, try-admit-request(controller)
+
+  want ticket-four.accepted
+  release-admission(controller)
+  release-admission(controller)
+
+  # Server-Timing accumulator formatting and header attachment.
+  firm collector, make-server-timing-collector()
+
+  record-server-timing
+    bind collector
+    bind metric, 'db'
+    bind duration-milliseconds
+      make some
+        bind value, 12.5
+    bind description
+      make some
+        bind value, 'Primary Read'
+  record-server-timing
+    bind collector
+    bind metric, 'cache'
+    bind duration-milliseconds, make none
+    bind description
+      make some
+        bind value, 'hit'
+
+  firm timing-value, format-server-timing-header(collector)
+
+  want contains(timing-value, 'db;dur=12.5;desc="Primary Read"')
+  want contains(timing-value, 'cache;desc="hit"')
+
+  firm base-response
+    make response
+      bind status, 200
+      bind body, 'ok'
+  firm timed-response, attach-server-timing(base-response, collector)
+
+  sift timed-response.header('server-timing')
+    case some
+      take header-value
+      want is-equal(header-value, timing-value)
+    case none
+      halt 'expected Server-Timing header on response'
+
+  # Request-ID and forwarded client context normalization.
+  flex headers, like hash text text
+    make hash
+
+  headers.set('x-forwarded-host', 'API.Clue.Surf, proxy.internal')
+  headers.set('x-forwarded-proto', 'HTTPS, http')
+  headers.set('x-forwarded-for', '203.0.113.42, 10.0.0.5')
+  headers.set('x-request-id', ' req-abc-123 ')
+
+  firm incoming
+    make request
+      bind method, 'GET'
+      bind path, '/entries'
+      bind body, ''
+      bind headers
+
+  firm context, extract-forwarded-client-context(incoming, 'fallback.local')
+
+  want is-equal(context.host, 'api.clue.surf')
+  want is-equal(context.protocol, 'https')
+  want is-equal(context.client-address, '203.0.113.42')
+  want is-equal(context.request-identifier, 'req-abc-123')
+
+  firm correlated, attach-request-identifier(base-response, context.request-identifier)
+
+  sift correlated.header('x-request-id')
+    case some
+      take propagated
+      want is-equal(propagated, 'req-abc-123')
+    case none
+      halt 'expected X-Request-Id header on correlated response'
+
+  # Missing request-id header generates a fresh UUIDv4.
+  firm bare-request
+    make request
+      bind method, 'GET'
+      bind path, '/entries'
+      bind body, ''
+
+  firm generated-identifier, resolve-request-identifier(bare-request)
+
+  want is-present(generated-identifier)
+  want is-equal(normalize-forwarded-host(bare-request, 'tool.clue.surf'), 'tool.clue.surf')
+  want is-equal(normalize-forwarded-protocol(bare-request), 'http')
+  want is-absent(normalize-edge-address(bare-request))
+
+test 'sliding-window and token-bucket rate limiters enforce quotas and emit standard RateLimit headers'
+  firm sliding
+    make-sliding-window-limiter
+      bind limit, 3
+      bind window-milliseconds, 10000
+      bind maximum-keys, 100
+
+  firm first
+    check-sliding-window
+      bind limiter, sliding
+      bind key, 'caller-a'
+      bind now-milliseconds, 10000
+      bind cost, 1
+  firm second
+    check-sliding-window
+      bind limiter, sliding
+      bind key, 'caller-a'
+      bind now-milliseconds, 11000
+      bind cost, 1
+  firm third
+    check-sliding-window
+      bind limiter, sliding
+      bind key, 'caller-a'
+      bind now-milliseconds, 12000
+      bind cost, 1
+  firm fourth
+    check-sliding-window
+      bind limiter, sliding
+      bind key, 'caller-a'
+      bind now-milliseconds, 13000
+      bind cost, 1
+
+  want first.allowed
+  want is-equal(first.remaining, 2)
+  want second.allowed
+  want third.allowed
+  want is-equal(third.remaining, 0)
+  want not(fourth.allowed)
+  want is-above(fourth.retry-after-seconds, 0)
+
+  firm limited-response, make-rate-limited-response(fourth)
+
+  want is-equal(limited-response.status, 429)
+  want contains(limited-response.body, 'rate-limited')
+
+  sift limited-response.header('ratelimit-limit')
+    case some
+      take limit-value
+      want is-equal(limit-value, '3')
+    case none
+      halt 'expected RateLimit-Limit header on 429 response'
+
+  sift limited-response.header('retry-after')
+    case some
+      take retry-value
+      want is-present(retry-value)
+    case none
+      halt 'expected Retry-After header on 429 response'
+
+  # Halfway into next window, previous weight decays (floor(3 * 5000 / 10000) = 1), allowing 2 new calls.
+  firm next-window-call
+    check-sliding-window
+      bind limiter, sliding
+      bind key, 'caller-a'
+      bind now-milliseconds, 25000
+      bind cost, 1
+
+  want next-window-call.allowed
+
+  firm evicted, evict-expired-sliding-windows(sliding, 60000)
+
+  want is-equal(evicted, 1)
+
+  # Token bucket allows burst of 2, denies 3rd immediately, then refills 1 token after 1000ms.
+  firm bucket
+    make-token-bucket-limiter
+      bind capacity, 2
+      bind refill-tokens-per-second, 1.0
+      bind maximum-keys, 100
+
+  firm burst-one
+    check-token-bucket
+      bind limiter, bucket
+      bind key, 'caller-b'
+      bind now-milliseconds, 1000
+      bind cost, 1
+  firm burst-two
+    check-token-bucket
+      bind limiter, bucket
+      bind key, 'caller-b'
+      bind now-milliseconds, 1000
+      bind cost, 1
+  firm burst-denied
+    check-token-bucket
+      bind limiter, bucket
+      bind key, 'caller-b'
+      bind now-milliseconds, 1000
+      bind cost, 1
+  firm after-refill
+    check-token-bucket
+      bind limiter, bucket
+      bind key, 'caller-b'
+      bind now-milliseconds, 2000
+      bind cost, 1
+
+  want burst-one.allowed
+  want burst-two.allowed
+  want not(burst-denied.allowed)
+  want after-refill.allowed
+
+  firm plain-response
+    make response
+      bind status, 200
+      bind body, 'ok'
+  firm annotated, apply-rate-limit-headers(plain-response, burst-one)
+
+  sift annotated.header('ratelimit-remaining')
+    case some
+      take remaining-header
+      want is-equal(remaining-header, '1')
+    case none
+      halt 'expected RateLimit-Remaining header on annotated response'

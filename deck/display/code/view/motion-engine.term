@@ -24,6 +24,27 @@ load ./curve
   find sample-scalar-ramp
   find scalar-ramp
 
+load ./physics
+  find compute-spring-coefficients
+  find estimate-spring-settling-seconds
+  find friction-simulation
+  find gravity-simulation
+  find inertia-simulation
+  find is-friction-settled
+  find is-gravity-settled
+  find make-friction-simulation
+  find make-gravity-simulation
+  find make-spring-duration-bounce
+  find make-spring-frequency
+  find make-spring-physical
+  find retarget-spring
+  find sample-friction-position
+  find sample-gravity-position
+  find sample-inertia-position
+  find spring-spec
+  find spring-state
+  find step-spring-with-coefficients
+
 load ./quantity
   find convert-quantity
   find make-quantity
@@ -42,7 +63,9 @@ load ./reactive
   find signal
   find write-signal
 
-# Interruptible damped-harmonic spring driver writing to a live `signal<float>`.
+# Interruptible analytical damped-harmonic spring driver writing to a live `signal<float>`.
+# Powered by Ryan Juckett's unconditionally stable 4-coefficient transition matrix across
+# undamped, underdamped, critically damped, and overdamped regimes.
 # Auto-sleeps (`settled = true`) once position and velocity are within `epsilon`.
 form spring-driver, mark shared
   link current, like signal, like float
@@ -60,7 +83,7 @@ form spring-driver, mark shared
   link settled, like boolean
     fall true
 
-# Create a `spring-driver` initialized at `initial` (settled until `set-spring-target` moves it).
+# Create a `spring-driver` initialized at `initial` from physical `(stiffness, damping, mass)`.
 task make-spring-driver
   take initial, like float
   take stiffness, like float
@@ -71,16 +94,85 @@ task make-spring-driver
     fall 1.0
   like spring-driver
 
+  firm spec
+    make-spring-physical
+      bind stiffness
+      bind damping
+      bind mass
+
   back
     make spring-driver
       bind current, make-signal(initial)
       bind target, initial
       bind velocity, 0.0
-      bind stiffness, stiffness
-      bind damping, damping
-      bind mass, mass
+      bind stiffness, spec.stiffness
+      bind damping, spec.damping
+      bind mass, spec.mass
       bind epsilon, 0.001
       bind settled, true
+
+# Create a `spring-driver` from designer-friendly `(duration-seconds, bounce)` (`-1..1`).
+task make-spring-driver-duration
+  take initial, like float
+  take duration-seconds, like float
+    fall 0.5
+  take bounce, like float
+    fall 0.0
+  like spring-driver
+
+  firm spec, make-spring-duration-bounce(duration-seconds, bounce)
+
+  back
+    make spring-driver
+      bind current, make-signal(initial)
+      bind target, initial
+      bind velocity, 0.0
+      bind stiffness, spec.stiffness
+      bind damping, spec.damping
+      bind mass, spec.mass
+      bind epsilon, 0.001
+      bind settled, true
+
+# Create a `spring-driver` from natural `frequency-hertz` and `damping-ratio` (`zeta`).
+task make-spring-driver-frequency
+  take initial, like float
+  take frequency-hertz, like float
+    fall 2.0
+  take damping-ratio, like float
+    fall 1.0
+  take mass, like float
+    fall 1.0
+  like spring-driver
+
+  firm spec
+    make-spring-frequency
+      bind frequency-hertz
+      bind damping-ratio
+      bind mass
+
+  back
+    make spring-driver
+      bind current, make-signal(initial)
+      bind target, initial
+      bind velocity, 0.0
+      bind stiffness, spec.stiffness
+      bind damping, spec.damping
+      bind mass, spec.mass
+      bind epsilon, 0.001
+      bind settled, true
+
+# Estimate closed-form settling time in seconds for a `spring-driver`.
+task spring-driver-settling-seconds
+  take driver, like spring-driver
+  like float
+
+  firm spec
+    make-spring-physical
+      bind stiffness, driver.stiffness
+      bind damping, driver.damping
+      bind mass, driver.mass
+
+  back estimate-spring-settling-seconds(spec)
 
 # Retarget a running or idle spring mid-flight (preserves current velocity for smooth interruption).
 task set-spring-target
@@ -90,7 +182,7 @@ task set-spring-target
   save driver.target, next-target
   save driver.settled, false
 
-# Advance a `spring-driver` by `delta-seconds` (clamped for stability, semi-implicit Euler).
+# Advance a `spring-driver` analytically by `delta-seconds` using Ryan Juckett's exact 4-coeff matrix.
 task step-spring
   take driver, like spring-driver
   take delta-seconds, like float
@@ -99,31 +191,266 @@ task step-spring
   case driver.settled
     back read-signal(driver.current)
 
-  flex clamped-delta, delta-seconds
-
-  case is-above(clamped-delta, 0.05)
-    save clamped-delta, 0.05
-
-  case is-maximum(clamped-delta, 0.0)
+  case is-maximum(delta-seconds, 0.0)
     back read-signal(driver.current)
 
-  firm position, read-signal(driver.current)
-  firm displacement, subtract(position, driver.target)
-  firm spring-force, multiply(multiply(-1.0, driver.stiffness), displacement)
-  firm damping-force, multiply(multiply(-1.0, driver.damping), driver.velocity)
-  firm acceleration, divide(add(spring-force, damping-force), driver.mass)
-  firm next-velocity, add(driver.velocity, multiply(acceleration, clamped-delta))
-  firm next-position, add(position, multiply(next-velocity, clamped-delta))
+  firm spec
+    make-spring-physical
+      bind stiffness, driver.stiffness
+      bind damping, driver.damping
+      bind mass, driver.mass
+  firm coefficients, compute-spring-coefficients(spec, delta-seconds)
+  firm prior
+    make spring-state
+      bind position, read-signal(driver.current)
+      bind velocity, driver.velocity
+      bind target, driver.target
+  firm next, step-spring-with-coefficients(prior, coefficients)
 
-  case and(is-below(absolute(subtract(next-position, driver.target)), driver.epsilon), is-below(absolute(next-velocity), driver.epsilon))
+  case and(is-below(absolute(subtract(next.position, driver.target)), driver.epsilon), is-below(absolute(next.velocity), driver.epsilon))
     save driver.velocity, 0.0
     save driver.settled, true
     write-signal(driver.current, driver.target)
     back driver.target
 
-  save driver.velocity, next-velocity
-  write-signal(driver.current, next-position)
-  back next-position
+  save driver.velocity, next.velocity
+  write-signal(driver.current, next.position)
+  back next.position
+
+# One member inside a batched `spring-group` sharing a single Juckett transition matrix per frame.
+form spring-group-member, mark shared
+  link key, like text
+  link output, like signal, like float
+  link state, like spring-state
+  link settled, like boolean
+    fall true
+
+# High-throughput multi-spring pool: computes Juckett's 4 coefficients ONCE per frame
+# and steps all active springs inside a single reactive `batch(...)` pass.
+form spring-group, mark shared
+  link spec, like spring-spec
+  link epsilon, like float
+    fall 0.001
+  link members, like list, like spring-group-member
+    fall make list
+  link member-index
+    like hash
+      like text
+      like number
+    fall make hash
+
+task make-spring-group
+  take spec, like spring-spec
+  like spring-group
+
+  back
+    make spring-group
+      bind spec
+      bind epsilon, 0.001
+      bind members, make list
+      bind member-index, make hash
+
+task add-spring-member
+  take group, like spring-group
+  take key, like text
+  take initial, like float
+  like signal, like float
+
+  firm out, make-signal(initial)
+  firm slot, group.members.length
+  firm initial-state
+    make spring-state
+      bind position, initial
+      bind velocity, 0.0
+      bind target, initial
+
+  group.members.push
+    make spring-group-member
+      bind key
+      bind output, out
+      bind state, initial-state
+      bind settled, true
+  group.member-index.set(key, slot)
+  back out
+
+task retarget-spring-member
+  take group, like spring-group
+  take key, like text
+  take next-target, like float
+
+  case not(group.member-index.has(key))
+    back
+
+  firm slot, group.member-index.get(key)
+  firm member, group.members.get(slot)
+
+  save member.state, retarget-spring(member.state, next-target)
+  save member.settled, false
+
+# Advance every active spring in `group` by `delta-seconds` with ONE coefficient matrix computation.
+# Returns the count of members that are still active (non-settled).
+task step-spring-group
+  take group, like spring-group
+  take delta-seconds, like float
+  like number
+
+  case is-maximum(delta-seconds, 0.0)
+    back 0
+
+  firm coefficients, compute-spring-coefficients(group.spec, delta-seconds)
+  flex active-count, 0
+
+  batch
+    task
+      walk group.members
+        take member
+
+        case member.settled
+          turn next
+
+        firm next, step-spring-with-coefficients(member.state, coefficients)
+        firm done
+          and
+            is-below(absolute(subtract(next.position, next.target)), group.epsilon)
+            is-below(absolute(next.velocity), group.epsilon)
+
+        fork
+          case done
+            save member.state
+              make spring-state
+                bind position, next.target
+                bind velocity, 0.0
+                bind target, next.target
+            save member.settled, true
+            write-signal(member.output, next.target)
+          miss
+            save member.state, next
+            save active-count, add(active-count, 1)
+            write-signal(member.output, next.position)
+
+  back active-count
+
+# Reactive signal driver for Flutter-style analytical exponential fluid drag.
+form friction-driver, mark shared
+  link simulation, like friction-simulation
+  link elapsed-seconds, like float
+    fall 0.0
+  link settled, like boolean
+    fall false
+  link current, like signal, like float
+
+task make-friction-driver
+  take drag, like float
+  take start-position, like float
+  take initial-velocity, like float
+  like friction-driver
+
+  firm simulation
+    make-friction-simulation
+      bind drag
+      bind start-position
+      bind initial-velocity
+
+  back
+    make friction-driver
+      bind simulation
+      bind elapsed-seconds, 0.0
+      bind settled, false
+      bind current, make-signal(start-position)
+
+task step-friction-driver
+  take driver, like friction-driver
+  take delta-seconds, like float
+  like float
+
+  case or(driver.settled, is-maximum(delta-seconds, 0.0))
+    back read-signal(driver.current)
+
+  firm next-time, add(driver.elapsed-seconds, delta-seconds)
+  firm position, sample-friction-position(driver.simulation, next-time)
+
+  save driver.elapsed-seconds, next-time
+  save driver.settled, is-friction-settled(driver.simulation, next-time)
+  write-signal(driver.current, position)
+  back position
+
+# Reactive signal driver for Flutter-style constant-acceleration gravity.
+form gravity-driver, mark shared
+  link simulation, like gravity-simulation
+  link elapsed-seconds, like float
+    fall 0.0
+  link settled, like boolean
+    fall false
+  link current, like signal, like float
+
+task make-gravity-driver
+  take acceleration, like float
+  take start-position, like float
+  take initial-velocity, like float
+  take maximum-distance, like float
+  like gravity-driver
+
+  firm simulation
+    make-gravity-simulation
+      bind acceleration
+      bind start-position
+      bind initial-velocity
+      bind maximum-distance
+
+  back
+    make gravity-driver
+      bind simulation
+      bind elapsed-seconds, 0.0
+      bind settled, false
+      bind current, make-signal(start-position)
+
+task step-gravity-driver
+  take driver, like gravity-driver
+  take delta-seconds, like float
+  like float
+
+  case or(driver.settled, is-maximum(delta-seconds, 0.0))
+    back read-signal(driver.current)
+
+  firm next-time, add(driver.elapsed-seconds, delta-seconds)
+  firm position, sample-gravity-position(driver.simulation, next-time)
+
+  save driver.elapsed-seconds, next-time
+  save driver.settled, is-gravity-settled(driver.simulation, next-time)
+  write-signal(driver.current, position)
+  back position
+
+# Reactive signal driver for Motion-style bounded momentum inertia with spring catch.
+form inertia-driver, mark shared
+  link simulation, like inertia-simulation
+  link elapsed-seconds, like float
+    fall 0.0
+  link current, like signal, like float
+
+task make-inertia-driver
+  take simulation, like inertia-simulation
+  like inertia-driver
+
+  back
+    make inertia-driver
+      bind simulation
+      bind elapsed-seconds, 0.0
+      bind current, make-signal(simulation.origin)
+
+task step-inertia-driver
+  take driver, like inertia-driver
+  take delta-seconds, like float
+  like float
+
+  case is-maximum(delta-seconds, 0.0)
+    back read-signal(driver.current)
+
+  firm next-time, add(driver.elapsed-seconds, delta-seconds)
+  firm position, sample-inertia-position(driver.simulation, next-time)
+
+  save driver.elapsed-seconds, next-time
+  write-signal(driver.current, position)
+  back position
 
 # One scheduled track inside a `timeline-player` (supports sequence, parallel, and stagger offsets).
 form timeline-track, mark shared
@@ -197,7 +524,13 @@ task append-sequence-track
 
   firm start-ms, add(player.total-milliseconds, gap-milliseconds)
 
-  back add-timeline-track(player, name, start-ms, duration-milliseconds, ramp)
+  back
+    add-timeline-track
+      bind player
+      bind name
+      bind start-milliseconds, start-ms
+      bind duration-milliseconds
+      bind ramp
 
 # Add `count` staggered tracks sharing one `ramp`, each delayed by `index * stagger-milliseconds`.
 task add-stagger-tracks
@@ -215,7 +548,13 @@ task add-stagger-tracks
 
   walk case, is-below(index, count)
     firm offset, add(start-milliseconds, multiply(index, stagger-milliseconds))
-    firm sig, add-timeline-track(player, '{prefix}-{index}', offset, duration-milliseconds, ramp)
+    firm sig
+      add-timeline-track
+        bind player
+        bind name, '{prefix}-{index}'
+        bind start-milliseconds, offset
+        bind duration-milliseconds
+        bind ramp
     outputs.push(sig)
     save index, add(index, 1)
 
@@ -418,7 +757,11 @@ task step-flows
     case not(entry.paused)
       save entry.elapsed-milliseconds, add(entry.elapsed-milliseconds, delta-milliseconds)
 
-    firm sampled, sample-flow-binding(entry.binding, entry.elapsed-milliseconds, reduced-motion)
+    firm sampled
+      sample-flow-binding
+        bind binding, entry.binding
+        bind elapsed-milliseconds, entry.elapsed-milliseconds
+        bind reduced-motion
     save total-opacity, multiply(total-opacity, sampled.opacity)
     save total-scale, multiply(total-scale, sampled.scale)
     save total-rotate, add(total-rotate, sampled.rotate-degrees)
@@ -477,7 +820,11 @@ task sample-driven-flow
       bind repeat, 'once'
       bind direction, 'normal'
 
-  back sample-flow-binding(unit-binding, multiply(clamped, 1000.0), false)
+  back
+    sample-flow-binding
+      bind binding, unit-binding
+      bind elapsed-milliseconds, multiply(clamped, 1000.0)
+      bind reduced-motion, false
 
 # One deterministic simulated particle (sparks, fire, smoke, embers, vortex, curl-noise flow field).
 form particle-state, mark shared

@@ -1,0 +1,450 @@
+# Reusable `/ready`, `/status`, and `/health` HTTP probe aggregator for
+# `@tool/web/scope`.
+#
+# Evaluates a list of named subsystem checks (`database`, `cache`, `search`,
+# etc.) with `risk / hook halt` fault isolation and emits strictly typed JSON
+# probe responses (`200` / `503`) with zero `like dynamic`.
+mark stable
+
+load @term/base/clock
+  find now-monotonic
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find encode
+
+load @term/base/list
+  find list
+
+load @tool/network/http/http
+  find request
+  find response
+  find route
+
+# Outcome status of one named subsystem probe.
+form probe-state
+  case probe-up
+  case probe-degraded
+  case probe-down
+
+# Result returned by an asynchronous subsystem probe function.
+form subsystem-probe-outcome
+  link state, like probe-state
+  link detail, like text
+    fall ''
+  link latency-milliseconds, like number
+    fall 0
+
+# Registered named subsystem probe (for example `database`, `cache`, `search`).
+form subsystem-probe
+  link name, like text
+  link required, like boolean
+  link run
+    like task
+      mark async
+      like subsystem-probe-outcome
+      halt exception
+
+# Serializable per-subsystem report entry inside an aggregate probe response.
+form subsystem-probe-report
+  link name, like text
+  link required, like boolean
+  link status, like text
+  link detail, like text
+  link latency-milliseconds, like number
+
+# Strictly typed JSON body emitted by `/health`, `/ready`, and `/status`.
+form probe-aggregate-report
+  link ok, like boolean
+  link service, like text
+  link version, like text
+  link status, like text
+  link status-code, like u16
+  link uptime-milliseconds, like number
+  link subsystems, like list subsystem-probe-report
+
+# Shared registry holding service identity, liveness/drain flags, and probes.
+form probe-registry, mark shared
+  link service, like text
+  link version, like text
+  link started-at-milliseconds, like number
+  link live, like boolean
+  link draining, like boolean
+  link probes, like list subsystem-probe
+
+# Create a live, non-draining `probe-registry`.
+task make-probe-registry
+  take service, like text
+  take version, like text
+  take started-at-milliseconds, like number
+  like probe-registry
+
+  flex probes, like list subsystem-probe
+    make list
+
+  back
+    make probe-registry
+      bind service
+      bind version
+      bind started-at-milliseconds
+      bind live, true
+      bind draining, false
+      bind probes
+
+# Construct a named `subsystem-probe`.
+task make-subsystem-probe
+  take name, like text
+  take required, like boolean
+  take run
+    like task
+      mark async
+      like subsystem-probe-outcome
+      halt exception
+  like subsystem-probe
+
+  back
+    make subsystem-probe
+      bind name
+      bind required
+      bind run
+
+# Append a named `subsystem-probe` to `registry`.
+task register-subsystem-probe
+  take registry, like probe-registry
+  take probe, like subsystem-probe
+
+  registry.probes.push(probe)
+
+# Toggle graceful drain mode (immediately turns `/ready` to 503 while keeping
+# `/health` returning 200).
+task set-probe-draining
+  take registry, like probe-registry
+  take draining, like boolean
+
+  save registry.draining, draining
+
+# Toggle process liveness (`false` causes `/health`, `/ready`, and `/status` to
+# return 503).
+task set-probe-live
+  take registry, like probe-registry
+  take live, like boolean
+
+  save registry.live, live
+
+# Return the canonical lowercase string label (`up`, `degraded`, `down`).
+task probe-state-label
+  take state, like probe-state
+  like text
+
+  sift state
+    case probe-up
+      back 'up'
+    case probe-degraded
+      back 'degraded'
+    case probe-down
+      back 'down'
+
+# Compute non-negative uptime in milliseconds.
+task compute-uptime-milliseconds, mark private
+  take started-at-milliseconds, like number
+  take now-milliseconds, like number
+  like number
+
+  firm delta, subtract(now-milliseconds, started-at-milliseconds)
+
+  case is-below(delta, 0)
+    back 0
+
+  back delta
+
+# Evaluate fast process liveness (`/health`) without touching downstream systems.
+task evaluate-health-probe
+  take registry, like probe-registry
+  take now-milliseconds, like number
+  like probe-aggregate-report
+
+  flex empty-subsystems, like list subsystem-probe-report
+    make list
+  firm uptime-milliseconds
+    compute-uptime-milliseconds(registry.started-at-milliseconds, now-milliseconds)
+
+  case registry.live
+    back
+      make probe-aggregate-report
+        bind ok, true
+        bind service, registry.service
+        bind version, registry.version
+        bind status, 'ok'
+        bind status-code, 200
+        bind uptime-milliseconds
+        bind subsystems, empty-subsystems
+
+  back
+    make probe-aggregate-report
+      bind ok, false
+      bind service, registry.service
+      bind version, registry.version
+      bind status, 'unavailable'
+      bind status-code, 503
+      bind uptime-milliseconds
+      bind subsystems, empty-subsystems
+
+# Execute all registered subsystem probes and aggregate their statuses.
+task execute-subsystem-probes, mark private
+  mark async
+  take registry, like probe-registry
+  like list subsystem-probe-report
+
+  flex reports, like list subsystem-probe-report
+    make list
+
+  walk registry.probes
+    take probe
+
+    firm started, now-monotonic().to-milliseconds()
+    flex outcome
+      make subsystem-probe-outcome
+        bind state, make probe-up
+        bind detail, 'ok'
+        bind latency-milliseconds, 0
+
+    risk
+      save outcome, probe.run(wait true)
+
+      hook halt
+        take problem
+        save outcome
+          make subsystem-probe-outcome
+            bind state, make probe-down
+            bind detail, problem.note
+            bind latency-milliseconds, 0
+
+    flex measured-latency, outcome.latency-milliseconds
+
+    case is-maximum(measured-latency, 0)
+      firm elapsed, subtract(now-monotonic().to-milliseconds(), started)
+
+      case is-above(elapsed, 0)
+        save measured-latency, elapsed
+
+    reports.push
+      make subsystem-probe-report
+        bind name, probe.name
+        bind required, probe.required
+        bind status, probe-state-label(outcome.state)
+        bind detail, outcome.detail
+        bind latency-milliseconds, measured-latency
+
+  back reports
+
+# Summarize executed subsystem reports into a `probe-aggregate-report`.
+task summarize-probe-reports, mark private
+  take registry, like probe-registry
+  take reports, like list subsystem-probe-report
+  take now-milliseconds, like number
+  like probe-aggregate-report
+
+  firm uptime-milliseconds
+    compute-uptime-milliseconds(registry.started-at-milliseconds, now-milliseconds)
+  flex required-down, false
+  flex any-degraded, false
+
+  walk reports
+    take entry
+
+    fork
+      case is-equal(entry.status, 'down')
+        fork
+          case entry.required
+            save required-down, true
+          miss
+            save any-degraded, true
+      case is-equal(entry.status, 'degraded')
+        save any-degraded, true
+
+  case not(registry.live)
+    back
+      make probe-aggregate-report
+        bind ok, false
+        bind service, registry.service
+        bind version, registry.version
+        bind status, 'unavailable'
+        bind status-code, 503
+        bind uptime-milliseconds
+        bind subsystems, reports
+
+  case registry.draining
+    back
+      make probe-aggregate-report
+        bind ok, false
+        bind service, registry.service
+        bind version, registry.version
+        bind status, 'draining'
+        bind status-code, 503
+        bind uptime-milliseconds
+        bind subsystems, reports
+
+  case required-down
+    back
+      make probe-aggregate-report
+        bind ok, false
+        bind service, registry.service
+        bind version, registry.version
+        bind status, 'unavailable'
+        bind status-code, 503
+        bind uptime-milliseconds
+        bind subsystems, reports
+
+  case any-degraded
+    back
+      make probe-aggregate-report
+        bind ok, true
+        bind service, registry.service
+        bind version, registry.version
+        bind status, 'degraded'
+        bind status-code, 200
+        bind uptime-milliseconds
+        bind subsystems, reports
+
+  back
+    make probe-aggregate-report
+      bind ok, true
+      bind service, registry.service
+      bind version, registry.version
+      bind status, 'ok'
+      bind status-code, 200
+      bind uptime-milliseconds
+      bind subsystems, reports
+
+# Evaluate `/ready` readiness across live/drain flags and all subsystems.
+# Short-circuits without calling downstreams when not live or draining.
+task evaluate-readiness-probe, mark async
+  take registry, like probe-registry
+  take now-milliseconds, like number
+  like probe-aggregate-report
+
+  firm uptime-milliseconds
+    compute-uptime-milliseconds(registry.started-at-milliseconds, now-milliseconds)
+  flex empty-subsystems, like list subsystem-probe-report
+    make list
+
+  case not(registry.live)
+    back
+      make probe-aggregate-report
+        bind ok, false
+        bind service, registry.service
+        bind version, registry.version
+        bind status, 'unavailable'
+        bind status-code, 503
+        bind uptime-milliseconds
+        bind subsystems, empty-subsystems
+
+  case registry.draining
+    back
+      make probe-aggregate-report
+        bind ok, false
+        bind service, registry.service
+        bind version, registry.version
+        bind status, 'draining'
+        bind status-code, 503
+        bind uptime-milliseconds
+        bind subsystems, empty-subsystems
+
+  firm reports, execute-subsystem-probes(registry, wait true)
+
+  back
+    summarize-probe-reports
+      bind registry
+      bind reports
+      bind now-milliseconds
+
+# Evaluate `/status`, always querying every subsystem for full operator visibility.
+task evaluate-status-probe, mark async
+  take registry, like probe-registry
+  take now-milliseconds, like number
+  like probe-aggregate-report
+
+  firm reports, execute-subsystem-probes(registry, wait true)
+
+  back
+    summarize-probe-reports
+      bind registry
+      bind reports
+      bind now-milliseconds
+
+# Serialize a `probe-aggregate-report` into a non-cacheable JSON HTTP `response`.
+task probe-report-to-response
+  take report, like probe-aggregate-report
+  like response
+
+  flex headers, like hash text text
+    make hash
+
+  headers.set('content-type', 'application/json; charset=utf-8')
+  headers.set('cache-control', 'no-store')
+  headers.set('x-content-type-options', 'nosniff')
+
+  back
+    make response
+      bind status, report.status-code
+      bind body, encode(report)
+      bind headers
+
+# Handle `GET /health` synchronously with zero downstream calls.
+task handle-health-probe
+  take registry, like probe-registry
+  take now-milliseconds, like number
+  like response
+
+  back probe-report-to-response(evaluate-health-probe(registry, now-milliseconds))
+
+# Handle `GET /ready` asynchronously across registered subsystem checks.
+task handle-ready-probe, mark async
+  take registry, like probe-registry
+  take now-milliseconds, like number
+  like response
+
+  firm report
+    evaluate-readiness-probe
+      bind registry
+      bind now-milliseconds
+      wait true
+
+  back probe-report-to-response(report)
+
+# Handle `GET /status` asynchronously across registered subsystem checks.
+task handle-status-probe, mark async
+  take registry, like probe-registry
+  take now-milliseconds, like number
+  like response
+
+  firm report
+    evaluate-status-probe
+      bind registry
+      bind now-milliseconds
+      wait true
+
+  back probe-report-to-response(report)
+
+# Build a synchronous `GET /health` HTTP `route` bound to `registry`.
+task make-health-probe-route
+  take registry, like probe-registry
+  take path, like text
+    fall '/health'
+  like route
+
+  back
+    make route
+      bind method, 'GET'
+      bind path
+      bind handle
+        task respond-health-probe
+          take incoming, like request
+          take parameters, like hash text text
+          like response
+
+          firm stamp, now-monotonic().to-milliseconds()
+
+          back handle-health-probe(registry, stamp)

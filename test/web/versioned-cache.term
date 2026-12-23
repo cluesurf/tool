@@ -1,0 +1,325 @@
+# Verification suite for `@tool/web/cache/versioned-store` and `@tool/web/scope/probes`:
+# version-counter ETag, bounded LRU eviction, serve-stale fallback, 150s per-caller
+# write-mark bypass, and `/health` + `/ready` + `/status` subsystem probe aggregation.
+mark stable
+
+load @term/base/exception
+  find outage
+
+load @term/base/text
+  find contains
+
+load @tool/web/cache/versioned-store
+  find bump-namespace-version
+  find cache-bypassed
+  find cache-hit-fresh
+  find cache-hit-not-modified
+  find cache-hit-stale
+  find cache-miss
+  find current-namespace-version
+  find is-caller-bypassed
+  find lookup-stale-fallback
+  find lookup-versioned-entry
+  find make-versioned-cache-store
+  find mark-caller-write
+  find read-versioned-cache-statistics
+  find store-versioned-entry
+  find versioned-cache-options
+
+load @tool/web/scope/probes
+  find evaluate-health-probe
+  find evaluate-readiness-probe
+  find evaluate-status-probe
+  find handle-health-probe
+  find handle-ready-probe
+  find handle-status-probe
+  find make-probe-registry
+  find make-subsystem-probe
+  find probe-degraded
+  find probe-up
+  find register-subsystem-probe
+  find set-probe-draining
+  find set-probe-live
+  find subsystem-probe-outcome
+
+test 'versioned cache store supports versioned ETags, 304 revalidation, serve-stale, LRU eviction, and 150s write bypass'
+  firm options
+    make versioned-cache-options
+      bind maximum-entries, 2
+      bind default-time-to-live-milliseconds, 10000
+      bind stale-time-to-live-milliseconds, 30000
+      bind write-bypass-milliseconds, 150000
+      bind remote, make none
+  firm store, make-versioned-cache-store(options)
+
+  want is-equal(current-namespace-version(store, 'terms'), 1)
+
+  firm stored
+    store-versioned-entry
+      bind store
+      bind namespace, 'terms'
+      bind logical-key, 'entry:alpha'
+      bind body, '{"word":"alpha"}'
+      bind content-type, 'application/json'
+      bind now-milliseconds, 1000
+      bind time-to-live-milliseconds, 10000
+
+  want contains(stored.etag, 'W/"v1-')
+
+  # Fresh hit within TTL.
+  firm fresh-lookup
+    lookup-versioned-entry
+      bind store
+      bind namespace, 'terms'
+      bind logical-key, 'entry:alpha'
+      bind caller-key, 'reader-1'
+      bind if-none-match, ''
+      bind now-milliseconds, 5000
+
+  sift fresh-lookup
+    case cache-hit-fresh
+      take entry
+      want is-equal(entry.body, '{"word":"alpha"}')
+    miss
+      halt 'expected fresh cache hit within TTL'
+
+  # Conditional ETag match produces 304 not-modified outcome.
+  firm conditional-lookup
+    lookup-versioned-entry
+      bind store
+      bind namespace, 'terms'
+      bind logical-key, 'entry:alpha'
+      bind caller-key, 'reader-1'
+      bind if-none-match, stored.etag
+      bind now-milliseconds, 6000
+
+  sift conditional-lookup
+    case cache-hit-not-modified
+      take entry
+      want is-equal(entry.etag, stored.etag)
+    miss
+      halt 'expected 304 not-modified cache hit on matching ETag'
+
+  # Per-caller write-mark bypasses cache for 150,000 ms, while other callers still hit.
+  mark-caller-write
+    bind store
+    bind caller-key, 'writer-1'
+    bind now-milliseconds, 7000
+
+  want
+    is-caller-bypassed
+      bind store
+      bind caller-key, 'writer-1'
+      bind now-milliseconds, 100000
+  want
+    not
+      is-caller-bypassed
+        bind store
+        bind caller-key, 'writer-1'
+        bind now-milliseconds, 157001
+
+  firm bypassed-lookup
+    lookup-versioned-entry
+      bind store
+      bind namespace, 'terms'
+      bind logical-key, 'entry:alpha'
+      bind caller-key, 'writer-1'
+      bind if-none-match, ''
+      bind now-milliseconds, 8000
+
+  sift bypassed-lookup
+    case cache-bypassed
+      take reason
+      want is-equal(reason, 'caller-write-mark')
+    miss
+      halt 'expected write-mark bypass for writer caller'
+
+  # After fresh TTL expires (11,000 ms) but inside stale window (41,000 ms), serve-stale triggers.
+  firm stale-lookup
+    lookup-versioned-entry
+      bind store
+      bind namespace, 'terms'
+      bind logical-key, 'entry:alpha'
+      bind caller-key, 'reader-1'
+      bind if-none-match, ''
+      bind now-milliseconds, 20000
+
+  sift stale-lookup
+    case cache-hit-stale
+      take entry
+      want is-equal(entry.body, '{"word":"alpha"}')
+    miss
+      halt 'expected serve-stale cache hit after TTL expiry'
+
+  # Version bump invalidates primary lookup cleanly, while stale fallback remains available.
+  firm next-version, bump-namespace-version(store, 'terms')
+
+  want is-equal(next-version, 2)
+
+  firm post-bump-lookup
+    lookup-versioned-entry
+      bind store
+      bind namespace, 'terms'
+      bind logical-key, 'entry:alpha'
+      bind caller-key, 'reader-1'
+      bind if-none-match, ''
+      bind now-milliseconds, 21000
+
+  sift post-bump-lookup
+    case cache-miss
+      want true
+    miss
+      halt 'expected cache miss after namespace version bump'
+
+  sift
+    lookup-stale-fallback
+      bind store
+      bind namespace, 'terms'
+      bind logical-key, 'entry:alpha'
+      bind now-milliseconds, 21000
+    case some
+      take fallback-entry
+      want is-equal(fallback-entry.version, 1)
+    case none
+      halt 'expected stale fallback entry to remain available within stale window'
+
+  # Bounded LRU (capacity = 2) evicts oldest key when inserting a 3rd entry.
+  store-versioned-entry
+    bind store
+    bind namespace, 'terms'
+    bind logical-key, 'entry:beta'
+    bind body, 'beta'
+    bind content-type, 'text/plain'
+    bind now-milliseconds, 22000
+    bind time-to-live-milliseconds, 10000
+  store-versioned-entry
+    bind store
+    bind namespace, 'terms'
+    bind logical-key, 'entry:gamma'
+    bind body, 'gamma'
+    bind content-type, 'text/plain'
+    bind now-milliseconds, 22100
+    bind time-to-live-milliseconds, 10000
+
+  firm statistics, read-versioned-cache-statistics(store)
+
+  want is-equal(statistics.entry-count, 2)
+  want is-equal(statistics.eviction-count, 1)
+
+test 'probe registry aggregates /health, /ready, and /status across required, optional, and faulting subsystems'
+  firm registry
+    make-probe-registry
+      bind service, 'tool.clue.surf'
+      bind version, '1.2.0'
+      bind started-at-milliseconds, 1000
+
+  register-subsystem-probe
+    bind registry
+    bind probe
+      make-subsystem-probe
+        bind name, 'database'
+        bind required, true
+        bind run
+          task check-database, mark async
+            like subsystem-probe-outcome
+            halt exception
+
+            back
+              make subsystem-probe-outcome
+                bind state, make probe-up
+                bind detail, 'postgres primary connected'
+                bind latency-milliseconds, 4
+
+  register-subsystem-probe
+    bind registry
+    bind probe
+      make-subsystem-probe
+        bind name, 'search'
+        bind required, false
+        bind run
+          task check-search, mark async
+            like subsystem-probe-outcome
+            halt exception
+
+            back
+              make subsystem-probe-outcome
+                bind state, make probe-degraded
+                bind detail, 'replica lag 120ms'
+                bind latency-milliseconds, 9
+
+  # Fast /health liveness returns 200 without invoking downstream probes.
+  firm liveness, evaluate-health-probe(registry, 2500)
+
+  want liveness.ok
+  want is-equal(liveness.status-code, 200)
+  want is-equal(liveness.uptime-milliseconds, 1500)
+  want is-equal(liveness.subsystems.length, 0)
+
+  firm health-response, handle-health-probe(registry, 2500)
+
+  want is-equal(health-response.status, 200)
+  want contains(health-response.body, 'tool.clue.surf')
+
+  # /ready returns 200 with status 'degraded' when only an optional check is degraded.
+  firm readiness
+    evaluate-readiness-probe
+      bind registry
+      bind now-milliseconds, 3000
+      wait true
+
+  want readiness.ok
+  want is-equal(readiness.status-code, 200)
+  want is-equal(readiness.status, 'degraded')
+  want is-equal(readiness.subsystems.length, 2)
+
+  # Drain mode flips /ready to 503 draining while /health stays 200.
+  set-probe-draining(registry, true)
+
+  firm draining-ready
+    handle-ready-probe
+      bind registry
+      bind now-milliseconds, 3500
+      wait true
+  firm draining-health, handle-health-probe(registry, 3500)
+
+  want is-equal(draining-ready.status, 503)
+  want contains(draining-ready.body, 'draining')
+  want is-equal(draining-health.status, 200)
+
+  set-probe-draining(registry, false)
+
+  # A faulting required subsystem is isolated via risk/hook halt and fails /ready + /status with 503.
+  register-subsystem-probe
+    bind registry
+    bind probe
+      make-subsystem-probe
+        bind name, 'cache'
+        bind required, true
+        bind run
+          task check-cache-fault, mark async
+            like subsystem-probe-outcome
+            halt exception
+
+            halt outage
+              bind service, 'valkey'
+              bind reason, 'connection refused'
+
+  firm failed-status
+    evaluate-status-probe
+      bind registry
+      bind now-milliseconds, 4000
+      wait true
+  firm failed-response
+    handle-status-probe
+      bind registry
+      bind now-milliseconds, 4000
+      wait true
+
+  want not(failed-status.ok)
+  want is-equal(failed-status.status-code, 503)
+  want is-equal(failed-status.status, 'unavailable')
+  want is-equal(failed-response.status, 503)
+  want contains(failed-response.body, 'connection refused')
+
+  set-probe-live(registry, false)
+  want is-equal(evaluate-health-probe(registry, 4500).status-code, 503)

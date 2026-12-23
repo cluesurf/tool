@@ -1,0 +1,236 @@
+# Verification suite for `@tool/identity/federation/oauth-pkce`:
+# RFC 7636 Appendix B S256 test vector, verifier validation, authorization URL
+# construction, single-use state consumption/replay/expiry, and OAuth 2.1
+# authorization-code PKCE exchange + token records.
+mark stable
+
+load @term/base/list
+  find list
+
+load @term/base/text
+  find contains
+  find starts-with
+
+load @tool/identity/federation/oauth-pkce
+  find build-oauth-authorization-url
+  find compute-pkce-challenge
+  find evict-expired-oauth-states
+  find exchange-oauth-authorization-code
+  find generate-pkce-pair
+  find is-oauth-token-expired
+  find is-valid-pkce-verifier
+  find issue-oauth-authorization-code
+  find issue-oauth-state
+  find make-oauth-authorization-code-store
+  find make-oauth-state-store
+  find make-oauth-token-record
+  find oauth-client-configuration
+  find oauth-code-exchanged
+  find oauth-code-rejected
+  find oauth-state-rejected
+  find oauth-state-valid
+  find pkce-method-name
+  find verify-and-consume-oauth-state
+  find verify-pkce-challenge
+
+test 'oauth-pkce matches RFC 7636 Appendix B S256 vector and validates verifier constraints'
+  firm rfc-verifier, 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
+  firm rfc-expected-challenge, 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'
+
+  want is-valid-pkce-verifier(rfc-verifier)
+  want is-equal(compute-pkce-challenge(rfc-verifier), rfc-expected-challenge)
+  want verify-pkce-challenge(rfc-verifier, rfc-expected-challenge)
+  want not(verify-pkce-challenge(rfc-verifier, 'wrong-challenge'))
+
+  # Reject verifiers shorter than 43 characters or with forbidden characters.
+  want not(is-valid-pkce-verifier('too-short'))
+  want not(is-valid-pkce-verifier('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX!'))
+
+  firm generated, generate-pkce-pair()
+
+  want is-equal(pkce-method-name(generated.method), 'S256')
+  want is-valid-pkce-verifier(generated.code-verifier)
+  want verify-pkce-challenge(generated.code-verifier, generated.code-challenge)
+
+test 'oauth-pkce builds authorization URLs and enforces single-use state consumption, expiry, and redirect match'
+  firm state-store, make-oauth-state-store(300)
+  firm issued
+    issue-oauth-state
+      bind store, state-store
+      bind redirect-uri, 'https://word.surf/sessions/google/callback!'
+      bind return-path, '/settings'
+      bind now-seconds, 1000
+
+  flex scopes, like list text
+    make list
+
+  scopes.push('openid', 'email', 'profile')
+
+  firm configuration
+    make oauth-client-configuration
+      bind client-identifier, 'client-word-surf'
+      bind authorization-endpoint, 'https://accounts.example.com/o/oauth2/v2/auth'
+      bind token-endpoint, 'https://oauth2.example.com/token'
+      bind redirect-uri, 'https://word.surf/sessions/google/callback!'
+      bind scopes
+
+  firm authorization-url, build-oauth-authorization-url(configuration, issued)
+
+  want starts-with(authorization-url, 'https://accounts.example.com/o/oauth2/v2/auth?response_type=code')
+  want contains(authorization-url, '&client_id=client-word-surf')
+  want contains(authorization-url, '&code_challenge_method=S256')
+  want contains(authorization-url, '&code_challenge={issued.code-challenge}')
+  want contains(authorization-url, '&state={issued.state}')
+  want contains(authorization-url, '&nonce={issued.nonce}')
+
+  # Redirect URI mismatch is rejected without consuming state.
+  sift
+    verify-and-consume-oauth-state
+      bind store, state-store
+      bind state, issued.state
+      bind expected-redirect-uri, 'https://evil.example/callback'
+      bind now-seconds, 1050
+    case oauth-state-rejected
+      take reason
+      want is-equal(reason, 'redirect-uri-mismatch')
+    case oauth-state-valid
+      halt 'expected redirect-uri mismatch to be rejected'
+
+  # First valid verification succeeds and consumes the state atomically.
+  sift
+    verify-and-consume-oauth-state
+      bind store, state-store
+      bind state, issued.state
+      bind expected-redirect-uri, 'https://word.surf/sessions/google/callback!'
+      bind now-seconds, 1060
+    case oauth-state-valid
+      take record
+      want is-equal(record.return-path, '/settings')
+      want record.consumed
+    case oauth-state-rejected
+      halt 'expected valid OAuth state verification'
+
+  # Second attempt with same state is rejected as replay.
+  sift
+    verify-and-consume-oauth-state
+      bind store, state-store
+      bind state, issued.state
+      bind expected-redirect-uri, 'https://word.surf/sessions/google/callback!'
+      bind now-seconds, 1070
+    case oauth-state-rejected
+      take reason
+      want is-equal(reason, 'already-consumed')
+    case oauth-state-valid
+      halt 'expected replayed OAuth state to be rejected'
+
+  # Expired state is rejected and evictable.
+  firm expiring
+    issue-oauth-state
+      bind store, state-store
+      bind redirect-uri, 'https://word.surf/sessions/google/callback!'
+      bind return-path, '/'
+      bind now-seconds, 2000
+
+  sift
+    verify-and-consume-oauth-state
+      bind store, state-store
+      bind state, expiring.state
+      bind expected-redirect-uri, 'https://word.surf/sessions/google/callback!'
+      bind now-seconds, 2500
+    case oauth-state-rejected
+      take reason
+      want is-equal(reason, 'state-expired')
+    case oauth-state-valid
+      halt 'expected expired OAuth state to be rejected'
+
+  want is-minimum(evict-expired-oauth-states(state-store, 3000), 1)
+
+test 'oauth-pkce enforces OAuth 2.1 authorization-code PKCE verification, single-use exchange, and token expiry'
+  firm code-store, make-oauth-authorization-code-store(120)
+  firm pkce, generate-pkce-pair()
+
+  flex scopes, like list text
+    make list
+
+  scopes.push('openid', 'profile')
+
+  firm auth-code
+    issue-oauth-authorization-code
+      bind store, code-store
+      bind client-identifier, 'client-app'
+      bind account-identifier, 'account-99'
+      bind redirect-uri, 'https://clue.surf/callback'
+      bind code-challenge, pkce.code-challenge
+      bind scopes
+      bind now-seconds, 5000
+
+  # Wrong PKCE verifier is rejected.
+  sift
+    exchange-oauth-authorization-code
+      bind store, code-store
+      bind code, auth-code.code
+      bind client-identifier, 'client-app'
+      bind redirect-uri, 'https://clue.surf/callback'
+      bind code-verifier, 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
+      bind now-seconds, 5010
+    case oauth-code-rejected
+      take reason
+      want is-equal(reason, 'pkce-verification-failed')
+    case oauth-code-exchanged
+      halt 'expected PKCE mismatch to reject authorization code exchange'
+
+  # Valid PKCE verifier exchanges the code and marks it used.
+  sift
+    exchange-oauth-authorization-code
+      bind store, code-store
+      bind code, auth-code.code
+      bind client-identifier, 'client-app'
+      bind redirect-uri, 'https://clue.surf/callback'
+      bind code-verifier, pkce.code-verifier
+      bind now-seconds, 5020
+    case oauth-code-exchanged
+      take record
+      want is-equal(record.account-identifier, 'account-99')
+      want record.used
+    case oauth-code-rejected
+      halt 'expected valid PKCE authorization code exchange to succeed'
+
+  # Replaying the authorization code is rejected.
+  sift
+    exchange-oauth-authorization-code
+      bind store, code-store
+      bind code, auth-code.code
+      bind client-identifier, 'client-app'
+      bind redirect-uri, 'https://clue.surf/callback'
+      bind code-verifier, pkce.code-verifier
+      bind now-seconds, 5030
+    case oauth-code-rejected
+      take reason
+      want is-equal(reason, 'code-already-used')
+    case oauth-code-exchanged
+      halt 'expected replayed authorization code to be rejected'
+
+  # Token record construction and expiration check.
+  firm token
+    make-oauth-token-record
+      bind access-token, 'access-token-xyz'
+      bind expires-in-seconds, 3600
+      bind scope, 'openid profile'
+      bind refresh-token
+        make some
+          bind value, 'refresh-token-abc'
+      bind id-token, make none
+      bind issued-at-seconds, 5020
+
+  want is-equal(token.token-type, 'Bearer')
+  want
+    not
+      is-oauth-token-expired
+        bind token-record, token
+        bind now-seconds, 6000
+        bind skew-seconds, 30
+  want
+    is-oauth-token-expired
+      bind token-record, token
+      bind now-seconds, 8600
+      bind skew-seconds, 30

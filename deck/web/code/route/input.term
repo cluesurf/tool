@@ -11,10 +11,17 @@
 #     return HTTP 413.
 mark stable
 
+load @term/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
 load @term/base/hash
   find hash
 
 load @term/base/json
+  find array-item
+  find array-size
   find as-boolean
   find as-number
   find as-text
@@ -40,7 +47,6 @@ load @term/base/maybe
 load @term/base/text
   find contains
   find index-of
-  find rune-code-at
   find rune-count
   find split
   find starts-with
@@ -256,12 +262,13 @@ task parse-query-values
       bind single
       bind multi
 
-# Parse an integer strictly from decimal text (`-42`, `0`, `42`), rejecting whitespace or trailing junk.
+# Parse an integer strictly from ASCII decimal text (`-42`, `0`, `42`) in O(N) over UTF-8 bytes.
 task parse-strict-integer, mark private
   take raw, like text
   like maybe number
 
-  firm total, rune-count(raw)
+  firm octets, bytes-from-text(raw)
+  firm total, bytes-length(octets)
 
   case is-equal(total, 0)
     back make none
@@ -269,7 +276,13 @@ task parse-strict-integer, mark private
   flex index, 0
   flex negative, false
 
-  case is-equal(rune-code-at(raw, 0), 45)
+  firm first-byte
+    byte-at-or
+      bind value, octets
+      bind index, 0
+      bind fallback, -1
+
+  case is-equal(first-byte, 45)
     save negative, true
     save index, 1
 
@@ -279,7 +292,11 @@ task parse-strict-integer, mark private
   flex accumulator, 0
 
   walk case, is-below(index, total)
-    firm code, rune-code-at(raw, index)
+    firm code
+      byte-at-or
+        bind value, octets
+        bind index
+        bind fallback, -1
 
     case or(is-below(code, 48), is-above(code, 57))
       back make none
@@ -670,3 +687,207 @@ task require-json-boolean-field
     back false
 
   back as-boolean(value)
+
+# Strictly read an optional JSON `maybe float` field (`none` if absent/null, `422` if wrong type).
+task optional-json-number-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like maybe float
+
+  firm value, get-field(object, field-name)
+
+  case is-null(value)
+    back make none
+
+  firm kind, json-kind(value)
+
+  case is-unequal(kind, 'number')
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'invalid-type'
+      bind expected, 'number'
+      bind received, kind
+    back make none
+
+  back make some, as-number(value)
+
+# Strictly read an optional JSON `maybe boolean` field (`none` if absent/null, `422` if wrong type).
+task optional-json-boolean-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like maybe boolean
+
+  firm value, get-field(object, field-name)
+
+  case is-null(value)
+    back make none
+
+  case not(is-boolean(value))
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'invalid-type'
+      bind expected, 'boolean'
+      bind received, json-kind(value)
+    back make none
+
+  back make some, as-boolean(value)
+
+# Strictly read a required JSON array field (`422` if missing or non-array).
+task require-json-array-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like list dynamic
+
+  firm value, get-field(object, field-name)
+  flex items, like list dynamic
+    make list
+
+  case is-null(value)
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'missing-field'
+      bind expected, 'array'
+      bind received, 'missing'
+    back items
+
+  case not(is-array(value))
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'invalid-type'
+      bind expected, 'array'
+      bind received, json-kind(value)
+    back items
+
+  firm count, array-size(value)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    items.push(array-item(value, index))
+    save index, add(index, 1)
+
+  back items
+
+# Strictly read a required JSON `list text` field (`422` if non-array or any non-string element).
+task require-json-text-array-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like list text
+
+  firm raw-items
+    require-json-array-field
+      bind validation
+      bind object
+      bind field-name
+  flex out, like list text
+    make list
+  flex index, 0
+
+  walk raw-items
+    take item
+
+    fork
+      case is-text(item)
+        out.push(as-text(item))
+      miss
+        record-input-issue
+          bind validation
+          bind status-code, 422
+          bind source, 'body'
+          bind field-name, '{field-name}[{index}]'
+          bind code, 'invalid-type'
+          bind expected, 'text'
+          bind received, json-kind(item)
+
+    save index, add(index, 1)
+
+  back out
+
+# Strictly read a required JSON `list float` field (`422` if non-array or any non-number element).
+task require-json-number-array-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like list float
+
+  firm raw-items
+    require-json-array-field
+      bind validation
+      bind object
+      bind field-name
+  flex out, like list float
+    make list
+  flex index, 0
+
+  walk raw-items
+    take item
+
+    firm kind, json-kind(item)
+
+    fork
+      case is-equal(kind, 'number')
+        out.push(as-number(item))
+      miss
+        record-input-issue
+          bind validation
+          bind status-code, 422
+          bind source, 'body'
+          bind field-name, '{field-name}[{index}]'
+          bind code, 'invalid-type'
+          bind expected, 'number'
+          bind received, kind
+
+    save index, add(index, 1)
+
+  back out
+
+# Strictly read a required JSON `list boolean` field (`422` if non-array or any non-boolean element).
+task require-json-boolean-array-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like list boolean
+
+  firm raw-items
+    require-json-array-field
+      bind validation
+      bind object
+      bind field-name
+  flex out, like list boolean
+    make list
+  flex index, 0
+
+  walk raw-items
+    take item
+
+    fork
+      case is-boolean(item)
+        out.push(as-boolean(item))
+      miss
+        record-input-issue
+          bind validation
+          bind status-code, 422
+          bind source, 'body'
+          bind field-name, '{field-name}[{index}]'
+          bind code, 'invalid-type'
+          bind expected, 'boolean'
+          bind received, json-kind(item)
+
+    save index, add(index, 1)
+
+  back out

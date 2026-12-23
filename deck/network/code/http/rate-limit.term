@@ -1,0 +1,419 @@
+# Sliding-window and token-bucket HTTP rate limiters producing standard
+# `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, and
+# `Retry-After` headers for `@tool/network/http`.
+mark stable
+
+load @term/base/float
+  find to-decimal
+  find to-number
+
+load @term/base/hash
+  find hash
+  find keys
+
+load @term/base/json
+  find encode
+
+load @tool/network/http/http
+  find response
+  find set-header
+
+# Outcome of evaluating a rate limiter for one caller key.
+form rate-limit-decision
+  link allowed, like boolean
+  link limit, like number
+  link remaining, like number
+  link reset-seconds, like number
+  link retry-after-seconds, like number
+
+# O(1) weighted two-window counter state for one key.
+form sliding-window-bucket
+  link window-start-milliseconds, like number
+  link previous-count, like number
+  link current-count, like number
+
+# Shared in-memory sliding-window rate limiter with bounded key map.
+form sliding-window-limiter, mark shared
+  link limit, like number
+  link window-milliseconds, like number
+  link maximum-keys, like number
+  link buckets, like hash text sliding-window-bucket
+
+# Continuous refill token bucket state for one key.
+form token-bucket-state
+  link tokens, like float
+  link last-refill-milliseconds, like number
+
+# Shared in-memory token-bucket rate limiter with bounded key map.
+form token-bucket-limiter, mark shared
+  link capacity, like number
+  link refill-tokens-per-second, like float
+  link maximum-keys, like number
+  link buckets, like hash text token-bucket-state
+
+# Machine-readable JSON payload returned on HTTP 429 rate-limit rejections.
+form rate-limit-error-body
+  link code, like text
+  link message, like text
+  link retry-after-seconds, like number
+
+# Convert positive milliseconds to whole ceiling seconds (minimum 1 when positive).
+task ceil-milliseconds-to-seconds, mark private
+  take milliseconds, like number
+  like number
+
+  case is-maximum(milliseconds, 0)
+    back 0
+
+  firm rounded, divide(add(milliseconds, 999), 1000)
+
+  case is-below(rounded, 1)
+    back 1
+
+  back rounded
+
+# ---- Sliding-Window Limiter ----
+
+# Create a bounded sliding-window rate limiter allowing `limit` requests per
+# `window-milliseconds`.
+task make-sliding-window-limiter
+  take limit, like number
+  take window-milliseconds, like number
+  take maximum-keys, like number
+    fall 10000
+  like sliding-window-limiter
+
+  flex clean-limit, limit
+
+  case is-below(clean-limit, 1)
+    save clean-limit, 1
+
+  flex clean-window, window-milliseconds
+
+  case is-below(clean-window, 1000)
+    save clean-window, 1000
+
+  flex clean-maximum-keys, maximum-keys
+
+  case is-below(clean-maximum-keys, 1)
+    save clean-maximum-keys, 1
+
+  flex buckets, like hash text sliding-window-bucket
+    make hash
+
+  back
+    make sliding-window-limiter
+      bind limit, clean-limit
+      bind window-milliseconds, clean-window
+      bind maximum-keys, clean-maximum-keys
+      bind buckets
+
+# Evict the oldest key when `buckets` reaches `maximum-keys`.
+task evict-oldest-sliding-bucket, mark private
+  take limiter, like sliding-window-limiter
+
+  case is-below(limiter.buckets.length, limiter.maximum-keys)
+    back
+
+  firm all-keys, keys(limiter.buckets)
+
+  case is-above(all-keys.length, 0)
+    limiter.buckets.remove(all-keys.get(0))
+
+# Evaluate and charge `cost` against `limiter` for `key` at `now-milliseconds`
+# using an O(1) weighted two-window sliding counter.
+task check-sliding-window
+  take limiter, like sliding-window-limiter
+  take key, like text
+  take now-milliseconds, like number
+  take cost, like number
+    fall 1
+  like rate-limit-decision
+
+  flex charge, cost
+
+  case is-below(charge, 1)
+    save charge, 1
+
+  firm window-length, limiter.window-milliseconds
+  firm aligned-start, multiply(divide(now-milliseconds, window-length), window-length)
+  firm elapsed-in-window, subtract(now-milliseconds, aligned-start)
+  firm remaining-window-milliseconds, subtract(window-length, elapsed-in-window)
+  firm reset-seconds, ceil-milliseconds-to-seconds(remaining-window-milliseconds)
+
+  flex previous-count, 0
+  flex current-count, 0
+
+  case limiter.buckets.has(key)
+    firm existing, limiter.buckets.get(key)
+    firm delta, subtract(aligned-start, existing.window-start-milliseconds)
+
+    fork
+      case is-equal(delta, 0)
+        save previous-count, existing.previous-count
+        save current-count, existing.current-count
+      case is-equal(delta, window-length)
+        save previous-count, existing.current-count
+        save current-count, 0
+      miss
+        save previous-count, 0
+        save current-count, 0
+
+  # Weighted count from previous window: floor(previous * (window - elapsed) / window).
+  firm weighted-previous, divide(multiply(previous-count, remaining-window-milliseconds), window-length)
+  firm projected, add(add(weighted-previous, current-count), charge)
+
+  case is-above(projected, limiter.limit)
+    back
+      make rate-limit-decision
+        bind allowed, false
+        bind limit, limiter.limit
+        bind remaining, 0
+        bind reset-seconds
+        bind retry-after-seconds, reset-seconds
+
+  case not(limiter.buckets.has(key))
+    evict-oldest-sliding-bucket(limiter)
+
+  firm next-current, add(current-count, charge)
+
+  limiter.buckets.set
+    bind key
+    bind value
+      make sliding-window-bucket
+        bind window-start-milliseconds, aligned-start
+        bind previous-count
+        bind current-count, next-current
+
+  flex remaining, subtract(limiter.limit, projected)
+
+  case is-below(remaining, 0)
+    save remaining, 0
+
+  back
+    make rate-limit-decision
+      bind allowed, true
+      bind limit, limiter.limit
+      bind remaining
+      bind reset-seconds
+      bind retry-after-seconds, 0
+
+# Remove buckets whose previous and current windows have both elapsed.
+task evict-expired-sliding-windows
+  take limiter, like sliding-window-limiter
+  take now-milliseconds, like number
+  like number
+
+  firm expiration-horizon, multiply(limiter.window-milliseconds, 2)
+  firm all-keys, keys(limiter.buckets)
+  flex evicted, 0
+
+  walk all-keys
+    take key
+
+    case limiter.buckets.has(key)
+      firm entry, limiter.buckets.get(key)
+      firm age, subtract(now-milliseconds, entry.window-start-milliseconds)
+
+      case is-minimum(age, expiration-horizon)
+        limiter.buckets.remove(key)
+        save evicted, add(evicted, 1)
+
+  back evicted
+
+# ---- Token-Bucket Limiter ----
+
+# Create a bounded token-bucket rate limiter with burst `capacity` and steady
+# `refill-tokens-per-second`.
+task make-token-bucket-limiter
+  take capacity, like number
+  take refill-tokens-per-second, like float
+  take maximum-keys, like number
+    fall 10000
+  like token-bucket-limiter
+
+  flex clean-capacity, capacity
+
+  case is-below(clean-capacity, 1)
+    save clean-capacity, 1
+
+  flex clean-rate, refill-tokens-per-second
+
+  case is-maximum(clean-rate, 0.0)
+    save clean-rate, 1.0
+
+  flex clean-maximum-keys, maximum-keys
+
+  case is-below(clean-maximum-keys, 1)
+    save clean-maximum-keys, 1
+
+  flex buckets, like hash text token-bucket-state
+    make hash
+
+  back
+    make token-bucket-limiter
+      bind capacity, clean-capacity
+      bind refill-tokens-per-second, clean-rate
+      bind maximum-keys, clean-maximum-keys
+      bind buckets
+
+# Evict the oldest token bucket when at key capacity.
+task evict-oldest-token-bucket, mark private
+  take limiter, like token-bucket-limiter
+
+  case is-below(limiter.buckets.length, limiter.maximum-keys)
+    back
+
+  firm all-keys, keys(limiter.buckets)
+
+  case is-above(all-keys.length, 0)
+    limiter.buckets.remove(all-keys.get(0))
+
+# Evaluate and consume `cost` tokens from `limiter` for `key` at `now-milliseconds`.
+task check-token-bucket
+  take limiter, like token-bucket-limiter
+  take key, like text
+  take now-milliseconds, like number
+  take cost, like number
+    fall 1
+  like rate-limit-decision
+
+  flex charge, cost
+
+  case is-below(charge, 1)
+    save charge, 1
+
+  firm capacity-float, to-decimal(limiter.capacity)
+  firm charge-float, to-decimal(charge)
+  flex available, capacity-float
+
+  case limiter.buckets.has(key)
+    firm existing, limiter.buckets.get(key)
+    flex elapsed-milliseconds, subtract(now-milliseconds, existing.last-refill-milliseconds)
+
+    case is-below(elapsed-milliseconds, 0)
+      save elapsed-milliseconds, 0
+
+    firm elapsed-seconds, divide(to-decimal(elapsed-milliseconds), 1000.0)
+    firm refilled, add(existing.tokens, multiply(elapsed-seconds, limiter.refill-tokens-per-second))
+
+    fork
+      case is-above(refilled, capacity-float)
+        save available, capacity-float
+      miss
+        save available, refilled
+
+  case is-below(available, charge-float)
+    firm deficit, subtract(charge-float, available)
+    firm wait-milliseconds, to-number(multiply(divide(deficit, limiter.refill-tokens-per-second), 1000.0))
+    firm retry-after-seconds, ceil-milliseconds-to-seconds(add(wait-milliseconds, 1))
+    firm full-deficit, subtract(capacity-float, available)
+    firm full-reset-milliseconds
+      to-number(multiply(divide(full-deficit, limiter.refill-tokens-per-second), 1000.0))
+    firm reset-seconds, ceil-milliseconds-to-seconds(add(full-reset-milliseconds, 1))
+
+    back
+      make rate-limit-decision
+        bind allowed, false
+        bind limit, limiter.capacity
+        bind remaining, 0
+        bind reset-seconds
+        bind retry-after-seconds
+
+  case not(limiter.buckets.has(key))
+    evict-oldest-token-bucket(limiter)
+
+  firm next-tokens, subtract(available, charge-float)
+
+  limiter.buckets.set
+    bind key
+    bind value
+      make token-bucket-state
+        bind tokens, next-tokens
+        bind last-refill-milliseconds, now-milliseconds
+
+  flex remaining-whole, to-number(next-tokens)
+
+  case is-below(remaining-whole, 0)
+    save remaining-whole, 0
+
+  firm missing-tokens, subtract(capacity-float, next-tokens)
+  firm reset-milliseconds
+    to-number(multiply(divide(missing-tokens, limiter.refill-tokens-per-second), 1000.0))
+  firm reset-seconds, ceil-milliseconds-to-seconds(reset-milliseconds)
+
+  back
+    make rate-limit-decision
+      bind allowed, true
+      bind limit, limiter.capacity
+      bind remaining, remaining-whole
+      bind reset-seconds
+      bind retry-after-seconds, 0
+
+# ---- Standard HTTP Rate-Limit Headers and Responses ----
+
+# Attach `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`, and
+# (when rejected) `Retry-After` to an HTTP `response`.
+task apply-rate-limit-headers
+  take incoming-response, like response
+  take decision, like rate-limit-decision
+  like response
+
+  flex updated
+    set-header
+      bind res, incoming-response
+      bind name, 'RateLimit-Limit'
+      bind value, '{decision.limit}'
+
+  save updated
+    set-header
+      bind res, updated
+      bind name, 'RateLimit-Remaining'
+      bind value, '{decision.remaining}'
+
+  save updated
+    set-header
+      bind res, updated
+      bind name, 'RateLimit-Reset'
+      bind value, '{decision.reset-seconds}'
+
+  case not(decision.allowed)
+    save updated
+      set-header
+        bind res, updated
+        bind name, 'Retry-After'
+        bind value, '{decision.retry-after-seconds}'
+
+  back updated
+
+# Build a standardized `429 Too Many Requests` JSON response with rate-limit headers.
+task make-rate-limited-response
+  take decision, like rate-limit-decision
+  like response
+
+  flex retry-after-seconds, decision.retry-after-seconds
+
+  case is-below(retry-after-seconds, 1)
+    save retry-after-seconds, 1
+
+  firm body-text
+    encode
+      make rate-limit-error-body
+        bind code, 'rate-limited'
+        bind message, 'rate limit exceeded'
+        bind retry-after-seconds
+
+  flex headers, like hash text text
+    make hash
+
+  headers.set('content-type', 'application/json; charset=utf-8')
+  headers.set('cache-control', 'no-store')
+  headers.set('x-content-type-options', 'nosniff')
+
+  firm base-response
+    make response
+      bind status, 429
+      bind body, body-text
+      bind headers
+
+  back apply-rate-limit-headers(base-response, decision)
