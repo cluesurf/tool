@@ -1,0 +1,672 @@
+# Typed HTTP boundary validation, strict JSON vs lenient query/path/header/form
+# deserialization, and standardized 400/413/415/422 JSON error envelopes for `@tool/web/route`.
+#
+# Coercion law:
+#   - Text-origin sources (`path`, `query`, `header`, `cookie`, `form`) automatically
+#     parse strings into `integer`, `natural`, `float`, `boolean`, `list text`, and
+#     `maybe T` (returning HTTP 400 on invalid or missing required fields).
+#   - Structured JSON bodies (`body`) enforce strict JSON types by default: JSON `"42"`
+#     fails validation for `integer` or `natural` (HTTP 422), malformed JSON returns
+#     HTTP 400, unsupported Content-Type returns HTTP 415, and oversized payloads
+#     return HTTP 413.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/json
+  find as-boolean
+  find as-number
+  find as-text
+  find encode
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find json-kind
+  find parse, name parse-json-strict
+
+load @term/base/list
+  find get
+  find list
+
+load @term/base/maybe
+  find maybe
+  find none
+  find some
+
+load @term/base/text
+  find contains
+  find index-of
+  find rune-code-at
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @tool/network/http/http
+  find request
+  find response
+
+# One machine-readable validation failure at an HTTP boundary.
+form input-issue
+  link source, like text
+  link path, like list text
+  link code, like text
+  link expected, like text
+  link received, like text
+
+# Standardized machine-readable HTTP validation error body.
+form input-error-output
+  link code, like text
+  link errors, like list input-issue
+
+# Result of validating and decoding an incoming HTTP boundary.
+form input-validation
+  link status-code, like u16
+  link issues, like list input-issue
+
+# Single-value and multi-value query/header map decoded from a raw request.
+form query-values
+  link single, like hash text text
+  link multi, like hash text list-box
+
+form list-box
+  link items, like list text
+
+# Create an empty `input-validation` accumulator.
+task make-input-validation
+  like input-validation
+
+  flex issues, like list input-issue
+    make list
+
+  back
+    make input-validation
+      bind status-code, 200
+      bind issues
+
+# Record one validation issue and escalate the HTTP status code deterministically.
+task record-input-issue
+  take validation, like input-validation
+  take status-code, like u16
+  take source, like text
+  take field-name, like text
+  take code, like text
+  take expected, like text
+  take received, like text
+
+  flex path, like list text
+    make list
+
+  case is-present(field-name)
+    path.push(field-name)
+
+  validation.issues.push
+    make input-issue
+      bind source
+      bind path
+      bind code
+      bind expected
+      bind received
+
+  case is-equal(validation.status-code, 200)
+    save validation.status-code, status-code
+
+# True when zero validation issues have been recorded.
+task is-input-valid
+  take validation, like input-validation
+  like boolean
+
+  back is-equal(validation.issues.length, 0)
+
+# Build the standardized machine-readable HTTP JSON error response (`400`/`413`/`415`/`422`).
+task make-input-error-response
+  take validation, like input-validation
+  like response
+
+  flex status, validation.status-code
+
+  case is-equal(status, 200)
+    save status, 400
+
+  firm body-text
+    encode
+      make input-error-output
+        bind code, 'invalid-input'
+        bind errors, validation.issues
+
+  flex headers, like hash text text
+    make hash
+
+  headers.set('content-type', 'application/json; charset=utf-8')
+  headers.set('cache-control', 'no-store')
+  headers.set('x-content-type-options', 'nosniff')
+  back
+    make response
+      bind status
+      bind body, body-text
+      bind headers
+
+# Build an automatic 200 JSON response from any typed output value.
+task make-auto-json-response
+  suit output-type
+  take payload, like output-type
+  take status-code, like u16
+    fall 200
+  take cache-control, like text
+    fall 'no-store'
+  like response
+
+  flex headers, like hash text text
+    make hash
+
+  headers.set('content-type', 'application/json; charset=utf-8')
+  headers.set('cache-control', cache-control)
+  headers.set('x-content-type-options', 'nosniff')
+  back
+    make response
+      bind status, status-code
+      bind body, encode(payload)
+      bind headers
+
+# Parse query string (`?a=1&tag=x&tag=y`) into both single-value and multi-value dictionaries.
+task parse-query-values
+  take raw-url, like text
+  like query-values
+
+  flex single, like hash text text
+    make hash
+  flex multi, like hash text list-box
+    make hash
+  firm query-mark, index-of(raw-url, '?')
+
+  case is-below(query-mark, 0)
+    back
+      make query-values
+        bind single
+        bind multi
+
+  firm query-tail
+    substring
+      bind value, raw-url
+      bind start-index, add(query-mark, 1)
+  firm hash-mark, index-of(query-tail, '#')
+  flex query-string, query-tail
+
+  case not(is-below(hash-mark, 0))
+    save query-string
+      substring
+        bind value, query-tail
+        bind start-index, 0
+        bind end-index, hash-mark
+
+  case is-absent(query-string)
+    back
+      make query-values
+        bind single
+        bind multi
+
+  walk split(query-string, '&')
+    take pair
+
+    case is-absent(pair)
+      turn next
+
+    firm equals-index, index-of(pair, '=')
+    flex key, pair
+    flex val, ''
+
+    case not(is-below(equals-index, 0))
+      save key
+        substring
+          bind value, pair
+          bind start-index, 0
+          bind end-index, equals-index
+      save val
+        substring
+          bind value, pair
+          bind start-index, add(equals-index, 1)
+
+    case is-absent(key)
+      turn next
+
+    single.set(key, val)
+
+    fork
+      case multi.has(key)
+        firm existing, multi.get(key)
+        existing.items.push(val)
+      miss
+        flex items, like list text
+          make list
+        items.push(val)
+        multi.set
+          bind key
+          bind value
+            make list-box
+              bind items
+
+  back
+    make query-values
+      bind single
+      bind multi
+
+# Parse an integer strictly from decimal text (`-42`, `0`, `42`), rejecting whitespace or trailing junk.
+task parse-strict-integer, mark private
+  take raw, like text
+  like maybe number
+
+  firm total, rune-count(raw)
+
+  case is-equal(total, 0)
+    back make none
+
+  flex index, 0
+  flex negative, false
+
+  case is-equal(rune-code-at(raw, 0), 45)
+    save negative, true
+    save index, 1
+
+  case is-equal(index, total)
+    back make none
+
+  flex accumulator, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(raw, index)
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back make none
+
+    save accumulator, add(multiply(accumulator, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  case negative
+    back make some, subtract(0, accumulator)
+
+  back make some, accumulator
+
+# ---- Text-Origin Extraction (`path`, `query`, `header`, `cookie`, `form` -> HTTP 400 on error) ----
+
+# Read a required `text` field from a text-origin map (`query`, `path`, `header`).
+task require-text-input
+  take validation, like input-validation
+  take source, like text
+  take values, like hash text text
+  take field-name, like text
+  like text
+
+  case values.has(field-name)
+    back values.get(field-name)
+
+  record-input-issue
+    bind validation
+    bind status-code, 400
+    bind source
+    bind field-name
+    bind code, 'missing-field'
+    bind expected, 'text'
+    bind received, 'missing'
+  back ''
+
+# Read an optional `text` field with fallback default from a text-origin map.
+task optional-text-input
+  take values, like hash text text
+  take field-name, like text
+  take fallback, like text
+    fall ''
+  like text
+
+  case values.has(field-name)
+    back values.get(field-name)
+
+  back fallback
+
+# Read a `natural` (>= 0 integer) from a text-origin map (lenient text -> natural coercion).
+task read-natural-input
+  take validation, like input-validation
+  take source, like text
+  take values, like hash text text
+  take field-name, like text
+  take fallback, like maybe number
+    fall make none
+  like number
+
+  case not(values.has(field-name))
+    sift fallback
+      case some
+        take default-value
+        back default-value
+      case none
+        record-input-issue
+          bind validation
+          bind status-code, 400
+          bind source
+          bind field-name
+          bind code, 'missing-field'
+          bind expected, 'natural'
+          bind received, 'missing'
+        back 0
+
+  firm raw, values.get(field-name)
+
+  sift parse-strict-integer(raw)
+    case some
+      take parsed
+      case is-below(parsed, 0)
+        record-input-issue
+          bind validation
+          bind status-code, 400
+          bind source
+          bind field-name
+          bind code, 'invalid-type'
+          bind expected, 'natural'
+          bind received, raw
+        back 0
+      back parsed
+    case none
+      record-input-issue
+        bind validation
+        bind status-code, 400
+        bind source
+        bind field-name
+        bind code, 'invalid-type'
+        bind expected, 'natural'
+        bind received, raw
+      back 0
+
+# Read a signed `integer` from a text-origin map.
+task read-integer-input
+  take validation, like input-validation
+  take source, like text
+  take values, like hash text text
+  take field-name, like text
+  take fallback, like maybe number
+    fall make none
+  like number
+
+  case not(values.has(field-name))
+    sift fallback
+      case some
+        take default-value
+        back default-value
+      case none
+        record-input-issue
+          bind validation
+          bind status-code, 400
+          bind source
+          bind field-name
+          bind code, 'missing-field'
+          bind expected, 'integer'
+          bind received, 'missing'
+        back 0
+
+  firm raw, values.get(field-name)
+
+  sift parse-strict-integer(raw)
+    case some
+      take parsed
+      back parsed
+    case none
+      record-input-issue
+        bind validation
+        bind status-code, 400
+        bind source
+        bind field-name
+        bind code, 'invalid-type'
+        bind expected, 'integer'
+        bind received, raw
+      back 0
+
+# Read a `boolean` (`true`/`false`/`1`/`0`) from a text-origin map.
+task read-boolean-input
+  take validation, like input-validation
+  take source, like text
+  take values, like hash text text
+  take field-name, like text
+  take fallback, like maybe boolean
+    fall make none
+  like boolean
+
+  case not(values.has(field-name))
+    sift fallback
+      case some
+        take default-value
+        back default-value
+      case none
+        record-input-issue
+          bind validation
+          bind status-code, 400
+          bind source
+          bind field-name
+          bind code, 'missing-field'
+          bind expected, 'boolean'
+          bind received, 'missing'
+        back false
+
+  firm raw, to-lower-case(trim(values.get(field-name)))
+
+  fork
+    case or(is-equal(raw, 'true'), is-equal(raw, '1'))
+      back true
+    case or(is-equal(raw, 'false'), is-equal(raw, '0'))
+      back false
+    miss
+      record-input-issue
+        bind validation
+        bind status-code, 400
+        bind source
+        bind field-name
+        bind code, 'invalid-type'
+        bind expected, 'boolean'
+        bind received, raw
+      back false
+
+# Read a repeated multi-value `list text` query parameter (`?tag=a&tag=b`).
+task read-list-text-query
+  take query, like query-values
+  take field-name, like text
+  like list text
+
+  case query.multi.has(field-name)
+    back query.multi.get(field-name).items
+
+  flex empty, like list text
+    make list
+  back empty
+
+# ---- Strict JSON Body Validation (`413`, `415`, `400`, `422`) ----
+
+# Validate Content-Type (`415`), byte size limit (`413`), and RFC 8259 JSON syntax (`400`),
+# returning the parsed root JSON object or recording the exact HTTP error on `validation`.
+task parse-json-body-checked
+  take validation, like input-validation
+  take incoming, like request
+  take maximum-bytes, like number
+    fall 1048576
+  like maybe dynamic
+
+  case is-above(rune-count(incoming.body), maximum-bytes)
+    record-input-issue
+      bind validation
+      bind status-code, 413
+      bind source, 'body'
+      bind field-name, ''
+      bind code, 'payload-too-large'
+      bind expected, 'at-most-{maximum-bytes}-bytes'
+      bind received, '{rune-count(incoming.body)}-bytes'
+    back make none
+
+  case incoming.headers.has('content-type')
+    firm content-type, to-lower-case(incoming.headers.get('content-type'))
+
+    case and(not(contains(content-type, 'application/json')), not(contains(content-type, '+json')))
+      record-input-issue
+        bind validation
+        bind status-code, 415
+        bind source, 'header'
+        bind field-name, 'content-type'
+        bind code, 'unsupported-media-type'
+        bind expected, 'application/json'
+        bind received, content-type
+      back make none
+
+  risk
+    firm parsed, parse-json-strict(incoming.body)
+
+    case not(is-object(parsed))
+      record-input-issue
+        bind validation
+        bind status-code, 422
+        bind source, 'body'
+        bind field-name, ''
+        bind code, 'invalid-type'
+        bind expected, 'object'
+        bind received, json-kind(parsed)
+      back make none
+
+    back make some, parsed
+
+    hook halt
+      take problem
+      record-input-issue
+        bind validation
+        bind status-code, 400
+        bind source, 'body'
+        bind field-name, ''
+        bind code, 'malformed-json'
+        bind expected, 'valid-json'
+        bind received, 'syntax-error'
+      back make none
+
+# Strictly read a required JSON `text` field (`422` if missing or non-string).
+task require-json-text-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like text
+
+  firm value, get-field(object, field-name)
+
+  case is-null(value)
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'missing-field'
+      bind expected, 'text'
+      bind received, 'missing'
+    back ''
+
+  case not(is-text(value))
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'invalid-type'
+      bind expected, 'text'
+      bind received, json-kind(value)
+    back ''
+
+  back as-text(value)
+
+# Strictly read an optional JSON `maybe text` field (`none` if absent/null, `422` if wrong type).
+task optional-json-text-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like maybe text
+
+  firm value, get-field(object, field-name)
+
+  case is-null(value)
+    back make none
+
+  case not(is-text(value))
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'invalid-type'
+      bind expected, 'text'
+      bind received, json-kind(value)
+    back make none
+
+  back make some, as-text(value)
+
+# Strictly read a JSON `number` (`422` if string `"42"`, boolean, array, object, or missing).
+task require-json-number-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like float
+
+  firm value, get-field(object, field-name)
+
+  case is-null(value)
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'missing-field'
+      bind expected, 'number'
+      bind received, 'missing'
+    back 0.0
+
+  firm kind, json-kind(value)
+
+  case is-unequal(kind, 'number')
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'invalid-type'
+      bind expected, 'number'
+      bind received, kind
+    back 0.0
+
+  back as-number(value)
+
+# Strictly read a JSON `boolean` (`422` if string `"true"`, number, or missing).
+task require-json-boolean-field
+  take validation, like input-validation
+  take object, like dynamic
+  take field-name, like text
+  like boolean
+
+  firm value, get-field(object, field-name)
+
+  case is-null(value)
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'missing-field'
+      bind expected, 'boolean'
+      bind received, 'missing'
+    back false
+
+  case not(is-boolean(value))
+    record-input-issue
+      bind validation
+      bind status-code, 422
+      bind source, 'body'
+      bind field-name
+      bind code, 'invalid-type'
+      bind expected, 'boolean'
+      bind received, json-kind(value)
+    back false
+
+  back as-boolean(value)

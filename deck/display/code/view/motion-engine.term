@@ -9,20 +9,30 @@ mark stable
 
 load @term/base/float
   find absolute
+  find square-root
+
+load @term/base/hash
+  find hash
 
 load @term/base/list
   find list
 
 load ./curve
+  find curl-noise-2d
+  find deterministic-hash-float
+  find point-three
   find sample-scalar-ramp
   find scalar-ramp
 
 load ./quantity
   find convert-quantity
+  find make-quantity
 
 load ./surface
+  find evaluate-easing
   find flow-binding
   find flow-sample
+  find flow-timeline
   find sample-flow-binding
 
 load ./reactive
@@ -89,31 +99,31 @@ task step-spring
   case driver.settled
     back read-signal(driver.current)
 
-  flex dt, delta-seconds
+  flex clamped-delta, delta-seconds
 
-  case is-above(dt, 0.05)
-    save dt, 0.05
+  case is-above(clamped-delta, 0.05)
+    save clamped-delta, 0.05
 
-  case is-maximum(dt, 0.0)
+  case is-maximum(clamped-delta, 0.0)
     back read-signal(driver.current)
 
-  firm pos, read-signal(driver.current)
-  firm displacement, subtract(pos, driver.target)
+  firm position, read-signal(driver.current)
+  firm displacement, subtract(position, driver.target)
   firm spring-force, multiply(multiply(-1.0, driver.stiffness), displacement)
   firm damping-force, multiply(multiply(-1.0, driver.damping), driver.velocity)
   firm acceleration, divide(add(spring-force, damping-force), driver.mass)
-  firm next-velocity, add(driver.velocity, multiply(acceleration, dt))
-  firm next-pos, add(pos, multiply(next-velocity, dt))
+  firm next-velocity, add(driver.velocity, multiply(acceleration, clamped-delta))
+  firm next-position, add(position, multiply(next-velocity, clamped-delta))
 
-  case and(is-below(absolute(subtract(next-pos, driver.target)), driver.epsilon), is-below(absolute(next-velocity), driver.epsilon))
+  case and(is-below(absolute(subtract(next-position, driver.target)), driver.epsilon), is-below(absolute(next-velocity), driver.epsilon))
     save driver.velocity, 0.0
     save driver.settled, true
     write-signal(driver.current, driver.target)
     back driver.target
 
   save driver.velocity, next-velocity
-  write-signal(driver.current, next-pos)
-  back next-pos
+  write-signal(driver.current, next-position)
+  back next-position
 
 # One scheduled track inside a `timeline-player` (supports sequence, parallel, and stagger offsets).
 form timeline-track, mark shared
@@ -226,19 +236,21 @@ task seek-timeline
 
   write-signal(player.time-milliseconds, clamped)
 
-  walk player.tracks
-    take track
-    firm local-ms, subtract(clamped, track.start-milliseconds)
-    flex normalized, 0.0
+  batch
+    task
+      walk player.tracks
+        take track
+        firm local-milliseconds, subtract(clamped, track.start-milliseconds)
+        flex normalized, 0.0
 
-    case and(is-above(track.duration-milliseconds, 0.0), is-above(local-ms, 0.0))
-      save normalized, divide(local-ms, track.duration-milliseconds)
+        case and(is-above(track.duration-milliseconds, 0.0), is-above(local-milliseconds, 0.0))
+          save normalized, divide(local-milliseconds, track.duration-milliseconds)
 
-      case is-above(normalized, 1.0)
-        save normalized, 1.0
+          case is-above(normalized, 1.0)
+            save normalized, 1.0
 
-    firm sampled, sample-scalar-ramp(track.ramp, normalized)
-    write-signal(track.output, sampled)
+        firm sampled, sample-scalar-ramp(track.ramp, normalized)
+        write-signal(track.output, sampled)
 
 # Advance a playing timeline by `delta-milliseconds` (scaled by `player.speed`, including negative reverse).
 task step-timeline
@@ -281,11 +293,17 @@ form active-flow, mark shared
   link paused, like boolean
     fall false
 
-# Dynamic animation controller for a host node: supports attach/replace by key,
-# pause/resume, explicit remove, and automatic pruning of completed `'once'` flows.
+# Dynamic animation controller for a host node: supports O(1) keyed presence checks,
+# attach/replace by key, pause/resume, explicit remove, multi-flow composition, and
+# automatic pruning of completed `'once'` flows.
 form flow-controller, mark shared
   link active, like list, like active-flow
     fall make list
+  link active-keys
+    like hash
+      like text
+      like boolean
+    fall make hash
   link latest, like signal, like flow-sample
 
 # Create an empty `flow-controller` (idle, zero per-frame work until a flow is attached).
@@ -295,6 +313,7 @@ task make-flow-controller
   back
     make flow-controller
       bind active, make list
+      bind active-keys, make hash
       bind latest, make-signal(make flow-sample)
 
 # Attach (or restart by replacing an existing key) a `flow-binding` dynamically.
@@ -305,10 +324,14 @@ task attach-flow
 
   flex rebuilt, make list
 
-  walk controller.active
-    take entry
-    case is-unequal(entry.key, key)
-      rebuilt.push(entry)
+  case controller.active-keys.has(key)
+    walk controller.active
+      take entry
+      case is-unequal(entry.key, key)
+        rebuilt.push(entry)
+
+  case not(controller.active-keys.has(key))
+    save rebuilt, controller.active
 
   rebuilt.push
     make active-flow
@@ -318,20 +341,27 @@ task attach-flow
       bind paused, false
 
   save controller.active, rebuilt
+  controller.active-keys.set(key, true)
 
 # Remove an active `flow` animation dynamically by key.
 task remove-flow
   take controller, like flow-controller
   take key, like text
 
+  case not(controller.active-keys.has(key))
+    back
+
   flex rebuilt, make list
+  flex next-keys, make hash
 
   walk controller.active
     take entry
     case is-unequal(entry.key, key)
       rebuilt.push(entry)
+      next-keys.set(entry.key, true)
 
   save controller.active, rebuilt
+  save controller.active-keys, next-keys
 
 # Pause an active `flow` animation by key.
 task pause-flow
@@ -353,21 +383,17 @@ task resume-flow
     case is-equal(entry.key, key)
       save entry.paused, false
 
-# Check whether a keyed `flow` animation is currently attached.
+# Check in O(1) whether a keyed `flow` animation is currently attached.
 task has-active-flow
   take controller, like flow-controller
   take key, like text
   like boolean
 
-  walk controller.active
-    take entry
-    case is-equal(entry.key, key)
-      back true
+  back controller.active-keys.has(key)
 
-  back false
-
-# Advance all active `flow` animations by `delta-milliseconds`, auto-pruning finished `'once'` flows,
-# and write the composed sample into `controller.latest`.
+# Advance all active `flow` animations by `delta-milliseconds`, compositing concurrent
+# active flows cleanly (multiplying opacity/scale/sound-volume and summing rotation),
+# auto-pruning finished `'once'` flows, and writing the result to `controller.latest`.
 task step-flows
   take controller, like flow-controller
   take delta-milliseconds, like float
@@ -379,7 +405,12 @@ task step-flows
     back read-signal(controller.latest)
 
   flex kept, make list
-  flex composed, make flow-sample
+  flex next-keys, make hash
+  flex total-opacity, 1.0
+  flex total-scale, 1.0
+  flex total-rotate, 0.0
+  flex total-volume, 1.0
+  flex latest-background, read-signal(controller.latest).background
 
   walk controller.active
     take entry
@@ -388,14 +419,323 @@ task step-flows
       save entry.elapsed-milliseconds, add(entry.elapsed-milliseconds, delta-milliseconds)
 
     firm sampled, sample-flow-binding(entry.binding, entry.elapsed-milliseconds, reduced-motion)
-    save composed, sampled
+    save total-opacity, multiply(total-opacity, sampled.opacity)
+    save total-scale, multiply(total-scale, sampled.scale)
+    save total-rotate, add(total-rotate, sampled.rotate-degrees)
+    save total-volume, multiply(total-volume, sampled.sound-volume)
 
-    firm total-ms, add(convert-quantity(entry.binding.delay, 'ms').measure, convert-quantity(entry.binding.duration, 'ms').measure)
-    firm finished-once, and(is-equal(entry.binding.repeat, 'once'), is-minimum(entry.elapsed-milliseconds, total-ms))
+    sift sampled.background
+      case some
+        save latest-background, sampled.background
+      case none
+        firm nothing, 0
+
+    firm total-milliseconds, add(convert-quantity(entry.binding.delay, 'ms').measure, convert-quantity(entry.binding.duration, 'ms').measure)
+    firm finished-once, and(is-equal(entry.binding.repeat, 'once'), is-minimum(entry.elapsed-milliseconds, total-milliseconds))
 
     case not(finished-once)
       kept.push(entry)
+      next-keys.set(entry.key, true)
+
+  firm composed
+    make flow-sample
+      bind opacity, total-opacity
+      bind scale, total-scale
+      bind rotate-degrees, total-rotate
+      bind sound-volume, total-volume
+      bind background, latest-background
 
   save controller.active, kept
+  save controller.active-keys, next-keys
   write-signal(controller.latest, composed)
   back composed
+
+# Sample any `flow-timeline` driven by an arbitrary normalized `driver-value` (`0.0..1.0`),
+# enabling `bind seek, scroll.progress`, `pointer.unit-x`, `slider.value`, `camera.distance`,
+# or `age` through the exact same `flow-timeline` model as time keyframes.
+task sample-driven-flow
+  take timeline, like flow-timeline
+  take driver-value, like float
+  take easing, like text
+    fall 'linear'
+  like flow-sample
+
+  flex clamped, driver-value
+
+  case is-below(clamped, 0.0)
+    save clamped, 0.0
+
+  case is-above(clamped, 1.0)
+    save clamped, 1.0
+
+  firm unit-binding
+    make flow-binding
+      bind timeline, timeline
+      bind duration, make-quantity(1000.0, 'ms')
+      bind delay, make-quantity(0.0, 'ms')
+      bind easing, easing
+      bind repeat, 'once'
+      bind direction, 'normal'
+
+  back sample-flow-binding(unit-binding, multiply(clamped, 1000.0), false)
+
+# One deterministic simulated particle (sparks, fire, smoke, embers, vortex, curl-noise flow field).
+form particle-state, mark shared
+  link x, like float
+  link y, like float
+  link z, like float
+    fall 0.0
+  link velocity-x, like float
+    fall 0.0
+  link velocity-y, like float
+    fall 0.0
+  link velocity-z, like float
+    fall 0.0
+  link age-seconds, like float
+    fall 0.0
+  link lifetime-seconds, like float
+    fall 1.0
+  link radius, like float
+    fall 2.0
+  link seed, like number
+    fall 1
+
+# Deterministic particle emitter configuration (`rate`, `capacity`, buoyancy, wind, curl-noise turbulence).
+form particle-emitter-spec
+  link origin-x, like float
+    fall 0.0
+  link origin-y, like float
+    fall 0.0
+  link origin-z, like float
+    fall 0.0
+  link emit-rate-per-second, like float
+    fall 100.0
+  link capacity, like number
+    fall 1000
+  link minimum-lifetime, like float
+    fall 0.5
+  link maximum-lifetime, like float
+    fall 1.5
+  link buoyancy-y, like float
+    fall 2.0
+  link wind-x, like float
+    fall 0.0
+  link turbulence-strength, like float
+    fall 0.0
+  link turbulence-scale, like float
+    fall 0.04
+
+# Stateful deterministic particle system (`particles`, explicit `seed`, emission accumulator).
+form particle-system, mark shared
+  link spec, like particle-emitter-spec
+  link particles, like list, like particle-state
+    fall make list
+  link emit-accumulator, like float
+    fall 0.0
+  link elapsed-seconds, like float
+    fall 0.0
+  link next-seed, like number
+    fall 1
+
+# Create a deterministic `particle-system` with an explicit initial integer `seed`.
+task make-particle-system
+  take spec, like particle-emitter-spec
+  take seed, like number
+    fall 1
+  like particle-system
+
+  back
+    make particle-system
+      bind spec, spec
+      bind particles, make list
+      bind emit-accumulator, 0.0
+      bind elapsed-seconds, 0.0
+      bind next-seed, seed
+
+# Advance a `particle-system` by `delta-seconds` (emits deterministically, integrates
+# buoyancy + wind + optional curl-noise turbulence, and prunes expired particles).
+task step-particle-system
+  take system, like particle-system
+  take delta-seconds, like float
+  like number
+
+  case is-maximum(delta-seconds, 0.0)
+    back system.particles.length
+
+  save system.elapsed-seconds, add(system.elapsed-seconds, delta-seconds)
+  save system.emit-accumulator, add(system.emit-accumulator, multiply(system.spec.emit-rate-per-second, delta-seconds))
+
+  flex alive, make list
+
+  walk system.particles
+    take particle
+    firm next-age, add(particle.age-seconds, delta-seconds)
+
+    case is-below(next-age, particle.lifetime-seconds)
+      flex accel-x, system.spec.wind-x
+      flex accel-y, system.spec.buoyancy-y
+
+      case is-above(system.spec.turbulence-strength, 0.0)
+        firm curl
+          curl-noise-2d
+            bind x, multiply(particle.x, system.spec.turbulence-scale)
+            bind y, multiply(particle.y, system.spec.turbulence-scale)
+            bind time, system.elapsed-seconds
+            bind seed, particle.seed
+        save accel-x, add(accel-x, multiply(curl.x, system.spec.turbulence-strength))
+        save accel-y, add(accel-y, multiply(curl.y, system.spec.turbulence-strength))
+
+      firm next-vx, add(particle.velocity-x, multiply(accel-x, delta-seconds))
+      firm next-vy, add(particle.velocity-y, multiply(accel-y, delta-seconds))
+      firm next-x, add(particle.x, multiply(next-vx, delta-seconds))
+      firm next-y, add(particle.y, multiply(next-vy, delta-seconds))
+
+      alive.push
+        make particle-state
+          bind x, next-x
+          bind y, next-y
+          bind z, particle.z
+          bind velocity-x, next-vx
+          bind velocity-y, next-vy
+          bind velocity-z, particle.velocity-z
+          bind age-seconds, next-age
+          bind lifetime-seconds, particle.lifetime-seconds
+          bind radius, particle.radius
+          bind seed, particle.seed
+
+  walk case, and(is-minimum(system.emit-accumulator, 1.0), is-below(alive.length, system.spec.capacity))
+    save system.emit-accumulator, subtract(system.emit-accumulator, 1.0)
+    firm seed-a, system.next-seed
+    firm seed-b, add(seed-a, 1)
+    firm seed-c, add(seed-a, 2)
+    save system.next-seed, add(seed-a, 3)
+
+    firm rand-life, deterministic-hash-float(seed-a)
+    firm rand-vx, subtract(multiply(deterministic-hash-float(seed-b), 2.0), 1.0)
+    firm rand-vy, deterministic-hash-float(seed-c)
+    firm lifetime, add(system.spec.minimum-lifetime, multiply(rand-life, subtract(system.spec.maximum-lifetime, system.spec.minimum-lifetime)))
+
+    alive.push
+      make particle-state
+        bind x, system.spec.origin-x
+        bind y, system.spec.origin-y
+        bind z, system.spec.origin-z
+        bind velocity-x, multiply(rand-vx, 1.5)
+        bind velocity-y, multiply(rand-vy, 1.0)
+        bind velocity-z, 0.0
+        bind age-seconds, 0.0
+        bind lifetime-seconds, lifetime
+        bind radius, 2.0
+        bind seed, seed-a
+
+  save system.particles, alive
+  back alive.length
+
+# One node inside a 2D force-directed graph simulation.
+form force-node-2d, mark shared
+  link id, like number
+  link x, like float
+  link y, like float
+  link velocity-x, like float
+    fall 0.0
+  link velocity-y, like float
+    fall 0.0
+  link radius, like float
+    fall 16.0
+
+# One spring edge connecting two node indices in a `force-graph-2d`.
+form force-edge-2d
+  link source-index, like number
+  link target-index, like number
+  link rest-length, like float
+    fall 80.0
+
+# Tuning parameters for `step-force-graph-2d` (repulsion, spring attraction, damping, collision).
+form force-graph-settings
+  link repulsion, like float
+    fall 400.0
+  link attraction, like float
+    fall 0.1
+  link damping, like float
+    fall 0.92
+  link collision-padding, like float
+    fall 4.0
+
+# Run one deterministic integration step of a 2D force-directed graph (repulsion + spring edges + collision + damping).
+task step-force-graph-2d
+  take nodes, like list, like force-node-2d
+  take edges, like list, like force-edge-2d
+  take settings, like force-graph-settings
+  take delta-seconds, like float
+
+  firm count, nodes.length
+  flex force-x, make list
+  flex force-y, make list
+  flex init-index, 0
+
+  walk case, is-below(init-index, count)
+    force-x.push(0.0)
+    force-y.push(0.0)
+    save init-index, add(init-index, 1)
+
+  # Pairwise Coulomb repulsion + collision separation
+  flex first-index, 0
+
+  walk case, is-below(first-index, count)
+    firm first-node, nodes.get(first-index)
+    flex second-index, add(first-index, 1)
+
+    walk case, is-below(second-index, count)
+      firm second-node, nodes.get(second-index)
+      firm delta-x, subtract(first-node.x, second-node.x)
+      firm delta-y, subtract(first-node.y, second-node.y)
+      firm distance-squared, add(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)), 0.01)
+      firm distance, square-root(distance-squared)
+      firm unit-x, divide(delta-x, distance)
+      firm unit-y, divide(delta-y, distance)
+      flex magnitude, divide(settings.repulsion, distance-squared)
+      firm minimum-separation, add(add(first-node.radius, second-node.radius), settings.collision-padding)
+
+      case is-below(distance, minimum-separation)
+        save magnitude, add(magnitude, multiply(subtract(minimum-separation, distance), 20.0))
+
+      firm push-x, multiply(unit-x, magnitude)
+      firm push-y, multiply(unit-y, magnitude)
+      save force-x.{first-index}, add(force-x.get(first-index), push-x)
+      save force-y.{first-index}, add(force-y.get(first-index), push-y)
+      save force-x.{second-index}, subtract(force-x.get(second-index), push-x)
+      save force-y.{second-index}, subtract(force-y.get(second-index), push-y)
+      save second-index, add(second-index, 1)
+
+    save first-index, add(first-index, 1)
+
+  # Hooke spring attraction along edges
+  walk edges
+    take edge
+    firm source-node, nodes.get(edge.source-index)
+    firm target-node, nodes.get(edge.target-index)
+    firm delta-x, subtract(target-node.x, source-node.x)
+    firm delta-y, subtract(target-node.y, source-node.y)
+    firm distance, square-root(add(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)), 0.0001))
+    firm displacement, subtract(distance, edge.rest-length)
+    firm pull, multiply(displacement, settings.attraction)
+    firm pull-x, multiply(divide(delta-x, distance), pull)
+    firm pull-y, multiply(divide(delta-y, distance), pull)
+
+    save force-x.{edge.source-index}, add(force-x.get(edge.source-index), pull-x)
+    save force-y.{edge.source-index}, add(force-y.get(edge.source-index), pull-y)
+    save force-x.{edge.target-index}, subtract(force-x.get(edge.target-index), pull-x)
+    save force-y.{edge.target-index}, subtract(force-y.get(edge.target-index), pull-y)
+
+  # Semi-implicit Euler integration with damping
+  flex node-index, 0
+
+  walk case, is-below(node-index, count)
+    firm node, nodes.get(node-index)
+    firm next-vx, multiply(add(node.velocity-x, multiply(force-x.get(node-index), delta-seconds)), settings.damping)
+    firm next-vy, multiply(add(node.velocity-y, multiply(force-y.get(node-index), delta-seconds)), settings.damping)
+    save node.velocity-x, next-vx
+    save node.velocity-y, next-vy
+    save node.x, add(node.x, multiply(next-vx, delta-seconds))
+    save node.y, add(node.y, multiply(next-vy, delta-seconds))
+    save node-index, add(node-index, 1)
