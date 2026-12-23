@@ -1,0 +1,247 @@
+# Unified domain-to-value mapping curves (`scalar-ramp`, `color-ramp`, `cubic-bezier`)
+# powering keyframe animations (`time`), scroll fades (`scroll`), 3D LOD (`distance`),
+# botanical growth (`age`), audio reactivity (`amplitude`), color gradients, thermal maps,
+# vector paths, camera trajectories, and easing curves from one pure data model.
+mark stable
+
+load @term/base/list
+  find list
+
+load ./color
+  find color
+  find interpolate-color
+
+load ./surface
+  find evaluate-easing
+
+# One `(domain -> float)` stop in a `scalar-ramp`.
+form scalar-stop
+  link at, like float
+  link value, like float
+
+# General interpolated mapping from any scalar driver (`time`, `scroll`, `distance`, `age`, `amplitude`) to `float`.
+form scalar-ramp
+  link driver, like text
+    fall 'time'
+  link easing, like text
+    fall 'linear'
+  link repeat, like text
+    fall 'clamp'
+  link stops, like list, like scalar-stop
+    fall make list
+
+# One `(domain -> color)` stop in a `color-ramp`.
+form color-stop
+  link at, like float
+  link value, like color
+
+# General interpolated mapping from any scalar driver (`position`, `temperature`, `time`, `season`) to `color`.
+form color-ramp
+  link driver, like text
+    fall 'position'
+  link easing, like text
+    fall 'linear'
+  link stops, like list, like color-stop
+    fall make list
+
+# 3D (or 2D with `z = 0.0`) point shared by paths, trajectories, stems, and camera rails.
+form point-three
+  link x, like float
+  link y, like float
+  link z, like float
+    fall 0.0
+
+# Shared cubic Bézier curve (vector path segment, motion trajectory, camera path, plant stem, easing).
+form cubic-bezier
+  link start, like point-three
+  link control-one, like point-three
+  link control-two, like point-three
+  link finish, like point-three
+
+# Construct a `scalar-stop`.
+task make-scalar-stop
+  take at, like float
+  take value, like float
+  like scalar-stop
+
+  back
+    make scalar-stop
+      bind at, at
+      bind value, value
+
+# Construct a `color-stop`.
+task make-color-stop
+  take at, like float
+  take value, like color
+  like color-stop
+
+  back
+    make color-stop
+      bind at, at
+      bind value, value
+
+# Construct a `point-three`.
+task make-point-three
+  take x, like float
+  take y, like float
+  take z, like float
+    fall 0.0
+  like point-three
+
+  back
+    make point-three
+      bind x, x
+      bind y, y
+      bind z, z
+
+# Construct a reusable symmetric `pulse` scalar ramp oscillating `low -> high -> low` over `period`.
+task make-pulse-ramp
+  take low, like float
+  take high, like float
+  take period, like float
+    fall 2.0
+  take easing, like text
+    fall 'ease-in-out'
+  like scalar-ramp
+
+  flex stops, make list
+  stops.push(make-scalar-stop(0.0, low))
+  stops.push(make-scalar-stop(multiply(period, 0.5), high))
+  stops.push(make-scalar-stop(period, low))
+
+  back
+    make scalar-ramp
+      bind driver, 'time'
+      bind easing, easing
+      bind repeat, 'forever'
+      bind stops, stops
+
+# Sample a `scalar-ramp` at any input value (supports `clamp` and `forever` looping).
+task sample-scalar-ramp
+  take ramp, like scalar-ramp
+  take input, like float
+  like float
+
+  firm count, ramp.stops.length
+
+  case is-equal(count, 0)
+    back 0.0
+
+  firm first, ramp.stops.get(0)
+  firm last, ramp.stops.get(subtract(count, 1))
+
+  case is-equal(count, 1)
+    back first.value
+
+  flex x, input
+  firm domain-span, subtract(last.at, first.at)
+
+  case and(is-equal(ramp.repeat, 'forever'), is-above(domain-span, 0.000001))
+    flex shifted, subtract(input, first.at)
+
+    walk case, is-below(shifted, 0.0)
+      save shifted, add(shifted, domain-span)
+
+    walk case, is-minimum(shifted, domain-span)
+      save shifted, subtract(shifted, domain-span)
+
+    save x, add(first.at, shifted)
+
+  case is-maximum(x, first.at)
+    back first.value
+
+  case is-minimum(x, last.at)
+    back last.value
+
+  flex index, 0
+
+  walk case, is-below(add(index, 1), count)
+    firm left, ramp.stops.get(index)
+    firm right, ramp.stops.get(add(index, 1))
+
+    case and(is-minimum(x, left.at), is-maximum(x, right.at))
+      firm segment, subtract(right.at, left.at)
+
+      case is-maximum(segment, 0.000001)
+        back right.value
+
+      firm raw-t, divide(subtract(x, left.at), segment)
+      firm eased-t, evaluate-easing(ramp.easing, raw-t)
+      back add(multiply(left.value, subtract(1.0, eased-t)), multiply(right.value, eased-t))
+
+    save index, add(index, 1)
+
+  back last.value
+
+# Sample a `color-ramp` at any input value (gradients, heatmaps, temperature-to-color, time-to-color).
+task sample-color-ramp
+  take ramp, like color-ramp
+  take input, like float
+  like color
+
+  firm count, ramp.stops.length
+  firm first, ramp.stops.get(0)
+  firm last, ramp.stops.get(subtract(count, 1))
+
+  case is-maximum(input, first.at)
+    back first.value
+
+  case is-minimum(input, last.at)
+    back last.value
+
+  flex index, 0
+
+  walk case, is-below(add(index, 1), count)
+    firm left, ramp.stops.get(index)
+    firm right, ramp.stops.get(add(index, 1))
+
+    case and(is-minimum(input, left.at), is-maximum(input, right.at))
+      firm segment, subtract(right.at, left.at)
+
+      case is-maximum(segment, 0.000001)
+        back right.value
+
+      firm raw-t, divide(subtract(input, left.at), segment)
+      firm eased-t, evaluate-easing(ramp.easing, raw-t)
+      back interpolate-color(left.value, right.value, eased-t)
+
+    save index, add(index, 1)
+
+  back last.value
+
+# Evaluate a 2D or 3D `cubic-bezier` curve at parameter `t` in `0.0..1.0`.
+task sample-cubic-bezier
+  take curve, like cubic-bezier
+  take progress, like float
+  like point-three
+
+  flex t, progress
+
+  case is-below(t, 0.0)
+    save t, 0.0
+
+  case is-above(t, 1.0)
+    save t, 1.0
+
+  firm inv, subtract(1.0, t)
+  firm w0, multiply(multiply(inv, inv), inv)
+  firm w1, multiply(3.0, multiply(multiply(inv, inv), t))
+  firm w2, multiply(3.0, multiply(inv, multiply(t, t)))
+  firm w3, multiply(multiply(t, t), t)
+
+  firm x
+    add
+      add(multiply(w0, curve.start.x), multiply(w1, curve.control-one.x))
+      add(multiply(w2, curve.control-two.x), multiply(w3, curve.finish.x))
+
+  firm y
+    add
+      add(multiply(w0, curve.start.y), multiply(w1, curve.control-one.y))
+      add(multiply(w2, curve.control-two.y), multiply(w3, curve.finish.y))
+
+  firm z
+    add
+      add(multiply(w0, curve.start.z), multiply(w1, curve.control-one.z))
+      add(multiply(w2, curve.control-two.z), multiply(w3, curve.finish.z))
+
+  back make-point-three(x, y, z)

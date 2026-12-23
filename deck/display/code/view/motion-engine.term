@@ -1,0 +1,401 @@
+# Production motion and animation runtime built explicitly on `@tool/display/view/reactive`
+# signals, `@tool/display/view/curve` ramps, and `@tool/display/view/surface` easing.
+#
+# Design laws:
+# - Static fields stay plain concrete values (`float`, `quantity`, `color`) with zero `Property<T>` union overhead.
+# - No hidden global wall clock: every `spring-driver` and `timeline-player` takes explicit `dt` or `seek(ms)`.
+# - Multi-track frames update inside a single `batch(...)` pass so subscribers run once per frame.
+mark stable
+
+load @term/base/float
+  find absolute
+
+load @term/base/list
+  find list
+
+load ./curve
+  find sample-scalar-ramp
+  find scalar-ramp
+
+load ./quantity
+  find convert-quantity
+
+load ./surface
+  find flow-binding
+  find flow-sample
+  find sample-flow-binding
+
+load ./reactive
+  find batch
+  find make-signal
+  find read-signal
+  find signal
+  find write-signal
+
+# Interruptible damped-harmonic spring driver writing to a live `signal<float>`.
+# Auto-sleeps (`settled = true`) once position and velocity are within `epsilon`.
+form spring-driver, mark shared
+  link current, like signal, like float
+  link target, like float
+  link velocity, like float
+    fall 0.0
+  link stiffness, like float
+    fall 220.0
+  link damping, like float
+    fall 24.0
+  link mass, like float
+    fall 1.0
+  link epsilon, like float
+    fall 0.001
+  link settled, like boolean
+    fall true
+
+# Create a `spring-driver` initialized at `initial` (settled until `set-spring-target` moves it).
+task make-spring-driver
+  take initial, like float
+  take stiffness, like float
+    fall 220.0
+  take damping, like float
+    fall 24.0
+  take mass, like float
+    fall 1.0
+  like spring-driver
+
+  back
+    make spring-driver
+      bind current, make-signal(initial)
+      bind target, initial
+      bind velocity, 0.0
+      bind stiffness, stiffness
+      bind damping, damping
+      bind mass, mass
+      bind epsilon, 0.001
+      bind settled, true
+
+# Retarget a running or idle spring mid-flight (preserves current velocity for smooth interruption).
+task set-spring-target
+  take driver, like spring-driver
+  take next-target, like float
+
+  save driver.target, next-target
+  save driver.settled, false
+
+# Advance a `spring-driver` by `delta-seconds` (clamped for stability, semi-implicit Euler).
+task step-spring
+  take driver, like spring-driver
+  take delta-seconds, like float
+  like float
+
+  case driver.settled
+    back read-signal(driver.current)
+
+  flex dt, delta-seconds
+
+  case is-above(dt, 0.05)
+    save dt, 0.05
+
+  case is-maximum(dt, 0.0)
+    back read-signal(driver.current)
+
+  firm pos, read-signal(driver.current)
+  firm displacement, subtract(pos, driver.target)
+  firm spring-force, multiply(multiply(-1.0, driver.stiffness), displacement)
+  firm damping-force, multiply(multiply(-1.0, driver.damping), driver.velocity)
+  firm acceleration, divide(add(spring-force, damping-force), driver.mass)
+  firm next-velocity, add(driver.velocity, multiply(acceleration, dt))
+  firm next-pos, add(pos, multiply(next-velocity, dt))
+
+  case and(is-below(absolute(subtract(next-pos, driver.target)), driver.epsilon), is-below(absolute(next-velocity), driver.epsilon))
+    save driver.velocity, 0.0
+    save driver.settled, true
+    write-signal(driver.current, driver.target)
+    back driver.target
+
+  save driver.velocity, next-velocity
+  write-signal(driver.current, next-pos)
+  back next-pos
+
+# One scheduled track inside a `timeline-player` (supports sequence, parallel, and stagger offsets).
+form timeline-track, mark shared
+  link name, like text
+  link start-milliseconds, like float
+  link duration-milliseconds, like float
+  link ramp, like scalar-ramp
+  link output, like signal, like float
+
+# Explicit, deterministic, seekable animation timeline driving N reactive `signal<float>` tracks.
+form timeline-player, mark shared
+  link time-milliseconds, like signal, like float
+  link playing, like boolean
+    fall false
+  link speed, like float
+    fall 1.0
+  link total-milliseconds, like float
+    fall 0.0
+  link tracks, like list, like timeline-track
+    fall make list
+
+# Create an empty `timeline-player` at `t = 0ms`.
+task make-timeline-player
+  like timeline-player
+
+  back
+    make timeline-player
+      bind time-milliseconds, make-signal(0.0)
+      bind playing, false
+      bind speed, 1.0
+      bind total-milliseconds, 0.0
+      bind tracks, make list
+
+# Register a track at an explicit `start-milliseconds` offset (enables parallel, sequence, and stagger).
+task add-timeline-track
+  take player, like timeline-player
+  take name, like text
+  take start-milliseconds, like float
+  take duration-milliseconds, like float
+  take ramp, like scalar-ramp
+  like signal, like float
+
+  firm initial, sample-scalar-ramp(ramp, 0.0)
+  firm out, make-signal(initial)
+  firm track
+    make timeline-track
+      bind name, name
+      bind start-milliseconds, start-milliseconds
+      bind duration-milliseconds, duration-milliseconds
+      bind ramp, ramp
+      bind output, out
+
+  player.tracks.push(track)
+
+  firm end-ms, add(start-milliseconds, duration-milliseconds)
+
+  case is-above(end-ms, player.total-milliseconds)
+    save player.total-milliseconds, end-ms
+
+  back out
+
+# Append a track sequentially right after the current end of the timeline (plus optional `gap-milliseconds`).
+task append-sequence-track
+  take player, like timeline-player
+  take name, like text
+  take duration-milliseconds, like float
+  take ramp, like scalar-ramp
+  take gap-milliseconds, like float
+    fall 0.0
+  like signal, like float
+
+  firm start-ms, add(player.total-milliseconds, gap-milliseconds)
+
+  back add-timeline-track(player, name, start-ms, duration-milliseconds, ramp)
+
+# Add `count` staggered tracks sharing one `ramp`, each delayed by `index * stagger-milliseconds`.
+task add-stagger-tracks
+  take player, like timeline-player
+  take prefix, like text
+  take count, like number
+  take start-milliseconds, like float
+  take stagger-milliseconds, like float
+  take duration-milliseconds, like float
+  take ramp, like scalar-ramp
+  like list, like signal, like float
+
+  flex outputs, make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm offset, add(start-milliseconds, multiply(index, stagger-milliseconds))
+    firm sig, add-timeline-track(player, '{prefix}-{index}', offset, duration-milliseconds, ramp)
+    outputs.push(sig)
+    save index, add(index, 1)
+
+  back outputs
+
+# Deterministically seek the entire timeline to `milliseconds` and atomically flush all tracks.
+task seek-timeline
+  take player, like timeline-player
+  take milliseconds, like float
+
+  flex clamped, milliseconds
+
+  case is-below(clamped, 0.0)
+    save clamped, 0.0
+
+  case and(is-above(player.total-milliseconds, 0.0), is-above(clamped, player.total-milliseconds))
+    save clamped, player.total-milliseconds
+
+  write-signal(player.time-milliseconds, clamped)
+
+  walk player.tracks
+    take track
+    firm local-ms, subtract(clamped, track.start-milliseconds)
+    flex normalized, 0.0
+
+    case and(is-above(track.duration-milliseconds, 0.0), is-above(local-ms, 0.0))
+      save normalized, divide(local-ms, track.duration-milliseconds)
+
+      case is-above(normalized, 1.0)
+        save normalized, 1.0
+
+    firm sampled, sample-scalar-ramp(track.ramp, normalized)
+    write-signal(track.output, sampled)
+
+# Advance a playing timeline by `delta-milliseconds` (scaled by `player.speed`, including negative reverse).
+task step-timeline
+  take player, like timeline-player
+  take delta-milliseconds, like float
+
+  case not(player.playing)
+    back
+
+  firm next-ms, add(read-signal(player.time-milliseconds), multiply(delta-milliseconds, player.speed))
+  seek-timeline(player, next-ms)
+
+# Remove a named track dynamically from a `timeline-player` and recompute `total-milliseconds`.
+task remove-timeline-track
+  take player, like timeline-player
+  take name, like text
+
+  flex remaining, make list
+  flex maximum-end, 0.0
+
+  walk player.tracks
+    take track
+
+    case is-unequal(track.name, name)
+      remaining.push(track)
+      firm end-ms, add(track.start-milliseconds, track.duration-milliseconds)
+
+      case is-above(end-ms, maximum-end)
+        save maximum-end, end-ms
+
+  save player.tracks, remaining
+  save player.total-milliseconds, maximum-end
+
+# One dynamically attached `flow` animation instance on a host node.
+form active-flow, mark shared
+  link key, like text
+  link binding, like flow-binding
+  link elapsed-milliseconds, like float
+    fall 0.0
+  link paused, like boolean
+    fall false
+
+# Dynamic animation controller for a host node: supports attach/replace by key,
+# pause/resume, explicit remove, and automatic pruning of completed `'once'` flows.
+form flow-controller, mark shared
+  link active, like list, like active-flow
+    fall make list
+  link latest, like signal, like flow-sample
+
+# Create an empty `flow-controller` (idle, zero per-frame work until a flow is attached).
+task make-flow-controller
+  like flow-controller
+
+  back
+    make flow-controller
+      bind active, make list
+      bind latest, make-signal(make flow-sample)
+
+# Attach (or restart by replacing an existing key) a `flow-binding` dynamically.
+task attach-flow
+  take controller, like flow-controller
+  take key, like text
+  take binding, like flow-binding
+
+  flex rebuilt, make list
+
+  walk controller.active
+    take entry
+    case is-unequal(entry.key, key)
+      rebuilt.push(entry)
+
+  rebuilt.push
+    make active-flow
+      bind key, key
+      bind binding, binding
+      bind elapsed-milliseconds, 0.0
+      bind paused, false
+
+  save controller.active, rebuilt
+
+# Remove an active `flow` animation dynamically by key.
+task remove-flow
+  take controller, like flow-controller
+  take key, like text
+
+  flex rebuilt, make list
+
+  walk controller.active
+    take entry
+    case is-unequal(entry.key, key)
+      rebuilt.push(entry)
+
+  save controller.active, rebuilt
+
+# Pause an active `flow` animation by key.
+task pause-flow
+  take controller, like flow-controller
+  take key, like text
+
+  walk controller.active
+    take entry
+    case is-equal(entry.key, key)
+      save entry.paused, true
+
+# Resume a paused `flow` animation by key.
+task resume-flow
+  take controller, like flow-controller
+  take key, like text
+
+  walk controller.active
+    take entry
+    case is-equal(entry.key, key)
+      save entry.paused, false
+
+# Check whether a keyed `flow` animation is currently attached.
+task has-active-flow
+  take controller, like flow-controller
+  take key, like text
+  like boolean
+
+  walk controller.active
+    take entry
+    case is-equal(entry.key, key)
+      back true
+
+  back false
+
+# Advance all active `flow` animations by `delta-milliseconds`, auto-pruning finished `'once'` flows,
+# and write the composed sample into `controller.latest`.
+task step-flows
+  take controller, like flow-controller
+  take delta-milliseconds, like float
+  take reduced-motion, like boolean
+    fall false
+  like flow-sample
+
+  case is-equal(controller.active.length, 0)
+    back read-signal(controller.latest)
+
+  flex kept, make list
+  flex composed, make flow-sample
+
+  walk controller.active
+    take entry
+
+    case not(entry.paused)
+      save entry.elapsed-milliseconds, add(entry.elapsed-milliseconds, delta-milliseconds)
+
+    firm sampled, sample-flow-binding(entry.binding, entry.elapsed-milliseconds, reduced-motion)
+    save composed, sampled
+
+    firm total-ms, add(convert-quantity(entry.binding.delay, 'ms').measure, convert-quantity(entry.binding.duration, 'ms').measure)
+    firm finished-once, and(is-equal(entry.binding.repeat, 'once'), is-minimum(entry.elapsed-milliseconds, total-ms))
+
+    case not(finished-once)
+      kept.push(entry)
+
+  save controller.active, kept
+  write-signal(controller.latest, composed)
+  back composed

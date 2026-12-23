@@ -1,0 +1,282 @@
+# Typed backend-independent `color` model supporting `#123123` hex literals,
+# true OKLCH (`oklch(0.7, 0.15, 240)`), RGB, HSL, named tokens, interpolation,
+# and CSS / linear-GPU formatting.
+mark stable
+
+load @term/base/float
+  find cosine
+  find power
+  find round
+  find sine
+  find to-number
+
+load @term/base/text
+  find rune-code-at
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+mold invalid-color, like defect
+  bind note, 'invalid color literal'
+  bind mark, 400
+  link raw, like text
+
+# Normalized sRGB RGBA color (`0.0..1.0` per channel).
+form color
+  link red, like float
+  link green, like float
+  link blue, like float
+  link alpha, like float
+    fall 1.0
+
+task clamp-unit, mark private
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+
+  case is-above(value, 1.0)
+    back 1.0
+
+  back value
+
+task linear-to-srgb-channel, mark private
+  take linear, like float
+  like float
+
+  firm clamped, clamp-unit(linear)
+
+  case is-maximum(clamped, 0.0031308)
+    back multiply(clamped, 12.92)
+
+  back subtract(multiply(1.055, power(clamped, 0.4166666666666667)), 0.055)
+
+task hex-nibble, mark private
+  take code, like number
+  like number
+
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back subtract(code, 48)
+
+  case and(is-minimum(code, 97), is-maximum(code, 102))
+    back add(subtract(code, 97), 10)
+
+  case and(is-minimum(code, 65), is-maximum(code, 70))
+    back add(subtract(code, 65), 10)
+
+  back -1
+
+task parse-hex-byte, mark private
+  take digits, like text
+  take offset, like number
+  like number
+
+  firm high, hex-nibble(rune-code-at(digits, offset))
+  firm low, hex-nibble(rune-code-at(digits, add(offset, 1)))
+
+  case or(is-below(high, 0), is-below(low, 0))
+    halt invalid-color
+      bind raw, digits
+
+  back add(multiply(high, 16), low)
+
+# Construct a `color` from normalized channels (`0.0..1.0`).
+task make-color
+  take red, like float
+  take green, like float
+  take blue, like float
+  take alpha, like float
+    fall 1.0
+  like color
+
+  back
+    make color
+      bind red, clamp-unit(red)
+      bind green, clamp-unit(green)
+      bind blue, clamp-unit(blue)
+      bind alpha, clamp-unit(alpha)
+
+# Construct a `color` from 0..255 RGB channels and optional 0..1 alpha.
+task rgb
+  take red, like number
+  take green, like number
+  take blue, like number
+  take alpha, like float
+    fall 1.0
+  like color
+
+  back
+    make-color
+      bind red, divide(red, 255.0)
+      bind green, divide(green, 255.0)
+      bind blue, divide(blue, 255.0)
+      bind alpha, alpha
+
+# Construct a `color` from perceptually uniform OKLCH (`lightness 0..1`, `chroma 0..0.4`, `hue-degrees 0..360`).
+task oklch
+  take lightness, like float
+  take chroma, like float
+  take hue-degrees, like float
+  take alpha, like float
+    fall 1.0
+  like color
+
+  firm radians, multiply(hue-degrees, 0.017453292519943295)
+  firm a, multiply(chroma, cosine(radians))
+  firm b, multiply(chroma, sine(radians))
+
+  firm l-root, add(add(lightness, multiply(0.3963377774, a)), multiply(0.2158037573, b))
+  firm m-root, subtract(subtract(lightness, multiply(0.1055613458, a)), multiply(0.0638541728, b))
+  firm s-root, subtract(subtract(lightness, multiply(0.0894841775, a)), multiply(1.2914855480, b))
+
+  firm l-val, multiply(multiply(l-root, l-root), l-root)
+  firm m-val, multiply(multiply(m-root, m-root), m-root)
+  firm s-val, multiply(multiply(s-root, s-root), s-root)
+
+  firm lin-r, add(subtract(multiply(4.0767416621, l-val), multiply(3.3077115913, m-val)), multiply(0.2309699292, s-val))
+  firm lin-g, subtract(add(multiply(-1.2684380046, l-val), multiply(2.6097574011, m-val)), multiply(0.3413193965, s-val))
+  firm lin-b, add(subtract(multiply(-0.0041960863, l-val), multiply(0.7034186147, m-val)), multiply(1.7076147010, s-val))
+
+  back
+    make-color
+      bind red, linear-to-srgb-channel(lin-r)
+      bind green, linear-to-srgb-channel(lin-g)
+      bind blue, linear-to-srgb-channel(lin-b)
+      bind alpha, alpha
+
+# Parse a `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` hex color (with or without leading `#`).
+task color-from-hex
+  take raw, like text
+  like color
+
+  firm cleaned, trim(raw)
+  flex digits, cleaned
+
+  case starts-with(cleaned, '#')
+    save digits, substring(cleaned, 1, rune-count(cleaned))
+
+  firm count, rune-count(digits)
+
+  case is-equal(count, 3)
+    firm r1, hex-nibble(rune-code-at(digits, 0))
+    firm g1, hex-nibble(rune-code-at(digits, 1))
+    firm b1, hex-nibble(rune-code-at(digits, 2))
+
+    case or(is-below(r1, 0), is-below(g1, 0), is-below(b1, 0))
+      halt invalid-color
+        bind raw, raw
+
+    back rgb(multiply(r1, 17), multiply(g1, 17), multiply(b1, 17), 1.0)
+
+  case is-equal(count, 4)
+    firm r1, hex-nibble(rune-code-at(digits, 0))
+    firm g1, hex-nibble(rune-code-at(digits, 1))
+    firm b1, hex-nibble(rune-code-at(digits, 2))
+    firm a1, hex-nibble(rune-code-at(digits, 3))
+
+    case or(is-below(r1, 0), is-below(g1, 0), is-below(b1, 0), is-below(a1, 0))
+      halt invalid-color
+        bind raw, raw
+
+    back rgb(multiply(r1, 17), multiply(g1, 17), multiply(b1, 17), divide(multiply(a1, 17), 255.0))
+
+  case is-equal(count, 6)
+    firm r-byte, parse-hex-byte(digits, 0)
+    firm g-byte, parse-hex-byte(digits, 2)
+    firm b-byte, parse-hex-byte(digits, 4)
+
+    back rgb(r-byte, g-byte, b-byte, 1.0)
+
+  case is-equal(count, 8)
+    firm r-byte, parse-hex-byte(digits, 0)
+    firm g-byte, parse-hex-byte(digits, 2)
+    firm b-byte, parse-hex-byte(digits, 4)
+    firm a-byte, parse-hex-byte(digits, 6)
+
+    back rgb(r-byte, g-byte, b-byte, divide(a-byte, 255.0))
+
+  halt invalid-color
+    bind raw, raw
+
+# Parse a named ClueSurf / CSS color token (compiled via `role color` validation).
+task color-from-name
+  take name, like text
+  like color
+
+  firm lowered, to-lower-case(trim(name))
+
+  case starts-with(lowered, '#')
+    back color-from-hex(lowered)
+
+  sift lowered
+    case 'transparent'
+      back make-color(0.0, 0.0, 0.0, 0.0)
+    case 'white'
+      back color-from-hex('#ffffff')
+    case 'black'
+      back color-from-hex('#000000')
+    case 'red'
+      back color-from-hex('#ef4444')
+    case 'zinc-50'
+      back color-from-hex('#fafafa')
+    case 'zinc-100'
+      back color-from-hex('#f4f4f5')
+    case 'zinc-200'
+      back color-from-hex('#e4e4e7')
+    case 'zinc-400'
+      back color-from-hex('#a1a1aa')
+    case 'zinc-500'
+      back color-from-hex('#71717a')
+    case 'zinc-800'
+      back color-from-hex('#27272a')
+    case 'zinc-900'
+      back color-from-hex('#18181b')
+    case 'zinc-950'
+      back color-from-hex('#09090b')
+    case 'emerald-500'
+      back color-from-hex('#10b981')
+    case 'blue-500'
+      back color-from-hex('#3b82f6')
+    case 'blue-600'
+      back color-from-hex('#2563eb')
+    case 'violet-500'
+      back color-from-hex('#8b5cf6')
+    case 'rose-500'
+      back color-from-hex('#f43f5e')
+    miss
+      halt invalid-color
+        bind raw, name
+
+# Linearly interpolate between two colors at `t` (`0.0..1.0`) for transitions and `flow` animations.
+task interpolate-color
+  take start, like color
+  take finish, like color
+  take progress, like float
+  like color
+
+  firm t, clamp-unit(progress)
+  firm inv, subtract(1.0, t)
+
+  back
+    make-color
+      bind red, add(multiply(start.red, inv), multiply(finish.red, t))
+      bind green, add(multiply(start.green, inv), multiply(finish.green, t))
+      bind blue, add(multiply(start.blue, inv), multiply(finish.blue, t))
+      bind alpha, add(multiply(start.alpha, inv), multiply(finish.alpha, t))
+
+# Format a `color` as CSS `rgb(...)` or `rgba(...)`.
+task format-css-color
+  take value, like color
+  like text
+
+  firm r, to-number(round(multiply(value.red, 255.0)))
+  firm g, to-number(round(multiply(value.green, 255.0)))
+  firm b, to-number(round(multiply(value.blue, 255.0)))
+
+  case is-below(value.alpha, 0.999)
+    back 'rgba({r}, {g}, {b}, {value.alpha})'
+
+  back 'rgb({r}, {g}, {b})'
