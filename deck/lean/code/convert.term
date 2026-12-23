@@ -1,0 +1,280 @@
+# High-level end-to-end conversion entrypoints for `@tool/lean`:
+#
+# - `convert-lean-ndjson-to-term`: NDJSON 3.1.0 -> Term 4.0 text
+# - `convert-lean-ndjson-with-controls`: NDJSON 3.1.0 -> Term 4.0
+#   module + automatic negative-control twin module + `lace` texts
+# - `inspect-lean-export-summary`: zero-emission structural and
+#   transitive axiom summary of a `lean4export` NDJSON stream
+# - `convert-lean-ndjson-batch`: batch multi-module conversion
+# - `convert-lean-surface-module-to-term`: decoupled surface IR
+#   -> Term 4.0 bundle
+mark stable
+
+load @term/base/list
+  find list
+
+load ./emit
+  find emit-term-control-module
+  find emit-term-module
+
+load ./ir
+  find lean-axiom-mask
+  find lean-decl
+  find lean-export-env
+  find lean-provenance
+
+load ./ndjson
+  find read-lean-ndjson
+  find resolve-lean-name-text
+
+load ./perturbation
+  find generate-negative-controls
+
+load ./translate
+  find lean-surface-module
+  find term-module-output
+  find term-translation-options
+  find translate-lean-export-env-with-options
+  find translate-lean-surface-module
+
+# ---- Bundle & Summary Forms ----
+
+# Complete output produced for one converted Lean 4 module,
+# pairing the translated Term 4.0 module and source text with
+# its automatic negative-control suite.
+form lean-conversion-bundle
+  link module, like term-module-output
+  link term-source, like text
+  link control-module, like term-module-output
+  link control-source, like text
+
+# Concise diagnostic summary of a decoded `lean4export` NDJSON
+# stream, including declaration breakdowns and transitive axioms.
+form lean-export-summary
+  link provenance, like lean-provenance
+  link name-count, like number
+  link level-count, like number
+  link expression-count, like number
+  link declaration-count, like number
+  link axiom-count, like number
+  link definition-count, like number
+  link opaque-count, like number
+  link theorem-count, like number
+  link quotient-count, like number
+  link inductive-count, like number
+  link constructor-count, like number
+  link recursor-count, like number
+  link transitive-axioms, like lean-axiom-mask
+  link declaration-names, like list, like text
+
+# One input unit for `convert-lean-ndjson-batch`.
+form lean-batch-entry
+  link module-name, like text
+  link source-locus, like text
+  link ndjson-source, like text
+
+# ---- End-to-End Conversion Entrypoints ----
+
+# Parse `ndjson-source`, translate it with `options`, and emit
+# deterministic Term 4.0 source text via declarative `lace`.
+task convert-lean-ndjson-to-term
+  take ndjson-source, like text
+  take options, like term-translation-options
+  like text
+
+  firm environment, read-lean-ndjson(ndjson-source)
+
+  firm module
+    translate-lean-export-env-with-options
+      bind environment, environment
+      bind options, options
+
+  back emit-term-module(module)
+
+# Parse `ndjson-source`, translate it with `options`, generate
+# its negative-control twin module, and emit both `.term` texts.
+task convert-lean-ndjson-with-controls
+  take ndjson-source, like text
+  take options, like term-translation-options
+  like lean-conversion-bundle
+
+  firm environment, read-lean-ndjson(ndjson-source)
+
+  firm module
+    translate-lean-export-env-with-options
+      bind environment, environment
+      bind options, options
+
+  firm control-module, generate-negative-controls(module)
+  firm term-source, emit-term-module(module)
+  firm control-source, emit-term-control-module(control-module)
+
+  back
+    make lean-conversion-bundle
+      bind module, module
+      bind term-source, term-source
+      bind control-module, control-module
+      bind control-source, control-source
+
+# Parse `ndjson-source` and return a structural and transitive
+# axiom summary without emitting Term 4.0 source text.
+task inspect-lean-export-summary
+  take ndjson-source, like text
+  like lean-export-summary
+
+  firm environment, read-lean-ndjson(ndjson-source)
+
+  firm summary-options
+    make term-translation-options
+      bind module-name, 'inspect'
+      bind source-locus, ''
+      bind source-commit, ''
+      bind source-license, ''
+      bind reject-sorry, false
+      bind reject-classical, false
+      bind reject-unsafe, false
+      bind skip-internal-helpers, false
+
+  firm translated
+    translate-lean-export-env-with-options
+      bind environment, environment
+      bind options, summary-options
+
+  flex axiom-count, 0
+  flex definition-count, 0
+  flex opaque-count, 0
+  flex theorem-count, 0
+  flex quotient-count, 0
+  flex inductive-count, 0
+  flex constructor-count, 0
+  flex recursor-count, 0
+
+  flex declaration-names, like list, like text
+    make list
+
+  walk environment.decls
+    take declaration
+
+    sift declaration
+      case lean-decl-axiom
+        take name-index
+
+        save axiom-count, add(axiom-count, 1)
+        declaration-names.push(resolve-lean-name-text(environment, name-index))
+      case lean-decl-definition
+        take name-index
+
+        save definition-count, add(definition-count, 1)
+        declaration-names.push(resolve-lean-name-text(environment, name-index))
+      case lean-decl-opaque
+        take name-index
+
+        save opaque-count, add(opaque-count, 1)
+        declaration-names.push(resolve-lean-name-text(environment, name-index))
+      case lean-decl-theorem
+        take name-index
+
+        save theorem-count, add(theorem-count, 1)
+        declaration-names.push(resolve-lean-name-text(environment, name-index))
+      case lean-decl-quotient
+        take name-index
+
+        save quotient-count, add(quotient-count, 1)
+        declaration-names.push(resolve-lean-name-text(environment, name-index))
+      case lean-decl-inductive
+        take types
+        take constructors
+        take recursors
+
+        save inductive-count, add(inductive-count, types.length)
+        save constructor-count, add(constructor-count, constructors.length)
+        save recursor-count, add(recursor-count, recursors.length)
+
+        walk types
+          take inductive-value
+
+          declaration-names.push
+            resolve-lean-name-text(environment, inductive-value.name-index)
+      case lean-decl-constructor
+        take value, name ctor-value
+
+        save constructor-count, add(constructor-count, 1)
+        declaration-names.push(resolve-lean-name-text(environment, ctor-value.name-index))
+      case lean-decl-recursor
+        take value, name rec-value
+
+        save recursor-count, add(recursor-count, 1)
+        declaration-names.push(resolve-lean-name-text(environment, rec-value.name-index))
+
+  back
+    make lean-export-summary
+      bind provenance, environment.provenance
+      bind name-count, environment.name-count
+      bind level-count, environment.level-count
+      bind expression-count, environment.expr-count
+      bind declaration-count, environment.decls.length
+      bind axiom-count, axiom-count
+      bind definition-count, definition-count
+      bind opaque-count, opaque-count
+      bind theorem-count, theorem-count
+      bind quotient-count, quotient-count
+      bind inductive-count, inductive-count
+      bind constructor-count, constructor-count
+      bind recursor-count, recursor-count
+      bind transitive-axioms, translated.module-axioms
+      bind declaration-names, declaration-names
+
+# Convert a batch of `lean-batch-entry` modules using shared
+# policy flags while overriding each entry's module name and
+# source locus.
+task convert-lean-ndjson-batch
+  take entries, like list, like lean-batch-entry
+  take base-options, like term-translation-options
+  like list, like lean-conversion-bundle
+
+  flex bundles, like list, like lean-conversion-bundle
+    make list
+
+  walk entries
+    take entry
+
+    firm entry-options
+      make term-translation-options
+        bind module-name, entry.module-name
+        bind source-locus, entry.source-locus
+        bind source-commit, base-options.source-commit
+        bind source-license, base-options.source-license
+        bind reject-sorry, base-options.reject-sorry
+        bind reject-classical, base-options.reject-classical
+        bind reject-unsafe, base-options.reject-unsafe
+        bind skip-internal-helpers, base-options.skip-internal-helpers
+
+    bundles.push
+      convert-lean-ndjson-with-controls
+        bind ndjson-source, entry.ndjson-source
+        bind options, entry-options
+
+  back bundles
+
+# Convert a decoupled `lean-surface-module` into a complete
+# `lean-conversion-bundle` with negative controls.
+task convert-lean-surface-module-to-term
+  take surface-module, like lean-surface-module
+  take options, like term-translation-options
+  like lean-conversion-bundle
+
+  firm module
+    translate-lean-surface-module
+      bind surface-module, surface-module
+      bind options, options
+
+  firm control-module, generate-negative-controls(module)
+  firm term-source, emit-term-module(module)
+  firm control-source, emit-term-control-module(control-module)
+
+  back
+    make lean-conversion-bundle
+      bind module, module
+      bind term-source, term-source
+      bind control-module, control-module
+      bind control-source, control-source
