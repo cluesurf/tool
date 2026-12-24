@@ -9,9 +9,11 @@ type NodeWebsocketModuleBuiltin = {
 }
 
 type NodeWebsocketIncoming = {
+  method?: string
   url?: string
   headers?: { host?: string }
   rawHeaders?: string[]
+  socket?: { encrypted?: boolean }
 }
 
 type NodeWebsocketRawSocket = {
@@ -43,11 +45,24 @@ type NodeWebsocketServerInstance = {
   ) => void
 }
 
-type NodeWebsocketServerConstructor = new (options: { noServer: boolean }) => NodeWebsocketServerInstance
+type NodeWebsocketServerConstructor = new (options: {
+  noServer: boolean
+  maxPayload?: number
+}) => NodeWebsocketServerInstance
 
 type NodeWebsocketPackage = {
   WebSocketServer?: NodeWebsocketServerConstructor
   default?: { WebSocketServer?: NodeWebsocketServerConstructor }
+}
+
+const DEFAULT_MAX_WS_PAYLOAD_BYTES = 1024 * 1024
+
+function sanitizeUpgradeReason(reason: string): string {
+  const cleaned = String(reason ?? '')
+    .replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ')
+    .trim()
+    .slice(0, 128)
+  return cleaned || 'Bad Request'
 }
 
 const nodeWebsocket = (() => {
@@ -84,7 +99,7 @@ const nodeWebsocket = (() => {
         if (typeof ServerCtor !== 'function') {
           throw new Error("The 'ws' package did not expose WebSocketServer")
         }
-        wss = new ServerCtor({ noServer: true })
+        wss = new ServerCtor({ noServer: true, maxPayload: DEFAULT_MAX_WS_PAYLOAD_BYTES })
         return wss
       }
       httpServer.on('upgrade', (incoming, socket, head) => {
@@ -103,8 +118,11 @@ const nodeWebsocket = (() => {
 
     rejectUpgrade: (rawSocket: unknown, status: number, reason: string): void => {
       const socket = rawSocket as NodeWebsocketRawSocket
+      const safeStatus =
+        Number.isInteger(status) && status >= 100 && status <= 599 ? status : 400
+      const safeReason = sanitizeUpgradeReason(reason)
       try {
-        socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`)
+        socket.write(`HTTP/1.1 ${safeStatus} ${safeReason}\r\nConnection: close\r\n\r\n`)
         socket.destroy()
       } catch {
         // Socket already closed.
@@ -114,18 +132,27 @@ const nodeWebsocket = (() => {
     incomingAddress: (incoming: unknown): URL => {
       const req = incoming as NodeWebsocketIncoming
       const path = req.url || '/'
+      const scheme = req.socket?.encrypted ? 'https' : 'http'
       try {
         if (/^https?:\/\//.test(path)) {
           return new URL(path)
         }
         const host = String(req.headers?.host || 'localhost')
         if (/[\r\n\0\s@\/\\]/.test(host)) {
-          return new URL('http://localhost/')
+          return new URL(`${scheme}://localhost/`)
         }
-        return new URL(path.startsWith('/') && !path.startsWith('//') ? path : '/', `http://${host}`)
+        return new URL(path.startsWith('/') && !path.startsWith('//') ? path : '/', `${scheme}://${host}`)
       } catch {
-        return new URL('http://localhost/')
+        return new URL(`${scheme}://localhost/`)
       }
+    },
+
+    addressHref: (address: unknown): string => {
+      return (address as URL).href
+    },
+
+    incomingMethod: (incoming: unknown): string => {
+      return String((incoming as NodeWebsocketIncoming).method ?? 'GET')
     },
 
     addressPath: (address: unknown): string => {

@@ -4,6 +4,15 @@
 # agent loop with cycle detection and budget enforcement.
 mark stable
 
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/confined-directory
+  find normalize-confined-path
+  find open-confined-directory
+  find resolve-confined-path
+
 load @fate/base/float
   find to-decimal
 
@@ -23,10 +32,13 @@ load @fate/base/result
 
 load @fate/base/text
   find contains
+  find index-of
   find lower
+  find rune-code-at
   find rune-count
   find split
   find starts-with
+  find substring
   find trim
 
 load @tool/intelligence/base/fault
@@ -35,6 +47,11 @@ load @tool/intelligence/base/fault
   find intelligence-fault
   find issue, name make-fault
   find safe-divide
+
+load ../base/network-guard
+  find extract-canonical-host
+  find has-control-character
+  find matches-allowed-host
 
 load @tool/intelligence/language-model/inference
   find chat-message
@@ -65,6 +82,26 @@ form tool-call
     fall make none
   link target-host, like maybe, like text
     fall make none
+  link approved, like boolean
+    fall false
+
+# Validated typed invocation input delivered to tool handlers
+# after `check-sandbox` succeeds so handlers always receive the
+# exact canonical path/host verified by policy (zero argument
+# decoupling).
+form validated-tool-request
+  link call-identifier, like text
+  link tool-name, like text
+  link capability, like tool-capability
+  link argument-text, like text
+  link target-path, like maybe, like text
+    fall make none
+  link target-host, like maybe, like text
+    fall make none
+  link maximum-memory-megabytes, like number
+    fall 512
+  link timeout-milliseconds, like number
+    fall 15000
 
 # Output returned from invoking a registered tool.
 form tool-output
@@ -73,24 +110,71 @@ form tool-output
   link content, like text
   link succeeded, like boolean
 
+# Handler dispatch mode stored inside `registered-tool`.
+form tool-handler
+  case text-handler
+    link execute
+      like task
+        take argument-text, like text
+        like result
+          like text
+          like text
+  case typed-handler
+    link execute
+      like task
+        take request, like validated-tool-request
+        like result
+          like text
+          like text
+
 # Bound handler entry inside a `tool-registry`.
 form registered-tool
   link definition, like tool-definition
-  link handler
-    like task
-      take argument-text, like text
-      like result
-        like text
-        like text
+  link handler, like tool-handler
 
-# Registry of typed callable tools.
+# Fail-closed default sandbox policy denying all file, network,
+# and shell capabilities unless explicitly granted.
+task make-default-deny-policy
+  like sandbox-policy
+
+  flex empty-read, like list, like text
+    make list
+  flex empty-write, like list, like text
+    make list
+  flex empty-hosts, like list, like text
+    make list
+  flex empty-denied, like list, like text
+    make list
+
+  back
+    make sandbox-policy
+      bind allow-read-prefixes, empty-read
+      bind allow-write-prefixes, empty-write
+      bind allow-hosts, empty-hosts
+      bind allow-shell, false
+      bind denied-patterns, empty-denied
+      bind maximum-memory-megabytes, 512
+      bind timeout-milliseconds, 15000
+
+# Registry of typed callable tools with mandatory sandbox policy
+# gating on every invocation.
 form tool-registry, mark shared
   link tools
     like hash
       like text
       like registered-tool
+  link default-policy, like maybe, like sandbox-policy
+    fall make none
 
-  # Register a tool definition and its handler task.
+  # Attach a default `sandbox-policy` enforced by `invoke`.
+  task set-policy
+    take self
+    take policy, like sandbox-policy
+    like void
+
+    save self.default-policy, make some, bind value, policy
+
+  # Register a tool definition and its legacy string handler task.
   task register
     take self
     take definition, like tool-definition
@@ -105,7 +189,31 @@ form tool-registry, mark shared
     self.tools.set definition.name
       make registered-tool
         bind definition, definition
-        bind handler, handler
+        bind handler
+          make tool-handler.text-handler
+            bind execute, handler
+
+    back true
+
+  # Register a tool definition and a typed handler receiving the
+  # canonicalized `validated-tool-request`.
+  task register-typed
+    take self
+    take definition, like tool-definition
+    take handler
+      like task
+        take request, like validated-tool-request
+        like result
+          like text
+          like text
+    like boolean
+
+    self.tools.set definition.name
+      make registered-tool
+        bind definition, definition
+        bind handler
+          make tool-handler.typed-handler
+            bind execute, handler
 
     back true
 
@@ -138,9 +246,12 @@ form tool-registry, mark shared
 
     back defs
 
-  # Invoke a registered tool directly by `request`.
-  task invoke
+  # Invoke a registered tool gated by `policy`, enforcing
+  # `check-sandbox` and delivering canonicalized targets to the
+  # handler.
+  task invoke-with-policy
     take self
+    take policy, like sandbox-policy
     take request, like tool-call
     like tool-output
 
@@ -153,8 +264,74 @@ form tool-registry, mark shared
           bind succeeded, false
 
     firm entry, self.tools.get(request.tool-name)
-    firm handler-fn, entry.handler
-    firm outcome, call handler-fn, request.argument-text
+    firm verdict, check-sandbox(policy, entry.definition, request)
+
+    case not(verdict.permitted)
+      back
+        make tool-output
+          bind call-identifier, request.call-identifier
+          bind tool-name, request.tool-name
+          bind content, 'sandbox blocked: {verdict.reason}'
+          bind succeeded, false
+
+    firm empty-target, like maybe, like text
+      make none
+    firm validated-path
+      sift entry.definition.capability
+        case read-file
+          verdict.validated-target
+        case write-file
+          verdict.validated-target
+        miss
+          empty-target
+    firm validated-host
+      sift entry.definition.capability
+        case network
+          verdict.validated-target
+        miss
+          empty-target
+    firm effective-argument
+      sift entry.definition.capability
+        case read-file
+          sift validated-path
+            case some
+              take resolved
+              resolved
+            case none
+              request.argument-text
+        case network
+          fork
+            case is-absent(trim(request.argument-text))
+              sift validated-host
+                case some
+                  take host
+                  host
+                case none
+                  request.argument-text
+            miss
+              request.argument-text
+        miss
+          request.argument-text
+
+    firm validated-request
+      make validated-tool-request
+        bind call-identifier, request.call-identifier
+        bind tool-name, request.tool-name
+        bind capability, entry.definition.capability
+        bind argument-text, effective-argument
+        bind target-path, validated-path
+        bind target-host, validated-host
+        bind maximum-memory-megabytes, policy.maximum-memory-megabytes
+        bind timeout-milliseconds, policy.timeout-milliseconds
+
+    firm outcome
+      sift entry.handler
+        case text-handler
+          take execute
+          call execute, effective-argument
+        case typed-handler
+          take execute
+          call execute, validated-request
 
     sift outcome
       case okay
@@ -173,6 +350,23 @@ form tool-registry, mark shared
             bind content, outcome.value
             bind succeeded, false
 
+  # Invoke a registered tool gated by `self.default-policy` (or
+  # a fail-closed deny-all policy when no policy is attached).
+  task invoke
+    take self
+    take request, like tool-call
+    like tool-output
+
+    firm effective-policy
+      sift self.default-policy
+        case some
+          take attached
+          attached
+        case none
+          make-default-deny-policy()
+
+    back self.invoke-with-policy(effective-policy, request)
+
 # Fail-closed capability sandbox policy governing tool
 # execution.
 form sandbox-policy
@@ -187,10 +381,13 @@ form sandbox-policy
   link timeout-milliseconds, like number
     fall 15000
 
-# Sandbox check outcome.
+# Sandbox check outcome carrying the canonicalized target path or
+# host when permitted.
 form sandbox-verdict
   link permitted, like boolean
   link reason, like text
+  link validated-target, like maybe, like text
+    fall make none
 
 # Working memory holding a pinned system prompt and a
 # token-budgeted sliding window of recent messages.
@@ -471,24 +668,212 @@ task estimate-messages-tokens, mark private
 
   back total
 
-# Check if `path` starts with any prefix in `prefixes`.
-task matches-any-prefix, mark private
+# True when `path` begins with a Windows drive prefix (`C:`).
+task has-windows-drive-prefix, mark private
   take path, like text
-  take prefixes, like list, like text
   like boolean
 
+  case is-below(rune-count(path), 2)
+    back false
+
+  firm first, rune-code-at(path, 0)
+  firm second, rune-code-at(path, 1)
+  firm is-letter
+    or
+      and(is-minimum(first, 65), is-maximum(first, 90))
+      and(is-minimum(first, 97), is-maximum(first, 122))
+
+  back and(is-letter, is-equal(second, 58))
+
+# Lexically normalize a slash-delimited path while rejecting NUL,
+# control bytes, backslashes, drive prefixes, and any `..`
+# traversal segment.
+task canonicalize-sandbox-path, mark private
+  take raw-path, like text
+  like result
+    like text
+    like text
+
+  firm trimmed, trim(raw-path)
+
+  case
+    or
+      is-absent(trimmed)
+      has-control-character(trimmed)
+      contains(trimmed, '\\')
+      has-windows-drive-prefix(trimmed)
+
+    back make error, bind value, 'path contains forbidden characters or drive prefix'
+
+  firm is-absolute, starts-with(trimmed, '/')
+  firm parts, split(trimmed, '/')
+  flex clean-parts, like list, like text
+    make list
   flex index, 0
-  firm total, prefixes.length
+  firm total, parts.length
 
   walk case, is-below(index, total)
-    case starts-with(path, get(prefixes, index))
-      back true
+    firm part, get(parts, index)
+
+    case is-equal(part, '..')
+      back make error, bind value, 'path must not contain parent traversal segments'
+
+    case and(is-present(part), is-unequal(part, '.'))
+      clean-parts.push(part)
 
     save index, add(index, 1)
 
-  back false
+  firm joined, clean-parts.join('/')
 
-# Create an empty `tool-registry`.
+  case is-absolute
+    case is-absent(joined)
+      back make okay, bind value, '/'
+
+    back make okay, bind value, '/{joined}'
+
+  case is-absent(joined)
+    back make error, bind value, 'path resolves to empty relative path'
+
+  back make okay, bind value, joined
+
+# Confine `raw-path` strictly inside one of `allowed-prefixes`
+# using segment-boundary matching, `@fate/base/confined-directory`
+# lexical normalization, and on-disk symlink resolution when the
+# allowed root exists on disk.
+task resolve-sandbox-path
+  take raw-path, like text
+  take allowed-prefixes, like list, like text
+  like result
+    like text
+    like text
+
+  firm target-outcome, canonicalize-sandbox-path(raw-path)
+  firm clean-target
+    sift target-outcome
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make error, bind value, reason
+
+  flex index, 0
+  firm total, allowed-prefixes.length
+
+  walk case, is-below(index, total)
+    firm prefix-outcome, canonicalize-sandbox-path(get(allowed-prefixes, index))
+
+    sift prefix-outcome
+      case error
+        take ignored
+        read ignored
+      case okay
+        take clean-prefix
+        flex matched, false
+        flex relative-suffix, ''
+
+        fork
+          case is-equal(clean-target, clean-prefix)
+            save matched, true
+          miss
+            fork
+              case and(is-equal(clean-prefix, '/'), starts-with(clean-target, '/'))
+                save matched, true
+                save relative-suffix, substring(clean-target, 1, rune-count(clean-target))
+              miss
+                case starts-with(clean-target, '{clean-prefix}/')
+                  save matched, true
+                  save relative-suffix
+                    substring(clean-target, add(rune-count(clean-prefix), 1), rune-count(clean-target))
+
+        case matched
+          case is-present(relative-suffix)
+            firm lexical, normalize-confined-path(clean-prefix, relative-suffix)
+
+            case or(not(lexical.ok), lexical.escapes-root)
+              back make error, bind value, 'path failed lexical confinement: {lexical.reason}'
+
+          firm opened, open-confined-directory(clean-prefix)
+
+          fork
+            case opened.ok
+              fork
+                case is-absent(relative-suffix)
+                  back make okay, bind value, opened.directory.root-path
+                miss
+                  firm resolved, resolve-confined-path(opened.directory, relative-suffix)
+
+                  case not(resolved.ok)
+                    back make error, bind value, 'path failed confined directory check: {resolved.code}'
+
+                  back make okay, bind value, resolved.path
+            miss
+              case is-equal(opened.code, 'missing-root')
+                back make okay, bind value, clean-target
+
+              back make error, bind value, 'sandbox root invalid: {opened.code}'
+
+    save index, add(index, 1)
+
+  back make error, bind value, 'path outside sandbox allowlist: {raw-path}'
+
+# Extract canonical host from a URL embedded in `argument-text` if
+# `://` is present; returns `''` when no URL scheme appears, or
+# `'__invalid__'` when a URL scheme is malformed.
+task extract-embedded-url-host, mark private
+  take argument-text, like text
+  like text
+
+  firm trimmed, trim(argument-text)
+  firm scheme-at, index-of(trimmed, '://')
+
+  case is-below(scheme-at, 0)
+    back ''
+
+  firm after, substring(trimmed, add(scheme-at, 3), rune-count(trimmed))
+  firm slash-at, index-of(after, '/')
+  firm query-at, index-of(after, '?')
+  firm hash-at, index-of(after, '#')
+  flex end-at, rune-count(after)
+
+  case and(is-minimum(slash-at, 0), is-below(slash-at, end-at))
+    save end-at, slash-at
+  case and(is-minimum(query-at, 0), is-below(query-at, end-at))
+    save end-at, query-at
+  case and(is-minimum(hash-at, 0), is-below(hash-at, end-at))
+    save end-at, hash-at
+
+  firm authority, substring(after, 0, end-at)
+  firm canonical, extract-canonical-host(authority)
+
+  case is-absent(canonical)
+    back '__invalid__'
+
+  back canonical
+
+# Check whether `value` matches any non-empty `denied-patterns`
+# entry (case-insensitively).
+task find-denied-pattern-match, mark private
+  take value, like text
+  take denied-patterns, like list, like text
+  like text
+
+  firm lowered, lower(value)
+  flex index, 0
+  firm total, denied-patterns.length
+
+  walk case, is-below(index, total)
+    firm pattern, lower(get(denied-patterns, index))
+
+    case and(is-present(pattern), contains(lowered, pattern))
+      back pattern
+
+    save index, add(index, 1)
+
+  back ''
+
+# Create an empty `tool-registry` with a fail-closed deny-all
+# default policy.
 task make-tool-registry
   like tool-registry
 
@@ -498,7 +883,10 @@ task make-tool-registry
       like registered-tool
     make hash
 
-  back make tool-registry, bind tools, tools
+  back
+    make tool-registry
+      bind tools, tools
+      bind default-policy, make none
 
 # Create a `working-memory` with a pinned system prompt and
 # budget.
@@ -539,31 +927,90 @@ task make-semantic-memory
   back make semantic-memory, bind facts, facts
 
 # Enforce a fail-closed `sandbox-policy` on a `tool-definition`
-# and `tool-call` before execution.
+# and `tool-call` before execution, canonicalizing file paths via
+# `confined-directory`, checking exact/leading-dot host allowlists
+# plus SSRF blocking, enforcing `requires-approval`, verifying
+# resource bounds, and preventing argument decoupling.
 task check-sandbox
   take policy, like sandbox-policy
   take definition, like tool-definition
   take request, like tool-call
   like sandbox-verdict
 
-  firm lowered-arg, lower(request.argument-text)
-  flex deny-index, 0
-  firm deny-count, policy.denied-patterns.length
+  case
+    or
+      is-maximum(policy.maximum-memory-megabytes, 0)
+      is-above(policy.maximum-memory-megabytes, 65536)
 
-  walk case, is-below(deny-index, deny-count)
-    firm pattern, lower(get(policy.denied-patterns, deny-index))
+    back
+      make sandbox-verdict
+        bind permitted, false
+        bind reason, 'sandbox policy maximum-memory-megabytes must be between 1 and 65536'
 
-    case
-      and
-        is-present(pattern)
-        contains(lowered-arg, pattern)
+  case
+    or
+      is-maximum(policy.timeout-milliseconds, 0)
+      is-above(policy.timeout-milliseconds, 3600000)
 
-      back
-        make sandbox-verdict
-          bind permitted, false
-          bind reason, 'argument matched denied sandbox pattern: {pattern}'
+    back
+      make sandbox-verdict
+        bind permitted, false
+        bind reason, 'sandbox policy timeout-milliseconds must be between 1 and 3600000'
 
-    save deny-index, add(deny-index, 1)
+  firm memory-bytes-cap, multiply(policy.maximum-memory-megabytes, 1048576)
+  firm effective-arg-cap
+    fork
+      case is-below(memory-bytes-cap, 16777216)
+        memory-bytes-cap
+      miss
+        16777216
+  firm arg-bytes, bytes-length(bytes-from-text(request.argument-text))
+
+  case is-above(arg-bytes, effective-arg-cap)
+    back
+      make sandbox-verdict
+        bind permitted, false
+        bind reason, 'tool argument size exceeds sandbox memory budget'
+
+  firm arg-denied, find-denied-pattern-match(request.argument-text, policy.denied-patterns)
+
+  case is-present(arg-denied)
+    back
+      make sandbox-verdict
+        bind permitted, false
+        bind reason, 'argument matched denied sandbox pattern: {arg-denied}'
+
+  sift request.target-path
+    case some
+      take raw-target
+      firm target-denied, find-denied-pattern-match(raw-target, policy.denied-patterns)
+
+      case is-present(target-denied)
+        back
+          make sandbox-verdict
+            bind permitted, false
+            bind reason, 'target-path matched denied sandbox pattern: {target-denied}'
+    case none
+      void
+
+  sift request.target-host
+    case some
+      take raw-host
+      firm host-denied, find-denied-pattern-match(raw-host, policy.denied-patterns)
+
+      case is-present(host-denied)
+        back
+          make sandbox-verdict
+            bind permitted, false
+            bind reason, 'target-host matched denied sandbox pattern: {host-denied}'
+    case none
+      void
+
+  case and(definition.requires-approval, not(request.approved))
+    back
+      make sandbox-verdict
+        bind permitted, false
+        bind reason, 'tool requires explicit approval before execution'
 
   sift definition.capability
     case pure
@@ -578,6 +1025,12 @@ task check-sandbox
           make sandbox-verdict
             bind permitted, false
             bind reason, 'shell execution disabled by sandbox policy'
+
+      case has-control-character(request.argument-text)
+        back
+          make sandbox-verdict
+            bind permitted, false
+            bind reason, 'shell argument must not contain control characters'
 
       back
         make sandbox-verdict
@@ -594,18 +1047,35 @@ task check-sandbox
 
         case some
           take value, name target
+          firm resolved, resolve-sandbox-path(target, policy.allow-read-prefixes)
 
-          fork
-            case matches-any-prefix(target, policy.allow-read-prefixes)
+          sift resolved
+            case error
+              take reason
+              back
+                make sandbox-verdict
+                  bind permitted, false
+                  bind reason, 'read path outside sandbox allowlist: {reason}'
+            case okay
+              take canonical-path
+              firm trimmed-arg, trim(request.argument-text)
+
+              case
+                and
+                  is-present(trimmed-arg)
+                  is-unequal(trimmed-arg, trim(target))
+                  is-unequal(trimmed-arg, canonical-path)
+
+                back
+                  make sandbox-verdict
+                    bind permitted, false
+                    bind reason, 'read-file argument-text must match validated target-path'
+
               back
                 make sandbox-verdict
                   bind permitted, true
                   bind reason, 'read path permitted'
-            miss
-              back
-                make sandbox-verdict
-                  bind permitted, false
-                  bind reason, 'read path outside sandbox allowlist: {target}'
+                  bind validated-target, make some, bind value, canonical-path
 
     case write-file
       sift request.target-path
@@ -617,18 +1087,22 @@ task check-sandbox
 
         case some
           take value, name target
+          firm resolved, resolve-sandbox-path(target, policy.allow-write-prefixes)
 
-          fork
-            case matches-any-prefix(target, policy.allow-write-prefixes)
+          sift resolved
+            case error
+              take reason
+              back
+                make sandbox-verdict
+                  bind permitted, false
+                  bind reason, 'write path outside sandbox allowlist: {reason}'
+            case okay
+              take canonical-path
               back
                 make sandbox-verdict
                   bind permitted, true
                   bind reason, 'write path permitted'
-            miss
-              back
-                make sandbox-verdict
-                  bind permitted, false
-                  bind reason, 'write path outside sandbox allowlist: {target}'
+                  bind validated-target, make some, bind value, canonical-path
 
     case network
       sift request.target-host
@@ -641,24 +1115,50 @@ task check-sandbox
         case some
           take value, name host
 
-          fork
-            case matches-any-prefix(host, policy.allow-hosts)
-              back
-                make sandbox-verdict
-                  bind permitted, true
-                  bind reason, 'network host permitted'
-            miss
-              back
-                make sandbox-verdict
-                  bind permitted, false
-                  bind reason, 'network host outside sandbox allowlist: {host}'
+          case not(matches-allowed-host(host, policy.allow-hosts))
+            back
+              make sandbox-verdict
+                bind permitted, false
+                bind reason, 'network host outside sandbox allowlist or blocked by SSRF guard: {host}'
 
-# Execution context bundling registry, sandbox policy, and
-# options.
+          firm canonical-host, extract-canonical-host(host)
+          firm embedded-host, extract-embedded-url-host(request.argument-text)
+
+          case
+            and
+              is-present(embedded-host)
+              is-unequal(embedded-host, canonical-host)
+
+            back
+              make sandbox-verdict
+                bind permitted, false
+                bind reason, 'network argument URL host does not match validated target-host'
+
+          back
+            make sandbox-verdict
+              bind permitted, true
+              bind reason, 'network host permitted'
+              bind validated-target, make some, bind value, canonical-host
+
+# Approval enforcement strategy for tools marked
+# `requires-approval: true`.
+form approval-gate
+  case require-explicit-flag
+  case callback
+    link approve
+      like task
+        take definition, like tool-definition
+        take request, like tool-call
+        like boolean
+
+# Execution context bundling registry, sandbox policy, options,
+# and approval gate.
 form run-context
   link registry, like tool-registry
   link policy, like sandbox-policy
   link options, like agent-options
+  link approval, like approval-gate
+    fall make approval-gate.require-explicit-flag
 
 # Execute a bounded ReAct agent loop using `planner` and
 # `context`.
@@ -741,7 +1241,54 @@ task run
               bind steps, steps
 
         firm registered, registry.tools.get(call-req.tool-name)
-        firm verdict, check-sandbox(policy, registered.definition, call-req)
+        flex is-approved, call-req.approved
+
+        case and(registered.definition.requires-approval, not(is-approved))
+          sift context.approval
+            case require-explicit-flag
+              steps.push
+                make agent-step
+                  bind step-number, step-index
+                  bind action-kind, 'approval-blocked'
+                  bind detail, call-req.tool-name
+                  bind observation, 'tool requires explicit approval before execution'
+
+              back
+                make agent-result
+                  bind status, make agent-status.blocked
+                  bind final-answer, 'tool requires explicit approval before execution'
+                  bind steps, steps
+
+            case callback
+              take approve
+              firm granted, call approve, registered.definition, call-req
+
+              case not(granted)
+                steps.push
+                  make agent-step
+                    bind step-number, step-index
+                    bind action-kind, 'approval-denied'
+                    bind detail, call-req.tool-name
+                    bind observation, 'tool execution denied by approval callback'
+
+                back
+                  make agent-result
+                    bind status, make agent-status.blocked
+                    bind final-answer, 'tool execution denied by approval callback'
+                    bind steps, steps
+
+              save is-approved, true
+
+        firm effective-call
+          make tool-call
+            bind call-identifier, call-req.call-identifier
+            bind tool-name, call-req.tool-name
+            bind argument-text, call-req.argument-text
+            bind target-path, call-req.target-path
+            bind target-host, call-req.target-host
+            bind approved, is-approved
+
+        firm verdict, check-sandbox(policy, registered.definition, effective-call)
 
         case not(verdict.permitted)
           steps.push
@@ -757,7 +1304,7 @@ task run
               bind final-answer, verdict.reason
               bind steps, steps
 
-        firm output, registry.invoke(call-req)
+        firm output, registry.invoke-with-policy(policy, effective-call)
 
         steps.push
           make agent-step

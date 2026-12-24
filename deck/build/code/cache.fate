@@ -3,6 +3,11 @@
 # persistence helpers.
 mark stable
 
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
 load @fate/base/cryptography/digest
   find digest-sha256-bytes-text
   find digest-sha256-text
@@ -51,7 +56,9 @@ load @fate/base/result
   find result
 
 load @fate/base/text
+  find contains
   find rune-count
+  find trim
 
 load @fate/base/text-builder
   find make-text-builder
@@ -104,6 +111,13 @@ task compute-target-fingerprint
 
   append-length-prefixed(builder, 'target', target.name)
   append-length-prefixed(builder, 'command', target.command-signature)
+
+  case or(is-present(target.command-program), is-above(target.command-arguments.length, 0))
+    append-length-prefixed(builder, 'command-program', target.command-program)
+
+    walk target.command-arguments
+      take command-argument
+      append-length-prefixed(builder, 'command-argument', command-argument)
 
   firm sorted-inputs, sort(keys(target.input-hashes), from-texts)
 
@@ -208,6 +222,37 @@ task hash-file-on-disk, mark async
     case error
       back make error, bind value, 'failed to read file for hashing: {file-path}'
 
+# True when `fingerprint` is a safe single filename component
+# without path separators, `..`, or control characters.
+task is-safe-artifact-fingerprint, mark private
+  take fingerprint, like text
+  like boolean
+
+  firm trimmed, trim(fingerprint)
+
+  case
+    or
+      is-absent(trimmed)
+      contains(trimmed, '/')
+      contains(trimmed, '\\')
+      contains(trimmed, '..')
+
+    back false
+
+  firm raw, bytes-from-text(trimmed)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+
+    case or(is-below(b, 33), is-above(b, 126))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
 # Persist a `cached-artifact` as canonical JSON under
 # `<cache-directory>/<fingerprint>.json` using atomic writes.
 task save-artifact-to-disk, mark async
@@ -216,6 +261,9 @@ task save-artifact-to-disk, mark async
   like result
     like text
     like text
+
+  case not(is-safe-artifact-fingerprint(artifact.fingerprint))
+    back make error, bind value, 'invalid artifact fingerprint for disk persistence'
 
   firm document, make-object()
 
@@ -253,6 +301,9 @@ task load-artifact-from-disk, mark async
   take cache-directory, like text
   take fingerprint, like text
   like maybe, like cached-artifact
+
+  case not(is-safe-artifact-fingerprint(fingerprint))
+    back make none
 
   firm artifact-path, path-join(cache-directory, '{fingerprint}.json')
   firm read-outcome, read-text(artifact-path, wait true)

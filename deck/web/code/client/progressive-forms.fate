@@ -4,6 +4,11 @@
 # binding.
 mark stable
 
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
 load @fate/base/hash
   find hash
   find get-or
@@ -26,7 +31,9 @@ load @fate/base/list
 
 load @fate/base/text
   find contains
+  find starts-with
   find to-lower-case
+  find to-upper-case
   find trim
 
 load @tool/network/http/action
@@ -80,6 +87,110 @@ form progressive-submission-result
     link issue, like problem
     link server-revision, like number
 
+# Return whether `value` contains any ASCII control character
+# (`0x00..0x1F` or `0x7F`, including CR, LF, TAB, and NUL).
+task has-form-control-character, mark private
+  take value, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+  flex position, 0
+
+  walk case, is-below(position, total)
+    firm code-point, byte-at-or(raw-bytes, position, 0)
+
+    case
+      or
+        is-below(code-point, 32)
+        is-equal(code-point, 127)
+
+      back true
+
+    save position, add(position, 1)
+
+  back false
+
+# Validate a strict same-origin relative redirect path for
+# progressive form 303 responses: must start with a single `/` and
+# reject protocol-relative `//`, backslashes `/\` or `\`, and any
+# ASCII control characters (CR/LF header splitting).
+task is-safe-relative-redirect
+  take location, like text
+  like boolean
+
+  case
+    or
+      is-absent(location)
+      has-form-control-character(location)
+      not(starts-with(location, '/'))
+      starts-with(location, '//')
+      starts-with(location, '/\\')
+      contains(location, '\\')
+
+    back false
+
+  back true
+
+# Validate a progressive HTML `<form action="...">` URL against
+# `javascript:`, `vbscript:`, `data:`, protocol-relative `//`,
+# backslash `/\`, and control-character injection. Permits strict
+# relative paths (`/notes/create!`) or explicit `http://`/`https://`
+# URLs without whitespace, control characters, or userinfo `@`.
+task is-safe-form-action-url
+  take raw-url, like text
+  like boolean
+
+  case
+    or
+      is-absent(raw-url)
+      has-form-control-character(raw-url)
+      contains(raw-url, ' ')
+      contains(raw-url, '\\')
+
+    back false
+
+  case is-safe-relative-redirect(raw-url)
+    back true
+
+  firm lowered, to-lower-case(raw-url)
+
+  case starts-with(lowered, 'https://')
+    case or(contains(raw-url, '@'), is-equal(lowered, 'https://'))
+      back false
+
+    back true
+
+  case starts-with(lowered, 'http://')
+    case or(contains(raw-url, '@'), is-equal(lowered, 'http://'))
+      back false
+
+    back true
+
+  back false
+
+# Sanitize a form `action-url` to `'/'` when invalid.
+task sanitize-form-action-url, mark private
+  take raw-url, like text
+  like text
+
+  case is-safe-form-action-url(raw-url)
+    back raw-url
+
+  back '/'
+
+# Restrict form HTTP methods to `GET` or `POST`.
+task sanitize-form-method, mark private
+  take raw-method, like text
+  like text
+
+  firm upper, to-upper-case(trim(raw-method))
+
+  case is-equal(upper, 'GET')
+    back 'GET'
+
+  back 'POST'
+
 # Build a `progressive-form-contract` defaulting to HTTP POST
 # with hidden CSRF and operation-identifier inputs.
 task make-progressive-form-contract
@@ -89,15 +200,20 @@ task make-progressive-form-contract
   take redirect-on-success, like text
   like progressive-form-contract
 
+  flex safe-redirect, '/'
+
+  case is-safe-relative-redirect(redirect-on-success)
+    save safe-redirect, redirect-on-success
+
   back
     make progressive-form-contract
-      bind action-url, action-url
+      bind action-url, sanitize-form-action-url(action-url)
       bind method, 'POST'
       bind csrf-field-name, '_csrf'
       bind csrf-token, csrf-token
       bind operation-field-name, '_operation_id'
       bind operation-identifier, operation-identifier
-      bind redirect-on-success, redirect-on-success
+      bind redirect-on-success, safe-redirect
 
 # Render the opening HTML `<form>` tag plus hidden CSRF and
 # operation-ID inputs so the form works identically when
@@ -106,8 +222,10 @@ task render-progressive-form-open
   take specification, like progressive-form-contract
   like text
 
-  firm action-escaped, escape-html(specification.action-url)
-  firm method-escaped, escape-html(specification.method)
+  firm safe-action, sanitize-form-action-url(specification.action-url)
+  firm safe-method, sanitize-form-method(specification.method)
+  firm action-escaped, escape-html(safe-action)
+  firm method-escaped, escape-html(safe-method)
   firm csrf-name, escape-html(specification.csrf-field-name)
   firm csrf-value, escape-html(specification.csrf-token)
   firm operation-name, escape-html(specification.operation-field-name)
@@ -269,6 +387,23 @@ task encode-progressive-response
 
       sift transport
         case native-html
+          case not(is-safe-relative-redirect(redirect-location))
+            flex err-headers
+              like hash
+                like text
+                like text
+              make hash
+
+            err-headers.set('content-type', 'text/plain; charset=utf-8')
+            err-headers.set('cache-control', 'no-store')
+            err-headers.set('x-content-type-options', 'nosniff')
+
+            back
+              make response
+                bind status, 400
+                bind body, 'invalid redirect location'
+                bind headers, err-headers
+
           flex headers
             like hash
               like text

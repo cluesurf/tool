@@ -3,6 +3,11 @@
 # libraries in `./native`.
 mark stable
 
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
 load @fate/base/json
   find as-boolean
   find as-text
@@ -12,8 +17,11 @@ load @fate/base/json
 load ./native
   find host-default-password-algorithm
   find host-hash-password-pbkdf2
+  find host-hash-password-pbkdf2-async
   find host-hash-password-scrypt
+  find host-hash-password-scrypt-legacy
   find host-hmac-sha256-hex
+  find host-hmac-sha256-hex-async
   find host-random-bytes-hex
   find host-sanitize-html
   find host-timing-safe-equal
@@ -55,6 +63,31 @@ task generate-secure-token
 
   back host-random-bytes-hex(byte-length)
 
+# Return `true` iff `value` is a 64-character lowercase hex
+# SHA-256 / 256-bit digest string (`[0-9a-f]{64}`).
+task is-valid-sha256-hex, mark private
+  take value, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(value)
+
+  case is-unequal(bytes-length(raw-bytes), 64)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, 64)
+    firm code, byte-at-or(raw-bytes, index, 0)
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-lower-hex, and(is-minimum(code, 97), is-maximum(code, 102))
+
+    case not(or(is-digit, is-lower-hex))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
 # Compute a lowercase hex HMAC-SHA256 authentication tag over
 # `payload` with `secret`.
 task sign-hmac-sha256
@@ -64,20 +97,73 @@ task sign-hmac-sha256
 
   back host-hmac-sha256-hex(secret, payload)
 
+# Compute a lowercase hex HMAC-SHA256 authentication tag
+# asynchronously using Web Crypto (`crypto.subtle`) on Browser,
+# Cloudflare Workers, and Node, and platform crypto on Rust,
+# Swift, and Kotlin.
+task sign-hmac-sha256-async, mark async
+  take secret, like text
+  take payload, like text
+  like text
+
+  back
+    host-hmac-sha256-hex-async
+      bind secret, secret
+      bind payload, payload
+      wait true
+
 # Verify a hex HMAC-SHA256 authentication tag in constant time.
+# Fails closed on empty secrets or empty / non-64-hex digests.
 task verify-hmac-sha256
   take secret, like text
   take payload, like text
   take signature-hex, like text
   like boolean
 
+  case
+    or
+      is-absent(secret)
+      not(is-valid-sha256-hex(signature-hex))
+
+    back false
+
   firm expected, host-hmac-sha256-hex(secret, payload)
+
+  case not(is-valid-sha256-hex(expected))
+    back false
+
+  back constant-time-equal(expected, signature-hex)
+
+# Verify a hex HMAC-SHA256 authentication tag asynchronously in
+# constant time using Web Crypto or platform crypto. Fails closed
+# on empty secrets or empty / non-64-hex digests.
+task verify-hmac-sha256-async, mark async
+  take secret, like text
+  take payload, like text
+  take signature-hex, like text
+  like boolean
+
+  case
+    or
+      is-absent(secret)
+      not(is-valid-sha256-hex(signature-hex))
+
+    back false
+
+  firm expected
+    host-hmac-sha256-hex-async
+      bind secret, secret
+      bind payload, payload
+      wait true
+
+  case not(is-valid-sha256-hex(expected))
+    back false
+
   back constant-time-equal(expected, signature-hex)
 
 # Hash a password using portable PBKDF2-HMAC-SHA256 (210,000
 # iterations, RFC 2898) and a fresh 16-byte CSPRNG salt.
-# Produces identical digests across Node, Browser, Cloudflare
-# Workers, Rust, Swift, and Kotlin.
+# Synchronous variant for Node, Rust, Swift, and Kotlin.
 task hash-password-pbkdf2
   take password, like text
   like password-hash-record
@@ -91,34 +177,76 @@ task hash-password-pbkdf2
       bind salt-hex, salt-hex
       bind hash-hex, hash-hex
 
+# Hash a password asynchronously using native Web Crypto
+# (`crypto.subtle.deriveBits`) PBKDF2-HMAC-SHA256 (210,000
+# iterations, RFC 2898) on Browser, Cloudflare Workers, and Node,
+# and platform crypto on Rust, Swift, and Kotlin.
+task hash-password-pbkdf2-async, mark async
+  take password, like text
+  like password-hash-record
+
+  firm salt-hex, host-random-bytes-hex(16)
+  firm hash-hex
+    host-hash-password-pbkdf2-async
+      bind password, password
+      bind salt-hex, salt-hex
+      wait true
+
+  back
+    make password-hash-record
+      bind algorithm, 'pbkdf2-sha256-210000'
+      bind salt-hex, salt-hex
+      bind hash-hex, hash-hex
+
 # Hash a password using a fresh 16-byte CSPRNG salt and the
 # strongest self-identifying KDF supported on the active target
-# (`scrypt-n16384-r8-p1` on Node and Rust;
-# `pbkdf2-sha256-210000` on Browser, Cloudflare, Swift, and
-# Kotlin).
+# (`scrypt-n32768-r8-p1` on Node and Rust;
+# `pbkdf2-sha256-210000` on Swift and Kotlin).
 task hash-password
   take password, like text
   like password-hash-record
 
   firm algorithm, host-default-password-algorithm()
 
-  case is-equal(algorithm, 'scrypt-n16384-r8-p1')
+  case is-equal(algorithm, 'scrypt-n32768-r8-p1')
     firm salt-hex, host-random-bytes-hex(16)
     firm hash-hex, host-hash-password-scrypt(password, salt-hex)
 
     back
       make password-hash-record
-        bind algorithm, 'scrypt-n16384-r8-p1'
+        bind algorithm, 'scrypt-n32768-r8-p1'
         bind salt-hex, salt-hex
         bind hash-hex, hash-hex
 
   back hash-password-pbkdf2(password)
 
+# Hash a password asynchronously using a fresh 16-byte CSPRNG salt
+# and the strongest KDF supported on the active target
+# (`scrypt-n32768-r8-p1` on Node and Rust; async Web Crypto
+# `pbkdf2-sha256-210000` on Browser and Cloudflare Workers).
+task hash-password-async, mark async
+  take password, like text
+  like password-hash-record
+
+  firm algorithm, host-default-password-algorithm()
+
+  case is-equal(algorithm, 'scrypt-n32768-r8-p1')
+    firm salt-hex, host-random-bytes-hex(16)
+    firm hash-hex, host-hash-password-scrypt(password, salt-hex)
+
+    back
+      make password-hash-record
+        bind algorithm, 'scrypt-n32768-r8-p1'
+        bind salt-hex, salt-hex
+        bind hash-hex, hash-hex
+
+  back hash-password-pbkdf2-async(password, wait true)
+
 # Verify a candidate password against a stored
 # `password-hash-record` using its self-identified algorithm
-# (`scrypt-n16384-r8-p1` or `pbkdf2-sha256-210000`) and
-# constant-time comparison. Fails closed on unknown algorithms
-# or empty hashes.
+# (`scrypt-n32768-r8-p1`, legacy `scrypt-n16384-r8-p1`, or
+# `pbkdf2-sha256-210000`) and constant-time comparison. Fails
+# closed on unknown algorithms or empty / malformed hashes.
 task verify-password
   take password, like text
   take record, like password-hash-record
@@ -127,22 +255,73 @@ task verify-password
   case
     or
       is-absent(record.salt-hex)
-      is-absent(record.hash-hex)
+      not(is-valid-sha256-hex(record.hash-hex))
 
     back false
 
   sift record.algorithm
-    case 'scrypt-n16384-r8-p1'
+    case 'scrypt-n32768-r8-p1'
       firm derived, host-hash-password-scrypt(password, record.salt-hex)
 
-      case is-absent(derived)
+      case not(is-valid-sha256-hex(derived))
+        back false
+
+      back constant-time-equal(derived, record.hash-hex)
+    case 'scrypt-n16384-r8-p1'
+      firm derived, host-hash-password-scrypt-legacy(password, record.salt-hex)
+
+      case not(is-valid-sha256-hex(derived))
         back false
 
       back constant-time-equal(derived, record.hash-hex)
     case 'pbkdf2-sha256-210000'
       firm derived, host-hash-password-pbkdf2(password, record.salt-hex)
 
-      case is-absent(derived)
+      case not(is-valid-sha256-hex(derived))
+        back false
+
+      back constant-time-equal(derived, record.hash-hex)
+    miss back false
+
+# Verify a candidate password asynchronously against a stored
+# `password-hash-record` using native Web Crypto PBKDF2 on Browser
+# and Cloudflare Workers and scrypt/platform KDF on Node, Rust,
+# Swift, and Kotlin.
+task verify-password-async, mark async
+  take password, like text
+  take record, like password-hash-record
+  like boolean
+
+  case
+    or
+      is-absent(record.salt-hex)
+      not(is-valid-sha256-hex(record.hash-hex))
+
+    back false
+
+  sift record.algorithm
+    case 'scrypt-n32768-r8-p1'
+      firm derived, host-hash-password-scrypt(password, record.salt-hex)
+
+      case not(is-valid-sha256-hex(derived))
+        back false
+
+      back constant-time-equal(derived, record.hash-hex)
+    case 'scrypt-n16384-r8-p1'
+      firm derived, host-hash-password-scrypt-legacy(password, record.salt-hex)
+
+      case not(is-valid-sha256-hex(derived))
+        back false
+
+      back constant-time-equal(derived, record.hash-hex)
+    case 'pbkdf2-sha256-210000'
+      firm derived
+        host-hash-password-pbkdf2-async
+          bind password, password
+          bind salt-hex, record.salt-hex
+          wait true
+
+      case not(is-valid-sha256-hex(derived))
         back false
 
       back constant-time-equal(derived, record.hash-hex)

@@ -1,6 +1,26 @@
 // Kotlin MySQL native runtime shim wrapping JDBC (`java.sql.DriverManager`).
 // Prepended via `bind mysql, name 'global:mysql'`.
 object mysql {
+    private val validHostPattern = Regex("^(?:\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$")
+
+    private fun validateHost(host: String): String {
+        val trimmed = host.trim()
+        if (trimmed.isEmpty() || trimmed.length > 253 || !validHostPattern.matches(trimmed)) {
+            throw IllegalArgumentException("Invalid MySQL host: $host")
+        }
+        return trimmed
+    }
+
+    private fun validateDatabase(database: String): String {
+        if (database.isEmpty()) return ""
+        for (c in database) {
+            if (c.code < 0x20 || c.code == 0x7F || c == '?' || c == '&' || c == '/' || c == '#' || c == '@' || c == '\\' || c == ';' || c == '%') {
+                throw IllegalArgumentException("Invalid character in MySQL database name")
+            }
+        }
+        return java.net.URLEncoder.encode(database, "UTF-8").replace("+", "%20")
+    }
+
     suspend fun connect(
         host: String,
         port: Long,
@@ -20,13 +40,29 @@ object mysql {
             "maxConnections" to maxConnections,
         )
         try {
-            val sslFlag = if (tls) "true" else "false"
-            val jdbcUrl =
-                "jdbc:mysql://$host:$port/$database?useSSL=$sslFlag&connectTimeout=$connectTimeoutMilliseconds"
+            val safeHost = validateHost(host)
+            if (port < 1L || port > 65535L) {
+                throw IllegalArgumentException("Invalid MySQL port: $port")
+            }
+            val safeDatabase = validateDatabase(database)
+            val safeTimeout = connectTimeoutMilliseconds.coerceAtLeast(0L)
+            val sslMode = if (tls) "VERIFY_IDENTITY" else "DISABLED"
+            val jdbcUrl = if (safeDatabase.isEmpty()) {
+                "jdbc:mysql://$safeHost:$port/"
+            } else {
+                "jdbc:mysql://$safeHost:$port/$safeDatabase"
+            }
             val props = java.util.Properties()
             props.setProperty("user", user)
             props.setProperty("password", password)
-            props.setProperty("useSSL", sslFlag)
+            props.setProperty("sslMode", sslMode)
+            props.setProperty("useSSL", if (tls) "true" else "false")
+            props.setProperty("verifyServerCertificate", if (tls) "true" else "false")
+            props.setProperty("allowLoadLocalInfile", "false")
+            props.setProperty("allowUrlInLocalInfile", "false")
+            props.setProperty("autoDeserialize", "false")
+            props.setProperty("allowMultiQueries", "false")
+            props.setProperty("connectTimeout", safeTimeout.toString())
             state["jdbcUrl"] = jdbcUrl
             state["props"] = props
             state["conn"] = java.sql.DriverManager.getConnection(jdbcUrl, props)

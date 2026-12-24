@@ -4,26 +4,396 @@
 // Bound via `bind dom-host, name 'global:dom-host'` in `../dom.term`.
 let termTrustedPolicy: { createHTML(input: string): unknown } | null | undefined
 
+const DOM_URL_ATTRS = new Set([
+  'href',
+  'src',
+  'action',
+  'formaction',
+  'xlink:href',
+  'poster',
+  'cite',
+  'data',
+  'ping',
+  'background',
+  'srcset',
+])
+
+const DOM_SVG_ANIMATION_TAGS = new Set([
+  'animate',
+  'set',
+  'animatetransform',
+  'animatemotion',
+])
+
+const DOM_DANGEROUS_ANIMATION_TARGETS = new Set([
+  'href',
+  'xlink:href',
+  'src',
+  'srcdoc',
+  'action',
+  'formaction',
+  'data',
+  'poster',
+  'ping',
+  'background',
+  'style',
+  'srcset',
+])
+
+const DOM_ALLOWED_HTML_TAGS = new Set([
+  'a', 'abbr', 'address', 'article', 'aside', 'audio', 'b', 'bdi', 'bdo',
+  'blockquote', 'br', 'button', 'canvas', 'caption', 'cite', 'code', 'col',
+  'colgroup', 'data', 'dd', 'del', 'details', 'dfn', 'dialog', 'div', 'dl',
+  'dt', 'em', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2',
+  'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'i', 'img', 'input', 'ins', 'kbd',
+  'label', 'legend', 'li', 'main', 'mark', 'meter', 'nav', 'ol', 'optgroup',
+  'option', 'output', 'p', 'picture', 'pre', 'progress', 'q', 'rp', 'rt',
+  'ruby', 's', 'samp', 'section', 'select', 'small', 'source', 'span',
+  'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'template',
+  'tfoot', 'th', 'thead', 'time', 'tr', 'track', 'u', 'ul', 'var', 'video',
+  'wbr',
+  'svg', 'g', 'path', 'circle', 'rect', 'line', 'polyline', 'polygon',
+  'ellipse', 'defs', 'symbol', 'clippath', 'mask', 'pattern', 'lineargradient',
+  'radialgradient', 'stop', 'tspan', 'textpath', 'marker', 'filter',
+  'fegaussianblur', 'feoffset', 'feblend', 'fecolormatrix', 'femerge',
+  'femergenode', 'desc', 'text', 'use',
+])
+
+const DOM_RAW_DROP_TAGS = new Set(['script', 'style', 'noscript', 'xmp', 'plaintext'])
+
+function escapeHtmlAttr(value: string): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function escapeCssString(value: string): string {
+  const raw = String(value ?? '')
+  let out = ''
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!
+    const code = raw.charCodeAt(i)
+    if (code === 0) {
+      out += '\\fffd '
+    } else if (ch === '\\') {
+      out += '\\\\'
+    } else if (ch === '"') {
+      out += '\\"'
+    } else if (ch === "'") {
+      out += "\\'"
+    } else if (code < 0x20 || code === 0x7f) {
+      out += '\\' + code.toString(16) + ' '
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
+
+function decodeHtmlEntitiesForScheme(raw: string): string {
+  return raw.replace(/&(?:#(\d{1,7})|#x([0-9a-fA-F]{1,6})|([a-zA-Z]+));?/g, (match, dec, hex, named) => {
+    if (dec) {
+      const cp = Number.parseInt(dec, 10)
+      if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) {
+        return String.fromCodePoint(cp)
+      }
+      return ''
+    }
+    if (hex) {
+      const cp = Number.parseInt(hex, 16)
+      if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) {
+        return String.fromCodePoint(cp)
+      }
+      return ''
+    }
+    const low = String(named || '').toLowerCase()
+    if (low === 'colon') return ':'
+    if (low === 'tab') return '\t'
+    if (low === 'newline') return '\n'
+    if (low === 'amp') return '&'
+    if (low === 'lt') return '<'
+    if (low === 'gt') return '>'
+    if (low === 'quot') return '"'
+    if (low === 'apos') return "'"
+    return match
+  })
+}
+
+function isSafeDomUrl(raw: string, allowContactSchemes = true): boolean {
+  const str = String(raw ?? '')
+  const trimmed = str.trim()
+  if (!trimmed) {
+    return true
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return false
+  }
+  const decoded = decodeHtmlEntitiesForScheme(trimmed)
+  const stripped = decoded.replace(/[\u0000-\u0020\u007f]+/g, '')
+  if (!stripped) {
+    return false
+  }
+  if (
+    stripped.startsWith('//') ||
+    stripped.startsWith('/\\') ||
+    stripped.startsWith('\\')
+  ) {
+    return false
+  }
+  const lower = stripped.toLowerCase()
+  const colonAt = lower.indexOf(':')
+  if (colonAt >= 0) {
+    const slashAt = lower.indexOf('/')
+    const queryAt = lower.indexOf('?')
+    const hashAt = lower.indexOf('#')
+    const firstDelim = [slashAt, queryAt, hashAt]
+      .filter((idx) => idx >= 0)
+      .reduce((min, idx) => (idx < min ? idx : min), lower.length)
+    if (colonAt < firstDelim) {
+      const scheme = lower.slice(0, colonAt)
+      if (scheme === 'http' || scheme === 'https') {
+        return lower.startsWith(scheme + '://')
+      }
+      if (allowContactSchemes && (scheme === 'mailto' || scheme === 'tel')) {
+        return lower.length > colonAt + 1
+      }
+      return false
+    }
+  }
+  return true
+}
+
+function isSafeSrcsetValue(raw: string): boolean {
+  const candidates = String(raw ?? '').split(',')
+  for (let i = 0; i < candidates.length; i++) {
+    const part = candidates[i]!.trim()
+    if (!part) continue
+    const urlToken = part.split(/\s+/, 1)[0] ?? ''
+    if (!urlToken || !isSafeDomUrl(urlToken, false)) {
+      return false
+    }
+  }
+  return true
+}
+
+function isSafeStyleValue(raw: string): boolean {
+  const compact = String(raw ?? '').replace(/\/\*[\s\S]*?\*\//g, '').toLowerCase()
+  if (
+    compact.includes('expression(') ||
+    compact.includes('url(') ||
+    compact.includes('@import') ||
+    compact.includes('behavior:') ||
+    compact.includes('-moz-binding') ||
+    compact.includes('javascript:') ||
+    compact.includes('vbscript:')
+  ) {
+    return false
+  }
+  return true
+}
+
+function isDangerousAnimationTarget(rawTarget: string): boolean {
+  const normalized = decodeHtmlEntitiesForScheme(String(rawTarget ?? ''))
+    .replace(/[\u0000-\u0020\u007f]+/g, '')
+    .toLowerCase()
+  if (!normalized) {
+    return true
+  }
+  return (
+    DOM_DANGEROUS_ANIMATION_TARGETS.has(normalized) ||
+    normalized.startsWith('on') ||
+    normalized.endsWith(':href')
+  )
+}
+
+function sanitizeBrowserHtml(raw: string): string {
+  const src = String(raw ?? '')
+  const len = src.length
+  let out = ''
+  let i = 0
+  let templateDepth = 0
+
+  while (i < len) {
+    const ch = src[i]!
+    if (ch !== '<') {
+      out += ch
+      i += 1
+      continue
+    }
+    // HTML comment: strip completely.
+    if (src.startsWith('<!--', i)) {
+      const end = src.indexOf('-->', i + 4)
+      i = end >= 0 ? end + 3 : len
+      continue
+    }
+    // DOCTYPE, CDATA, or processing instruction: strip completely.
+    if (i + 1 < len && (src[i + 1] === '!' || src[i + 1] === '?')) {
+      const end = src.indexOf('>', i + 2)
+      i = end >= 0 ? end + 1 : len
+      continue
+    }
+    let j = i + 1
+    while (j < len && /\s/.test(src[j]!)) j += 1
+    const isClosing = j < len && src[j] === '/'
+    if (isClosing) {
+      j += 1
+      while (j < len && /\s/.test(src[j]!)) j += 1
+    }
+    const nameStart = j
+    while (j < len && /[A-Za-z0-9:-]/.test(src[j]!)) j += 1
+    if (j === nameStart) {
+      out += '&lt;'
+      i += 1
+      continue
+    }
+    const tagLower = src.slice(nameStart, j).toLowerCase()
+    const attrs: Array<{ name: string; value: string }> = []
+    let selfClosing = false
+    let closed = false
+
+    while (j < len) {
+      while (j < len && /\s/.test(src[j]!)) j += 1
+      if (j >= len) break
+      if (src[j] === '>') {
+        closed = true
+        j += 1
+        break
+      }
+      if (src[j] === '/' && j + 1 < len && src[j + 1] === '>') {
+        selfClosing = true
+        closed = true
+        j += 2
+        break
+      }
+      if (src[j] === '/') {
+        j += 1
+        continue
+      }
+      const attrStart = j
+      while (j < len && !/[\s=/>"'<]/.test(src[j]!)) j += 1
+      if (j === attrStart) {
+        j += 1
+        continue
+      }
+      const attrName = src.slice(attrStart, j)
+      while (j < len && /\s/.test(src[j]!)) j += 1
+      let attrValue = ''
+      if (j < len && src[j] === '=') {
+        j += 1
+        while (j < len && /\s/.test(src[j]!)) j += 1
+        if (j < len && (src[j] === '"' || src[j] === "'")) {
+          const quote = src[j]!
+          j += 1
+          const valStart = j
+          while (j < len && src[j] !== quote) j += 1
+          attrValue = src.slice(valStart, j)
+          if (j < len && src[j] === quote) j += 1
+        } else {
+          const valStart = j
+          while (j < len && !/[\s>]/.test(src[j]!)) j += 1
+          attrValue = src.slice(valStart, j)
+        }
+      }
+      attrs.push({ name: attrName, value: attrValue })
+    }
+
+    // Unclosed tag at EOF: escape leading `<` so it cannot merge with surrounding DOM.
+    if (!closed) {
+      out += '&lt;'
+      i += 1
+      continue
+    }
+
+    i = j
+    if (isClosing) {
+      if (tagLower === 'template') {
+        if (templateDepth > 0) {
+          templateDepth -= 1
+          out += '</template>'
+        }
+      } else if (DOM_ALLOWED_HTML_TAGS.has(tagLower)) {
+        out += '</' + tagLower + '>'
+      }
+      continue
+    }
+
+    if (DOM_RAW_DROP_TAGS.has(tagLower)) {
+      if (!selfClosing) {
+        const closeMarker = '</' + tagLower
+        const lowerRest = src.slice(i).toLowerCase()
+        const closePos = lowerRest.indexOf(closeMarker)
+        if (closePos >= 0) {
+          const closeGt = src.indexOf('>', i + closePos + closeMarker.length)
+          i = closeGt >= 0 ? closeGt + 1 : len
+        } else {
+          i = len
+        }
+      }
+      continue
+    }
+
+    if (!DOM_ALLOWED_HTML_TAGS.has(tagLower)) {
+      continue
+    }
+
+    if (tagLower === 'template' && !selfClosing) {
+      templateDepth += 1
+    }
+
+    let serialized = '<' + tagLower
+    for (let k = 0; k < attrs.length; k++) {
+      const a = attrs[k]!
+      const cleanName = a.name.toLowerCase()
+      if (
+        !cleanName ||
+        !/^[a-z][a-z0-9:_-]*$/.test(cleanName) ||
+        cleanName.startsWith('on') ||
+        cleanName === 'srcdoc'
+      ) {
+        continue
+      }
+      if (cleanName === 'style' && !isSafeStyleValue(a.value)) {
+        continue
+      }
+      if (cleanName === 'srcset') {
+        if (!isSafeSrcsetValue(a.value)) continue
+      } else if (DOM_URL_ATTRS.has(cleanName)) {
+        if (tagLower === 'use') {
+          if (!a.value.trim().startsWith('#')) continue
+        } else if (!isSafeDomUrl(a.value)) {
+          continue
+        }
+      }
+      serialized += ' ' + cleanName + '="' + escapeHtmlAttr(a.value) + '"'
+    }
+    serialized += selfClosing ? ' />' : '>'
+    out += serialized
+  }
+
+  while (templateDepth > 0) {
+    out += '</template>'
+    templateDepth -= 1
+  }
+  return out
+}
+
 function resolveTrustedPolicy(): { createHTML(input: string): unknown } | null {
   if (termTrustedPolicy !== undefined) {
     return termTrustedPolicy
   }
   const root = globalThis as Record<string, any>
-  if (root.__term_trusted_policy) {
-    termTrustedPolicy = root.__term_trusted_policy
-    return termTrustedPolicy ?? null
-  }
   const factory = root.trustedTypes
   if (!factory || typeof factory.createPolicy !== 'function') {
     termTrustedPolicy = null
     return null
   }
   try {
-    const policy = factory.createPolicy('term-runtime', {
-      createHTML: (value: string) => value,
+    termTrustedPolicy = factory.createPolicy('term-runtime', {
+      createHTML: (value: string) => sanitizeBrowserHtml(value),
     })
-    root.__term_trusted_policy = policy
-    termTrustedPolicy = policy
   } catch {
     termTrustedPolicy = null
   }
@@ -33,7 +403,7 @@ function resolveTrustedPolicy(): { createHTML(input: string): unknown } | null {
 function termTrustedHtml(html: string): any {
   const raw = String(html ?? '')
   const policy = resolveTrustedPolicy()
-  return policy ? policy.createHTML(raw) : raw
+  return policy ? policy.createHTML(raw) : sanitizeBrowserHtml(raw)
 }
 
 const domHost = {
@@ -153,7 +523,7 @@ const domHost = {
   },
 
   fontsCheck(family: string): boolean {
-    return document.fonts.check('1em "' + family + '"')
+    return document.fonts.check('1em "' + escapeCssString(family) + '"')
   },
 
   fontsLoad(
@@ -162,12 +532,19 @@ const domHost = {
     failed: () => unknown,
   ): Promise<unknown> {
     return document.fonts
-      .load('1em "' + family + '"')
+      .load('1em "' + escapeCssString(family) + '"')
       .then((faces) => loaded(faces.length), () => failed())
   },
 
   newFontFace(family: string, url: string): FontFace {
-    return new FontFace(family, 'url("' + url + '")')
+    const trimmedUrl = String(url ?? '').trim()
+    if (!trimmedUrl || !isSafeDomUrl(trimmedUrl, false)) {
+      throw new TypeError('blocked unsafe font url')
+    }
+    return new FontFace(
+      escapeCssString(family),
+      'url("' + escapeCssString(trimmedUrl) + '")',
+    )
   },
 
   addFont(face: FontFace): FontFaceSet {
@@ -316,24 +693,59 @@ const domHost = {
     if (!el || typeof el.setAttribute !== 'function') {
       return
     }
-    const lower = String(rawName || '').toLowerCase()
-    if (!lower || /^on/.test(lower) || lower === 'srcdoc') {
+    const lower = String(rawName || '').trim().toLowerCase()
+    if (
+      !lower ||
+      !/^[a-z][a-z0-9:_-]*$/.test(lower) ||
+      /^on/.test(lower) ||
+      lower === 'srcdoc'
+    ) {
       return
     }
+    const tag = String(el.nodeName || '').toLowerCase()
     let nextVal = String(rawVal ?? '')
-    const uriAttrs = new Set([
-      'href', 'src', 'action', 'formaction', 'xlink:href',
-      'poster', 'cite', 'data', 'ping',
-    ])
-    if (uriAttrs.has(lower)) {
-      const compact = nextVal.replace(/[\u0000-\u0020]+/g, '').toLowerCase()
-      if (
-        compact.startsWith('javascript:') ||
-        compact.startsWith('vbscript:') ||
-        compact.startsWith('data:text/html') ||
-        compact.startsWith('data:application/xhtml') ||
-        compact.startsWith('data:image/svg+xml')
+    // Block SVG animation elements from mutating URL/event/style attributes
+    // (e.g. `<animate attributeName="href" to="javascript:alert(1)">`).
+    if (DOM_SVG_ANIMATION_TAGS.has(tag)) {
+      if (lower === 'attributename') {
+        if (isDangerousAnimationTarget(nextVal)) {
+          return
+        }
+      } else if (
+        lower === 'to' ||
+        lower === 'from' ||
+        lower === 'by' ||
+        lower === 'values'
       ) {
+        const currentTarget =
+          typeof el.getAttribute === 'function'
+            ? String(el.getAttribute('attributeName') || '')
+            : ''
+        if (currentTarget && isDangerousAnimationTarget(currentTarget)) {
+          return
+        }
+        const pieces = nextVal.split(';')
+        for (let i = 0; i < pieces.length; i++) {
+          const piece = pieces[i]!.trim()
+          if (piece && !isSafeDomUrl(piece, false)) {
+            return
+          }
+        }
+      }
+    }
+    if (lower === 'style' && !isSafeStyleValue(nextVal)) {
+      return
+    }
+    if (lower === 'srcset') {
+      if (!isSafeSrcsetValue(nextVal)) {
+        return
+      }
+    } else if (DOM_URL_ATTRS.has(lower)) {
+      if (tag === 'use') {
+        if (!nextVal.trim().startsWith('#')) {
+          return
+        }
+      } else if (!isSafeDomUrl(nextVal, true)) {
         nextVal = 'about:blank'
       }
     }
@@ -358,7 +770,6 @@ const domHost = {
       return
     }
     el.setAttribute(rawName, nextVal)
-    const tag = String(el.nodeName || '').toLowerCase()
     if (
       lower === 'value' &&
       (tag === 'input' || tag === 'textarea' || tag === 'select')

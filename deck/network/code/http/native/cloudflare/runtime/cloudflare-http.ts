@@ -173,17 +173,40 @@ const cloudflareHttp = {
     const req = request as Request
     const url = address as URL
     const method = req.method === 'HEAD' ? 'HEAD' : 'GET'
-    const stripped = url.pathname.slice('/base'.length) || '/'
+    const rawPathname = url.pathname
     if (
-      !stripped.startsWith('/') ||
-      stripped.startsWith('//') ||
-      stripped.startsWith('/\\') ||
-      stripped.includes('\\') ||
-      stripped.includes('..') ||
-      stripped.includes('\0')
+      /[\u0000-\u001f\u007f\\]/.test(rawPathname) ||
+      rawPathname.includes('..') ||
+      (rawPathname !== '/base' && !rawPathname.startsWith('/base/'))
     ) {
       return Promise.resolve(new Response('Bad Request', { status: 400 }))
     }
+    let decodedOnce: string
+    let decodedTwice: string
+    try {
+      decodedOnce = decodeURIComponent(rawPathname)
+      decodedTwice = decodeURIComponent(decodedOnce)
+    } catch {
+      return Promise.resolve(new Response('Bad Request', { status: 400 }))
+    }
+    for (const candidate of [rawPathname, decodedOnce, decodedTwice]) {
+      if (
+        /[\u0000-\u001f\u007f\\]/.test(candidate) ||
+        candidate.includes('..') ||
+        (candidate !== '/base' && !candidate.startsWith('/base/'))
+      ) {
+        return Promise.resolve(new Response('Bad Request', { status: 400 }))
+      }
+      const candidateStripped = candidate.slice('/base'.length) || '/'
+      if (
+        !candidateStripped.startsWith('/') ||
+        candidateStripped.startsWith('//') ||
+        candidateStripped.startsWith('/\\')
+      ) {
+        return Promise.resolve(new Response('Bad Request', { status: 400 }))
+      }
+    }
+    const stripped = rawPathname.slice('/base'.length) || '/'
     const target = new URL(url.origin)
     target.pathname = stripped
     target.search = url.search

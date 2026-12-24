@@ -11,6 +11,9 @@ load @fate/base/hash
   find hash
   find keys
 
+load @fate/base/list
+  find list
+
 load @fate/base/json
   find encode
 
@@ -32,24 +35,38 @@ form sliding-window-bucket
   link previous-count, like number
   link current-count, like number
 
-# Shared in-memory sliding-window rate limiter with bounded key map.
+# Shared in-memory sliding-window rate limiter with O(1) bounded
+# circular key ring and fail-closed active-bucket protection.
 form sliding-window-limiter, mark shared
   link limit, like number
   link window-milliseconds, like number
   link maximum-keys, like number
   link buckets, like hash text sliding-window-bucket
+  link key-ring, like list, like text
+    fall make list
+  link ring-cursor, like number
+    fall 0
+  link last-seen-milliseconds, like number
+    fall 0
 
 # Continuous refill token bucket state for one key.
 form token-bucket-state
   link tokens, like float
   link last-refill-milliseconds, like number
 
-# Shared in-memory token-bucket rate limiter with bounded key map.
+# Shared in-memory token-bucket rate limiter with O(1) bounded
+# circular key ring and fail-closed active-bucket protection.
 form token-bucket-limiter, mark shared
   link capacity, like number
   link refill-tokens-per-second, like float
   link maximum-keys, like number
   link buckets, like hash text token-bucket-state
+  link key-ring, like list, like text
+    fall make list
+  link ring-cursor, like number
+    fall 0
+  link last-seen-milliseconds, like number
+    fall 0
 
 # Machine-readable JSON payload returned on HTTP 429 rate-limit rejections.
 form rate-limit-error-body
@@ -101,27 +118,77 @@ task make-sliding-window-limiter
   flex buckets, like hash text sliding-window-bucket
     make hash
 
+  flex key-ring, like list, like text
+    make list
+
   back
     make sliding-window-limiter
       bind limit, clean-limit
       bind window-milliseconds, clean-window
       bind maximum-keys, clean-maximum-keys
       bind buckets
+      bind key-ring
+      bind ring-cursor, 0
+      bind last-seen-milliseconds, 0
 
-# Evict the oldest key when `buckets` reaches `maximum-keys`.
-task evict-oldest-sliding-bucket, mark private
+# Acquire an O(1) bounded slot for an unseen sliding-window key.
+# Reclaims ONLY genuinely expired buckets (both current and
+# previous windows elapsed) by probing up to 8 ring positions.
+# Fails closed (`false`) when capacity is saturated with active
+# buckets so key-flooding can never evict rate-limited callers.
+task try-acquire-sliding-slot, mark private
   take limiter, like sliding-window-limiter
+  take key, like text
+  take now-milliseconds, like number
+  like boolean
+
+  case limiter.buckets.has(key)
+    back true
 
   case is-below(limiter.buckets.length, limiter.maximum-keys)
-    back
+    case is-below(limiter.key-ring.length, limiter.maximum-keys)
+      limiter.key-ring.push(key)
+      back true
 
-  firm all-keys, keys(limiter.buckets)
+  firm ring-length, limiter.key-ring.length
 
-  case is-above(all-keys.length, 0)
-    limiter.buckets.remove(all-keys.get(0))
+  case is-equal(ring-length, 0)
+    back false
+
+  firm expiration-horizon, multiply(limiter.window-milliseconds, 2)
+  flex probe-budget, 8
+
+  case is-below(ring-length, probe-budget)
+    save probe-budget, ring-length
+
+  flex step, 0
+
+  walk case, is-below(step, probe-budget)
+    firm slot, modulo(add(limiter.ring-cursor, step), ring-length)
+    firm candidate, limiter.key-ring.get(slot)
+
+    case not(limiter.buckets.has(candidate))
+      limiter.key-ring.set(slot, key)
+      save limiter.ring-cursor, modulo(add(slot, 1), ring-length)
+      back true
+
+    firm entry, limiter.buckets.get(candidate)
+    firm age, subtract(now-milliseconds, entry.window-start-milliseconds)
+
+    case is-minimum(age, expiration-horizon)
+      limiter.buckets.remove(candidate)
+      limiter.key-ring.set(slot, key)
+      save limiter.ring-cursor, modulo(add(slot, 1), ring-length)
+      back true
+
+    save step, add(step, 1)
+
+  save limiter.ring-cursor, modulo(add(limiter.ring-cursor, probe-budget), ring-length)
+  back false
 
 # Evaluate and charge `cost` against `limiter` for `key` at `now-milliseconds`
-# using an O(1) weighted two-window sliding counter.
+# using an O(1) weighted two-window sliding counter with monotonic
+# clock protection and O(1) fail-closed active-bucket bounds.
 task check-sliding-window
   take limiter, like sliding-window-limiter
   take key, like text
@@ -135,12 +202,20 @@ task check-sliding-window
   case is-below(charge, 1)
     save charge, 1
 
+  case is-above(now-milliseconds, limiter.last-seen-milliseconds)
+    save limiter.last-seen-milliseconds, now-milliseconds
+
   firm window-length, limiter.window-milliseconds
   firm aligned-start, multiply(divide(now-milliseconds, window-length), window-length)
   firm elapsed-in-window, subtract(now-milliseconds, aligned-start)
-  firm remaining-window-milliseconds, subtract(window-length, elapsed-in-window)
-  firm reset-seconds, ceil-milliseconds-to-seconds(remaining-window-milliseconds)
+  flex remaining-window-milliseconds, subtract(window-length, elapsed-in-window)
 
+  case is-below(remaining-window-milliseconds, 0)
+    save remaining-window-milliseconds, 0
+  case is-above(remaining-window-milliseconds, window-length)
+    save remaining-window-milliseconds, window-length
+
+  flex effective-window-start, aligned-start
   flex previous-count, 0
   flex current-count, 0
 
@@ -149,6 +224,13 @@ task check-sliding-window
     firm delta, subtract(aligned-start, existing.window-start-milliseconds)
 
     fork
+      case is-below(delta, 0)
+        # Backward clock skew: preserve active counts conservatively
+        # and never reset or move window-start backwards.
+        save previous-count, existing.previous-count
+        save current-count, existing.current-count
+        save effective-window-start, existing.window-start-milliseconds
+        save remaining-window-milliseconds, window-length
       case is-equal(delta, 0)
         save previous-count, existing.previous-count
         save current-count, existing.current-count
@@ -158,6 +240,8 @@ task check-sliding-window
       miss
         save previous-count, 0
         save current-count, 0
+
+  firm reset-seconds, ceil-milliseconds-to-seconds(remaining-window-milliseconds)
 
   # Weighted count from previous window: floor(previous * (window - elapsed) / window).
   firm weighted-previous, divide(multiply(previous-count, remaining-window-milliseconds), window-length)
@@ -173,7 +257,14 @@ task check-sliding-window
         bind retry-after-seconds, reset-seconds
 
   case not(limiter.buckets.has(key))
-    evict-oldest-sliding-bucket(limiter)
+    case not(try-acquire-sliding-slot(limiter, key, now-milliseconds))
+      back
+        make rate-limit-decision
+          bind allowed, false
+          bind limit, limiter.limit
+          bind remaining, 0
+          bind reset-seconds
+          bind retry-after-seconds, reset-seconds
 
   firm next-current, add(current-count, charge)
 
@@ -181,7 +272,7 @@ task check-sliding-window
     bind key
     bind value
       make sliding-window-bucket
-        bind window-start-milliseconds, aligned-start
+        bind window-start-milliseconds, effective-window-start
         bind previous-count
         bind current-count, next-current
 
@@ -207,6 +298,8 @@ task evict-expired-sliding-windows
   firm expiration-horizon, multiply(limiter.window-milliseconds, 2)
   firm all-keys, keys(limiter.buckets)
   flex evicted, 0
+  flex live-ring, like list, like text
+    make list
 
   walk all-keys
     take key
@@ -215,10 +308,15 @@ task evict-expired-sliding-windows
       firm entry, limiter.buckets.get(key)
       firm age, subtract(now-milliseconds, entry.window-start-milliseconds)
 
-      case is-minimum(age, expiration-horizon)
-        limiter.buckets.remove(key)
-        save evicted, add(evicted, 1)
+      fork
+        case is-minimum(age, expiration-horizon)
+          limiter.buckets.remove(key)
+          save evicted, add(evicted, 1)
+        miss
+          live-ring.push(key)
 
+  save limiter.key-ring, live-ring
+  save limiter.ring-cursor, 0
   back evicted
 
 # ---- Token-Bucket Limiter ----
@@ -250,26 +348,82 @@ task make-token-bucket-limiter
   flex buckets, like hash text token-bucket-state
     make hash
 
+  flex key-ring, like list, like text
+    make list
+
   back
     make token-bucket-limiter
       bind capacity, clean-capacity
       bind refill-tokens-per-second, clean-rate
       bind maximum-keys, clean-maximum-keys
       bind buckets
+      bind key-ring
+      bind ring-cursor, 0
+      bind last-seen-milliseconds, 0
 
-# Evict the oldest token bucket when at key capacity.
-task evict-oldest-token-bucket, mark private
+# Acquire an O(1) bounded slot for an unseen token-bucket key.
+# Reclaims ONLY buckets that have fully refilled to `capacity`
+# (zero active penalty lost) by probing up to 8 ring positions.
+# Fails closed (`false`) when capacity is saturated with active
+# depleted buckets.
+task try-acquire-token-slot, mark private
   take limiter, like token-bucket-limiter
+  take key, like text
+  take now-milliseconds, like number
+  like boolean
+
+  case limiter.buckets.has(key)
+    back true
 
   case is-below(limiter.buckets.length, limiter.maximum-keys)
-    back
+    case is-below(limiter.key-ring.length, limiter.maximum-keys)
+      limiter.key-ring.push(key)
+      back true
 
-  firm all-keys, keys(limiter.buckets)
+  firm ring-length, limiter.key-ring.length
 
-  case is-above(all-keys.length, 0)
-    limiter.buckets.remove(all-keys.get(0))
+  case is-equal(ring-length, 0)
+    back false
 
-# Evaluate and consume `cost` tokens from `limiter` for `key` at `now-milliseconds`.
+  firm capacity-float, to-decimal(limiter.capacity)
+  flex probe-budget, 8
+
+  case is-below(ring-length, probe-budget)
+    save probe-budget, ring-length
+
+  flex step, 0
+
+  walk case, is-below(step, probe-budget)
+    firm slot, modulo(add(limiter.ring-cursor, step), ring-length)
+    firm candidate, limiter.key-ring.get(slot)
+
+    case not(limiter.buckets.has(candidate))
+      limiter.key-ring.set(slot, key)
+      save limiter.ring-cursor, modulo(add(slot, 1), ring-length)
+      back true
+
+    firm existing, limiter.buckets.get(candidate)
+    flex elapsed-milliseconds, subtract(now-milliseconds, existing.last-refill-milliseconds)
+
+    case is-below(elapsed-milliseconds, 0)
+      save elapsed-milliseconds, 0
+
+    firm elapsed-seconds, divide(to-decimal(elapsed-milliseconds), 1000.0)
+    firm refilled, add(existing.tokens, multiply(elapsed-seconds, limiter.refill-tokens-per-second))
+
+    case is-minimum(refilled, capacity-float)
+      limiter.buckets.remove(candidate)
+      limiter.key-ring.set(slot, key)
+      save limiter.ring-cursor, modulo(add(slot, 1), ring-length)
+      back true
+
+    save step, add(step, 1)
+
+  save limiter.ring-cursor, modulo(add(limiter.ring-cursor, probe-budget), ring-length)
+  back false
+
+# Evaluate and consume `cost` tokens from `limiter` for `key` at `now-milliseconds`
+# with monotonic clock protection and O(1) fail-closed active-bucket bounds.
 task check-token-bucket
   take limiter, like token-bucket-limiter
   take key, like text
@@ -283,17 +437,23 @@ task check-token-bucket
   case is-below(charge, 1)
     save charge, 1
 
+  case is-above(now-milliseconds, limiter.last-seen-milliseconds)
+    save limiter.last-seen-milliseconds, now-milliseconds
+
   firm capacity-float, to-decimal(limiter.capacity)
   firm charge-float, to-decimal(charge)
   flex available, capacity-float
+  flex effective-now, now-milliseconds
 
   case limiter.buckets.has(key)
     firm existing, limiter.buckets.get(key)
-    flex elapsed-milliseconds, subtract(now-milliseconds, existing.last-refill-milliseconds)
 
-    case is-below(elapsed-milliseconds, 0)
-      save elapsed-milliseconds, 0
+    # Never allow backward clock skew to roll back `last-refill-milliseconds`
+    # and mint free tokens on a subsequent call.
+    case is-below(effective-now, existing.last-refill-milliseconds)
+      save effective-now, existing.last-refill-milliseconds
 
+    firm elapsed-milliseconds, subtract(effective-now, existing.last-refill-milliseconds)
     firm elapsed-seconds, divide(to-decimal(elapsed-milliseconds), 1000.0)
     firm refilled, add(existing.tokens, multiply(elapsed-seconds, limiter.refill-tokens-per-second))
 
@@ -321,7 +481,17 @@ task check-token-bucket
         bind retry-after-seconds
 
   case not(limiter.buckets.has(key))
-    evict-oldest-token-bucket(limiter)
+    case not(try-acquire-token-slot(limiter, key, effective-now))
+      firm wait-milliseconds, to-number(multiply(divide(charge-float, limiter.refill-tokens-per-second), 1000.0))
+      firm retry-after-seconds, ceil-milliseconds-to-seconds(add(wait-milliseconds, 1))
+
+      back
+        make rate-limit-decision
+          bind allowed, false
+          bind limit, limiter.capacity
+          bind remaining, 0
+          bind reset-seconds, retry-after-seconds
+          bind retry-after-seconds
 
   firm next-tokens, subtract(available, charge-float)
 
@@ -330,7 +500,7 @@ task check-token-bucket
     bind value
       make token-bucket-state
         bind tokens, next-tokens
-        bind last-refill-milliseconds, now-milliseconds
+        bind last-refill-milliseconds, effective-now
 
   flex remaining-whole, to-number(next-tokens)
 

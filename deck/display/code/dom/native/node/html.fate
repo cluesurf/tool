@@ -49,15 +49,7 @@ load @fate/base/text/string
 load ./view
   find view
   find page-element
-
-# one attribute, style or meta tag, a name and its value. Not
-# the stdlib `pair` (`first` / `second`): names are
-# package-global, so a second `form pair` here took the stdlib's
-# place in any program that loaded both (`"pair" has no field
-# "name"`)
-form page-pair
-  link name, like text
-  link value, like text
+  find page-pair
 
 # One pending async SSR Suspense boundary registered during the
 # initial render pass. Resolved concurrently during streaming
@@ -676,9 +668,8 @@ task escape-script-json
   back escape-script-json-host(raw)
 
 # Balance nested `<template>` boundaries and neutralize
-# unmatched `</template>` plus `<script`/`</script` tags so
-# resolved Suspense chunks can never break out of
-# `<template id="term-r-N">` or inject executable script blocks.
+# unmatched `</template>` plus `<script`/`</script` tags and
+# unsafe markup/attributes via a real state-machine sanitizer.
 task sanitize-template-html
   take raw, like text
   like text
@@ -691,7 +682,7 @@ task sanitize-template-html
     take problem
 
     read problem
-    back raw
+    back escape-text(raw)
 
 # ---- streaming SSR Suspense boundaries ----
 # Register an async Suspense boundary on the active render scope
@@ -1197,15 +1188,11 @@ task sanitize-ssr-attr-value, mark private
       is-equal(low, 'cite')
       is-equal(low, 'data')
       is-equal(low, 'ping')
+      is-equal(low, 'background')
 
   case not(is-url-attr)
     back value
 
-  # Inspect only the first 32 non-control bytes: every dangerous
-  # URL scheme prefix (`javascript:`, `vbscript:`,
-  # `data:text/html`, `data:application/xhtml`,
-  # `data:image/svg+xml`) fits well inside 32 bytes, avoiding
-  # O(N) work on large `data:` payloads.
   firm raw-bytes, bytes-from-text(value)
   firm total, bytes-length(raw-bytes)
 
@@ -1214,33 +1201,62 @@ task sanitize-ssr-attr-value, mark private
 
   flex index, 0
   flex kept, 0
+  flex colon-at, -1
+  flex first-delim, -1
 
-  walk case, and(is-below(index, total), is-below(kept, 32))
+  walk case, and(is-below(index, total), is-below(kept, 64))
     firm code, byte-at-or(raw-bytes, index, 0)
 
     case is-above(code, 32)
-      fork
-        case and(is-minimum(code, 65), is-maximum(code, 90))
-          prefix-parts.push(rune-to-text(add(code, 32)))
-        miss
-          prefix-parts.push(rune-to-text(code))
+      case is-unequal(code, 127)
+        case and(is-equal(colon-at, -1), is-equal(code, 58))
+          save colon-at, kept
 
-      save kept, add(kept, 1)
+        case
+          and
+            is-equal(first-delim, -1)
+            or(is-equal(code, 47), is-equal(code, 63), is-equal(code, 35))
+
+          save first-delim, kept
+
+        fork
+          case and(is-minimum(code, 65), is-maximum(code, 90))
+            prefix-parts.push(rune-to-text(add(code, 32)))
+          miss
+            prefix-parts.push(rune-to-text(code))
+
+        save kept, add(kept, 1)
 
     save index, add(index, 1)
 
   firm compact, join(prefix-parts, '')
 
-  firm is-dangerous
-    or
-      starts-with(compact, 'javascript:')
-      starts-with(compact, 'vbscript:')
-      starts-with(compact, 'data:text/html')
-      starts-with(compact, 'data:application/xhtml')
-      starts-with(compact, 'data:image/svg+xml')
+  case is-equal(compact, '')
+    back value
 
-  case is-dangerous
+  case
+    or
+      starts-with(compact, '//')
+      starts-with(compact, '/\\')
+      starts-with(compact, '\\')
+
     back 'about:blank'
+
+  firm has-scheme
+    and
+      is-minimum(colon-at, 0)
+      or(is-equal(first-delim, -1), is-below(colon-at, first-delim))
+
+  case has-scheme
+    firm is-allowed
+      or
+        starts-with(compact, 'http://')
+        starts-with(compact, 'https://')
+        starts-with(compact, 'mailto:')
+        starts-with(compact, 'tel:')
+
+    case not(is-allowed)
+      back 'about:blank'
 
   back value
 

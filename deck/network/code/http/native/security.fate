@@ -43,6 +43,9 @@ load @fate/base/text
   find rune-count
   find contains
 
+load @fate/base/text/unicode
+  find rune-to-text
+
 load @fate/base/bytes
   find from-text, name bytes-from-text
   find length, name bytes-length
@@ -212,6 +215,21 @@ task has-control-character, mark private
 
   back false
 
+# Parse a single ASCII hex digit (`0-9`, `a-f`, `A-F`) to `0..15`,
+# or `-1` if invalid.
+task parse-hex-nibble, mark private
+  take code-point, like number
+  like number
+
+  case and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+    back subtract(code-point, 48)
+  case and(is-minimum(code-point, 97), is-maximum(code-point, 102))
+    back subtract(code-point, 87)
+  case and(is-minimum(code-point, 65), is-maximum(code-point, 70))
+    back subtract(code-point, 55)
+
+  back -1
+
 # Parse an unsigned decimal integer in `[0, 255]`, returning
 # `-1` if `segment` is not a valid canonical octet (rejecting
 # leading zeros such as `0177` to block octal IP tricks).
@@ -253,23 +271,34 @@ task parse-ipv4-octet, mark private
 
   back total
 
-# Return whether every character in `value` is an ASCII digit
-# (`0..9`) or hex/octal prefix indicating a single-integer IP
-# literal (`2130706433`, `0x7f000001`, `017700000001`).
-task is-numeric-host-literal, mark private
-  take host, like text
+# Return whether `segment` looks like a decimal, octal, or `0x`
+# hex IPv4 component (including invalid octal digits such as
+# `08` or oversized integers) so non-canonical numeric host
+# notations (`0x7f000001`, `127.0.0.0x1`, `169.254.0xa9.0xfe`,
+# `0177.0.0.1`, `2130706433`, `127.1`) are always detected.
+task is-inet-aton-segment, mark private
+  take segment, like text
   like boolean
 
-  firm raw-bytes, bytes-from-text(host)
+  firm raw-bytes, bytes-from-text(segment)
   firm len, bytes-length(raw-bytes)
 
   case is-equal(len, 0)
-    back true
+    back false
 
-  case
-    or
-      starts-with(host, '0x')
-      starts-with(host, '0X')
+  case starts-with(segment, '0x')
+    case is-maximum(len, 2)
+      back false
+
+    flex index, 2
+
+    walk case, is-below(index, len)
+      firm nibble, parse-hex-nibble(byte-at-or(raw-bytes, index, 0))
+
+      case is-below(nibble, 0)
+        back false
+
+      save index, add(index, 1)
 
     back true
 
@@ -278,81 +307,530 @@ task is-numeric-host-literal, mark private
   walk case, is-below(index, len)
     firm code-point, byte-at-or(raw-bytes, index, 0)
 
-    case
-      and
-        or
-          is-below(code-point, 48)
-          is-above(code-point, 57)
-        is-unequal(code-point, 46)
-
+    case or(is-below(code-point, 48), is-above(code-point, 57))
       back false
 
     save index, add(index, 1)
 
   back true
 
+# Parse a single `inet_aton` IPv4 segment (decimal, octal, or
+# `0x` hex) into an unsigned 32-bit integer, or `-1` on error.
+task parse-inet-aton-value, mark private
+  take segment, like text
+  like number
+
+  firm raw-bytes, bytes-from-text(segment)
+  firm len, bytes-length(raw-bytes)
+
+  case is-equal(len, 0)
+    back -1
+
+  case starts-with(segment, '0x')
+    case or(is-maximum(len, 2), is-above(len, 10))
+      back -1
+
+    flex total, 0
+    flex index, 2
+
+    walk case, is-below(index, len)
+      firm nibble, parse-hex-nibble(byte-at-or(raw-bytes, index, 0))
+
+      case is-below(nibble, 0)
+        back -1
+
+      save total, add(multiply(total, 16), nibble)
+      save index, add(index, 1)
+
+    case is-above(total, 4294967295)
+      back -1
+
+    back total
+
+  case and(is-above(len, 1), is-equal(byte-at-or(raw-bytes, 0, 0), 48))
+    case is-above(len, 12)
+      back -1
+
+    flex total, 0
+    flex index, 1
+
+    walk case, is-below(index, len)
+      firm code-point, byte-at-or(raw-bytes, index, 0)
+
+      case or(is-below(code-point, 48), is-above(code-point, 55))
+        back -1
+
+      save total, add(multiply(total, 8), subtract(code-point, 48))
+      save index, add(index, 1)
+
+    case is-above(total, 4294967295)
+      back -1
+
+    back total
+
+  case is-above(len, 10)
+    back -1
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, len)
+    firm code-point, byte-at-or(raw-bytes, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back -1
+
+    save total, add(multiply(total, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  case is-above(total, 4294967295)
+    back -1
+
+  back total
+
+# Parse an IPv4 dotted quad (strict decimal or mixed hex/octal
+# `inet_aton` 4-part form) into canonical 4 bytes, or empty list.
+task parse-ipv4-bytes, mark private
+  take address, like text
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  firm parts, split(address, '.')
+
+  case is-unequal(length(parts), 4)
+    back out
+
+  firm a, parse-inet-aton-value(get(parts, 0))
+  firm b, parse-inet-aton-value(get(parts, 1))
+  firm c, parse-inet-aton-value(get(parts, 2))
+  firm d, parse-inet-aton-value(get(parts, 3))
+
+  case
+    or
+      is-below(a, 0)
+      is-above(a, 255)
+      is-below(b, 0)
+      is-above(b, 255)
+      is-below(c, 0)
+      is-above(c, 255)
+      is-below(d, 0)
+      is-above(d, 255)
+
+    back out
+
+  out.push(a)
+  out.push(b)
+  out.push(c)
+  out.push(d)
+  back out
+
+# Return whether canonical IPv4 bytes `(a, b, c, d)` fall inside
+# any non-public range (unspecified, RFC 1918, CGNAT `100.64/10`,
+# loopback, link-local/IMDS `169.254/16`, IETF/TEST-NET/6to4/
+# benchmark reserved, multicast, or broadcast).
+task is-blocked-ipv4-bytes, mark private
+  take a, like number
+  take b, like number
+  take c, like number
+  take d, like number
+  like boolean
+
+  read d
+
+  back
+    or
+      is-equal(a, 0)
+      is-equal(a, 10)
+      is-equal(a, 127)
+      and
+        is-equal(a, 100)
+        is-minimum(b, 64)
+        is-maximum(b, 127)
+      and is-equal(a, 169), is-equal(b, 254)
+      and
+        is-equal(a, 172)
+        is-minimum(b, 16)
+        is-maximum(b, 31)
+      and is-equal(a, 192), is-equal(b, 0), is-equal(c, 0)
+      and is-equal(a, 192), is-equal(b, 0), is-equal(c, 2)
+      and is-equal(a, 192), is-equal(b, 88), is-equal(c, 99)
+      and is-equal(a, 192), is-equal(b, 168)
+      and
+        is-equal(a, 198)
+        or(is-equal(b, 18), is-equal(b, 19))
+      and is-equal(a, 198), is-equal(b, 51), is-equal(c, 100)
+      and is-equal(a, 203), is-equal(b, 0), is-equal(c, 113)
+      is-minimum(a, 224)
+
+# Parse one 1..4-digit IPv6 hex group (`0..65535`), or `-1`.
+task parse-ipv6-hextet, mark private
+  take group, like text
+  like number
+
+  firm raw-bytes, bytes-from-text(group)
+  firm len, bytes-length(raw-bytes)
+
+  case or(is-equal(len, 0), is-above(len, 4))
+    back -1
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, len)
+    firm nibble, parse-hex-nibble(byte-at-or(raw-bytes, index, 0))
+
+    case is-below(nibble, 0)
+      back -1
+
+    save total, add(multiply(total, 16), nibble)
+    save index, add(index, 1)
+
+  back total
+
+# Parse one non-empty colon-separated side of an IPv6 address
+# into bytes (2 bytes per hextet, 4 bytes for an optional
+# trailing embedded IPv4 address). Returns an empty list on any
+# syntax error.
+task parse-ipv6-side-bytes, mark private
+  take side, like text
+  take allow-ipv4-tail, like boolean
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  case is-absent(side)
+    back out
+
+  firm groups, split(side, ':')
+  firm count, length(groups)
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm group, get(groups, index)
+
+    case is-absent(group)
+      flex empty, like list, like number
+        make list
+
+      back empty
+
+    fork
+      case contains(group, '.')
+        case
+          or
+            not(allow-ipv4-tail)
+            is-unequal(index, subtract(count, 1))
+
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        firm ipv4, parse-ipv4-bytes(group)
+
+        case is-unequal(length(ipv4), 4)
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        out.push(get(ipv4, 0))
+        out.push(get(ipv4, 1))
+        out.push(get(ipv4, 2))
+        out.push(get(ipv4, 3))
+      miss
+        firm hextet, parse-ipv6-hextet(group)
+
+        case is-below(hextet, 0)
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        out.push(divide(hextet, 256))
+        out.push(modulo(hextet, 256))
+
+    save index, add(index, 1)
+
+  back out
+
+# Parse a lowercased IPv6 literal (with optional `%zone` suffix,
+# `::` compression, and optional embedded dotted-IPv4 tail) into
+# its canonical 16-byte representation, or an empty list when
+# malformed.
+task parse-ipv6-bytes, mark private
+  take raw-address, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  flex address, raw-address
+  firm zone-at, index-of(address, '%')
+
+  case is-minimum(zone-at, 0)
+    save address, substring(address, 0, zone-at)
+
+  case is-absent(address)
+    back empty
+
+  firm double-colon, index-of(address, '::')
+
+  case is-below(double-colon, 0)
+    firm full-bytes, parse-ipv6-side-bytes(address, true)
+
+    case is-unequal(length(full-bytes), 16)
+      back empty
+
+    back full-bytes
+
+  firm left-text, substring(address, 0, double-colon)
+  firm right-text, substring(address, add(double-colon, 2), rune-count(address))
+
+  case contains(right-text, '::')
+    back empty
+
+  firm left-bytes, parse-ipv6-side-bytes(left-text, false)
+
+  case and(is-present(left-text), is-equal(length(left-bytes), 0))
+    back empty
+
+  firm right-bytes, parse-ipv6-side-bytes(right-text, true)
+
+  case and(is-present(right-text), is-equal(length(right-bytes), 0))
+    back empty
+
+  firm existing, add(length(left-bytes), length(right-bytes))
+
+  case is-above(existing, 14)
+    back empty
+
+  flex out, like list, like number
+    make list
+
+  flex idx, 0
+
+  walk case, is-below(idx, length(left-bytes))
+    out.push(get(left-bytes, idx))
+    save idx, add(idx, 1)
+
+  firm missing, subtract(16, existing)
+  flex pad, 0
+
+  walk case, is-below(pad, missing)
+    out.push(0)
+    save pad, add(pad, 1)
+
+  save idx, 0
+
+  walk case, is-below(idx, length(right-bytes))
+    out.push(get(right-bytes, idx))
+    save idx, add(idx, 1)
+
+  back out
+
+# Return whether bytes `[start..end)` in `values` are all zero.
+task are-bytes-zero, mark private
+  take values, like list, like number
+  take start, like number
+  take end-exclusive, like number
+  like boolean
+
+  flex index, start
+
+  walk case, is-below(index, end-exclusive)
+    case is-unequal(get(values, index), 0)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Return whether a canonical 16-byte IPv6 address falls inside
+# any non-public or SSRF-dangerous prefix: unspecified (`::/128`),
+# loopback (`::1/128`), IPv4-compatible (`::/96`), IPv4-mapped
+# (`::ffff:0:0/96`), IPv4-translated (`::ffff:0:0:0/96`),
+# NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`), discard (`100::/64`),
+# ULA (`fc00::/7`), link-local (`fe80::/10`), site-local
+# (`fec0::/10`), multicast (`ff00::/8`), documentation
+# (`2001:db8::/32`), Teredo (`2001::/32`), or 6to4 (`2002::/16`)
+# wrapping a blocked IPv4 address.
+task is-blocked-ipv6-bytes, mark private
+  take raw, like list, like number
+  like boolean
+
+  case is-unequal(length(raw), 16)
+    back true
+
+  firm b0, get(raw, 0)
+  firm b1, get(raw, 1)
+  firm b2, get(raw, 2)
+  firm b3, get(raw, 3)
+  firm b4, get(raw, 4)
+  firm b5, get(raw, 5)
+  firm b8, get(raw, 8)
+  firm b9, get(raw, 9)
+  firm b10, get(raw, 10)
+  firm b11, get(raw, 11)
+  firm b12, get(raw, 12)
+  firm b13, get(raw, 13)
+  firm b14, get(raw, 14)
+  firm b15, get(raw, 15)
+
+  # `::/96`: unspecified `::`, loopback `::1`, and IPv4-compatible IPv6.
+  case are-bytes-zero(raw, 0, 12)
+    back true
+
+  # `::ffff:0:0/96`: IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:7f00:1`).
+  case
+    and
+      are-bytes-zero(raw, 0, 10)
+      is-equal(b10, 255)
+      is-equal(b11, 255)
+
+    back is-blocked-ipv4-bytes(b12, b13, b14, b15)
+
+  # `::ffff:0:0:0/96`: IPv4-translated SIIT prefix.
+  case
+    and
+      are-bytes-zero(raw, 0, 8)
+      is-equal(b8, 255)
+      is-equal(b9, 255)
+      is-equal(b10, 0)
+      is-equal(b11, 0)
+
+    back true
+
+  # NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`.
+  case
+    and
+      is-equal(b0, 0)
+      is-equal(b1, 100)
+      is-equal(b2, 255)
+      is-equal(b3, 155)
+      or
+        are-bytes-zero(raw, 4, 12)
+        and is-equal(b4, 0), is-equal(b5, 1)
+
+    back true
+
+  # Discard-Only `100::/64`.
+  case and(is-equal(b0, 1), are-bytes-zero(raw, 1, 8))
+    back true
+
+  # ULA `fc00::/7`, link-local `fe80::/10`, site-local `fec0::/10`,
+  # multicast `ff00::/8`.
+  case
+    or
+      is-equal(b0, 252)
+      is-equal(b0, 253)
+      and
+        is-equal(b0, 254)
+        is-minimum(b1, 128)
+      is-equal(b0, 255)
+
+    back true
+
+  # Documentation `2001:db8::/32` and Teredo `2001::/32`.
+  case
+    and
+      is-equal(b0, 32)
+      is-equal(b1, 1)
+      or
+        and is-equal(b2, 13), is-equal(b3, 184)
+        and is-equal(b2, 0), is-equal(b3, 0)
+
+    back true
+
+  # 6to4 `2002::/16` embeds IPv4 in bytes `2..6`.
+  case and(is-equal(b0, 32), is-equal(b1, 2))
+    back is-blocked-ipv4-bytes(b2, b3, b4, b5)
+
+  back false
+
 # Return whether `hostname` resolves syntactically to a
-# loopback, private, link-local, CGNAT, cloud-metadata, or
-# ambiguous numeric IP target blocked for SSRF protection.
+# loopback, private, link-local, site-local, ULA, NAT64, CGNAT,
+# multicast, cloud-metadata, IPv4-mapped/compatible IPv6, or
+# non-canonical numeric IP target blocked for SSRF protection.
 task is-private-or-local-host
   take raw-host, like text
   like boolean
 
   flex host, to-lower-case(trim(raw-host))
 
+  case or(is-absent(host), has-control-character(host), contains(host, ' '))
+    back true
+
+  # Strip all trailing DNS dots (`localhost.`, `127.0.0.1.`).
+  walk case, ends-with(host, '.')
+    save host, substring(host, 0, subtract(rune-count(host), 1))
+
   case is-absent(host)
     back true
 
-  # Strip trailing DNS dot.
-  case ends-with(host, '.')
-    save host, substring(host, 0, subtract(rune-count(host), 1))
+  # Strip IPv6 brackets if present, rejecting unmatched brackets.
+  firm has-open-bracket, starts-with(host, '[')
+  firm has-close-bracket, ends-with(host, ']')
 
-  # Strip IPv6 brackets if present.
-  case and(starts-with(host, '['), ends-with(host, ']'))
+  case is-unequal(has-open-bracket, has-close-bracket)
+    back true
+
+  case and(has-open-bracket, has-close-bracket)
     save host, substring(host, 1, subtract(rune-count(host), 1))
+
+    # Strip any trailing dot inside brackets (malformed) -> fail closed.
+    case is-absent(host)
+      back true
 
   case
     or
       is-equal(host, 'localhost')
       ends-with(host, '.localhost')
+      is-equal(host, 'localhost.localdomain')
       is-equal(host, 'ip6-localhost')
       is-equal(host, 'ip6-loopback')
+      ends-with(host, '.local')
+      ends-with(host, '.internal')
       is-equal(host, 'metadata.google.internal')
       is-equal(host, 'metadata.goog')
       is-equal(host, 'metadata')
+      is-equal(host, 'instance-data')
       is-equal(host, '169.254.169.254')
       is-equal(host, '0.0.0.0')
-      is-equal(host, '::')
-      is-equal(host, '::1')
-      is-equal(host, '0:0:0:0:0:0:0:0')
-      is-equal(host, '0:0:0:0:0:0:0:1')
 
     back true
 
-  # IPv6 private (fc00::/7), link-local (fe80::/10), and
-  # IPv4-mapped (::ffff:...)
+  # Canonical 16-byte IPv6 validation (fail closed on malformed IPv6).
   case contains(host, ':')
-    case
-      or
-        starts-with(host, 'fc')
-        starts-with(host, 'fd')
-        starts-with(host, 'fe8')
-        starts-with(host, 'fe9')
-        starts-with(host, 'fea')
-        starts-with(host, 'feb')
-        starts-with(host, '::ffff:')
-        starts-with(host, '0:0:0:0:0:ffff:')
-        starts-with(host, '::')
+    firm ipv6-bytes, parse-ipv6-bytes(host)
 
+    case is-unequal(length(ipv6-bytes), 16)
       back true
 
-    back false
+    back is-blocked-ipv6-bytes(ipv6-bytes)
 
-  # IPv4 dotted quad or ambiguous numeric IP
-  # (decimal/octal/hex/short form)
+  # Reject empty DNS labels (`a..b`) or stray IPv6/URI delimiters.
+  case
+    or
+      contains(host, '..')
+      starts-with(host, '.')
+      contains(host, '[')
+      contains(host, ']')
+      contains(host, '%')
+      contains(host, '@')
+      contains(host, '/')
+      contains(host, '\\')
+
+    back true
+
+  # IPv4 dotted quad or non-canonical numeric/octal/hex/short IP.
   firm parts, split(host, '.')
+  firm part-count, length(parts)
 
-  case is-equal(length(parts), 4)
+  case is-equal(part-count, 4)
     firm a, parse-ipv4-octet(get(parts, 0))
     firm b, parse-ipv4-octet(get(parts, 1))
     firm c, parse-ipv4-octet(get(parts, 2))
@@ -365,33 +843,55 @@ task is-private-or-local-host
         is-minimum(c, 0)
         is-minimum(d, 0)
 
-      case
-        or
-          is-equal(a, 0)
-          is-equal(a, 10)
-          is-equal(a, 127)
-          and is-equal(a, 169), is-equal(b, 254)
-          and
-            is-equal(a, 172)
-            is-minimum(b, 16)
-            is-maximum(b, 31)
-          and is-equal(a, 192), is-equal(b, 168)
-          and
-            is-equal(a, 100)
-            is-minimum(b, 64)
-            is-maximum(b, 127)
-          is-minimum(a, 224)
+      back is-blocked-ipv4-bytes(a, b, c, d)
 
-        back true
+  # Reject any 1..4-part `inet_aton` numeric/octal/hex host literal
+  # (`0x7f000001`, `2130706433`, `0177.0.0.1`, `127.0.0.0x1`,
+  # `169.254.0xa9.0xfe`, `127.1`).
+  case and(is-minimum(part-count, 1), is-maximum(part-count, 4))
+    flex all-numeric, true
+    flex index, 0
 
-      back false
+    walk case, is-below(index, part-count)
+      case not(is-inet-aton-segment(get(parts, index)))
+        save all-numeric, false
 
-  # Reject octal/hex/single-integer IP literals (e.g.
-  # 0177.0.0.1, 2130706433, 0x7f000001).
-  case is-numeric-host-literal(host)
-    back true
+        halt
+
+      save index, add(index, 1)
+
+    case all-numeric
+      back true
 
   back false
+
+# Parse a TCP port string (`1..65535`), returning `-1` if invalid.
+task parse-tcp-port, mark private
+  take raw-port, like text
+  like number
+
+  firm raw-bytes, bytes-from-text(raw-port)
+  firm len, bytes-length(raw-bytes)
+
+  case or(is-equal(len, 0), is-above(len, 5))
+    back -1
+
+  flex total, 0
+  flex index, 0
+
+  walk case, is-below(index, len)
+    firm code-point, byte-at-or(raw-bytes, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back -1
+
+    save total, add(multiply(total, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  case or(is-below(total, 1), is-above(total, 65535))
+    back -1
+
+  back total
 
 # Validate an upstream proxy URL against SSRF, private-network
 # access, non-HTTP(S) schemes, userinfo smuggling, and header
@@ -420,13 +920,14 @@ task is-safe-upstream-url
       back false
 
   # Extract authority (before first `/`, `?`, `#`, or `\`).
-  firm rest-len, rune-count(rest)
+  firm rest-bytes, bytes-from-text(rest)
+  firm rest-len, bytes-length(rest-bytes)
 
   flex auth-end, rest-len
   flex pos, 0
 
   walk case, is-below(pos, rest-len)
-    firm ch, rune-code-at(rest, pos)
+    firm ch, byte-at-or(rest-bytes, pos, 0)
 
     case
       or
@@ -453,8 +954,9 @@ task is-safe-upstream-url
     back false
 
   # Separate host from optional `:port` (preserving bracketed
-  # IPv6).
+  # IPv6) and verify port syntax strictly.
   flex host, authority
+  firm auth-len, rune-count(authority)
 
   fork
     case starts-with(authority, '[')
@@ -464,10 +966,27 @@ task is-safe-upstream-url
         back false
 
       save host, substring(authority, 0, add(close-bracket, 1))
+      firm after-bracket, add(close-bracket, 1)
+
+      case is-below(after-bracket, auth-len)
+        firm tail, substring(authority, after-bracket, auth-len)
+
+        case not(starts-with(tail, ':'))
+          back false
+
+        firm port-text, substring(tail, 1, rune-count(tail))
+
+        case is-below(parse-tcp-port(port-text), 1)
+          back false
     miss
       firm colon-at, index-of(authority, ':')
 
       case is-minimum(colon-at, 0)
+        firm port-text, substring(authority, add(colon-at, 1), auth-len)
+
+        case is-below(parse-tcp-port(port-text), 1)
+          back false
+
         save host, substring(authority, 0, colon-at)
 
   back not(is-private-or-local-host(host))
@@ -515,28 +1034,88 @@ task is-safe-redirect-location
   # bare host.
   back false
 
-# Validate a Cloudflare Workers `/base` asset pathname so
-# stripping `/base` can never produce a protocol-relative URL
-# (`//evil.com/path`) that overrides `new URL(..., url.origin)`,
-# nor traverse outside the static asset root.
-task is-safe-cloudflare-asset-path
-  take pathname, like text
+# Decode one pass of `%XX` percent-encoding over ASCII bytes.
+# Returns `""` (empty sentinel) on malformed `%` sequences,
+# decoded control bytes (`0x00..0x1F`, `0x7F`), or overlong UTF-8
+# lead bytes (`0xC0`, `0xC1`).
+task percent-decode-asset-path-once, mark private
+  take raw, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(raw)
+  firm total, bytes-length(raw-bytes)
+
+  flex parts, like list, like text
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw-bytes, index, 0)
+
+    case or(is-below(code-point, 32), is-equal(code-point, 127))
+      back ''
+
+    fork
+      case is-equal(code-point, 37)
+        case is-above(add(index, 3), total)
+          back ''
+
+        firm hi, parse-hex-nibble(byte-at-or(raw-bytes, add(index, 1), 0))
+        firm lo, parse-hex-nibble(byte-at-or(raw-bytes, add(index, 2), 0))
+
+        case or(is-below(hi, 0), is-below(lo, 0))
+          back ''
+
+        firm decoded, add(multiply(hi, 16), lo)
+
+        case
+          or
+            is-below(decoded, 32)
+            is-equal(decoded, 127)
+            is-equal(decoded, 192)
+            is-equal(decoded, 193)
+
+          back ''
+
+        fork
+          case is-below(decoded, 128)
+            parts.push(rune-to-text(decoded))
+          miss
+            parts.push('x')
+
+        save index, add(index, 3)
+      miss
+        fork
+          case is-below(code-point, 128)
+            parts.push(rune-to-text(code-point))
+          miss
+            parts.push('x')
+
+        save index, add(index, 1)
+
+  back parts.join('')
+
+# Check one decoded stage of a Cloudflare `/base` asset pathname.
+task is-clean-cloudflare-asset-stage, mark private
+  take candidate, like text
   like boolean
 
   case
     or
-      has-control-character(pathname)
-      contains(pathname, '\\')
-      contains(pathname, '..')
+      is-absent(candidate)
+      has-control-character(candidate)
+      contains(candidate, '\\')
+      contains(candidate, '..')
 
     back false
 
-  case is-equal(pathname, '/base')
+  case is-equal(candidate, '/base')
     back true
-  case not(starts-with(pathname, '/base/'))
+  case not(starts-with(candidate, '/base/'))
     back false
 
-  firm stripped, substring(pathname, 5)
+  firm stripped, substring(candidate, 5)
 
   case
     or
@@ -548,13 +1127,137 @@ task is-safe-cloudflare-asset-path
 
   back true
 
-# Extract normalized `host[:port]` from an HTTP `Origin` header
-# (`http://example.com:80` -> `example.com`,
-# `https://example.com:443` -> `example.com`). Returns `""` on
-# malformed or non-HTTP(S) origins (including `"null"`).
-task extract-origin-host, mark private
+# Validate a Cloudflare Workers `/base` asset pathname after
+# percent-decoding (two passes, rejecting malformed `%` escapes,
+# double-encoded traversal `%252e%252e`, `%2e%2e`, `%2f`, `%5c`,
+# and `%00`) so stripping `/base` can never produce a
+# protocol-relative URL (`//evil.com/path`) or traverse outside
+# the static asset root.
+task is-safe-cloudflare-asset-path
+  take pathname, like text
+  like boolean
+
+  case not(is-clean-cloudflare-asset-stage(pathname))
+    back false
+
+  firm decoded-once, percent-decode-asset-path-once(pathname)
+
+  case not(is-clean-cloudflare-asset-stage(decoded-once))
+    back false
+
+  firm decoded-twice, percent-decode-asset-path-once(decoded-once)
+
+  case not(is-clean-cloudflare-asset-stage(decoded-twice))
+    back false
+
+  back true
+
+# Canonical `(scheme, host, port)` origin tuple for strict
+# WebSocket CSWSH verification.
+form parsed-origin-tuple, mark private
+  link valid, like boolean
+  link scheme, like text
+  link host, like text
+  link port, like text
+
+task invalid-origin-tuple, mark private
+  like parsed-origin-tuple
+
+  back
+    make parsed-origin-tuple
+      bind valid, false
+      bind scheme, ''
+      bind host, ''
+      bind port, ''
+
+# Split an authority (`host` or `host:port` or `[ipv6]:port`) into
+# `(host, explicit-port)` with strict port validation.
+task split-authority-host-port, mark private
+  take authority, like text
+  like parsed-origin-tuple
+
+  firm cleaned, to-lower-case(trim(authority))
+
+  case
+    or
+      is-absent(cleaned)
+      has-control-character(cleaned)
+      contains(cleaned, '/')
+      contains(cleaned, '?')
+      contains(cleaned, '#')
+      contains(cleaned, '@')
+      contains(cleaned, ' ')
+      contains(cleaned, '\\')
+
+    back invalid-origin-tuple()
+
+  firm total-len, rune-count(cleaned)
+
+  case starts-with(cleaned, '[')
+    firm close-bracket, index-of(cleaned, ']')
+
+    case is-below(close-bracket, 0)
+      back invalid-origin-tuple()
+
+    firm host-part, substring(cleaned, 0, add(close-bracket, 1))
+    firm after-bracket, add(close-bracket, 1)
+
+    case is-equal(after-bracket, total-len)
+      back
+        make parsed-origin-tuple
+          bind valid, true
+          bind scheme, ''
+          bind host, host-part
+          bind port, ''
+
+    firm tail, substring(cleaned, after-bracket, total-len)
+
+    case not(starts-with(tail, ':'))
+      back invalid-origin-tuple()
+
+    firm port-text, substring(tail, 1, rune-count(tail))
+    firm port-number, parse-tcp-port(port-text)
+
+    case is-below(port-number, 1)
+      back invalid-origin-tuple()
+
+    back
+      make parsed-origin-tuple
+        bind valid, true
+        bind scheme, ''
+        bind host, host-part
+        bind port, '{port-number}'
+
+  firm colon-at, index-of(cleaned, ':')
+
+  case is-below(colon-at, 0)
+    back
+      make parsed-origin-tuple
+        bind valid, true
+        bind scheme, ''
+        bind host, cleaned
+        bind port, ''
+
+  firm host-part, substring(cleaned, 0, colon-at)
+  firm port-text, substring(cleaned, add(colon-at, 1), total-len)
+  firm port-number, parse-tcp-port(port-text)
+
+  case or(is-absent(host-part), is-below(port-number, 1))
+    back invalid-origin-tuple()
+
+  back
+    make parsed-origin-tuple
+      bind valid, true
+      bind scheme, ''
+      bind host, host-part
+      bind port, '{port-number}'
+
+# Parse an HTTP(S) `Origin` header into its canonical
+# `(scheme, host, port)` tuple (filling default port `80` for
+# `http` and `443` for `https`).
+task parse-origin-tuple, mark private
   take origin, like text
-  like text
+  like parsed-origin-tuple
 
   firm cleaned, to-lower-case(trim(origin))
 
@@ -564,7 +1267,7 @@ task extract-origin-host, mark private
       is-equal(cleaned, 'null')
       has-control-character(cleaned)
 
-    back ''
+    back invalid-origin-tuple()
 
   flex scheme, ''
   flex rest, ''
@@ -577,70 +1280,93 @@ task extract-origin-host, mark private
       save scheme, 'http'
       save rest, substring(cleaned, 7)
     miss
-      back ''
+      back invalid-origin-tuple()
 
-  # Origin must not contain path, query, fragment, whitespace,
-  # or userinfo.
-  case
-    or
-      is-absent(rest)
-      contains(rest, '/')
-      contains(rest, '?')
-      contains(rest, '#')
-      contains(rest, '@')
-      contains(rest, ' ')
+  firm parts, split-authority-host-port(rest)
 
-    back ''
+  case not(parts.valid)
+    back invalid-origin-tuple()
 
-  case
-    and
-      is-equal(scheme, 'http')
-      ends-with(rest, ':80')
+  flex resolved-port, parts.port
 
-    back substring(rest, 0, subtract(rune-count(rest), 3))
+  case is-absent(resolved-port)
+    fork
+      case is-equal(scheme, 'https')
+        save resolved-port, '443'
+      miss
+        save resolved-port, '80'
 
-  case
-    and
-      is-equal(scheme, 'https')
-      ends-with(rest, ':443')
+  back
+    make parsed-origin-tuple
+      bind valid, true
+      bind scheme, scheme
+      bind host, parts.host
+      bind port, resolved-port
 
-    back substring(rest, 0, subtract(rune-count(rest), 4))
-
-  back rest
-
-# Normalize an incoming HTTP `Host` header for origin comparison
-# (stripping default `:80`/`:443` ports).
-task normalize-host-header, mark private
-  take host, like text
+# Normalize an expected scheme hint (`https`, `wss` -> `https`;
+# `http`, `ws` -> `http`; otherwise `""`).
+task normalize-origin-scheme, mark private
+  take raw-scheme, like text
   like text
 
-  firm cleaned, to-lower-case(trim(host))
+  firm lowered, to-lower-case(trim(raw-scheme))
 
-  case ends-with(cleaned, ':80')
-    back substring(cleaned, 0, subtract(rune-count(cleaned), 3))
+  case or(is-equal(lowered, 'https'), is-equal(lowered, 'wss'))
+    back 'https'
+  case or(is-equal(lowered, 'http'), is-equal(lowered, 'ws'))
+    back 'http'
 
-  case ends-with(cleaned, ':443')
-    back substring(cleaned, 0, subtract(rune-count(cleaned), 4))
+  back ''
 
-  back cleaned
+# Return whether `host-part` is a local loopback host for
+# default-scheme inference when no explicit scheme was supplied.
+task is-loopback-host-name, mark private
+  take host-part, like text
+  like boolean
+
+  back
+    or
+      is-equal(host-part, 'localhost')
+      is-equal(host-part, '127.0.0.1')
+      is-equal(host-part, '[::1]')
+
+# Compare two canonical `(scheme, host, port)` tuples for exact
+# RFC 6454 origin equality.
+task origin-tuples-equal, mark private
+  take left, like parsed-origin-tuple
+  take right, like parsed-origin-tuple
+  like boolean
+
+  back
+    and
+      left.valid
+      right.valid
+      is-equal(left.scheme, right.scheme)
+      is-equal(left.host, right.host)
+      is-equal(left.port, right.port)
 
 # Validate a WebSocket upgrade request's `Origin` header against
-# Cross-Site WebSocket Hijacking (CSWSH).
+# Cross-Site WebSocket Hijacking (CSWSH) using exact
+# `(scheme, host, port)` origin matching.
 #
-# - Non-browser clients omitting `Origin` are permitted unless
-#   `require-origin` is true.
-# - When `Origin` is present and `allowed-origins` is non-empty,
-#   `Origin` must match one of `allowed-origins` (or `*`).
-# - When `Origin` is present and `allowed-origins` is empty,
-#   `Origin` must be same-origin with `host` (rejecting `"null"`
-#   and cross-site origins).
+# - `require-origin` defaults to `true` (fail closed when `Origin`
+#   is omitted unless explicitly relaxed by the caller).
+# - `"null"` and malformed origins are always rejected.
+# - When `allowed-origins` is non-empty, `Origin` must match one
+#   of `allowed-origins` by canonical `(scheme, host, port)` (or `*`).
+# - When `allowed-origins` is empty, `Origin` must match the target
+#   `(scheme, host, port)` derived from `host` and `expected-scheme`
+#   (defaulting to `https` on non-loopback hosts, or matching `:80`/
+#   `:443` when explicit).
 task is-allowed-websocket-origin
   take origin, like text
   take host, like text
   take allowed-origins, like list, like text
     fall make list
   take require-origin, like boolean
-    fall false
+    fall true
+  take expected-scheme, like text
+    fall ''
   like boolean
 
   firm cleaned-origin, to-lower-case(trim(origin))
@@ -650,29 +1376,59 @@ task is-allowed-websocket-origin
   case is-equal(cleaned-origin, 'null')
     back false
 
+  firm origin-tuple, parse-origin-tuple(cleaned-origin)
+
+  case not(origin-tuple.valid)
+    back false
+
   case is-above(length(allowed-origins), 0)
     walk allowed-origins
       take site, name candidate
 
       firm cleaned-candidate, to-lower-case(trim(candidate))
 
-      case
-        or
-          is-equal(cleaned-candidate, '*')
-          is-equal(cleaned-candidate, cleaned-origin)
+      case is-equal(cleaned-candidate, '*')
+        back true
 
+      firm candidate-tuple, parse-origin-tuple(cleaned-candidate)
+
+      case origin-tuples-equal(origin-tuple, candidate-tuple)
         back true
 
     back false
 
-  firm origin-host, extract-origin-host(cleaned-origin)
-  firm target-host, normalize-host-header(host)
+  firm target-parts, split-authority-host-port(host)
 
-  case
-    or
-      is-absent(origin-host)
-      is-absent(target-host)
-
+  case not(target-parts.valid)
     back false
 
-  back is-equal(origin-host, target-host)
+  flex target-scheme, normalize-origin-scheme(expected-scheme)
+
+  case is-absent(target-scheme)
+    fork
+      case is-equal(target-parts.port, '80')
+        save target-scheme, 'http'
+      case is-equal(target-parts.port, '443')
+        save target-scheme, 'https'
+      case is-loopback-host-name(target-parts.host)
+        save target-scheme, 'http'
+      miss
+        save target-scheme, 'https'
+
+  flex target-port, target-parts.port
+
+  case is-absent(target-port)
+    fork
+      case is-equal(target-scheme, 'https')
+        save target-port, '443'
+      miss
+        save target-port, '80'
+
+  firm target-tuple
+    make parsed-origin-tuple
+      bind valid, true
+      bind scheme, target-scheme
+      bind host, target-parts.host
+      bind port, target-port
+
+  back origin-tuples-equal(origin-tuple, target-tuple)

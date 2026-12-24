@@ -81,6 +81,75 @@ mod native_files {
         }
     }
 
+    fn random_temp_token() -> String {
+        let mut raw = [0u8; 16];
+        let mut filled = false;
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+                if urandom.read_exact(&mut raw).is_ok() {
+                    filled = true;
+                }
+            }
+        }
+        if !filled {
+            use std::collections::hash_map::RandomState;
+            use std::hash::{BuildHasher, Hasher};
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = PICKED.fetch_add(1, Ordering::SeqCst) as u64;
+            let pid = std::process::id() as u64;
+            let mut h1 = RandomState::new().build_hasher();
+            h1.write_u128(nanos);
+            h1.write_u64(pid);
+            h1.write_u64(seq);
+            let mut h2 = RandomState::new().build_hasher();
+            h2.write_u64(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            h2.write_u128(nanos.rotate_left(37));
+            raw[..8].copy_from_slice(&h1.finish().to_le_bytes());
+            raw[8..].copy_from_slice(&h2.finish().to_le_bytes());
+        }
+        let mut hex = String::with_capacity(32);
+        for b in raw {
+            hex.push_str(&format!("{:02x}", b));
+        }
+        hex
+    }
+
+    fn create_private_temp_dir() -> std::io::Result<std::path::PathBuf> {
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let candidate = base.join(format!("fate-picked-{}", random_temp_token()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique private temp directory",
+        ))
+    }
+
+    fn is_safe_single_filename(name: &std::ffi::OsStr) -> bool {
+        let path = Path::new(name);
+        let mut comps = path.components();
+        matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        )
+    }
+
     // `file <path>` (the copy), cancelled, or unavailable where no dialog could be put up or the choice was not a file
     pub fn pick(kind: String) -> String {
         match dialog(&kind) {
@@ -89,13 +158,29 @@ mod native_files {
             Asked::Chose(path) => {
                 let source = Path::new(&path);
                 let name = match source.file_name() {
-                    Some(name) if source.is_file() => name.to_owned(),
+                    Some(name) if source.is_file() && is_safe_single_filename(name) => name.to_owned(),
                     _ => return "unavailable".to_string(),
                 };
-                let folder = std::env::temp_dir().join(format!("term-picked-{}-{}", std::process::id(), PICKED.fetch_add(1, Ordering::SeqCst)));
+                let folder = match create_private_temp_dir() {
+                    Ok(dir) => dir,
+                    Err(_) => return "unavailable".to_string(),
+                };
                 let copy = folder.join(name);
-                match std::fs::create_dir_all(&folder).and_then(|_| std::fs::copy(source, &copy)) {
-                    Ok(_) => format!("file {}", copy.display()),
+                let copied = (|| -> std::io::Result<()> {
+                    let mut src_file = std::fs::File::open(source)?;
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut dst_file = opts.open(&copy)?;
+                    std::io::copy(&mut src_file, &mut dst_file)?;
+                    Ok(())
+                })();
+                match copied {
+                    Ok(()) => format!("file {}", copy.display()),
                     Err(_) => "unavailable".to_string(),
                 }
             }

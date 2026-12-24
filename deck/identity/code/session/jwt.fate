@@ -27,7 +27,9 @@ load @fate/base/hash
   find keys
 
 load @fate/base/bytes
+  find byte-at-or
   find from-text
+  find length, name bytes-length
   find to-text
   find to-base64
   find parse-base64
@@ -265,6 +267,53 @@ task is-jwt-algorithm-allowed, mark private
 
   back false
 
+# Return `true` when `key` is a reserved RFC 7519 or OIDC claim
+# name that `custom-claims` is forbidden from overwriting.
+task is-registered-jwt-claim, mark private
+  take key, like text
+  like boolean
+
+  back
+    or
+      is-equal(key, 'sub')
+      is-equal(key, 'iss')
+      is-equal(key, 'aud')
+      is-equal(key, 'iat')
+      is-equal(key, 'exp')
+      is-equal(key, 'nbf')
+      is-equal(key, 'jti')
+      is-equal(key, 'nonce')
+      is-equal(key, 'email')
+      is-equal(key, 'email_verified')
+
+# Validate strict RFC 4648 base64url characters `[A-Za-z0-9_-]`.
+task is-strict-base64url, mark private
+  take encoded, like text
+  take allow-empty, like boolean
+  like boolean
+
+  firm raw, from-text(encoded)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back allow-empty
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw, index, 0)
+    firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-url-sym, or(is-equal(code, 45), is-equal(code, 95))
+
+    case not(or(is-upper, is-lower, is-digit, is-url-sym))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
 # Encode a `jwt-claims` record into compact JSON text.
 task encode-jwt-claims-json, mark private
   take claims, like jwt-claims
@@ -341,7 +390,8 @@ task encode-jwt-claims-json, mark private
 
   walk keys(claims.custom-claims)
     take custom-key
-    save obj, set-field(obj, custom-key, json-from-text(claims.custom-claims.get(custom-key)))
+    case not(is-registered-jwt-claim(custom-key))
+      save obj, set-field(obj, custom-key, json-from-text(claims.custom-claims.get(custom-key)))
 
   back format-json(obj)
 
@@ -452,6 +502,13 @@ task parse-jwt
   firm payload-b64, parts.get(1)
   firm sig-b64, parts.get(2)
 
+  case not(is-strict-base64url(header-b64, false))
+    back make error, bind value, 'invalid-header-base64url'
+  case not(is-strict-base64url(payload-b64, false))
+    back make error, bind value, 'invalid-payload-base64url'
+  case not(is-strict-base64url(sig-b64, true))
+    back make error, bind value, 'invalid-signature-base64url'
+
   flex header-json-text, ''
   sift base64url-decode(header-b64)
     case none
@@ -479,12 +536,13 @@ task parse-jwt
           save payload-json-text, decoded
 
   flex sig-bytes, from-text('')
-  sift base64url-decode(sig-b64)
-    case none
-      back make error, bind value, 'invalid-signature-base64url'
-    case some
-      take raw-sig
-      save sig-bytes, raw-sig
+  case is-present(sig-b64)
+    sift base64url-decode(sig-b64)
+      case none
+        back make error, bind value, 'invalid-signature-base64url'
+      case some
+        take raw-sig
+        save sig-bytes, raw-sig
 
   flex header-obj, make-object()
   flex payload-obj, make-object()
@@ -503,6 +561,11 @@ task parse-jwt
   case or(not(json-ok), not(is-object(header-obj)), not(is-object(payload-obj)))
     back make error, bind value, 'invalid-jwt-json'
 
+  firm header-keys, object-keys(header-obj)
+
+  case header-keys.contains('crit')
+    back make error, bind value, 'unsupported-critical-header'
+
   flex alg, ''
   sift json-maybe-text(header-obj, 'alg')
     case none
@@ -517,22 +580,61 @@ task parse-jwt
       bind token-type, json-maybe-text(header-obj, 'typ')
       bind key-identifier, json-maybe-text(header-obj, 'kid')
 
+  firm payload-keys, object-keys(payload-obj)
+
+  # Fail closed when registered numeric/string claims are present
+  # with wrong JSON types (e.g. `exp: "never"`, `nbf: true`, `exp: null`).
+  firm parsed-exp, json-maybe-number(payload-obj, 'exp')
+  case payload-keys.contains('exp')
+    sift parsed-exp
+      case none
+        back make error, bind value, 'invalid-jwt-exp'
+      case some
+        take v
+        read v
+
+  firm parsed-nbf, json-maybe-number(payload-obj, 'nbf')
+  case payload-keys.contains('nbf')
+    sift parsed-nbf
+      case none
+        back make error, bind value, 'invalid-jwt-nbf'
+      case some
+        take v
+        read v
+
+  firm parsed-iat, json-maybe-number(payload-obj, 'iat')
+  case payload-keys.contains('iat')
+    sift parsed-iat
+      case none
+        back make error, bind value, 'invalid-jwt-iat'
+      case some
+        take v
+        read v
+
+  case and(payload-keys.contains('sub'), not(is-text(get-field(payload-obj, 'sub'))))
+    back make error, bind value, 'invalid-jwt-sub'
+  case and(payload-keys.contains('iss'), not(is-text(get-field(payload-obj, 'iss'))))
+    back make error, bind value, 'invalid-jwt-iss'
+
   flex audiences, like list, like text
     make list
   firm raw-aud, get-field(payload-obj, 'aud')
 
-  fork
-    case is-text(raw-aud)
-      audiences.push(as-text(raw-aud))
-    miss
+  case payload-keys.contains('aud')
+    fork
+      case is-text(raw-aud)
+        audiences.push(as-text(raw-aud))
       case is-array(raw-aud)
         firm count, array-size(raw-aud)
         flex index, 0
         walk case, is-below(index, count)
           firm elem, array-item(raw-aud, index)
-          case is-text(elem)
-            audiences.push(as-text(elem))
+          case not(is-text(elem))
+            back make error, bind value, 'invalid-jwt-aud'
+          audiences.push(as-text(elem))
           save index, add(index, 1)
+      miss
+        back make error, bind value, 'invalid-jwt-aud'
 
   flex email-verified, false
   firm raw-ev, get-field(payload-obj, 'email_verified')
@@ -545,23 +647,9 @@ task parse-jwt
       like text
     make hash
 
-  firm payload-keys, object-keys(payload-obj)
-
   walk payload-keys
     take k
-    firm known
-      or
-        is-equal(k, 'sub')
-        is-equal(k, 'iss')
-        is-equal(k, 'aud')
-        is-equal(k, 'iat')
-        is-equal(k, 'exp')
-        is-equal(k, 'nbf')
-        is-equal(k, 'jti')
-        is-equal(k, 'nonce')
-        is-equal(k, 'email')
-        is-equal(k, 'email_verified')
-    case not(known)
+    case not(is-registered-jwt-claim(k))
       firm val, get-field(payload-obj, k)
       case is-text(val)
         custom.set(k, as-text(val))
@@ -571,9 +659,9 @@ task parse-jwt
       bind subject, json-maybe-text(payload-obj, 'sub')
       bind issuer, json-maybe-text(payload-obj, 'iss')
       bind audience, audiences
-      bind issued-at-seconds, json-maybe-number(payload-obj, 'iat')
-      bind expires-at-seconds, json-maybe-number(payload-obj, 'exp')
-      bind not-before-seconds, json-maybe-number(payload-obj, 'nbf')
+      bind issued-at-seconds, parsed-iat
+      bind expires-at-seconds, parsed-exp
+      bind not-before-seconds, parsed-nbf
       bind jwt-identifier, json-maybe-text(payload-obj, 'jti')
       bind nonce, json-maybe-text(payload-obj, 'nonce')
       bind email, json-maybe-text(payload-obj, 'email')
@@ -591,7 +679,8 @@ task parse-jwt
 
 # Verify a compact JWT against a `jwks-key-set` and
 # `jwt-verify-options`, enforcing strict algorithm allowlisting,
-# signature verification, `exp`, `nbf`, `iss`, and `aud`.
+# JWK key-type matching, signature verification, `exp`, `nbf`,
+# `iss`, and `aud`.
 task verify-jwt, mark async
   take token, like text
   take key-set, like jwks-key-set
@@ -618,6 +707,9 @@ task verify-jwt, mark async
           not(is-jwt-algorithm-allowed(parsed.header.algorithm, options.allowed-algorithms))
 
         back make error, bind value, 'disallowed-jwt-algorithm'
+
+      case is-equal(bytes-length(parsed.signature-bytes), 0)
+        back make error, bind value, 'invalid-jwt-signature'
 
       # Resolve verification key by `kid` (or single-key fallback).
       flex selected-key, like maybe, like jwk-key
@@ -649,12 +741,36 @@ task verify-jwt, mark async
 
           fork
             case is-equal(parsed.header.algorithm, 'HS256')
+              case is-unequal(jwk.key-type, 'oct')
+                back make error, bind value, 'key-type-mismatch'
+              case is-equal(bytes-length(jwk.key-material), 0)
+                back make error, bind value, 'empty-symmetric-key'
+
               firm expected-mac, hmac-sha256(jwk.key-material, input-bytes, wait true)
               save signature-valid, is-equal-secret(expected-mac, parsed.signature-bytes)
             case is-equal(parsed.header.algorithm, 'EdDSA')
+              case is-unequal(jwk.key-type, 'OKP')
+                back make error, bind value, 'key-type-mismatch'
+
+              sift jwk.curve
+                case some
+                  take curve-name
+                  case is-unequal(curve-name, 'Ed25519')
+                    back make error, bind value, 'invalid-key-curve'
+                case none
+                  code 0
+
+              case is-unequal(bytes-length(jwk.key-material), 32)
+                back make error, bind value, 'invalid-ed25519-key-length'
+              case is-unequal(bytes-length(parsed.signature-bytes), 64)
+                back make error, bind value, 'invalid-jwt-signature'
+
               save signature-valid
                 ed25519-verify(jwk.key-material, input-bytes, parsed.signature-bytes, wait true)
             case is-equal(parsed.header.algorithm, 'RS256')
+              case is-unequal(jwk.key-type, 'RSA')
+                back make error, bind value, 'key-type-mismatch'
+
               sift jwk.rsa-verifier
                 case none
                   back make error, bind value, 'rsa-verifier-not-configured'

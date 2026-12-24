@@ -19,6 +19,9 @@ load @fate/base/maybe
 load @fate/base/result
   find result
 
+load @fate/base/hash
+  find hash
+
 load @fate/base/list
   find list
 
@@ -133,7 +136,9 @@ form webauthn-verification-outcome
   link clone-warning, like boolean
 
 # Read a big-endian unsigned integer of `byte-count` (1, 2, 4,
-# or 8) starting at `offset` in `data`.
+# or 8) starting at `offset` in `data`, rejecting out-of-bounds
+# reads without addition overflow and rejecting 8-byte values
+# above the exact 53-bit integer ceiling (`2^53 - 1`).
 task read-be-uint, mark private
   take data, like bytes
   take offset, like number
@@ -142,8 +147,23 @@ task read-be-uint, mark private
     like number
     like text
 
-  case is-above(add(offset, byte-count), bytes-length(data))
+  firm total-len, bytes-length(data)
+
+  case
+    or
+      is-below(offset, 0)
+      is-below(byte-count, 0)
+      is-above(offset, total-len)
+      is-above(byte-count, subtract(total-len, offset))
+
     back make error, bind value, 'cbor-unexpected-eof'
+
+  case is-equal(byte-count, 8)
+    firm b0, byte-at-or(data, offset, 0)
+    firm b1, byte-at-or(data, add(offset, 1), 0)
+
+    case or(is-above(b0, 0), is-above(b1, 31))
+      back make error, bind value, 'cbor-integer-overflow'
 
   flex total, 0
   flex idx, 0
@@ -268,6 +288,41 @@ task extract-cbor-arg-num, mark private
     case cbor-null
       back 0
 
+# Canonical collision-free key signature for detecting duplicate
+# keys inside RFC 8949 CBOR maps.
+task cbor-map-key-signature, mark private
+  take key-value, like cbor-value
+  take raw-key-hex, like text
+  like text
+
+  sift key-value
+    case cbor-integer
+      take n
+      back 'i:{n}'
+    case cbor-bytes
+      take b
+      back 'b:{to-hex(b)}'
+    case cbor-text
+      take t
+      back 't:{t}'
+    case cbor-boolean
+      take flag
+      fork
+        case flag
+          back 'bool:1'
+        miss
+          back 'bool:0'
+    case cbor-null
+      back 'null'
+    case cbor-array
+      take a
+      read a
+      back 'arr:{raw-key-hex}'
+    case cbor-map
+      take m
+      read m
+      back 'map:{raw-key-hex}'
+
 # Decode one RFC 8949 CBOR value starting at `offset` in `data`.
 task decode-cbor-at
   take data, like bytes
@@ -283,7 +338,7 @@ task decode-cbor-at
 
   firm total-len, bytes-length(data)
 
-  case is-minimum(offset, total-len)
+  case or(is-below(offset, 0), is-minimum(offset, total-len))
     back make error, bind value, 'cbor-unexpected-eof'
 
   firm initial, byte-at-or(data, offset, 0)
@@ -321,9 +376,10 @@ task decode-cbor-at
       case okay
         take arg
         firm len, extract-cbor-arg-num(arg.value)
-        firm end-pos, add(arg.next-offset, len)
-        case is-above(end-pos, total-len)
+        firm remaining, subtract(total-len, arg.next-offset)
+        case or(is-below(len, 0), is-above(len, remaining))
           back make error, bind value, 'cbor-bytes-truncated'
+        firm end-pos, add(arg.next-offset, len)
         firm slice-val, bytes-slice(data, arg.next-offset, end-pos)
         back
           make okay
@@ -342,9 +398,10 @@ task decode-cbor-at
       case okay
         take arg
         firm len, extract-cbor-arg-num(arg.value)
-        firm end-pos, add(arg.next-offset, len)
-        case is-above(end-pos, total-len)
+        firm remaining, subtract(total-len, arg.next-offset)
+        case or(is-below(len, 0), is-above(len, remaining))
           back make error, bind value, 'cbor-text-truncated'
+        firm end-pos, add(arg.next-offset, len)
         firm raw-text, bytes-slice(data, arg.next-offset, end-pos)
         sift decode-utf8(raw-text)
           case none
@@ -368,6 +425,9 @@ task decode-cbor-at
       case okay
         take arg
         firm count, extract-cbor-arg-num(arg.value)
+        firm remaining, subtract(total-len, arg.next-offset)
+        case or(is-below(count, 0), is-above(count, remaining))
+          back make error, bind value, 'cbor-array-truncated'
         flex items, like list, like cbor-value
           make list
         flex cursor, arg.next-offset
@@ -392,7 +452,7 @@ task decode-cbor-at
                   make cbor-array, bind items, items
                 bind next-offset, cursor
 
-  # Major type 5: map.
+  # Major type 5: map (rejects duplicate keys and oversized counts).
   case is-equal(major-type, 5)
     sift read-cbor-argument(data, additional-info, after-initial)
       case error
@@ -401,18 +461,35 @@ task decode-cbor-at
       case okay
         take arg
         firm count, extract-cbor-arg-num(arg.value)
+        firm remaining, subtract(total-len, arg.next-offset)
+        case or(is-below(count, 0), is-above(multiply(count, 2), remaining))
+          back make error, bind value, 'cbor-map-truncated'
         flex entries, like list, like cbor-map-entry
           make list
+        flex seen-keys
+          like hash
+            like text
+            like boolean
+          make hash
         flex cursor, arg.next-offset
         flex idx, 0
 
         walk case, is-below(idx, count)
+          firm key-start, cursor
           sift decode-cbor-at(data, cursor, add(depth, 1))
             case error
               take r
               back make error, bind value, r
             case okay
               take key-out
+              firm raw-key-hex, to-hex(bytes-slice(data, key-start, key-out.next-offset))
+              firm key-sig, cbor-map-key-signature(key-out.value, raw-key-hex)
+
+              case seen-keys.has(key-sig)
+                back make error, bind value, 'cbor-duplicate-map-key'
+
+              seen-keys.set(key-sig, true)
+
               sift decode-cbor-at(data, key-out.next-offset, add(depth, 1))
                 case error
                   take r
@@ -462,7 +539,8 @@ task decode-cbor-at
 
   back make error, bind value, 'unsupported-cbor-major-type'
 
-# Decode a single top-level CBOR value from `data`.
+# Decode a single top-level CBOR value from `data`, rejecting any
+# unconsumed trailing bytes.
 task decode-cbor
   take data, like bytes
   like result
@@ -475,10 +553,14 @@ task decode-cbor
       back make error, bind value, reason
     case okay
       take outcome
+      case is-unequal(outcome.next-offset, bytes-length(data))
+        back make error, bind value, 'cbor-trailing-bytes'
+
       back make okay, bind value, outcome.value
 
 # Extract a `cose-public-key` from a decoded CBOR map using RFC
-# 9052 integer labels (`1=kty`, `3=alg`, `-1=crv`, `-2=x`, `-3=y`).
+# 9052 integer labels (`1=kty`, `3=alg`, `-1=crv`, `-2=x`, `-3=y`),
+# rejecting duplicate labels and mismatched value types.
 task parse-cose-public-key
   take value, like cbor-value
   like result
@@ -488,6 +570,11 @@ task parse-cose-public-key
   sift value
     case cbor-map
       take entries
+      flex seen-labels
+        like hash
+          like text
+          like boolean
+        make hash
       flex kty, 0
       flex has-kty, false
       flex alg, 0
@@ -504,6 +591,13 @@ task parse-cose-public-key
         sift entry.key
           case cbor-integer
             take label
+            firm label-key, '{label}'
+
+            case seen-labels.has(label-key)
+              back make error, bind value, 'cose-duplicate-key'
+
+            seen-labels.set(label-key, true)
+
             fork
               case is-equal(label, 1)
                 sift entry.value
@@ -514,20 +608,25 @@ task parse-cose-public-key
                   case cbor-bytes
                     take b
                     read b
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-text
                     take t
                     read t
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-array
                     take a
                     read a
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-map
                     take m
                     read m
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-boolean
                     take flag
                     read flag
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-null
-                    code 0
+                    back make error, bind value, 'cose-invalid-key-field'
               case is-equal(label, 3)
                 sift entry.value
                   case cbor-integer
@@ -537,20 +636,25 @@ task parse-cose-public-key
                   case cbor-bytes
                     take b
                     read b
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-text
                     take t
                     read t
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-array
                     take a
                     read a
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-map
                     take m
                     read m
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-boolean
                     take flag
                     read flag
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-null
-                    code 0
+                    back make error, bind value, 'cose-invalid-key-field'
               case is-equal(label, subtract(0, 1))
                 sift entry.value
                   case cbor-integer
@@ -559,20 +663,25 @@ task parse-cose-public-key
                   case cbor-bytes
                     take b
                     read b
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-text
                     take t
                     read t
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-array
                     take a
                     read a
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-map
                     take m
                     read m
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-boolean
                     take flag
                     read flag
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-null
-                    code 0
+                    back make error, bind value, 'cose-invalid-key-field'
               case is-equal(label, subtract(0, 2))
                 sift entry.value
                   case cbor-bytes
@@ -581,20 +690,25 @@ task parse-cose-public-key
                   case cbor-integer
                     take n
                     read n
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-text
                     take t
                     read t
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-array
                     take a
                     read a
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-map
                     take m
                     read m
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-boolean
                     take flag
                     read flag
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-null
-                    code 0
+                    back make error, bind value, 'cose-invalid-key-field'
               case is-equal(label, subtract(0, 3))
                 sift entry.value
                   case cbor-bytes
@@ -603,20 +717,25 @@ task parse-cose-public-key
                   case cbor-integer
                     take n
                     read n
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-text
                     take t
                     read t
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-array
                     take a
                     read a
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-map
                     take m
                     read m
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-boolean
                     take flag
                     read flag
+                    back make error, bind value, 'cose-invalid-key-field'
                   case cbor-null
-                    code 0
+                    back make error, bind value, 'cose-invalid-key-field'
           case cbor-bytes
             take b
             read b
@@ -706,6 +825,7 @@ task parse-authenticator-data
 
   flex attested, like maybe, like attested-credential-data
     make none
+  flex consumed-end, 37
 
   case has-attested
     case is-below(total-len, 55)
@@ -732,6 +852,7 @@ task parse-authenticator-data
         back make error, bind value, r
       case okay
         take key-outcome
+        save consumed-end, key-outcome.next-offset
         sift parse-cose-public-key(key-outcome.value)
           case error
             take r
@@ -745,6 +866,9 @@ task parse-authenticator-data
                     bind aaguid, aaguid
                     bind credential-identifier, cred-id
                     bind cose-key, cose
+
+  case and(not(has-extensions), is-unequal(consumed-end, total-len))
+    back make error, bind value, 'authenticator-data-trailing-bytes'
 
   back
     make okay
@@ -877,11 +1001,24 @@ task verify-webauthn-assertion, mark async
 
         back make error, bind value, 'unsupported-cose-algorithm'
 
+      sift stored-cose-key.curve
+        case none
+          back make error, bind value, 'unsupported-cose-curve'
+        case some
+          take curve-id
+          case is-unequal(curve-id, 6)
+            back make error, bind value, 'unsupported-cose-curve'
+
       sift stored-cose-key.x-coordinate
         case none
           back make error, bind value, 'missing-cose-public-key-bytes'
         case some
           take public-key-bytes
+          case is-unequal(bytes-length(public-key-bytes), 32)
+            back make error, bind value, 'invalid-cose-public-key-length'
+          case is-unequal(bytes-length(signature), 64)
+            back make error, bind value, 'invalid-webauthn-signature-length'
+
           firm client-hash, digest-sha256(client-data-json, wait true)
           firm signed-payload, bytes-concat(authenticator-data, client-hash)
           firm sig-ok, ed25519-verify(public-key-bytes, signed-payload, signature, wait true)

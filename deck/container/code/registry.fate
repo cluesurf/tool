@@ -1,9 +1,20 @@
 # OCI Distribution Spec v2 image reference parser, registry URL
-# builders, and live HTTP registry v2 client helpers.
+# builders, and live HTTP registry v2 client helpers with strict
+# reference validation, RFC 3986 query encoding, SSRF blocking,
+# and cross-origin credential stripping on redirects.
 mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/exception
+  find defect
 
 load @fate/base/hash
   find hash
+  find keys
 
 load @fate/base/json
   find as-text
@@ -11,6 +22,10 @@ load @fate/base/json
   find is-object
   find is-text
   find parse
+
+load @fate/base/list
+  find get
+  find list
 
 load @fate/base/network/http
   find fetch, name http-fetch
@@ -25,18 +40,1073 @@ load @fate/base/result
 
 load @fate/base/text
   find contains
+  find ends-with
   find index-of
   find is-empty
   find last-index-of
+  find lower
+  find rune-count
+  find split
   find starts-with
   find substring
   find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
 
 form image-reference
   link registry, like text, fall 'registry-1.docker.io'
   link repository, like text
   link tag, like text, fall 'latest'
   link digest, like text, fall ''
+
+# True when `value` contains any ASCII control character (`< 32` or `127`).
+task has-control-character, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 32), is-equal(code-point, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# True when `value` contains any ASCII whitespace or control byte.
+task has-whitespace-or-control, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-maximum(code-point, 32), is-equal(code-point, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Parse one ASCII hex digit (`0..15`), or `-1`.
+task parse-hex-nibble, mark private
+  take code-point, like number
+  like number
+
+  case and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+    back subtract(code-point, 48)
+  case and(is-minimum(code-point, 97), is-maximum(code-point, 102))
+    back add(subtract(code-point, 97), 10)
+  case and(is-minimum(code-point, 65), is-maximum(code-point, 70))
+    back add(subtract(code-point, 65), 10)
+
+  back -1
+
+# Parse a strict decimal TCP port (`1..65535`), or `-1`.
+task parse-port-number, mark private
+  take port-text, like text
+  like number
+
+  firm raw, bytes-from-text(port-text)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 5))
+    back -1
+
+  flex parsed, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back -1
+
+    save parsed, add(multiply(parsed, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  case or(is-below(parsed, 1), is-above(parsed, 65535))
+    back -1
+
+  back parsed
+
+# Convert one nibble `0..15` to an uppercase hex character.
+task hex-upper-digit, mark private
+  take nibble, like number
+  like text
+
+  case is-below(nibble, 10)
+    back rune-to-text(add(48, nibble))
+
+  back rune-to-text(add(55, nibble))
+
+# RFC 3986 percent-encoding for URL query parameter values.
+task percent-encode-query-component
+  take value, like text
+  like text
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex pieces, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+    firm is-alpha-upper, and(is-minimum(b, 65), is-maximum(b, 90))
+    firm is-alpha-lower, and(is-minimum(b, 97), is-maximum(b, 122))
+    firm is-digit, and(is-minimum(b, 48), is-maximum(b, 57))
+    firm is-unreserved
+      or
+        is-alpha-upper
+        is-alpha-lower
+        is-digit
+        is-equal(b, 45)
+        is-equal(b, 46)
+        is-equal(b, 95)
+        is-equal(b, 126)
+
+    fork
+      case is-unreserved
+        pieces.push(rune-to-text(b))
+      miss
+        firm hi, hex-upper-digit(divide(b, 16))
+        firm lo, hex-upper-digit(modulo(b, 16))
+
+        pieces.push('%{hi}{lo}')
+
+    save index, add(index, 1)
+
+  back pieces.join('')
+
+# Parse a strict decimal IPv4 octet (`0..255`, no leading zeros), or `-1`.
+task parse-ipv4-octet, mark private
+  take segment, like text
+  like number
+
+  firm raw, bytes-from-text(segment)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 3))
+    back -1
+  case and(is-above(total, 1), is-equal(byte-at-or(raw, 0, 0), 48))
+    back -1
+
+  flex parsed, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back -1
+
+    save parsed, add(multiply(parsed, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  case is-above(parsed, 255)
+    back -1
+
+  back parsed
+
+# True when `segment` looks like a decimal, octal, or `0x` hex IPv4 part.
+task is-inet-aton-segment, mark private
+  take segment, like text
+  like boolean
+
+  firm raw, bytes-from-text(segment)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back false
+
+  case starts-with(segment, '0x')
+    case is-maximum(total, 2)
+      back false
+
+    flex index, 2
+
+    walk case, is-below(index, total)
+      case is-below(parse-hex-nibble(byte-at-or(raw, index, 0)), 0)
+        back false
+
+      save index, add(index, 1)
+
+    back true
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Parse a single decimal/octal/hex `inet_aton` IPv4 value, or `-1`.
+task parse-inet-aton-value, mark private
+  take segment, like text
+  like number
+
+  firm raw, bytes-from-text(segment)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back -1
+
+  case starts-with(segment, '0x')
+    case or(is-maximum(total, 2), is-above(total, 10))
+      back -1
+
+    flex value, 0
+    flex index, 2
+
+    walk case, is-below(index, total)
+      firm nibble, parse-hex-nibble(byte-at-or(raw, index, 0))
+
+      case is-below(nibble, 0)
+        back -1
+
+      save value, add(multiply(value, 16), nibble)
+      save index, add(index, 1)
+
+    case is-above(value, 4294967295)
+      back -1
+
+    back value
+
+  case and(is-above(total, 1), is-equal(byte-at-or(raw, 0, 0), 48))
+    case is-above(total, 12)
+      back -1
+
+    flex value, 0
+    flex index, 1
+
+    walk case, is-below(index, total)
+      firm code-point, byte-at-or(raw, index, 0)
+
+      case or(is-below(code-point, 48), is-above(code-point, 55))
+        back -1
+
+      save value, add(multiply(value, 8), subtract(code-point, 48))
+      save index, add(index, 1)
+
+    case is-above(value, 4294967295)
+      back -1
+
+    back value
+
+  case is-above(total, 10)
+    back -1
+
+  flex value, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back -1
+
+    save value, add(multiply(value, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  case is-above(value, 4294967295)
+    back -1
+
+  back value
+
+task parse-ipv4-bytes, mark private
+  take address, like text
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  firm parts, split(address, '.')
+
+  case is-unequal(parts.length, 4)
+    back out
+
+  firm a, parse-inet-aton-value(get(parts, 0))
+  firm b, parse-inet-aton-value(get(parts, 1))
+  firm c, parse-inet-aton-value(get(parts, 2))
+  firm d, parse-inet-aton-value(get(parts, 3))
+
+  case
+    or
+      is-below(a, 0)
+      is-above(a, 255)
+      is-below(b, 0)
+      is-above(b, 255)
+      is-below(c, 0)
+      is-above(c, 255)
+      is-below(d, 0)
+      is-above(d, 255)
+
+    back out
+
+  out.push(a)
+  out.push(b)
+  out.push(c)
+  out.push(d)
+  back out
+
+task is-blocked-ipv4-bytes, mark private
+  take a, like number
+  take b, like number
+  take c, like number
+  take d, like number
+  like boolean
+
+  read d
+
+  back
+    or
+      is-equal(a, 0)
+      is-equal(a, 10)
+      is-equal(a, 127)
+      and
+        is-equal(a, 100)
+        is-minimum(b, 64)
+        is-maximum(b, 127)
+      and is-equal(a, 169), is-equal(b, 254)
+      and
+        is-equal(a, 172)
+        is-minimum(b, 16)
+        is-maximum(b, 31)
+      and is-equal(a, 192), is-equal(b, 0), is-equal(c, 0)
+      and is-equal(a, 192), is-equal(b, 0), is-equal(c, 2)
+      and is-equal(a, 192), is-equal(b, 88), is-equal(c, 99)
+      and is-equal(a, 192), is-equal(b, 168)
+      and
+        is-equal(a, 198)
+        or(is-equal(b, 18), is-equal(b, 19))
+      and is-equal(a, 198), is-equal(b, 51), is-equal(c, 100)
+      and is-equal(a, 203), is-equal(b, 0), is-equal(c, 113)
+      is-minimum(a, 224)
+
+task parse-ipv6-hextet, mark private
+  take group, like text
+  like number
+
+  firm raw, bytes-from-text(group)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 4))
+    back -1
+
+  flex value, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm nibble, parse-hex-nibble(byte-at-or(raw, index, 0))
+
+    case is-below(nibble, 0)
+      back -1
+
+    save value, add(multiply(value, 16), nibble)
+    save index, add(index, 1)
+
+  back value
+
+task parse-ipv6-side-bytes, mark private
+  take side, like text
+  take allow-ipv4-tail, like boolean
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  case is-absent(side)
+    back out
+
+  firm groups, split(side, ':')
+  firm count, groups.length
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm group, get(groups, index)
+
+    case is-absent(group)
+      flex empty, like list, like number
+        make list
+
+      back empty
+
+    fork
+      case contains(group, '.')
+        case or(not(allow-ipv4-tail), is-unequal(index, subtract(count, 1)))
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        firm ipv4, parse-ipv4-bytes(group)
+
+        case is-unequal(ipv4.length, 4)
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        out.push(get(ipv4, 0))
+        out.push(get(ipv4, 1))
+        out.push(get(ipv4, 2))
+        out.push(get(ipv4, 3))
+      miss
+        firm hextet, parse-ipv6-hextet(group)
+
+        case is-below(hextet, 0)
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        out.push(divide(hextet, 256))
+        out.push(modulo(hextet, 256))
+
+    save index, add(index, 1)
+
+  back out
+
+task parse-ipv6-bytes, mark private
+  take raw-address, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  flex address, raw-address
+  firm zone-at, index-of(address, '%')
+
+  case is-minimum(zone-at, 0)
+    save address, substring(address, 0, zone-at)
+
+  case is-absent(address)
+    back empty
+
+  firm double-colon, index-of(address, '::')
+
+  case is-below(double-colon, 0)
+    firm full-bytes, parse-ipv6-side-bytes(address, true)
+
+    case is-unequal(full-bytes.length, 16)
+      back empty
+
+    back full-bytes
+
+  firm left-text, substring(address, 0, double-colon)
+  firm right-text, substring(address, add(double-colon, 2), rune-count(address))
+
+  case contains(right-text, '::')
+    back empty
+
+  firm left-bytes, parse-ipv6-side-bytes(left-text, false)
+
+  case and(is-present(left-text), is-equal(left-bytes.length, 0))
+    back empty
+
+  firm right-bytes, parse-ipv6-side-bytes(right-text, true)
+
+  case and(is-present(right-text), is-equal(right-bytes.length, 0))
+    back empty
+
+  firm existing, add(left-bytes.length, right-bytes.length)
+
+  case is-above(existing, 14)
+    back empty
+
+  flex out, like list, like number
+    make list
+  flex index, 0
+
+  walk case, is-below(index, left-bytes.length)
+    out.push(get(left-bytes, index))
+    save index, add(index, 1)
+
+  firm missing, subtract(16, existing)
+  flex pad, 0
+
+  walk case, is-below(pad, missing)
+    out.push(0)
+    save pad, add(pad, 1)
+
+  save index, 0
+
+  walk case, is-below(index, right-bytes.length)
+    out.push(get(right-bytes, index))
+    save index, add(index, 1)
+
+  back out
+
+task are-bytes-zero, mark private
+  take values, like list, like number
+  take start, like number
+  take end-exclusive, like number
+  like boolean
+
+  flex index, start
+
+  walk case, is-below(index, end-exclusive)
+    case is-unequal(get(values, index), 0)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-blocked-ipv6-bytes, mark private
+  take raw, like list, like number
+  like boolean
+
+  case is-unequal(raw.length, 16)
+    back true
+
+  firm b0, get(raw, 0)
+  firm b1, get(raw, 1)
+  firm b2, get(raw, 2)
+  firm b3, get(raw, 3)
+  firm b4, get(raw, 4)
+  firm b5, get(raw, 5)
+  firm b8, get(raw, 8)
+  firm b9, get(raw, 9)
+  firm b10, get(raw, 10)
+  firm b11, get(raw, 11)
+  firm b12, get(raw, 12)
+  firm b13, get(raw, 13)
+  firm b14, get(raw, 14)
+  firm b15, get(raw, 15)
+
+  case are-bytes-zero(raw, 0, 12)
+    back true
+
+  case
+    and
+      are-bytes-zero(raw, 0, 10)
+      is-equal(b10, 255)
+      is-equal(b11, 255)
+
+    back is-blocked-ipv4-bytes(b12, b13, b14, b15)
+
+  case
+    and
+      are-bytes-zero(raw, 0, 8)
+      is-equal(b8, 255)
+      is-equal(b9, 255)
+      is-equal(b10, 0)
+      is-equal(b11, 0)
+
+    back true
+
+  case
+    and
+      is-equal(b0, 0)
+      is-equal(b1, 100)
+      is-equal(b2, 255)
+      is-equal(b3, 155)
+      or
+        are-bytes-zero(raw, 4, 12)
+        and is-equal(b4, 0), is-equal(b5, 1)
+
+    back true
+
+  case and(is-equal(b0, 1), are-bytes-zero(raw, 1, 8))
+    back true
+
+  case
+    or
+      is-equal(b0, 252)
+      is-equal(b0, 253)
+      and is-equal(b0, 254), is-minimum(b1, 128)
+      is-equal(b0, 255)
+
+    back true
+
+  case
+    and
+      is-equal(b0, 32)
+      is-equal(b1, 1)
+      or
+        and is-equal(b2, 13), is-equal(b3, 184)
+        and is-equal(b2, 0), is-equal(b3, 0)
+
+    back true
+
+  case and(is-equal(b0, 32), is-equal(b1, 2))
+    back is-blocked-ipv4-bytes(b2, b3, b4, b5)
+
+  back false
+
+# Parsed `(host, port)` origin tuple for an HTTPS URL.
+form parsed-origin, mark private
+  link valid, like boolean
+  link host, like text
+  link port, like number
+
+# Extract canonical `(host, port)` from an `https://` URL authority.
+task parse-https-origin, mark private
+  take raw-url, like text
+  like parsed-origin
+
+  firm trimmed, trim(raw-url)
+
+  case
+    or
+      is-absent(trimmed)
+      has-whitespace-or-control(trimmed)
+      contains(trimmed, '\\')
+
+    back
+      make parsed-origin
+        bind valid, false
+        bind host, ''
+        bind port, 0
+
+  firm lowered, lower(trimmed)
+
+  case not(starts-with(lowered, 'https://'))
+    back
+      make parsed-origin
+        bind valid, false
+        bind host, ''
+        bind port, 0
+
+  firm after-scheme, substring(trimmed, 8, rune-count(trimmed))
+  firm slash-at, index-of(after-scheme, '/')
+  firm query-at, index-of(after-scheme, '?')
+  firm hash-at, index-of(after-scheme, '#')
+  flex authority-end, rune-count(after-scheme)
+
+  case and(is-minimum(slash-at, 0), is-below(slash-at, authority-end))
+    save authority-end, slash-at
+  case and(is-minimum(query-at, 0), is-below(query-at, authority-end))
+    save authority-end, query-at
+  case and(is-minimum(hash-at, 0), is-below(hash-at, authority-end))
+    save authority-end, hash-at
+
+  firm authority, lower(substring(after-scheme, 0, authority-end))
+
+  case or(is-absent(authority), contains(authority, '@'))
+    back
+      make parsed-origin
+        bind valid, false
+        bind host, ''
+        bind port, 0
+
+  flex host, authority
+  flex port, 443
+
+  fork
+    case starts-with(authority, '[')
+      firm close-at, index-of(authority, ']')
+
+      case is-below(close-at, 2)
+        back
+          make parsed-origin
+            bind valid, false
+            bind host, ''
+            bind port, 0
+
+      save host, substring(authority, 1, close-at)
+
+      firm tail, substring(authority, add(close-at, 1), rune-count(authority))
+
+      case is-present(tail)
+        case not(starts-with(tail, ':'))
+          back
+            make parsed-origin
+              bind valid, false
+              bind host, ''
+              bind port, 0
+
+        firm parsed-port, parse-port-number(substring(tail, 1, rune-count(tail)))
+
+        case is-below(parsed-port, 1)
+          back
+            make parsed-origin
+              bind valid, false
+              bind host, ''
+              bind port, 0
+
+        save port, parsed-port
+    miss
+      firm colon-at, index-of(authority, ':')
+
+      case is-minimum(colon-at, 0)
+        firm tail, substring(authority, add(colon-at, 1), rune-count(authority))
+
+        case contains(tail, ':')
+          back
+            make parsed-origin
+              bind valid, false
+              bind host, ''
+              bind port, 0
+
+        firm parsed-port, parse-port-number(tail)
+
+        case is-below(parsed-port, 1)
+          back
+            make parsed-origin
+              bind valid, false
+              bind host, ''
+              bind port, 0
+
+        save host, substring(authority, 0, colon-at)
+        save port, parsed-port
+
+  walk case, ends-with(host, '.')
+    save host, substring(host, 0, subtract(rune-count(host), 1))
+
+  case is-absent(host)
+    back
+      make parsed-origin
+        bind valid, false
+        bind host, ''
+        bind port, 0
+
+  back
+    make parsed-origin
+      bind valid, true
+      bind host, host
+      bind port, port
+
+# True when `host` is a private, loopback, link-local, metadata,
+# ULA, NAT64, multicast, or non-canonical numeric IP SSRF target.
+task is-blocked-oci-host
+  take raw-host, like text
+  like boolean
+
+  flex host, lower(trim(raw-host))
+
+  walk case, ends-with(host, '.')
+    save host, substring(host, 0, subtract(rune-count(host), 1))
+
+  case or(is-absent(host), has-whitespace-or-control(host))
+    back true
+
+  case
+    or
+      is-equal(host, 'localhost')
+      ends-with(host, '.localhost')
+      is-equal(host, 'localhost.localdomain')
+      is-equal(host, 'ip6-localhost')
+      is-equal(host, 'ip6-loopback')
+      ends-with(host, '.local')
+      ends-with(host, '.internal')
+      is-equal(host, 'metadata.google.internal')
+      is-equal(host, 'metadata.goog')
+      is-equal(host, 'metadata')
+      is-equal(host, 'instance-data')
+      is-equal(host, '169.254.169.254')
+      is-equal(host, '0.0.0.0')
+
+    back true
+
+  case contains(host, ':')
+    firm ipv6-bytes, parse-ipv6-bytes(host)
+
+    case is-unequal(ipv6-bytes.length, 16)
+      back true
+
+    back is-blocked-ipv6-bytes(ipv6-bytes)
+
+  case
+    or
+      contains(host, '..')
+      starts-with(host, '.')
+      contains(host, '[')
+      contains(host, ']')
+      contains(host, '%')
+      contains(host, '@')
+
+    back true
+
+  firm parts, split(host, '.')
+  firm part-count, parts.length
+
+  case is-equal(part-count, 4)
+    firm a, parse-ipv4-octet(get(parts, 0))
+    firm b, parse-ipv4-octet(get(parts, 1))
+    firm c, parse-ipv4-octet(get(parts, 2))
+    firm d, parse-ipv4-octet(get(parts, 3))
+
+    case
+      and
+        is-minimum(a, 0)
+        is-minimum(b, 0)
+        is-minimum(c, 0)
+        is-minimum(d, 0)
+
+      back is-blocked-ipv4-bytes(a, b, c, d)
+
+  case and(is-minimum(part-count, 1), is-maximum(part-count, 4))
+    flex all-numeric, true
+    flex index, 0
+
+    walk case
+      and
+        all-numeric
+        is-below(index, part-count)
+
+      case not(is-inet-aton-segment(get(parts, index)))
+        save all-numeric, false
+
+      save index, add(index, 1)
+
+    case all-numeric
+      back true
+
+  back false
+
+# Validate that `raw-url` uses `https://`, has no userinfo or
+# control characters, and targets a non-SSRF public host.
+task validate-oci-https-url
+  take raw-url, like text
+  like result
+    like text
+    like text
+
+  firm origin, parse-https-origin(raw-url)
+
+  case not(origin.valid)
+    back make error, bind value, 'OCI registry URL must be a valid https:// URL without userinfo or control bytes'
+
+  case is-blocked-oci-host(origin.host)
+    back make error, bind value, 'OCI registry URL host blocked by SSRF guard: {origin.host}'
+
+  back make okay, bind value, trim(raw-url)
+
+# True when two `https://` URLs share the exact same canonical
+# `(scheme, host, port)` origin.
+task is-same-origin-url
+  take left-url, like text
+  take right-url, like text
+  like boolean
+
+  firm left-origin, parse-https-origin(left-url)
+  firm right-origin, parse-https-origin(right-url)
+
+  case or(not(left-origin.valid), not(right-origin.valid))
+    back false
+
+  back
+    and
+      is-equal(left-origin.host, right-origin.host)
+      is-equal(left-origin.port, right-origin.port)
+
+# Validate an OCI registry authority (`host[:port]`) syntax.
+task is-valid-registry-authority, mark private
+  take registry, like text
+  like boolean
+
+  case
+    or
+      is-absent(registry)
+      has-whitespace-or-control(registry)
+      contains(registry, '/')
+      contains(registry, '?')
+      contains(registry, '#')
+      contains(registry, '@')
+      contains(registry, '\\')
+      contains(registry, '..')
+      starts-with(registry, '.')
+      ends-with(registry, '.')
+
+    back false
+
+  firm colon-at, index-of(registry, ':')
+  flex host-part, registry
+
+  case is-minimum(colon-at, 0)
+    firm port-part, substring(registry, add(colon-at, 1), rune-count(registry))
+
+    case or(contains(port-part, ':'), is-below(parse-port-number(port-part), 1))
+      back false
+
+    save host-part, substring(registry, 0, colon-at)
+
+  case is-absent(host-part)
+    back false
+
+  firm raw, bytes-from-text(host-part)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+    firm ok
+      or
+        and(is-minimum(b, 97), is-maximum(b, 122))
+        and(is-minimum(b, 65), is-maximum(b, 90))
+        and(is-minimum(b, 48), is-maximum(b, 57))
+        is-equal(b, 45)
+        is-equal(b, 46)
+
+    case not(ok)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Validate an OCI repository path (`[a-z0-9._-]+(/[a-z0-9._-]+)*`
+# with no `.` or `..` segments).
+task is-valid-oci-repository, mark private
+  take repository, like text
+  like boolean
+
+  case
+    or
+      is-absent(repository)
+      is-above(rune-count(repository), 255)
+      has-whitespace-or-control(repository)
+      starts-with(repository, '/')
+      ends-with(repository, '/')
+      contains(repository, '//')
+      contains(repository, '?')
+      contains(repository, '#')
+      contains(repository, '@')
+      contains(repository, '\\')
+      contains(repository, ':')
+
+    back false
+
+  firm segments, split(repository, '/')
+  flex seg-index, 0
+
+  walk case, is-below(seg-index, segments.length)
+    firm seg, get(segments, seg-index)
+
+    case or(is-absent(seg), is-equal(seg, '.'), is-equal(seg, '..'))
+      back false
+
+    firm raw, bytes-from-text(seg)
+    firm total, bytes-length(raw)
+    flex index, 0
+
+    walk case, is-below(index, total)
+      firm b, byte-at-or(raw, index, 0)
+      firm ok
+        or
+          and(is-minimum(b, 97), is-maximum(b, 122))
+          and(is-minimum(b, 48), is-maximum(b, 57))
+          is-equal(b, 45)
+          is-equal(b, 46)
+          is-equal(b, 95)
+
+      case not(ok)
+        back false
+
+      save index, add(index, 1)
+
+    save seg-index, add(seg-index, 1)
+
+  back true
+
+# Validate an OCI tag (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`).
+task is-valid-oci-tag, mark private
+  take tag, like text
+  like boolean
+
+  firm raw, bytes-from-text(tag)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 128))
+    back false
+
+  firm first, byte-at-or(raw, 0, 0)
+  firm first-ok
+    or
+      and(is-minimum(first, 65), is-maximum(first, 90))
+      and(is-minimum(first, 97), is-maximum(first, 122))
+      and(is-minimum(first, 48), is-maximum(first, 57))
+      is-equal(first, 95)
+
+  case not(first-ok)
+    back false
+
+  flex index, 1
+
+  walk case, is-below(index, total)
+    firm b, byte-at-or(raw, index, 0)
+    firm ok
+      or
+        and(is-minimum(b, 65), is-maximum(b, 90))
+        and(is-minimum(b, 97), is-maximum(b, 122))
+        and(is-minimum(b, 48), is-maximum(b, 57))
+        is-equal(b, 95)
+        is-equal(b, 46)
+        is-equal(b, 45)
+
+    case not(ok)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Validate an OCI content digest (`<algorithm>:<hex>`).
+task is-valid-oci-digest
+  take digest, like text
+  like boolean
+
+  case or(is-absent(digest), has-whitespace-or-control(digest))
+    back false
+
+  firm colon-at, index-of(digest, ':')
+
+  case is-below(colon-at, 1)
+    back false
+
+  firm algorithm, substring(digest, 0, colon-at)
+  firm encoded, substring(digest, add(colon-at, 1), rune-count(digest))
+
+  case or(is-below(rune-count(encoded), 32), is-above(rune-count(encoded), 128))
+    back false
+
+  firm alg-raw, bytes-from-text(algorithm)
+  flex index, 0
+
+  walk case, is-below(index, bytes-length(alg-raw))
+    firm b, byte-at-or(alg-raw, index, 0)
+    firm ok
+      or
+        and(is-minimum(b, 97), is-maximum(b, 122))
+        and(is-minimum(b, 48), is-maximum(b, 57))
+        is-equal(b, 43)
+        is-equal(b, 45)
+        is-equal(b, 46)
+        is-equal(b, 95)
+
+    case not(ok)
+      back false
+
+    save index, add(index, 1)
+
+  firm enc-raw, bytes-from-text(encoded)
+  save index, 0
+
+  walk case, is-below(index, bytes-length(enc-raw))
+    case is-below(parse-hex-nibble(byte-at-or(enc-raw, index, 0)), 0)
+      back false
+
+    save index, add(index, 1)
+
+  back true
 
 task is-registry-segment, mark private
   take segment, like text
@@ -51,27 +1121,53 @@ task is-registry-segment, mark private
       has-colon
       is-local
 
-task parse-image-reference
+# Parse and strictly validate an OCI image reference, returning
+# `error` on traversal (`..`), query/fragment injection (`?`, `#`),
+# multiple `@`, whitespace/control bytes, or malformed tag/digest.
+task validate-image-reference
   take raw, like text
-  like image-reference
+  like result
+    like image-reference
+    like text
 
   firm cleaned, trim(raw)
+
+  case
+    or
+      is-absent(cleaned)
+      has-whitespace-or-control(cleaned)
+      contains(cleaned, '?')
+      contains(cleaned, '#')
+      contains(cleaned, '\\')
+      contains(cleaned, '..')
+
+    back make error, bind value, 'invalid characters or traversal in OCI image reference'
+
   flex remainder, cleaned
   flex digest, ''
 
   firm at-index, index-of(remainder, '@')
 
   case not(is-below(at-index, 0))
-    save digest, substring(remainder, add(at-index, 1))
+    save digest, substring(remainder, add(at-index, 1), rune-count(remainder))
     save remainder, substring(remainder, 0, at-index)
+
+    case contains(digest, '@')
+      back make error, bind value, 'OCI image reference contains multiple @ digest separators'
+
+    case not(is-valid-oci-digest(digest))
+      back make error, bind value, 'invalid OCI digest format'
 
   flex tag, ''
   firm last-slash, last-index-of(remainder, '/')
   firm last-colon, last-index-of(remainder, ':')
 
   case is-above(last-colon, last-slash)
-    save tag, substring(remainder, add(last-colon, 1))
+    save tag, substring(remainder, add(last-colon, 1), rune-count(remainder))
     save remainder, substring(remainder, 0, last-colon)
+
+    case not(is-valid-oci-tag(tag))
+      back make error, bind value, 'invalid OCI tag format'
 
   case and(is-empty(tag), is-empty(digest))
     save tag, 'latest'
@@ -88,18 +1184,67 @@ task parse-image-reference
 
       case is-registry-segment(first-segment)
         save registry, first-segment
-        save repository, substring(remainder, add(first-slash, 1))
+        save repository, substring(remainder, add(first-slash, 1), rune-count(remainder))
+
+  case not(is-valid-registry-authority(registry))
+    back make error, bind value, 'invalid OCI registry host: {registry}'
+
+  case not(is-valid-oci-repository(repository))
+    back make error, bind value, 'invalid OCI repository name: {repository}'
 
   back
-    make image-reference
-      bind registry, registry
-      bind repository, repository
-      bind tag, tag
-      bind digest, digest
+    make okay
+      bind value
+        make image-reference
+          bind registry, registry
+          bind repository, repository
+          bind tag, tag
+          bind digest, digest
+
+task parse-image-reference
+  take raw, like text
+  like image-reference
+
+  sift validate-image-reference(raw)
+    case okay
+      take value
+      back value
+    case error
+      take reason
+      halt defect
+        bind thing, 'image-reference'
+        bind expected, reason
+
+# Validate all components of a constructed `image-reference`.
+task assert-valid-image-reference, mark private
+  take reference, like image-reference
+  like void
+
+  case not(is-valid-registry-authority(reference.registry))
+    halt defect
+      bind thing, 'image-reference.registry'
+      bind expected, 'valid OCI registry authority'
+
+  case not(is-valid-oci-repository(reference.repository))
+    halt defect
+      bind thing, 'image-reference.repository'
+      bind expected, 'valid OCI repository path'
+
+  case and(not(is-empty(reference.tag)), not(is-valid-oci-tag(reference.tag)))
+    halt defect
+      bind thing, 'image-reference.tag'
+      bind expected, 'valid OCI tag'
+
+  case and(not(is-empty(reference.digest)), not(is-valid-oci-digest(reference.digest)))
+    halt defect
+      bind thing, 'image-reference.digest'
+      bind expected, 'valid OCI digest'
 
 task registry-manifest-url
   take reference, like image-reference
   like text
+
+  assert-valid-image-reference(reference)
 
   flex selector, reference.tag
 
@@ -116,7 +1261,161 @@ task registry-blob-url
   take digest, like text
   like text
 
+  assert-valid-image-reference(reference)
+
+  case not(is-valid-oci-digest(digest))
+    halt defect
+      bind thing, 'digest'
+      bind expected, 'valid OCI digest'
+
   back 'https://{reference.registry}/v2/{reference.repository}/blobs/{digest}'
+
+# Build a percent-encoded OCI v2 token endpoint request URL after
+# enforcing HTTPS and SSRF host validation.
+task build-registry-token-url
+  take auth-url, like text
+  take service, like text
+  take scope, like text
+  like result
+    like text
+    like text
+
+  firm checked-url, validate-oci-https-url(auth-url)
+
+  sift checked-url
+    case error
+      take reason
+      back make error, bind value, reason
+    case okay
+      take safe-auth-url
+      firm separator
+        fork
+          case contains(safe-auth-url, '?')
+            '&'
+          miss
+            '?'
+      firm encoded-service, percent-encode-query-component(service)
+      firm encoded-scope, percent-encode-query-component(scope)
+
+      back make okay, bind value, '{safe-auth-url}{separator}service={encoded-service}&scope={encoded-scope}'
+
+# Resolve an OCI upload `Location` header against `reference` and
+# verify it is an HTTPS non-SSRF URL. Rejects scheme-relative `//`
+# headers and HTTP downgrades.
+task resolve-upload-location-url
+  take reference, like image-reference
+  take raw-location, like text
+  take digest, like text
+  like result
+    like text
+    like text
+
+  firm cleaned-location, trim(raw-location)
+
+  case or(is-empty(cleaned-location), has-whitespace-or-control(cleaned-location))
+    back make error, bind value, 'blob upload Location header is empty or malformed'
+
+  case starts-with(cleaned-location, '//')
+    back make error, bind value, 'scheme-relative Location header rejected'
+
+  case not(is-valid-oci-digest(digest))
+    back make error, bind value, 'invalid OCI blob digest'
+
+  firm base-location
+    fork
+      case starts-with(cleaned-location, '/')
+        'https://{reference.registry}{cleaned-location}'
+      miss
+        cleaned-location
+
+  firm checked-location, validate-oci-https-url(base-location)
+
+  sift checked-location
+    case error
+      take reason
+      back make error, bind value, reason
+    case okay
+      take safe-base
+      firm separator
+        fork
+          case contains(safe-base, '?')
+            '&'
+          miss
+            '?'
+      firm encoded-digest, percent-encode-query-component(digest)
+
+      back make okay, bind value, '{safe-base}{separator}digest={encoded-digest}'
+
+# Strip `Authorization` and `Cookie` headers (case-insensitively)
+# whenever `target-url` has a different canonical origin than
+# `origin-url`.
+task sanitize-redirect-headers
+  take origin-url, like text
+  take target-url, like text
+  take incoming-headers
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  firm same-origin, is-same-origin-url(origin-url, target-url)
+  flex filtered
+    like hash
+      like text
+      like text
+    make hash
+  firm header-names, keys(incoming-headers)
+  flex index, 0
+
+  walk case, is-below(index, header-names.length)
+    firm name, get(header-names, index)
+    firm lowered, lower(trim(name))
+    firm value, incoming-headers.get(name)
+    firm is-sensitive
+      or
+        is-equal(lowered, 'authorization')
+        is-equal(lowered, 'cookie')
+        is-equal(lowered, 'proxy-authorization')
+
+    case
+      and
+        not(has-control-character(name))
+        not(has-control-character(value))
+        or(same-origin, not(is-sensitive))
+
+      filtered.set(name, value)
+
+    save index, add(index, 1)
+
+  back filtered
+
+# Build headers for following a registry `Location` redirect.
+# Attaches `Authorization: Bearer ...` ONLY when `target-url` has
+# the exact same canonical `(scheme, host, port)` origin as
+# `origin-url`, stripping `Authorization` and `Cookie` on any
+# cross-origin redirect.
+task build-upload-redirect-headers
+  take origin-url, like text
+  take target-url, like text
+  take bearer-token, like text
+  like hash
+    like text
+    like text
+
+  flex candidate
+    like hash
+      like text
+      like text
+    make hash
+
+  candidate.set('Content-Type', 'application/octet-stream')
+
+  case and(not(is-empty(bearer-token)), not(has-control-character(bearer-token)))
+    candidate.set('Authorization', 'Bearer {bearer-token}')
+
+  back sanitize-redirect-headers(origin-url, target-url, candidate)
 
 # Response metadata returned by live OCI Distribution v2 HTTP
 # registry operations.
@@ -166,13 +1465,18 @@ task fetch-registry-token, mark async
     like text
     like text
 
-  firm separator
-    fork
-      case contains(auth-url, '?')
-        '&'
-      miss
-        '?'
-  firm request-url, '{auth-url}{separator}service={service}&scope={scope}'
+  case has-control-character(basic-authorization)
+    back make error, bind value, 'authorization header must not contain control characters'
+
+  firm url-outcome, build-registry-token-url(auth-url, service, scope)
+  firm request-url
+    sift url-outcome
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make error, bind value, reason
 
   flex headers
     like hash
@@ -228,30 +1532,41 @@ task pull-manifest-live, mark async
     like registry-response
     like text
 
-  firm manifest-url, registry-manifest-url(reference)
-
-  flex headers
-    like hash
-      like text
-      like text
-    make hash
-
-  firm accept-header
-    'application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json'
-
-  headers.set('Accept', accept-header)
-
-  case not(is-empty(bearer-token))
-    headers.set('Authorization', 'Bearer {bearer-token}')
+  case has-control-character(bearer-token)
+    back make error, bind value, 'bearer token must not contain control characters'
 
   fork
     mark unsafe
-    firm response, http-fetch(manifest-url, headers, timeout-milliseconds, wait true)
+    firm manifest-url, registry-manifest-url(reference)
+    firm checked-url, validate-oci-https-url(manifest-url)
 
-    case or(is-below(response.status, 200), is-minimum(response.status, 300))
-      back make error, bind value, 'pull manifest failed with status {response.status}'
+    sift checked-url
+      case error
+        take reason
+        back make error, bind value, reason
+      case okay
+        take safe-url
 
-    back make okay, bind value, to-registry-response(response)
+        flex headers
+          like hash
+            like text
+            like text
+          make hash
+
+        firm accept-header
+          'application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+
+        headers.set('Accept', accept-header)
+
+        case not(is-empty(bearer-token))
+          headers.set('Authorization', 'Bearer {bearer-token}')
+
+        firm response, http-fetch(safe-url, headers, timeout-milliseconds, wait true)
+
+        case or(is-below(response.status, 200), is-minimum(response.status, 300))
+          back make error, bind value, 'pull manifest failed with status {response.status}'
+
+        back make okay, bind value, to-registry-response(response)
 
   halt take
     take problem
@@ -268,28 +1583,39 @@ task push-manifest-live, mark async
     like registry-response
     like text
 
-  firm manifest-url, registry-manifest-url(reference)
-
-  flex headers
-    like hash
-      like text
-      like text
-    make hash
-
-  headers.set('Content-Type', media-type)
-
-  case not(is-empty(bearer-token))
-    headers.set('Authorization', 'Bearer {bearer-token}')
+  case or(has-control-character(bearer-token), has-control-character(media-type))
+    back make error, bind value, 'request headers must not contain control characters'
 
   fork
     mark unsafe
-    firm response
-      http-put(manifest-url, manifest-json, headers, timeout-milliseconds, wait true)
+    firm manifest-url, registry-manifest-url(reference)
+    firm checked-url, validate-oci-https-url(manifest-url)
 
-    case or(is-below(response.status, 200), is-minimum(response.status, 300))
-      back make error, bind value, 'push manifest failed with status {response.status}'
+    sift checked-url
+      case error
+        take reason
+        back make error, bind value, reason
+      case okay
+        take safe-url
 
-    back make okay, bind value, to-registry-response(response)
+        flex headers
+          like hash
+            like text
+            like text
+          make hash
+
+        headers.set('Content-Type', media-type)
+
+        case not(is-empty(bearer-token))
+          headers.set('Authorization', 'Bearer {bearer-token}')
+
+        firm response
+          http-put(safe-url, manifest-json, headers, timeout-milliseconds, wait true)
+
+        case or(is-below(response.status, 200), is-minimum(response.status, 300))
+          back make error, bind value, 'push manifest failed with status {response.status}'
+
+        back make okay, bind value, to-registry-response(response)
 
   halt take
     take problem
@@ -297,7 +1623,9 @@ task push-manifest-live, mark async
 
 # Upload a blob live over HTTPS using the OCI Distribution v2
 # two-step monolithic upload (`POST /blobs/uploads/` then `PUT` to
-# the returned `Location` with `digest=<digest>`).
+# the returned `Location` with `digest=<digest>`). Enforces HTTPS
+# + SSRF checks on both URLs and strips `Authorization`/`Cookie`
+# on cross-origin `Location` redirects.
 task upload-blob-live, mark async
   take reference, like image-reference
   take digest, like text
@@ -308,54 +1636,55 @@ task upload-blob-live, mark async
     like registry-response
     like text
 
-  firm start-url, 'https://{reference.registry}/v2/{reference.repository}/blobs/uploads/'
+  case has-control-character(bearer-token)
+    back make error, bind value, 'bearer token must not contain control characters'
 
-  flex start-headers
-    like hash
-      like text
-      like text
-    make hash
-
-  case not(is-empty(bearer-token))
-    start-headers.set('Authorization', 'Bearer {bearer-token}')
+  case not(is-valid-oci-digest(digest))
+    back make error, bind value, 'invalid OCI blob digest'
 
   fork
     mark unsafe
-    firm start-response
-      http-post(start-url, '', start-headers, timeout-milliseconds, wait true)
+    assert-valid-image-reference(reference)
 
-    case or(is-below(start-response.status, 200), is-minimum(start-response.status, 300))
-      back make error, bind value, 'blob upload initiation failed with status {start-response.status}'
+    firm start-url, 'https://{reference.registry}/v2/{reference.repository}/blobs/uploads/'
+    firm checked-start, validate-oci-https-url(start-url)
+    firm safe-start-url
+      sift checked-start
+        case okay
+          take value
+          value
+        case error
+          take reason
+          back make error, bind value, reason
 
-    firm raw-location, read-response-header(start-response.headers, 'location')
-
-    case is-empty(raw-location)
-      back make error, bind value, 'blob upload initiation missing Location header'
-
-    firm base-location
-      fork
-        case starts-with(raw-location, '/')
-          'https://{reference.registry}{raw-location}'
-        miss
-          raw-location
-    firm separator
-      fork
-        case contains(base-location, '?')
-          '&'
-        miss
-          '?'
-    firm upload-url, '{base-location}{separator}digest={digest}'
-
-    flex upload-headers
+    flex start-headers
       like hash
         like text
         like text
       make hash
 
-    upload-headers.set('Content-Type', 'application/octet-stream')
-
     case not(is-empty(bearer-token))
-      upload-headers.set('Authorization', 'Bearer {bearer-token}')
+      start-headers.set('Authorization', 'Bearer {bearer-token}')
+
+    firm start-response
+      http-post(safe-start-url, '', start-headers, timeout-milliseconds, wait true)
+
+    case or(is-below(start-response.status, 200), is-minimum(start-response.status, 300))
+      back make error, bind value, 'blob upload initiation failed with status {start-response.status}'
+
+    firm raw-location, read-response-header(start-response.headers, 'location')
+    firm upload-url-outcome, resolve-upload-location-url(reference, raw-location, digest)
+    firm upload-url
+      sift upload-url-outcome
+        case okay
+          take value
+          value
+        case error
+          take reason
+          back make error, bind value, reason
+
+    firm upload-headers
+      build-upload-redirect-headers(safe-start-url, upload-url, bearer-token)
 
     firm upload-response
       http-put(upload-url, payload, upload-headers, timeout-milliseconds, wait true)

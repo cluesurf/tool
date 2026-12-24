@@ -25,6 +25,9 @@ load @fate/base/cryptography/random
 load @fate/base/encoding/base64
   find encode-url
 
+load @fate/base/exception
+  find defect
+
 load @fate/base/hash
   find hash
   find keys
@@ -38,6 +41,8 @@ load @fate/base/maybe
 
 load @fate/base/text
   find contains
+  find starts-with
+  find to-lower-case
   find trim
 
 load @fate/base/url/percent
@@ -228,6 +233,136 @@ task make-oauth-state-store
       bind time-to-live-seconds, clean-ttl
       bind records
 
+# True when `raw` contains any ASCII control byte (`<= 31`, `127`)
+# or ASCII space (`32`).
+task has-ascii-control-or-space, mark private
+  take raw, like text
+  like boolean
+
+  firm buf, bytes-from-text(raw)
+  firm total, bytes-length(buf)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, buf
+        bind index
+        bind fallback, 0
+
+    case or(is-maximum(code, 32), is-equal(code, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# True when `raw` is a safe relative OAuth post-login return path
+# (starts with single `/`, no `//`, `/\`, `\`, or ASCII control
+# bytes). Prevents open-redirect attacks via `return-path`.
+task is-safe-oauth-return-path
+  take raw, like text
+  like boolean
+
+  firm cleaned, trim(raw)
+
+  case is-absent(cleaned)
+    back false
+  case not(starts-with(cleaned, '/'))
+    back false
+  case
+    or
+      starts-with(cleaned, '//')
+      starts-with(cleaned, '/\\')
+      contains(cleaned, '\\')
+
+    back false
+
+  firm buf, bytes-from-text(cleaned)
+  firm total, bytes-length(buf)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, buf
+        bind index
+        bind fallback, 0
+
+    case or(is-maximum(code, 31), is-equal(code, 127))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Return `trim(raw)` when safe, otherwise fail closed to `'/'`.
+task sanitize-oauth-return-path
+  take raw, like text
+  like text
+
+  case is-safe-oauth-return-path(raw)
+    back trim(raw)
+
+  back '/'
+
+# True when `raw` is a clean `https://` endpoint with a non-empty
+# host and zero control characters or whitespace.
+task is-safe-https-endpoint
+  take raw, like text
+  like boolean
+
+  firm cleaned, trim(raw)
+
+  case or(is-absent(cleaned), has-ascii-control-or-space(cleaned))
+    back false
+
+  firm lowered, to-lower-case(cleaned)
+
+  case not(starts-with(lowered, 'https://'))
+    back false
+
+  firm total, bytes-length(bytes-from-text(lowered))
+
+  case is-maximum(total, 8)
+    back false
+
+  firm host-first
+    byte-at-or
+      bind value, bytes-from-text(lowered)
+      bind index, 8
+      bind fallback, 0
+
+  back not(or(is-equal(host-first, 47), is-equal(host-first, 92)))
+
+# True when `raw` is a valid OAuth 2.1 redirect URI: either
+# `https://` or an RFC 8252 loopback (`http://localhost`,
+# `http://127.0.0.1`, or `http://[::1]`).
+task is-safe-oauth-redirect-uri
+  take raw, like text
+  like boolean
+
+  firm cleaned, trim(raw)
+
+  case or(is-absent(cleaned), has-ascii-control-or-space(cleaned))
+    back false
+  case is-safe-https-endpoint(cleaned)
+    back true
+
+  firm lowered, to-lower-case(cleaned)
+
+  back
+    or
+      is-equal(lowered, 'http://localhost')
+      starts-with(lowered, 'http://localhost:')
+      starts-with(lowered, 'http://localhost/')
+      is-equal(lowered, 'http://127.0.0.1')
+      starts-with(lowered, 'http://127.0.0.1:')
+      starts-with(lowered, 'http://127.0.0.1/')
+      is-equal(lowered, 'http://[::1]')
+      starts-with(lowered, 'http://[::1]:')
+      starts-with(lowered, 'http://[::1]/')
+
 # Issue and persist a single-use OAuth state + nonce + PKCE S256 record.
 task issue-oauth-state
   take store, like oauth-state-store
@@ -236,6 +371,14 @@ task issue-oauth-state
   take now-seconds, like number
   like oauth-state-record
 
+  firm clean-redirect, trim(redirect-uri)
+
+  case not(is-safe-oauth-redirect-uri(clean-redirect))
+    halt defect
+      bind thing, 'redirect-uri'
+      bind expected, 'HTTPS or RFC 8252 loopback OAuth redirect URI'
+
+  firm safe-return-path, sanitize-oauth-return-path(return-path)
   firm state, encode-url(fill-bytes(24))
   firm nonce, encode-url(fill-bytes(24))
   firm pkce, generate-pkce-pair()
@@ -245,8 +388,8 @@ task issue-oauth-state
       bind nonce
       bind code-verifier, pkce.code-verifier
       bind code-challenge, pkce.code-challenge
-      bind redirect-uri, trim(redirect-uri)
-      bind return-path
+      bind redirect-uri, clean-redirect
+      bind return-path, safe-return-path
       bind created-at-seconds, now-seconds
       bind expires-at-seconds, add(now-seconds, store.time-to-live-seconds)
       bind consumed, false
@@ -294,6 +437,17 @@ task build-oauth-authorization-url
   like text
 
   firm endpoint, trim(configuration.authorization-endpoint)
+  firm clean-redirect, trim(configuration.redirect-uri)
+
+  case not(is-safe-https-endpoint(endpoint))
+    halt defect
+      bind thing, 'authorization-endpoint'
+      bind expected, 'HTTPS OAuth authorization endpoint URL'
+  case not(is-safe-oauth-redirect-uri(clean-redirect))
+    halt defect
+      bind thing, 'redirect-uri'
+      bind expected, 'HTTPS or RFC 8252 loopback OAuth redirect URI'
+
   flex separator, '?'
 
   case contains(endpoint, '?')
@@ -305,7 +459,7 @@ task build-oauth-authorization-url
       bind endpoint
       bind separator
       bind client-identifier, encode-query-component(configuration.client-identifier)
-      bind redirect-uri, encode-query-component(configuration.redirect-uri)
+      bind redirect-uri, encode-query-component(clean-redirect)
       bind scope-text, encode-query-component(joined-scopes)
       bind state, encode-query-component(state-record.state)
       bind nonce, encode-query-component(state-record.nonce)
@@ -320,6 +474,11 @@ task verify-and-consume-oauth-state
   take expected-redirect-uri, like text
   take now-seconds, like number
   like oauth-state-verification
+
+  case is-maximum(now-seconds, 0)
+    back
+      make oauth-state-rejected
+        bind reason, 'invalid-timestamp'
 
   firm clean-state, trim(state)
 
@@ -423,14 +582,26 @@ task issue-oauth-authorization-code
   take now-seconds, like number
   like oauth-authorization-code-record
 
+  firm clean-redirect, trim(redirect-uri)
+  firm clean-challenge, trim(code-challenge)
+
+  case not(is-safe-oauth-redirect-uri(clean-redirect))
+    halt defect
+      bind thing, 'redirect-uri'
+      bind expected, 'HTTPS or RFC 8252 loopback OAuth redirect URI'
+  case is-absent(clean-challenge)
+    halt defect
+      bind thing, 'code-challenge'
+      bind expected, 'non-empty PKCE S256 code challenge'
+
   firm code, encode-url(fill-bytes(32))
   firm record
     make oauth-authorization-code-record
       bind code
       bind client-identifier
       bind account-identifier
-      bind redirect-uri, trim(redirect-uri)
-      bind code-challenge, trim(code-challenge)
+      bind redirect-uri, clean-redirect
+      bind code-challenge, clean-challenge
       bind code-challenge-method, 'S256'
       bind scopes
       bind issued-at-seconds, now-seconds
@@ -449,6 +620,11 @@ task exchange-oauth-authorization-code
   take code-verifier, like text
   take now-seconds, like number
   like oauth-code-exchange-outcome
+
+  case is-maximum(now-seconds, 0)
+    back
+      make oauth-code-rejected
+        bind reason, 'invalid-timestamp'
 
   firm clean-code, trim(code)
 

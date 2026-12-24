@@ -364,16 +364,59 @@ mod postgres {
             };
             pg_cfg.options(&merged);
         }
-        let lower_url = url_owned.to_ascii_lowercase();
-        let disable_tls = lower_url.contains("sslmode=disable");
+        let sslmode_param = {
+            let trimmed = url_owned.trim();
+            let mut found: Option<String> = None;
+            if let Some(q_idx) = trimmed.find('?') {
+                let query = trimmed[q_idx + 1..].split('#').next().unwrap_or("");
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("sslmode") {
+                            found = Some(v.trim().to_ascii_lowercase());
+                            break;
+                        }
+                    }
+                }
+            } else if !trimmed.contains("://") {
+                for token in trimmed.split_whitespace() {
+                    if let Some((k, v)) = token.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case("sslmode") {
+                            found = Some(
+                                v.trim()
+                                    .trim_matches('\'')
+                                    .trim_matches('"')
+                                    .to_ascii_lowercase(),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+            found
+        };
+        let disable_tls = sslmode_param.as_deref() == Some("disable")
+            || pg_cfg.get_ssl_mode() == tokio_postgres::config::SslMode::Disable;
         let require_tls = !ssl_ca_pem.trim().is_empty()
-            || lower_url.contains("sslmode=require")
-            || lower_url.contains("sslmode=verify-ca")
-            || lower_url.contains("sslmode=verify-full");
-        let is_local = lower_url.contains("@localhost")
-            || lower_url.contains("//localhost")
-            || lower_url.contains("127.0.0.1")
-            || lower_url.contains("[::1]");
+            || matches!(
+                sslmode_param.as_deref(),
+                Some("require") | Some("verify-ca") | Some("verify-full")
+            )
+            || pg_cfg.get_ssl_mode() == tokio_postgres::config::SslMode::Require;
+        let is_local = !pg_cfg.get_hosts().is_empty()
+            && pg_cfg.get_hosts().iter().all(|h| match h {
+                tokio_postgres::config::Host::Unix(_) => true,
+                tokio_postgres::config::Host::Tcp(name) => {
+                    let lower = name
+                        .trim()
+                        .trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_ascii_lowercase();
+                    lower == "localhost"
+                        || lower == "::1"
+                        || lower == "127.0.0.1"
+                        || lower.starts_with("127.")
+                }
+            });
         let fresh_client = if disable_tls {
             let (c, conn) = pg_cfg
                 .connect(tokio_postgres::NoTls)

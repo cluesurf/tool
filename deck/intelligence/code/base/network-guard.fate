@@ -1,0 +1,850 @@
+# Canonical SSRF host/IP blocking, exact/leading-dot host
+# allowlist matching, HTTPS endpoint validation, and HTTP header
+# injection guards shared across `@tool/intelligence`.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find ends-with
+  find index-of
+  find lower
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find trim
+
+# True when `value` contains any ASCII control byte (`< 32` or `127`).
+task has-control-character
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 32), is-equal(code-point, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# True when `value` contains any ASCII whitespace or control byte.
+task has-whitespace-or-control, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-maximum(code-point, 32), is-equal(code-point, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# True when `value` is safe for an HTTP header value (rejects CR,
+# LF, NUL, and all ASCII control characters).
+task is-valid-header-value
+  take value, like text
+  like boolean
+
+  back not(has-control-character(value))
+
+# Parse one lowercase/uppercase ASCII hex nibble (`0..15`), or `-1`.
+task parse-hex-nibble, mark private
+  take code-point, like number
+  like number
+
+  case and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+    back subtract(code-point, 48)
+  case and(is-minimum(code-point, 97), is-maximum(code-point, 102))
+    back add(subtract(code-point, 97), 10)
+  case and(is-minimum(code-point, 65), is-maximum(code-point, 70))
+    back add(subtract(code-point, 65), 10)
+
+  back -1
+
+# Parse a strict decimal integer in `[1, 65535]`, or `-1`.
+task parse-port-number, mark private
+  take port-text, like text
+  like number
+
+  firm raw, bytes-from-text(port-text)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 5))
+    back -1
+
+  flex parsed, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back -1
+
+    save parsed, add(multiply(parsed, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  case or(is-below(parsed, 1), is-above(parsed, 65535))
+    back -1
+
+  back parsed
+
+# Parse a strict decimal IPv4 octet (`0..255`, no leading zero),
+# or `-1`.
+task parse-ipv4-octet, mark private
+  take segment, like text
+  like number
+
+  firm raw, bytes-from-text(segment)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 3))
+    back -1
+
+  case and(is-above(total, 1), is-equal(byte-at-or(raw, 0, 0), 48))
+    back -1
+
+  flex value, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back -1
+
+    save value, add(multiply(value, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  case is-above(value, 255)
+    back -1
+
+  back value
+
+# True when `segment` looks like a decimal, octal, or `0x` hex
+# `inet_aton` numeric IPv4 component.
+task is-inet-aton-segment, mark private
+  take segment, like text
+  like boolean
+
+  firm raw, bytes-from-text(segment)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back false
+
+  case starts-with(segment, '0x')
+    case is-maximum(total, 2)
+      back false
+
+    flex index, 2
+
+    walk case, is-below(index, total)
+      case is-below(parse-hex-nibble(byte-at-or(raw, index, 0)), 0)
+        back false
+
+      save index, add(index, 1)
+
+    back true
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Parse a single decimal, octal, or `0x` hex `inet_aton` value,
+# or `-1`.
+task parse-inet-aton-value, mark private
+  take segment, like text
+  like number
+
+  firm raw, bytes-from-text(segment)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back -1
+
+  case starts-with(segment, '0x')
+    case or(is-maximum(total, 2), is-above(total, 10))
+      back -1
+
+    flex value, 0
+    flex index, 2
+
+    walk case, is-below(index, total)
+      firm nibble, parse-hex-nibble(byte-at-or(raw, index, 0))
+
+      case is-below(nibble, 0)
+        back -1
+
+      save value, add(multiply(value, 16), nibble)
+      save index, add(index, 1)
+
+    case is-above(value, 4294967295)
+      back -1
+
+    back value
+
+  case and(is-above(total, 1), is-equal(byte-at-or(raw, 0, 0), 48))
+    case is-above(total, 12)
+      back -1
+
+    flex value, 0
+    flex index, 1
+
+    walk case, is-below(index, total)
+      firm code-point, byte-at-or(raw, index, 0)
+
+      case or(is-below(code-point, 48), is-above(code-point, 55))
+        back -1
+
+      save value, add(multiply(value, 8), subtract(code-point, 48))
+      save index, add(index, 1)
+
+    case is-above(value, 4294967295)
+      back -1
+
+    back value
+
+  case is-above(total, 10)
+    back -1
+
+  flex value, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 48), is-above(code-point, 57))
+      back -1
+
+    save value, add(multiply(value, 10), subtract(code-point, 48))
+    save index, add(index, 1)
+
+  case is-above(value, 4294967295)
+    back -1
+
+  back value
+
+# Parse a 4-part dotted IPv4 address (decimal, octal, or hex) into
+# 4 bytes, or empty list.
+task parse-ipv4-bytes, mark private
+  take address, like text
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  firm parts, split(address, '.')
+
+  case is-unequal(parts.length, 4)
+    back out
+
+  firm a, parse-inet-aton-value(get(parts, 0))
+  firm b, parse-inet-aton-value(get(parts, 1))
+  firm c, parse-inet-aton-value(get(parts, 2))
+  firm d, parse-inet-aton-value(get(parts, 3))
+
+  case
+    or
+      is-below(a, 0)
+      is-above(a, 255)
+      is-below(b, 0)
+      is-above(b, 255)
+      is-below(c, 0)
+      is-above(c, 255)
+      is-below(d, 0)
+      is-above(d, 255)
+
+    back out
+
+  out.push(a)
+  out.push(b)
+  out.push(c)
+  out.push(d)
+  back out
+
+# True when canonical IPv4 bytes `(a, b, c, d)` lie inside any
+# private, loopback, link-local, CGNAT, metadata, reserved,
+# multicast, or broadcast range.
+task is-blocked-ipv4-bytes, mark private
+  take a, like number
+  take b, like number
+  take c, like number
+  take d, like number
+  like boolean
+
+  read d
+
+  back
+    or
+      is-equal(a, 0)
+      is-equal(a, 10)
+      is-equal(a, 127)
+      and
+        is-equal(a, 100)
+        is-minimum(b, 64)
+        is-maximum(b, 127)
+      and is-equal(a, 169), is-equal(b, 254)
+      and
+        is-equal(a, 172)
+        is-minimum(b, 16)
+        is-maximum(b, 31)
+      and is-equal(a, 192), is-equal(b, 0), is-equal(c, 0)
+      and is-equal(a, 192), is-equal(b, 0), is-equal(c, 2)
+      and is-equal(a, 192), is-equal(b, 88), is-equal(c, 99)
+      and is-equal(a, 192), is-equal(b, 168)
+      and
+        is-equal(a, 198)
+        or(is-equal(b, 18), is-equal(b, 19))
+      and is-equal(a, 198), is-equal(b, 51), is-equal(c, 100)
+      and is-equal(a, 203), is-equal(b, 0), is-equal(c, 113)
+      is-minimum(a, 224)
+
+# Parse one 1..4-digit IPv6 hex group (`0..65535`), or `-1`.
+task parse-ipv6-hextet, mark private
+  take group, like text
+  like number
+
+  firm raw, bytes-from-text(group)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 4))
+    back -1
+
+  flex value, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm nibble, parse-hex-nibble(byte-at-or(raw, index, 0))
+
+    case is-below(nibble, 0)
+      back -1
+
+    save value, add(multiply(value, 16), nibble)
+    save index, add(index, 1)
+
+  back value
+
+# Parse one side of an IPv6 address into big-endian bytes.
+task parse-ipv6-side-bytes, mark private
+  take side, like text
+  take allow-ipv4-tail, like boolean
+  like list, like number
+
+  flex out, like list, like number
+    make list
+
+  case is-absent(side)
+    back out
+
+  firm groups, split(side, ':')
+  firm count, groups.length
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm group, get(groups, index)
+
+    case is-absent(group)
+      flex empty, like list, like number
+        make list
+
+      back empty
+
+    fork
+      case contains(group, '.')
+        case
+          or
+            not(allow-ipv4-tail)
+            is-unequal(index, subtract(count, 1))
+
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        firm ipv4, parse-ipv4-bytes(group)
+
+        case is-unequal(ipv4.length, 4)
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        out.push(get(ipv4, 0))
+        out.push(get(ipv4, 1))
+        out.push(get(ipv4, 2))
+        out.push(get(ipv4, 3))
+      miss
+        firm hextet, parse-ipv6-hextet(group)
+
+        case is-below(hextet, 0)
+          flex empty, like list, like number
+            make list
+
+          back empty
+
+        out.push(divide(hextet, 256))
+        out.push(modulo(hextet, 256))
+
+    save index, add(index, 1)
+
+  back out
+
+# Parse an IPv6 literal into its canonical 16 bytes, or empty list.
+task parse-ipv6-bytes, mark private
+  take raw-address, like text
+  like list, like number
+
+  flex empty, like list, like number
+    make list
+
+  flex address, raw-address
+  firm zone-at, index-of(address, '%')
+
+  case is-minimum(zone-at, 0)
+    save address, substring(address, 0, zone-at)
+
+  case is-absent(address)
+    back empty
+
+  firm double-colon, index-of(address, '::')
+
+  case is-below(double-colon, 0)
+    firm full-bytes, parse-ipv6-side-bytes(address, true)
+
+    case is-unequal(full-bytes.length, 16)
+      back empty
+
+    back full-bytes
+
+  firm left-text, substring(address, 0, double-colon)
+  firm right-text, substring(address, add(double-colon, 2), rune-count(address))
+
+  case contains(right-text, '::')
+    back empty
+
+  firm left-bytes, parse-ipv6-side-bytes(left-text, false)
+
+  case and(is-present(left-text), is-equal(left-bytes.length, 0))
+    back empty
+
+  firm right-bytes, parse-ipv6-side-bytes(right-text, true)
+
+  case and(is-present(right-text), is-equal(right-bytes.length, 0))
+    back empty
+
+  firm existing, add(left-bytes.length, right-bytes.length)
+
+  case is-above(existing, 14)
+    back empty
+
+  flex out, like list, like number
+    make list
+  flex index, 0
+
+  walk case, is-below(index, left-bytes.length)
+    out.push(get(left-bytes, index))
+    save index, add(index, 1)
+
+  firm missing, subtract(16, existing)
+  flex pad, 0
+
+  walk case, is-below(pad, missing)
+    out.push(0)
+    save pad, add(pad, 1)
+
+  save index, 0
+
+  walk case, is-below(index, right-bytes.length)
+    out.push(get(right-bytes, index))
+    save index, add(index, 1)
+
+  back out
+
+# True when bytes `[start..end-exclusive)` in `values` are all zero.
+task are-bytes-zero, mark private
+  take values, like list, like number
+  take start, like number
+  take end-exclusive, like number
+  like boolean
+
+  flex index, start
+
+  walk case, is-below(index, end-exclusive)
+    case is-unequal(get(values, index), 0)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# True when canonical 16-byte IPv6 address falls inside any
+# loopback, unspecified, IPv4-mapped/compatible/translated, NAT64,
+# ULA, link-local, site-local, multicast, discard, doc, Teredo, or
+# blocked 6to4 range.
+task is-blocked-ipv6-bytes, mark private
+  take raw, like list, like number
+  like boolean
+
+  case is-unequal(raw.length, 16)
+    back true
+
+  firm b0, get(raw, 0)
+  firm b1, get(raw, 1)
+  firm b2, get(raw, 2)
+  firm b3, get(raw, 3)
+  firm b4, get(raw, 4)
+  firm b5, get(raw, 5)
+  firm b8, get(raw, 8)
+  firm b9, get(raw, 9)
+  firm b10, get(raw, 10)
+  firm b11, get(raw, 11)
+  firm b12, get(raw, 12)
+  firm b13, get(raw, 13)
+  firm b14, get(raw, 14)
+  firm b15, get(raw, 15)
+
+  case are-bytes-zero(raw, 0, 12)
+    back true
+
+  case
+    and
+      are-bytes-zero(raw, 0, 10)
+      is-equal(b10, 255)
+      is-equal(b11, 255)
+
+    back is-blocked-ipv4-bytes(b12, b13, b14, b15)
+
+  case
+    and
+      are-bytes-zero(raw, 0, 8)
+      is-equal(b8, 255)
+      is-equal(b9, 255)
+      is-equal(b10, 0)
+      is-equal(b11, 0)
+
+    back true
+
+  case
+    and
+      is-equal(b0, 0)
+      is-equal(b1, 100)
+      is-equal(b2, 255)
+      is-equal(b3, 155)
+      or
+        are-bytes-zero(raw, 4, 12)
+        and is-equal(b4, 0), is-equal(b5, 1)
+
+    back true
+
+  case and(is-equal(b0, 1), are-bytes-zero(raw, 1, 8))
+    back true
+
+  case
+    or
+      is-equal(b0, 252)
+      is-equal(b0, 253)
+      and is-equal(b0, 254), is-minimum(b1, 128)
+      is-equal(b0, 255)
+
+    back true
+
+  case
+    and
+      is-equal(b0, 32)
+      is-equal(b1, 1)
+      or
+        and is-equal(b2, 13), is-equal(b3, 184)
+        and is-equal(b2, 0), is-equal(b3, 0)
+
+    back true
+
+  case and(is-equal(b0, 32), is-equal(b1, 2))
+    back is-blocked-ipv4-bytes(b2, b3, b4, b5)
+
+  back false
+
+# Extract the canonical lowercase host (without brackets or
+# `:port`) from an authority or `host[:port]` string, returning
+# `''` when syntactically invalid.
+task extract-canonical-host
+  take raw-authority, like text
+  like text
+
+  firm cleaned, lower(trim(raw-authority))
+
+  case
+    or
+      is-absent(cleaned)
+      has-whitespace-or-control(cleaned)
+      contains(cleaned, '@')
+      contains(cleaned, '/')
+      contains(cleaned, '?')
+      contains(cleaned, '#')
+      contains(cleaned, '\\')
+
+    back ''
+
+  case starts-with(cleaned, '[')
+    firm close-at, index-of(cleaned, ']')
+
+    case is-below(close-at, 2)
+      back ''
+
+    firm inner, substring(cleaned, 1, close-at)
+    firm after, substring(cleaned, add(close-at, 1), rune-count(cleaned))
+
+    case is-present(after)
+      case not(starts-with(after, ':'))
+        back ''
+
+      firm port-text, substring(after, 1, rune-count(after))
+
+      case is-below(parse-port-number(port-text), 1)
+        back ''
+
+    back inner
+
+  firm colon-at, index-of(cleaned, ':')
+  flex host, cleaned
+
+  case is-minimum(colon-at, 0)
+    firm rest, substring(cleaned, add(colon-at, 1), rune-count(cleaned))
+
+    # Bare IPv6 literal with multiple colons.
+    fork
+      case contains(rest, ':')
+        save host, cleaned
+      miss
+        case is-below(parse-port-number(rest), 1)
+          back ''
+
+        save host, substring(cleaned, 0, colon-at)
+
+  walk case, ends-with(host, '.')
+    save host, substring(host, 0, subtract(rune-count(host), 1))
+
+  back host
+
+# True when `raw-host` resolves syntactically to any private,
+# loopback, link-local, metadata, CGNAT, ULA, NAT64, multicast,
+# IPv4-mapped IPv6, or non-canonical numeric IP address.
+task is-private-or-local-host
+  take raw-host, like text
+  like boolean
+
+  firm host, extract-canonical-host(raw-host)
+
+  case is-absent(host)
+    back true
+
+  case
+    or
+      is-equal(host, 'localhost')
+      ends-with(host, '.localhost')
+      is-equal(host, 'localhost.localdomain')
+      is-equal(host, 'ip6-localhost')
+      is-equal(host, 'ip6-loopback')
+      ends-with(host, '.local')
+      ends-with(host, '.internal')
+      is-equal(host, 'metadata.google.internal')
+      is-equal(host, 'metadata.goog')
+      is-equal(host, 'metadata')
+      is-equal(host, 'instance-data')
+      is-equal(host, '169.254.169.254')
+      is-equal(host, '0.0.0.0')
+
+    back true
+
+  case contains(host, ':')
+    firm ipv6-bytes, parse-ipv6-bytes(host)
+
+    case is-unequal(ipv6-bytes.length, 16)
+      back true
+
+    back is-blocked-ipv6-bytes(ipv6-bytes)
+
+  case
+    or
+      contains(host, '..')
+      starts-with(host, '.')
+      contains(host, '[')
+      contains(host, ']')
+      contains(host, '%')
+
+    back true
+
+  firm parts, split(host, '.')
+  firm part-count, parts.length
+
+  case is-equal(part-count, 4)
+    firm a, parse-ipv4-octet(get(parts, 0))
+    firm b, parse-ipv4-octet(get(parts, 1))
+    firm c, parse-ipv4-octet(get(parts, 2))
+    firm d, parse-ipv4-octet(get(parts, 3))
+
+    case
+      and
+        is-minimum(a, 0)
+        is-minimum(b, 0)
+        is-minimum(c, 0)
+        is-minimum(d, 0)
+
+      back is-blocked-ipv4-bytes(a, b, c, d)
+
+  case and(is-minimum(part-count, 1), is-maximum(part-count, 4))
+    flex all-numeric, true
+    flex index, 0
+
+    walk case
+      and
+        all-numeric
+        is-below(index, part-count)
+
+      case not(is-inet-aton-segment(get(parts, index)))
+        save all-numeric, false
+
+      save index, add(index, 1)
+
+    case all-numeric
+      back true
+
+  back false
+
+# Validate `raw-host` against `allow-hosts` using exact host
+# equality OR leading-dot subdomain matching (`.example.com`),
+# unconditionally rejecting private/loopback/metadata/SSRF hosts.
+task matches-allowed-host
+  take raw-host, like text
+  take allow-hosts, like list, like text
+  like boolean
+
+  firm canonical, extract-canonical-host(raw-host)
+
+  case or(is-absent(canonical), is-private-or-local-host(canonical))
+    back false
+
+  flex index, 0
+  firm total, allow-hosts.length
+
+  walk case, is-below(index, total)
+    flex pattern, lower(trim(get(allow-hosts, index)))
+
+    walk case, ends-with(pattern, '.')
+      save pattern, substring(pattern, 0, subtract(rune-count(pattern), 1))
+
+    case
+      and
+        is-present(pattern)
+        not(has-whitespace-or-control(pattern))
+        not(contains(pattern, '*'))
+        not(contains(pattern, '/'))
+
+      fork
+        case starts-with(pattern, '.')
+          case
+            and
+              is-above(rune-count(pattern), 1)
+              not(starts-with(pattern, '..'))
+              is-above(rune-count(canonical), rune-count(pattern))
+              ends-with(canonical, pattern)
+
+            back true
+        miss
+          firm pattern-host, extract-canonical-host(pattern)
+
+          case and(is-present(pattern-host), is-equal(canonical, pattern-host))
+            back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Validate that `raw-url` is an HTTPS URL pointing to a public,
+# non-SSRF host with no control characters, whitespace, or
+# userinfo (`@`).
+task validate-https-endpoint-url
+  take raw-url, like text
+  like result
+    like text
+    like text
+
+  firm trimmed, trim(raw-url)
+
+  case is-absent(trimmed)
+    back make error, bind value, 'endpoint URL must not be empty'
+
+  case has-whitespace-or-control(trimmed)
+    back make error, bind value, 'endpoint URL must not contain whitespace or control characters'
+
+  case contains(trimmed, '\\')
+    back make error, bind value, 'endpoint URL must not contain backslashes'
+
+  firm lowered, lower(trimmed)
+
+  case not(starts-with(lowered, 'https://'))
+    back make error, bind value, 'endpoint URL must use https:// scheme'
+
+  firm after-scheme, substring(trimmed, 8, rune-count(trimmed))
+  firm slash-at, index-of(after-scheme, '/')
+  firm query-at, index-of(after-scheme, '?')
+  firm hash-at, index-of(after-scheme, '#')
+  flex authority-end, rune-count(after-scheme)
+
+  case and(is-minimum(slash-at, 0), is-below(slash-at, authority-end))
+    save authority-end, slash-at
+  case and(is-minimum(query-at, 0), is-below(query-at, authority-end))
+    save authority-end, query-at
+  case and(is-minimum(hash-at, 0), is-below(hash-at, authority-end))
+    save authority-end, hash-at
+
+  firm authority, substring(after-scheme, 0, authority-end)
+
+  case is-absent(authority)
+    back make error, bind value, 'endpoint URL missing host authority'
+
+  case contains(authority, '@')
+    back make error, bind value, 'endpoint URL must not contain userinfo'
+
+  firm canonical-host, extract-canonical-host(authority)
+
+  case is-absent(canonical-host)
+    back make error, bind value, 'endpoint URL has invalid host or port'
+
+  case is-private-or-local-host(canonical-host)
+    back make error, bind value, 'endpoint URL blocked by SSRF guard: {canonical-host}'
+
+  back make okay, bind value, trimmed
