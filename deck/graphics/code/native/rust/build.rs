@@ -48,11 +48,10 @@ fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Pa
         .filter(|p| p.is_file())
         .or_else(|| {
             let candidates = [
-                graphics_deck_root.join("../../../term/host/line.js"),
-                graphics_deck_root.join("../../../../term/host/line.js"),
-                graphics_deck_root.join("../../../../../term/host/line.js"),
-                graphics_deck_root.join("../../../deck/term/host/line.js"),
-                graphics_deck_root.join("../../../../deck/term/host/line.js"),
+                graphics_deck_root.join("../../../fate/host/line.js"),
+                graphics_deck_root.join("../../../../fate/host/line.js"),
+                graphics_deck_root.join("../../../deck/fate/host/line.js"),
+                graphics_deck_root.join("../../../../deck/fate/host/line.js"),
             ];
             candidates.into_iter().find_map(|p| p.canonicalize().ok())
         });
@@ -158,16 +157,17 @@ fn main() {
     let slangc = locate_slangc();
 
     println!("cargo:rerun-if-env-changed=SLANGC");
+    println!("cargo:rerun-if-env-changed=FATE_BIN");
     for file in [
-        "ast.term",
-        "common.term",
-        "openpbr.term",
-        "shadows.term",
-        "ibl-bake.term",
-        "sky.term",
-        "scene.term",
-        "composite.term",
-        "emit.term",
+        "ast.fate",
+        "common.fate",
+        "openpbr.fate",
+        "shadows.fate",
+        "ibl-bake.fate",
+        "sky.fate",
+        "scene.fate",
+        "composite.fate",
+        "emit.fate",
     ] {
         let watched = graphics_deck_root
             .join("code/shader/engine")

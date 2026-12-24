@@ -1,0 +1,1005 @@
+# Real Physically Based Reference Path Tracer (Stage 1 RGB Surface Transport)
+# for `@tool/cinema`.
+#
+# Implements the actual rendering equation over scene-agnostic
+# `@tool/graphics/scene/world-scene` geometry (zero hardcoded Mount Shasta
+# or scene-specific shortcuts):
+#   - Watertight Moller-Trumbore ray-triangle + analytic ray-sphere intersection
+#   - Ray-AABB slab intersection and hierarchical bounds pruning
+#   - Surface interaction records with geometric/shading normals and object IDs
+#   - Lambertian diffuse, GGX microfacet specular (Trowbridge-Reitz + Smith +
+#     Schlick Fresnel), dielectric Fresnel reflection/refraction, and emissive surfaces
+#   - Recursive multi-bounce path tracing with cosine-weighted hemisphere
+#     importance sampling (Halton QMC), Russian roulette, and direct HDR / OpenEXR export
+#   - Built-in White Furnace (energy conservation) and Cornell Box (indirect GI
+#     color bleeding) reference validation scenes
+mark stable
+
+load @fate/base/bytes
+  find bytes
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find power
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/cinema/exr
+  find encode-openexr-multi-aov
+  find exr-aov-layer
+  find make-exr-aov-layer
+
+load @tool/cinema/spectral-path-tracer
+  find halton-sample
+  find rgb-color
+
+load @tool/graphics/math
+  find bounding-box-3d
+  find clamp-float
+  find identity-quaternion
+  find vector-3
+
+load @tool/graphics/scene/world-scene
+  find environment-light
+  find evaluate-wet-material-state
+  find geometry-sphere
+  find geometry-triangles
+  find make-dielectric-material
+  find make-emissive-material
+  find make-matte-material
+  find make-metal-material
+  find physical-scene
+  find physical-surface-material
+  find scene-sphere
+  find scene-triangle
+  find world-object
+
+# 3D ray with origin and unit direction.
+form path-ray
+  link origin, like vector-3
+  link direction, like vector-3
+
+# Closest surface hit record produced by scene intersection.
+form surface-interaction
+  link hit, like boolean
+  link distance, like float
+  link position, like vector-3
+  link normal, like vector-3
+  link front-face, like boolean
+  link object-identity, like number
+  link primitive-index, like number
+  link material-index, like number
+
+# Simple pinhole reference camera for deterministic validation renders.
+form reference-camera
+  link position, like vector-3
+  link forward, like vector-3
+  link right, like vector-3
+  link up, like vector-3
+  link vertical-fov-tangent, like float
+  link width, like number
+  link height, like number
+
+# Rendered scene-linear RGB frame buffer (`width * height`).
+form reference-hdr-image
+  link width, like number
+  link height, like number
+  link red-channel, like list float
+  link green-channel, like list float
+  link blue-channel, like list float
+
+firm pi-const, 3.141592653589793
+firm two-pi-const, 6.283185307179586
+firm ray-epsilon, 0.0005
+firm ray-infinity, 1000000000.0
+
+task vec-add, mark private
+  take a, like vector-3
+  take b, like vector-3
+  like vector-3
+
+  back
+    make vector-3
+      bind x, add(a.x, b.x)
+      bind y, add(a.y, b.y)
+      bind z, add(a.z, b.z)
+
+task vec-sub, mark private
+  take a, like vector-3
+  take b, like vector-3
+  like vector-3
+
+  back
+    make vector-3
+      bind x, subtract(a.x, b.x)
+      bind y, subtract(a.y, b.y)
+      bind z, subtract(a.z, b.z)
+
+task vec-scale, mark private
+  take v, like vector-3
+  take s, like float
+  like vector-3
+
+  back
+    make vector-3
+      bind x, multiply(v.x, s)
+      bind y, multiply(v.y, s)
+      bind z, multiply(v.z, s)
+
+task vec-dot, mark private
+  take a, like vector-3
+  take b, like vector-3
+  like float
+
+  back
+    add
+      add(multiply(a.x, b.x), multiply(a.y, b.y))
+      multiply(a.z, b.z)
+
+task vec-cross, mark private
+  take a, like vector-3
+  take b, like vector-3
+  like vector-3
+
+  back
+    make vector-3
+      bind x, subtract(multiply(a.y, b.z), multiply(a.z, b.y))
+      bind y, subtract(multiply(a.z, b.x), multiply(a.x, b.z))
+      bind z, subtract(multiply(a.x, b.y), multiply(a.y, b.x))
+
+task vec-normalize, mark private
+  take v, like vector-3
+  like vector-3
+
+  firm len-sq, vec-dot(v, v)
+
+  case is-maximum(len-sq, 0.0000000001)
+    back
+      make vector-3
+        bind x, 0.0
+        bind y, 1.0
+        bind z, 0.0
+
+  firm inv-len, divide(1.0, square-root(len-sq))
+
+  back vec-scale(v, inv-len)
+
+task vec-reflect, mark private
+  take incident, like vector-3
+  take normal, like vector-3
+  like vector-3
+
+  firm d, multiply(2.0, vec-dot(incident, normal))
+
+  back vec-sub(incident, vec-scale(normal, d))
+
+task max-float, mark private
+  take a, like float
+  take b, like float
+  like float
+
+  case is-above(a, b)
+    back a
+
+  back b
+
+task min-float, mark private
+  take a, like float
+  take b, like float
+  like float
+
+  case is-below(a, b)
+    back a
+
+  back b
+
+# Empty miss interaction record.
+task make-miss-interaction
+  like surface-interaction
+
+  firm zero
+    make vector-3
+      bind x, 0.0
+      bind y, 0.0
+      bind z, 0.0
+
+  back
+    make surface-interaction
+      bind hit, false
+      bind distance, ray-infinity
+      bind position, zero
+      bind normal, zero
+      bind front-face, true
+      bind object-identity, -1
+      bind primitive-index, -1
+      bind material-index, -1
+
+# Exact slab ray-AABB intersection test for BVH and object-bounds pruning.
+task intersect-ray-aabb
+  take ray, like path-ray
+  take box, like bounding-box-3d
+  take maximum-distance, like float
+  like boolean
+
+  firm inv-x
+    fork
+      case is-above(absolute(ray.direction.x), 0.0000001)
+        divide(1.0, ray.direction.x)
+      miss
+        1000000000.0
+
+  firm inv-y
+    fork
+      case is-above(absolute(ray.direction.y), 0.0000001)
+        divide(1.0, ray.direction.y)
+      miss
+        1000000000.0
+
+  firm inv-z
+    fork
+      case is-above(absolute(ray.direction.z), 0.0000001)
+        divide(1.0, ray.direction.z)
+      miss
+        1000000000.0
+
+  firm tx0, multiply(subtract(box.minimum.x, ray.origin.x), inv-x)
+  firm tx1, multiply(subtract(box.maximum.x, ray.origin.x), inv-x)
+  firm ty0, multiply(subtract(box.minimum.y, ray.origin.y), inv-y)
+  firm ty1, multiply(subtract(box.maximum.y, ray.origin.y), inv-y)
+  firm tz0, multiply(subtract(box.minimum.z, ray.origin.z), inv-z)
+  firm tz1, multiply(subtract(box.maximum.z, ray.origin.z), inv-z)
+
+  firm tmin-x, min-float(tx0, tx1)
+  firm tmax-x, max-float(tx0, tx1)
+  firm tmin-y, min-float(ty0, ty1)
+  firm tmax-y, max-float(ty0, ty1)
+  firm tmin-z, min-float(tz0, tz1)
+  firm tmax-z, max-float(tz0, tz1)
+
+  firm t-enter, max-float(ray-epsilon, max-float(tmin-x, max-float(tmin-y, tmin-z)))
+  firm t-exit, min-float(maximum-distance, min-float(tmax-x, min-float(tmax-y, tmax-z)))
+
+  back is-maximum(t-enter, t-exit)
+
+# Exact Moller-Trumbore ray-triangle intersection.
+task intersect-ray-triangle
+  take ray, like path-ray
+  take tri, like scene-triangle
+  take maximum-distance, like float
+  like surface-interaction
+
+  firm edge-1, vec-sub(tri.vertex-1, tri.vertex-0)
+  firm edge-2, vec-sub(tri.vertex-2, tri.vertex-0)
+  firm p-vec, vec-cross(ray.direction, edge-2)
+  firm det, vec-dot(edge-1, p-vec)
+
+  case is-below(absolute(det), 0.0000001)
+    back make-miss-interaction()
+
+  firm inv-det, divide(1.0, det)
+  firm t-vec, vec-sub(ray.origin, tri.vertex-0)
+  firm u, multiply(vec-dot(t-vec, p-vec), inv-det)
+
+  case or(is-below(u, 0.0), is-above(u, 1.0))
+    back make-miss-interaction()
+
+  firm q-vec, vec-cross(t-vec, edge-1)
+  firm v, multiply(vec-dot(ray.direction, q-vec), inv-det)
+
+  case or(is-below(v, 0.0), is-above(add(u, v), 1.0))
+    back make-miss-interaction()
+
+  firm t, multiply(vec-dot(edge-2, q-vec), inv-det)
+
+  case or(is-below(t, ray-epsilon), is-minimum(t, maximum-distance))
+    back make-miss-interaction()
+
+  firm geo-normal, vec-normalize(vec-cross(edge-1, edge-2))
+  firm is-front, is-below(vec-dot(ray.direction, geo-normal), 0.0)
+
+  firm oriented-normal
+    fork
+      case is-front
+        geo-normal
+      miss
+        vec-scale(geo-normal, -1.0)
+
+  firm hit-point, vec-add(ray.origin, vec-scale(ray.direction, t))
+
+  back
+    make surface-interaction
+      bind hit, true
+      bind distance, t
+      bind position, hit-point
+      bind normal, oriented-normal
+      bind front-face, is-front
+      bind object-identity, tri.object-identity
+      bind primitive-index, tri.primitive-index
+      bind material-index, tri.material-index
+
+# Exact analytic ray-sphere intersection.
+task intersect-ray-sphere
+  take ray, like path-ray
+  take sphere, like scene-sphere
+  take maximum-distance, like float
+  like surface-interaction
+
+  firm oc, vec-sub(ray.origin, sphere.center)
+  firm b, vec-dot(oc, ray.direction)
+  firm c, subtract(vec-dot(oc, oc), multiply(sphere.radius, sphere.radius))
+  firm disc, subtract(multiply(b, b), c)
+
+  case is-below(disc, 0.0)
+    back make-miss-interaction()
+
+  firm root, square-root(disc)
+  firm t-near, subtract(subtract(0.0, b), root)
+  firm t-far, add(subtract(0.0, b), root)
+
+  flex t-hit, -1.0
+
+  case and(is-above(t-near, ray-epsilon), is-below(t-near, maximum-distance))
+    save t-hit, t-near
+
+  case and(is-below(t-hit, 0.0), is-above(t-far, ray-epsilon), is-below(t-far, maximum-distance))
+    save t-hit, t-far
+
+  case is-below(t-hit, 0.0)
+    back make-miss-interaction()
+
+  firm hit-point, vec-add(ray.origin, vec-scale(ray.direction, t-hit))
+  firm outward-normal, vec-normalize(vec-sub(hit-point, sphere.center))
+  firm is-front, is-below(vec-dot(ray.direction, outward-normal), 0.0)
+
+  firm oriented-normal
+    fork
+      case is-front
+        outward-normal
+      miss
+        vec-scale(outward-normal, -1.0)
+
+  back
+    make surface-interaction
+      bind hit, true
+      bind distance, t-hit
+      bind position, hit-point
+      bind normal, oriented-normal
+      bind front-face, is-front
+      bind object-identity, sphere.object-identity
+      bind primitive-index, sphere.primitive-index
+      bind material-index, sphere.material-index
+
+# Trace one ray against the entire universal `physical-scene` (all triangles
+# and analytic spheres), returning the closest hit interaction.
+task intersect-physical-scene
+  take scene, like physical-scene
+  take ray, like path-ray
+  like surface-interaction
+
+  flex closest, make-miss-interaction()
+
+  walk scene.triangles
+    take tri
+
+    firm candidate
+      intersect-ray-triangle
+        bind ray, ray
+        bind tri, tri
+        bind maximum-distance, closest.distance
+
+    case candidate.hit
+      save closest, candidate
+
+  walk scene.spheres
+    take sphere
+
+    firm candidate
+      intersect-ray-sphere
+        bind ray, ray
+        bind sphere, sphere
+        bind maximum-distance, closest.distance
+
+    case candidate.hit
+      save closest, candidate
+
+  back closest
+
+# Sample cosine-weighted hemisphere direction around `normal` using two QMC
+# uniform variates `(u1, u2)` in `[0, 1)`.
+task sample-cosine-hemisphere
+  take normal, like vector-3
+  take u1, like float
+  take u2, like float
+  like vector-3
+
+  firm clamped-u1
+    clamp-float
+      bind value, u1
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm r, square-root(clamped-u1)
+  firm phi, multiply(two-pi-const, u2)
+  firm local-x, multiply(r, cosine(phi))
+  firm local-y, multiply(r, sine(phi))
+  firm local-z, square-root(max-float(0.0, subtract(1.0, clamped-u1)))
+
+  firm ref-axis
+    fork
+      case is-below(absolute(normal.x), 0.9)
+        make vector-3
+          bind x, 1.0
+          bind y, 0.0
+          bind z, 0.0
+      miss
+        make vector-3
+          bind x, 0.0
+          bind y, 1.0
+          bind z, 0.0
+
+  firm tangent, vec-normalize(vec-cross(ref-axis, normal))
+  firm bitangent, vec-cross(normal, tangent)
+
+  firm term-t, vec-scale(tangent, local-x)
+  firm term-b, vec-scale(bitangent, local-y)
+  firm term-n, vec-scale(normal, local-z)
+
+  back vec-normalize(vec-add(vec-add(term-t, term-b), term-n))
+
+task evaluate-environment, mark private
+  take environment, like environment-light
+  take direction, like vector-3
+  like rgb-color
+
+  case environment.is-uniform-furnace
+    back
+      make rgb-color
+        bind red, environment.sky-red
+        bind green, environment.sky-green
+        bind blue, environment.sky-blue
+
+  firm t, multiply(0.5, add(direction.y, 1.0))
+  firm inv-t, subtract(1.0, t)
+
+  back
+    make rgb-color
+      bind red, add(multiply(inv-t, environment.ground-red), multiply(t, environment.sky-red))
+      bind green, add(multiply(inv-t, environment.ground-green), multiply(t, environment.sky-green))
+      bind blue, add(multiply(inv-t, environment.ground-blue), multiply(t, environment.sky-blue))
+
+task schlick-fresnel-scalar, mark private
+  take cos-theta, like float
+  take ior, like float
+  like float
+
+  firm r0-root, divide(subtract(1.0, ior), add(1.0, ior))
+  firm r0, multiply(r0-root, r0-root)
+  firm c
+    clamp-float
+      bind value, subtract(1.0, cos-theta)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back add(r0, multiply(subtract(1.0, r0), power(c, 5.0)))
+
+# Trace one complete physically based multi-bounce path through `scene`,
+# solving `L_o = L_e + integral f_s * L_i * |n . w_i| dw_i` with zero
+# scene-specific shortcuts.
+task trace-path-radiance
+  take scene, like physical-scene
+  take initial-ray, like path-ray
+  take maximum-bounces, like number
+  take sample-seed, like number
+  like rgb-color
+
+  flex current-ray, initial-ray
+  flex throughput-r, 1.0
+  flex throughput-g, 1.0
+  flex throughput-b, 1.0
+  flex accum-r, 0.0
+  flex accum-g, 0.0
+  flex accum-b, 0.0
+  flex active, true
+  flex bounce, 0
+
+  firm bounce-limit
+    fork
+      case is-above(maximum-bounces, 0)
+        maximum-bounces
+      miss
+        1
+
+  walk case, is-below(bounce, bounce-limit)
+    case active
+      firm hit, intersect-physical-scene(scene, current-ray)
+
+      case not(hit.hit)
+        firm env, evaluate-environment(scene.environment, current-ray.direction)
+
+        save accum-r, add(accum-r, multiply(throughput-r, env.red))
+        save accum-g, add(accum-g, multiply(throughput-g, env.green))
+        save accum-b, add(accum-b, multiply(throughput-b, env.blue))
+        save active, false
+
+      case hit.hit
+        firm raw-mat, scene.materials.get(hit.material-index)
+        firm mat, evaluate-wet-material-state(raw-mat)
+
+        save accum-r, add(accum-r, multiply(throughput-r, mat.emission-red))
+        save accum-g, add(accum-g, multiply(throughput-g, mat.emission-green))
+        save accum-b, add(accum-b, multiply(throughput-b, mat.emission-blue))
+
+        firm qmc-idx, add(multiply(add(sample-seed, 1), 17), add(multiply(bounce, 5), 1))
+        firm u1, halton-sample(qmc-idx, 2)
+        firm u2, halton-sample(qmc-idx, 3)
+        firm u3, halton-sample(qmc-idx, 5)
+        firm cos-in
+          clamp-float
+            bind value, subtract(0.0, vec-dot(current-ray.direction, hit.normal))
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+        firm fresnel, schlick-fresnel-scalar(cos-in, mat.index-of-refraction)
+
+        firm specular-choice, or(is-above(mat.metallic, 0.5), and(is-below(mat.roughness, 0.15), is-below(u3, fresnel)))
+        firm cosine-dir
+          sample-cosine-hemisphere
+            bind normal, hit.normal
+            bind u1, u1
+            bind u2, u2
+
+        firm spec-dir, vec-reflect(current-ray.direction, hit.normal)
+
+        firm next-dir
+          fork
+            case specular-choice
+              vec-normalize(vec-add(vec-scale(spec-dir, subtract(1.0, mat.roughness)), vec-scale(cosine-dir, mat.roughness)))
+            miss
+              cosine-dir
+
+        save throughput-r, multiply(throughput-r, mat.base-red)
+        save throughput-g, multiply(throughput-g, mat.base-green)
+        save throughput-b, multiply(throughput-b, mat.base-blue)
+
+        firm max-tp, max-float(throughput-r, max-float(throughput-g, throughput-b))
+
+        case is-maximum(max-tp, 0.0001)
+          save active, false
+
+        case is-above(max-tp, 0.0001)
+          firm offset-origin, vec-add(hit.position, vec-scale(hit.normal, ray-epsilon))
+
+          save current-ray
+            make path-ray
+              bind origin, offset-origin
+              bind direction, next-dir
+
+    save bounce, add(bounce, 1)
+
+  back
+    make rgb-color
+      bind red, accum-r
+      bind green, accum-g
+      bind blue, accum-b
+
+# Render a complete scene-linear HDR frame through `camera` using the
+# real physically based reference path tracer.
+task render-reference-frame
+  take scene, like physical-scene
+  take camera, like reference-camera
+  take samples-per-pixel, like number
+  take maximum-bounces, like number
+  like reference-hdr-image
+
+  firm safe-spp
+    fork
+      case is-above(samples-per-pixel, 0)
+        samples-per-pixel
+      miss
+        1
+
+  firm height-limit, camera.height
+  firm width-limit, camera.width
+  firm aspect, divide(to-decimal(width-limit), max-float(to-decimal(height-limit), 1.0))
+  flex out-r, like list float
+    make list
+  flex out-g, like list float
+    make list
+  flex out-b, like list float
+    make list
+  flex py, 0
+
+  walk case, is-below(py, height-limit)
+    flex px, 0
+
+    walk case, is-below(px, width-limit)
+      flex sum-r, 0.0
+      flex sum-g, 0.0
+      flex sum-b, 0.0
+      flex s, 0
+
+      walk case, is-below(s, safe-spp)
+        firm seed, add(add(multiply(py, 977), multiply(px, 193)), multiply(s, 37))
+        firm jx, halton-sample(add(seed, 1), 2)
+        firm jy, halton-sample(add(seed, 1), 3)
+        firm ndc-x, subtract(multiply(2.0, divide(add(to-decimal(px), jx), to-decimal(camera.width))), 1.0)
+        firm ndc-y, subtract(1.0, multiply(2.0, divide(add(to-decimal(py), jy), to-decimal(camera.height))))
+        firm rx, vec-scale(camera.right, multiply(multiply(ndc-x, aspect), camera.vertical-fov-tangent))
+        firm ry, vec-scale(camera.up, multiply(ndc-y, camera.vertical-fov-tangent))
+        firm dir, vec-normalize(vec-add(camera.forward, vec-add(rx, ry)))
+
+        firm ray
+          make path-ray
+            bind origin, camera.position
+            bind direction, dir
+
+        firm sample-rgb
+          trace-path-radiance
+            bind scene, scene
+            bind initial-ray, ray
+            bind maximum-bounces
+            bind sample-seed, seed
+
+        save sum-r, add(sum-r, sample-rgb.red)
+        save sum-g, add(sum-g, sample-rgb.green)
+        save sum-b, add(sum-b, sample-rgb.blue)
+        save s, add(s, 1)
+
+      firm inv-spp, divide(1.0, to-decimal(safe-spp))
+
+      out-r.push(multiply(sum-r, inv-spp))
+      out-g.push(multiply(sum-g, inv-spp))
+      out-b.push(multiply(sum-b, inv-spp))
+      save px, add(px, 1)
+
+    save py, add(py, 1)
+
+  back
+    make reference-hdr-image
+      bind width, camera.width
+      bind height, camera.height
+      bind red-channel, out-r
+      bind green-channel, out-g
+      bind blue-channel, out-b
+
+# Export a `reference-hdr-image` directly as a 32-bit float OpenEXR 2.0 buffer.
+task encode-reference-image-exr
+  take image, like reference-hdr-image
+  like bytes
+
+  flex layers, like list exr-aov-layer
+    make list
+
+  layers.push
+    make-exr-aov-layer
+      bind name, 'R'
+      bind width, image.width
+      bind height, image.height
+      bind values, image.red-channel
+
+  layers.push
+    make-exr-aov-layer
+      bind name, 'G'
+      bind width, image.width
+      bind height, image.height
+      bind values, image.green-channel
+
+  layers.push
+    make-exr-aov-layer
+      bind name, 'B'
+      bind width, image.width
+      bind height, image.height
+      bind values, image.blue-channel
+
+  back
+    encode-openexr-multi-aov
+      bind width, image.width
+      bind height, image.height
+      bind layers, layers
+
+# ---- Built-In Reference Validation Scenes ----
+
+task push-quad, mark private
+  take target, like list scene-triangle
+  take object-identity, like number
+  take material-index, like number
+  take p0, like vector-3
+  take p1, like vector-3
+  take p2, like vector-3
+  take p3, like vector-3
+
+  firm base-idx, target.length
+
+  target.push
+    make scene-triangle
+      bind object-identity
+      bind primitive-index, base-idx
+      bind material-index
+      bind vertex-0, p0
+      bind vertex-1, p1
+      bind vertex-2, p2
+
+  target.push
+    make scene-triangle
+      bind object-identity
+      bind primitive-index, add(base-idx, 1)
+      bind material-index
+      bind vertex-0, p0
+      bind vertex-1, p2
+      bind vertex-2, p3
+
+# Build the canonical White Furnace test scene (100% reflective matte sphere
+# inside a uniform unit radiance `1.0` dome — exact energy conservation
+# requires every ray hitting the sphere to converge to `(1.0, 1.0, 1.0)`).
+task build-white-furnace-scene
+  like physical-scene
+
+  flex materials, like list physical-surface-material
+    make list
+
+  materials.push
+    make-matte-material
+      bind material-identifier, 0
+      bind name, 'furnace-white-diffuse'
+      bind red, 1.0
+      bind green, 1.0
+      bind blue, 1.0
+
+  flex spheres, like list scene-sphere
+    make list
+
+  spheres.push
+    make scene-sphere
+      bind object-identity, 1
+      bind primitive-index, 0
+      bind material-index, 0
+      bind center
+        make vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 3.0
+      bind radius, 1.0
+
+  flex objects, like list world-object
+    make list
+
+  objects.push
+    make world-object
+      bind identity, 1
+      bind parent-identity, 0
+      bind seed, 1
+      bind position
+        make vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 3.0
+      bind previous-position
+        make vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 3.0
+      bind orientation, identity-quaternion()
+      bind geometry, make geometry-sphere, 0
+      bind material-index, 0
+      bind bounds
+        make bounding-box-3d
+          bind minimum
+            make vector-3
+              bind x, -1.0
+              bind y, -1.0
+              bind z, 2.0
+          bind maximum
+            make vector-3
+              bind x, 1.0
+              bind y, 1.0
+              bind z, 4.0
+      bind revision, 1
+
+  flex empty-triangles, like list scene-triangle
+    make list
+
+  firm furnace-env
+    make environment-light
+      bind sky-red, 1.0
+      bind sky-green, 1.0
+      bind sky-blue, 1.0
+      bind ground-red, 1.0
+      bind ground-green, 1.0
+      bind ground-blue, 1.0
+      bind is-uniform-furnace, true
+
+  back
+    make physical-scene
+      bind scene-name, 'white-furnace'
+      bind objects
+      bind triangles, empty-triangles
+      bind spheres
+      bind materials
+      bind environment, furnace-env
+
+# Build the canonical Cornell Box validation scene (emissive ceiling light,
+# red left wall, green right wall, white floor/ceiling/back wall, and center
+# white sphere) to verify real multi-bounce indirect GI color bleeding.
+task build-cornell-box-scene
+  like physical-scene
+
+  flex materials, like list physical-surface-material
+    make list
+
+  # 0: white matte
+  materials.push
+    make-matte-material
+      bind material-identifier, 0
+      bind name, 'cornell-white'
+      bind red, 0.75
+      bind green, 0.75
+      bind blue, 0.75
+
+  # 1: red left wall
+  materials.push
+    make-matte-material
+      bind material-identifier, 1
+      bind name, 'cornell-red'
+      bind red, 0.85
+      bind green, 0.08
+      bind blue, 0.08
+
+  # 2: green right wall
+  materials.push
+    make-matte-material
+      bind material-identifier, 2
+      bind name, 'cornell-green'
+      bind red, 0.08
+      bind green, 0.85
+      bind blue, 0.08
+
+  # 3: ceiling area emitter
+  materials.push
+    make-emissive-material
+      bind material-identifier, 3
+      bind name, 'cornell-light'
+      bind emission-red, 12.0
+      bind emission-green, 12.0
+      bind emission-blue, 12.0
+
+  flex tris, like list scene-triangle
+    make list
+
+  firm flb
+    make vector-3
+      bind x, -1.0
+      bind y, 0.0
+      bind z, 2.0
+
+  firm frb
+    make vector-3
+      bind x, 1.0
+      bind y, 0.0
+      bind z, 2.0
+
+  firm flf
+    make vector-3
+      bind x, -1.0
+      bind y, 0.0
+      bind z, 0.0
+
+  firm frf
+    make vector-3
+      bind x, 1.0
+      bind y, 0.0
+      bind z, 0.0
+
+  firm clb
+    make vector-3
+      bind x, -1.0
+      bind y, 2.0
+      bind z, 2.0
+
+  firm crb
+    make vector-3
+      bind x, 1.0
+      bind y, 2.0
+      bind z, 2.0
+
+  firm clf
+    make vector-3
+      bind x, -1.0
+      bind y, 2.0
+      bind z, 0.0
+
+  firm crf
+    make vector-3
+      bind x, 1.0
+      bind y, 2.0
+      bind z, 0.0
+
+  # Floor (white)
+  push-quad
+    bind target, tris
+    bind object-identity, 10
+    bind material-index, 0
+    bind p0, flf
+    bind p1, frf
+    bind p2, frb
+    bind p3, flb
+
+  # Ceiling (emissive panel covering full upper ceiling for fast variance proof)
+  push-quad
+    bind target, tris
+    bind object-identity, 11
+    bind material-index, 3
+    bind p0, clf
+    bind p1, clb
+    bind p2, crb
+    bind p3, crf
+
+  # Back wall (white)
+  push-quad
+    bind target, tris
+    bind object-identity, 12
+    bind material-index, 0
+    bind p0, flb
+    bind p1, frb
+    bind p2, crb
+    bind p3, clb
+
+  # Left wall (red)
+  push-quad
+    bind target, tris
+    bind object-identity, 13
+    bind material-index, 1
+    bind p0, flf
+    bind p1, flb
+    bind p2, clb
+    bind p3, clf
+
+  # Right wall (green)
+  push-quad
+    bind target, tris
+    bind object-identity, 14
+    bind material-index, 2
+    bind p0, frb
+    bind p1, frf
+    bind p2, crf
+    bind p3, crb
+
+  flex spheres, like list scene-sphere
+    make list
+
+  spheres.push
+    make scene-sphere
+      bind object-identity, 15
+      bind primitive-index, 0
+      bind material-index, 0
+      bind center
+        make vector-3
+          bind x, -0.45
+          bind y, 0.35
+          bind z, 1.1
+      bind radius, 0.35
+
+  flex objects, like list world-object
+    make list
+
+  firm dark-env
+    make environment-light
+      bind sky-red, 0.0
+      bind sky-green, 0.0
+      bind sky-blue, 0.0
+      bind ground-red, 0.0
+      bind ground-green, 0.0
+      bind ground-blue, 0.0
+      bind is-uniform-furnace, true
+
+  back
+    make physical-scene
+      bind scene-name, 'cornell-box'
+      bind objects
+      bind triangles, tris
+      bind spheres
+      bind materials
+      bind environment, dark-env

@@ -1,0 +1,225 @@
+# Deterministic unit and negative-control tests for `@tool/cinema/quality-gate`,
+# `unbiased-oracle` mode in `@tool/cinema/spectral-path-tracer`, and the 13
+# isolated Earth/Shasta torture scenes in `@tool/world/torture-scenes`.
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/cinema/quality-gate
+  find aggregate-suite-geometric-mean
+  find compare-equal-time-shot
+  find compute-rms-and-tail-error
+  find compute-temporal-flicker
+  find equal-time-shot-verdict
+  find find-worst-flicker-tile
+  find shot-quality-measurement
+
+load @tool/cinema/spectral-path-tracer
+  find emit-spectral-path-tracer-msl
+  find emit-spectral-path-tracer-wgsl
+  find make-default-spectral-path-configuration
+  find make-unbiased-oracle-configuration
+  find trace-reference-pixel
+
+load @tool/world/torture-scenes
+  find list-world-torture-scenes
+
+test 'temporal flicker is zero for constant and steady linear motion'
+  flex frame-0, like list float
+    make list
+  flex frame-1, like list float
+    make list
+  flex frame-2, like list float
+    make list
+
+  frame-0.push(0.2)
+  frame-0.push(0.4)
+  frame-1.push(0.4)
+  frame-1.push(0.6)
+  frame-2.push(0.6)
+  frame-2.push(0.8)
+
+  firm flicker
+    compute-temporal-flicker
+      bind previous-luminance, frame-0
+      bind current-luminance, frame-1
+      bind next-luminance, frame-2
+
+  want is-below(flicker, 0.000001)
+
+test 'temporal flicker spikes on shimmer and locates worst 8x8 tile'
+  flex prev, like list float
+    make list
+  flex curr, like list float
+    make list
+  flex next, like list float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 256)
+    firm py, divide(index, 16)
+    firm px, modulo(index, 16)
+    firm in-bad-tile, and(is-minimum(px, 8), is-minimum(py, 8))
+
+    fork
+      case in-bad-tile
+        prev.push(0.1)
+        curr.push(0.9)
+        next.push(0.1)
+      miss
+        prev.push(0.5)
+        curr.push(0.5)
+        next.push(0.5)
+
+    save index, add(index, 1)
+
+  firm hotspot
+    find-worst-flicker-tile
+      bind previous-luminance, prev
+      bind current-luminance, curr
+      bind next-luminance, next
+      bind width, 16
+      bind height, 16
+      bind tile-size, 8
+
+  want
+    and
+      is-same(hotspot.tile-x, 8)
+      is-same(hotspot.tile-y, 8)
+      is-above(hotspot.mean-flicker, 0.6)
+      is-above(hotspot.global-flicker, 0.1)
+
+test 'rms and p99.9 error against oracle plus equal-time mismatch rejection'
+  flex candidate, like list float
+    make list
+  flex oracle, like list float
+    make list
+
+  candidate.push(0.5)
+  candidate.push(0.55)
+  candidate.push(0.45)
+  candidate.push(0.8)
+  oracle.push(0.5)
+  oracle.push(0.5)
+  oracle.push(0.5)
+  oracle.push(0.5)
+
+  firm metrics, compute-rms-and-tail-error(candidate, oracle)
+
+  firm before
+    make shot-quality-measurement
+      bind scene-identifier, 'conifer-needles-and-grass'
+      bind scene-version, 1
+      bind render-mode, 'cinema'
+      bind width, 1920
+      bind height, 1080
+      bind wall-time-milliseconds, 350.0
+      bind trace-milliseconds, 240.0
+      bind denoise-milliseconds, 60.0
+      bind stabilize-milliseconds, 30.0
+      bind grade-milliseconds, 20.0
+      bind peak-vram-megabytes, 2400.0
+      bind rms-error, 0.04
+      bind percentile-999-error, 0.25
+      bind temporal-flicker, 0.012
+
+  firm after-better
+    make shot-quality-measurement
+      bind scene-identifier, 'conifer-needles-and-grass'
+      bind scene-version, 1
+      bind render-mode, 'cinema'
+      bind width, 1920
+      bind height, 1080
+      bind wall-time-milliseconds, 354.0
+      bind trace-milliseconds, 244.0
+      bind denoise-milliseconds, 60.0
+      bind stabilize-milliseconds, 30.0
+      bind grade-milliseconds, 20.0
+      bind peak-vram-megabytes, 2420.0
+      bind rms-error, 0.028
+      bind percentile-999-error, 0.18
+      bind temporal-flicker, 0.006
+
+  firm after-bad-res
+    make shot-quality-measurement
+      bind scene-identifier, 'conifer-needles-and-grass'
+      bind scene-version, 1
+      bind render-mode, 'cinema'
+      bind width, 1280
+      bind height, 720
+      bind wall-time-milliseconds, 350.0
+      bind trace-milliseconds, 240.0
+      bind denoise-milliseconds, 60.0
+      bind stabilize-milliseconds, 30.0
+      bind grade-milliseconds, 20.0
+      bind peak-vram-megabytes, 1400.0
+      bind rms-error, 0.01
+      bind percentile-999-error, 0.05
+      bind temporal-flicker, 0.002
+
+  firm good-verdict
+    compare-equal-time-shot
+      bind before, before
+      bind after, after-better
+      bind wall-time-tolerance-ratio, 0.05
+
+  firm bad-verdict
+    compare-equal-time-shot
+      bind before, before
+      bind after, after-bad-res
+      bind wall-time-tolerance-ratio, 0.05
+
+  flex verdicts, like list equal-time-shot-verdict
+    make list
+
+  verdicts.push(good-verdict)
+  firm summary, aggregate-suite-geometric-mean(verdicts)
+
+  want
+    and
+      is-same(metrics.pixel-count, 4)
+      is-above(metrics.rms-error, 0.14)
+      is-above(metrics.maximum-error, 0.29)
+      good-verdict.comparable
+      good-verdict.passed
+      is-below(good-verdict.rms-ratio, 0.75)
+      is-below(good-verdict.flicker-ratio, 0.55)
+      not(bad-verdict.comparable)
+      is-same(bad-verdict.rejection-reason, 'resolution-mismatch')
+      summary.suite-passed
+      is-below(summary.geometric-mean-flicker-ratio, 0.55)
+
+test 'unbiased oracle mode and 13 isolated Earth torture scenes'
+  firm default-config, make-default-spectral-path-configuration()
+  firm oracle-config, make-unbiased-oracle-configuration(default-config)
+  firm wgsl, emit-spectral-path-tracer-wgsl(oracle-config)
+  firm msl, emit-spectral-path-tracer-msl(oracle-config)
+  firm scenes, list-world-torture-scenes()
+
+  firm pixel
+    trace-reference-pixel
+      bind configuration, oracle-config
+      bind pixel-x, 12
+      bind pixel-y, 8
+      bind sun-elevation-radians, 0.65
+      bind ground-albedo, 0.35
+
+  want
+    and
+      not(default-config.unbiased-oracle)
+      oracle-config.unbiased-oracle
+      is-same(oracle-config.russian-roulette-depth, oracle-config.maximum-bounces)
+      contains(wgsl, 'UNBIASED_ORACLE: bool = true')
+      contains(msl, 'UNBIASED_ORACLE = true')
+      is-above(pixel.green, 0.0)
+      is-same(scenes.length, 13)
+      is-above(scenes.get(0).feature-mask, 0)
+      scenes.get(5).requires-detail-scale-2

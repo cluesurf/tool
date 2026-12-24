@@ -1,0 +1,231 @@
+# Unified hybrid Game Mode frame graph and visibility-buffer pass planner
+# for `@tool/graphics`.
+#
+# Combines the maximally-best geometry passes into ONE deterministic 60+ FPS
+# render graph driven by `scene-feature-flags` specialization bitmasks:
+#   1. GPU Clipmap / CDLOD Terrain Heightfield (with `.roll` cutout masks)
+#   2. Virtualized Micropolygon Meshlet Visibility Buffer (2-pass Hi-Z culling)
+#   3. Sparse 64-Tree Brick / SDF Overhang & Cave Pass (early-Z rejected)
+#   4. Analytical Sub-Pixel Strand Pass (12-point `sin(g)` needles/grass/fur)
+#   5. Distant SGGX Microflake Canopy Pass + Exponential Volumetric Froxels
+#   6. Unified ReSTIR DI/GI + Motion Vectors + Dual Temporal Reconstruction
+mark stable
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/geometry-dispatch
+  find compute-feature-bitmask
+  find scene-feature-flags
+
+# One ordered GPU pass inside the unified hybrid Game Mode frame graph.
+form hybrid-frame-pass
+  link pass-name, like text
+  link pass-kind, like text
+  link geometry-tier-tag, like text
+  link workgroup-count-x, like number
+  link workgroup-count-y, like number
+  link uses-early-z-rejection, like boolean
+  link active-feature-mask, like number
+
+# Complete per-frame hybrid pass schedule + budget telemetry.
+form hybrid-frame-schedule
+  link viewport-width, like number
+  link viewport-height, like number
+  link feature-mask, like number
+  link passes, like list hybrid-frame-pass
+  link active-geometry-tiers, like number
+  link estimated-vram-megabytes, like number
+
+task ceil-div, mark private
+  take total, like number
+  take divisor, like number
+  like number
+
+  case is-maximum(total, 0)
+    back 0
+
+  back divide(add(total, subtract(divisor, 1)), divisor)
+
+# Build the ordered GPU pass graph for a hybrid Game Mode frame, emitting
+# ONLY the geometry and lighting passes enabled in `flags` (dead-code
+# eliminated by GPU specialization constants).
+task build-hybrid-game-frame-schedule
+  take viewport-width, like number
+  take viewport-height, like number
+  take flags, like scene-feature-flags
+  take meshlet-cluster-count, like number
+  take active-brick-count, like number
+  take active-strand-count, like number
+  like hybrid-frame-schedule
+
+  firm feature-mask, compute-feature-bitmask(flags)
+  firm tiles-x, ceil-div(viewport-width, 8)
+  firm tiles-y, ceil-div(viewport-height, 8)
+
+  flex passes, like list hybrid-frame-pass
+    make list
+  flex active-tiers, 0
+  flex estimated-vram, 256
+
+  case flags.uses-heightfield-clipmap
+    save active-tiers, add(active-tiers, 1)
+    save estimated-vram, add(estimated-vram, 180)
+    passes.push
+      make hybrid-frame-pass
+        bind pass-name, 'terrain-clipmap-cdlod-visibility'
+        bind pass-kind, 'raster-visibility'
+        bind geometry-tier-tag, 'heightfield-clipmap'
+        bind workgroup-count-x, tiles-x
+        bind workgroup-count-y, tiles-y
+        bind uses-early-z-rejection, false
+        bind active-feature-mask, feature-mask
+
+  case flags.uses-meshlet-hardware-rt
+    save active-tiers, add(active-tiers, 1)
+    save estimated-vram, add(estimated-vram, 420)
+    passes.push
+      make hybrid-frame-pass
+        bind pass-name, 'meshlet-hiz-cull-and-visibility'
+        bind pass-kind, 'mesh-visibility'
+        bind geometry-tier-tag, 'meshlet-cluster'
+        bind workgroup-count-x, ceil-div(meshlet-cluster-count, 64)
+        bind workgroup-count-y, 1
+        bind uses-early-z-rejection, true
+        bind active-feature-mask, feature-mask
+
+  case flags.uses-sparse-brick-sdf
+    save active-tiers, add(active-tiers, 1)
+    save estimated-vram, add(estimated-vram, 360)
+    passes.push
+      make hybrid-frame-pass
+        bind pass-name, 'sparse-brick-overhang-early-z-dda'
+        bind pass-kind, 'compute-raymarch'
+        bind geometry-tier-tag, 'sparse-brick-sdf'
+        bind workgroup-count-x, tiles-x
+        bind workgroup-count-y, tiles-y
+        bind uses-early-z-rejection, true
+        bind active-feature-mask, feature-mask
+
+  case flags.uses-analytical-strands
+    save active-tiers, add(active-tiers, 1)
+    save estimated-vram, add(estimated-vram, 140)
+    passes.push
+      make hybrid-frame-pass
+        bind pass-name, 'analytical-subpixel-strand-bsdf'
+        bind pass-kind, 'compute-curve-trace'
+        bind geometry-tier-tag, 'analytical-strand-curve'
+        bind workgroup-count-x, ceil-div(active-strand-count, 64)
+        bind workgroup-count-y, 1
+        bind uses-early-z-rejection, true
+        bind active-feature-mask, feature-mask
+
+  case flags.uses-sggx-canopy-volume
+    save active-tiers, add(active-tiers, 1)
+    save estimated-vram, add(estimated-vram, 120)
+    passes.push
+      make hybrid-frame-pass
+        bind pass-name, 'distant-sggx-canopy-volume'
+        bind pass-kind, 'compute-raymarch'
+        bind geometry-tier-tag, 'sggx-distant-volume'
+        bind workgroup-count-x, tiles-x
+        bind workgroup-count-y, tiles-y
+        bind uses-early-z-rejection, true
+        bind active-feature-mask, feature-mask
+
+  passes.push
+    make hybrid-frame-pass
+      bind pass-name, 'unified-restir-di-gi-lighting'
+      bind pass-kind, 'compute-lighting'
+      bind geometry-tier-tag, 'unified-scene'
+      bind workgroup-count-x, tiles-x
+      bind workgroup-count-y, tiles-y
+      bind uses-early-z-rejection, true
+      bind active-feature-mask, feature-mask
+
+  case flags.uses-volumetric-froxels
+    save active-tiers, add(active-tiers, 1)
+    save estimated-vram, add(estimated-vram, 96)
+    passes.push
+      make hybrid-frame-pass
+        bind pass-name, 'exponential-volumetric-froxels'
+        bind pass-kind, 'compute-volume'
+        bind geometry-tier-tag, 'volumetric-froxel'
+        bind workgroup-count-x, ceil-div(viewport-width, 16)
+        bind workgroup-count-y, ceil-div(viewport-height, 16)
+        bind uses-early-z-rejection, true
+        bind active-feature-mask, feature-mask
+
+  passes.push
+    make hybrid-frame-pass
+      bind pass-name, 'motion-vectors-and-temporal-reconstruct'
+      bind pass-kind, 'compute-temporal'
+      bind geometry-tier-tag, 'unified-scene'
+      bind workgroup-count-x, tiles-x
+      bind workgroup-count-y, tiles-y
+      bind uses-early-z-rejection, false
+      bind active-feature-mask, feature-mask
+
+  passes.push
+    make hybrid-frame-pass
+      bind pass-name, 'agx-display-post-grade'
+      bind pass-kind, 'compute-grade'
+      bind geometry-tier-tag, 'unified-scene'
+      bind workgroup-count-x, tiles-x
+      bind workgroup-count-y, tiles-y
+      bind uses-early-z-rejection, false
+      bind active-feature-mask, feature-mask
+
+  back
+    make hybrid-frame-schedule
+      bind viewport-width
+      bind viewport-height
+      bind feature-mask
+      bind passes
+      bind active-geometry-tiers, active-tiers
+      bind estimated-vram-megabytes, estimated-vram
+
+# ---- Declarative `lace` WGSL Hybrid Visibility & Early-Z Cutout Shader ----
+
+lace hybrid-visibility-dispatch-wgsl-template
+  mark braces, 2
+  take feature-mask, like number
+
+  '// Generated by @tool/graphics/render/hybrid-frame-graph (WGSL)'
+  line
+  'override HYBRID_FEATURE_MASK: u32 = {{feature-mask}}u;'
+  line
+  'struct VisibilitySample {'
+  line
+  indent
+    'depth_meters: f32,'
+    line
+    'tier_id: u32,'
+    line
+    'primitive_id: u32,'
+    line
+    'barycentric_packed: u32,'
+    line
+  '};'
+  line
+  'fn should_skip_brick_early_z(vis_depth: f32, brick_entry_t: f32) -> bool {'
+  line
+  indent
+    'return brick_entry_t >= vis_depth;'
+    line
+  '}'
+  line
+  'fn terrain_cell_is_cutout(cutout_mask: u32, local_bit: u32) -> bool {'
+  line
+  indent
+    'return (cutout_mask & (1u << local_bit)) != 0u;'
+    line
+  '}'
+  line
+
+# Emit WGSL hybrid visibility-buffer and terrain-cutout dispatch preamble.
+task emit-hybrid-visibility-wgsl
+  take feature-mask, like number
+  like text
+
+  back lace hybrid-visibility-dispatch-wgsl-template(feature-mask)

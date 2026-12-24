@@ -1,0 +1,446 @@
+# Equal-time error and quantitative temporal flicker quality gate for
+# `@tool/cinema` and `@tool/world`:
+#   - Normalized discrete second temporal derivative flicker metric:
+#     `mean(|I[t - 1] - 2 * I[t] + I[t + 1]|) / sqrt(6)`
+#   - Worst-tile 8x8 shimmer localization for automated agent inspection
+#   - RMS and p99.9 error vs `unbiased-oracle` reference images
+#   - Fail-closed equal-time comparison guard refusing mismatched resolution,
+#     scene version, render mode, or excessive wall-time drift
+#   - Geometric mean aggregator across all 13 isolated Earth torture scenes
+mark stable
+
+load @fate/base/float
+  find absolute
+  find exponent
+  find natural-logarithm
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Summary error metrics comparing a candidate frame against an unbiased oracle.
+form image-error-metrics
+  link pixel-count, like number
+  link rms-error, like float
+  link percentile-999-error, like float
+  link maximum-error, like float
+
+# Worst shimmering screen tile reported by the quantitative flicker scanner.
+form flicker-hotspot-tile
+  link tile-x, like number
+  link tile-y, like number
+  link tile-size, like number
+  link mean-flicker, like float
+  link global-flicker, like float
+
+# Measured metrics for one rendered shot at a fixed hardware GPU budget.
+form shot-quality-measurement
+  link scene-identifier, like text
+  link scene-version, like number
+  link render-mode, like text
+  link width, like number
+  link height, like number
+  link wall-time-milliseconds, like float
+  link trace-milliseconds, like float
+  link denoise-milliseconds, like float
+  link stabilize-milliseconds, like float
+  link grade-milliseconds, like float
+  link peak-vram-megabytes, like float
+  link rms-error, like float
+  link percentile-999-error, like float
+  link temporal-flicker, like float
+
+# Equal-time comparison verdict between baseline (`before`) and candidate (`after`).
+form equal-time-shot-verdict
+  link scene-identifier, like text
+  link comparable, like boolean
+  link rejection-reason, like text
+  link wall-time-ratio, like float
+  link rms-ratio, like float
+  link flicker-ratio, like float
+  link passed, like boolean
+
+# Suite-wide geometric-mean summary across all compared torture scenes.
+form quality-suite-summary
+  link total-shots, like number
+  link comparable-shots, like number
+  link passed-shots, like number
+  link rejected-shots, like number
+  link geometric-mean-rms-ratio, like float
+  link geometric-mean-flicker-ratio, like float
+  link geometric-mean-time-ratio, like float
+  link suite-passed, like boolean
+
+firm sqrt-six-divisor, 2.449489742783178
+
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task sort-floats-ascending, mark private
+  take values, like list float
+  like list float
+
+  flex sorted, make list
+
+  walk values
+    take item
+
+    sorted.push(item)
+
+  firm count, sorted.length
+  flex outer, 1
+
+  walk case, is-below(outer, count)
+    firm key, sorted.get(outer)
+    flex inner, subtract(outer, 1)
+
+    walk case, and(is-minimum(inner, 0), is-above(sorted.get(inner), key))
+      save sorted.{add(inner, 1)}, sorted.get(inner)
+      save inner, subtract(inner, 1)
+
+    save sorted.{add(inner, 1)}, key
+    save outer, add(outer, 1)
+
+  back sorted
+
+# Compute normalized discrete second temporal derivative flicker across
+# three consecutive luminance buffers `I[t - 1]`, `I[t]`, and `I[t + 1]`:
+# `mean(|I[t - 1] - 2 * I[t] + I[t + 1]|) / sqrt(6)`.
+# Returns `0.0` for constant images or steady linear motion and spikes
+# immediately on frame-to-frame shimmer or temporal aliasing.
+task compute-temporal-flicker
+  take previous-luminance, like list float
+  take current-luminance, like list float
+  take next-luminance, like list float
+  like float
+
+  firm pair-count, minimum-number(previous-luminance.length, current-luminance.length)
+  firm count, minimum-number(pair-count, next-luminance.length)
+
+  case is-maximum(count, 0)
+    back 0.0
+
+  flex accumulator, 0.0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm prev-value, previous-luminance.get(index)
+    firm curr-value, current-luminance.get(index)
+    firm next-value, next-luminance.get(index)
+    firm second-diff, subtract(add(prev-value, next-value), multiply(2.0, curr-value))
+
+    save accumulator, add(accumulator, absolute(second-diff))
+    save index, add(index, 1)
+
+  firm mean-abs, divide(accumulator, to-decimal(count))
+
+  back divide(mean-abs, sqrt-six-divisor)
+
+# Locate the worst shimmering `tile-size x tile-size` tile across three
+# consecutive luminance frames so agents can zoom straight into the flaw.
+task find-worst-flicker-tile
+  take previous-luminance, like list float
+  take current-luminance, like list float
+  take next-luminance, like list float
+  take width, like number
+  take height, like number
+  take tile-size, like number
+  like flicker-hotspot-tile
+
+  firm global-flicker
+    compute-temporal-flicker
+      bind previous-luminance, previous-luminance
+      bind current-luminance, current-luminance
+      bind next-luminance, next-luminance
+
+  firm safe-tile
+    fork
+      case is-above(tile-size, 0)
+        tile-size
+      miss
+        8
+
+  case or(is-maximum(width, 0), is-maximum(height, 0))
+    back
+      make flicker-hotspot-tile
+        bind tile-x, 0
+        bind tile-y, 0
+        bind tile-size, safe-tile
+        bind mean-flicker, 0.0
+        bind global-flicker
+
+  firm tile-rows, divide(add(height, subtract(safe-tile, 1)), safe-tile)
+  firm tile-cols, divide(add(width, subtract(safe-tile, 1)), safe-tile)
+
+  flex best-tile-x, 0
+  flex best-tile-y, 0
+  flex best-mean, -1.0
+  flex row-index, 0
+
+  walk case, is-below(row-index, tile-rows)
+    firm tile-y, multiply(row-index, safe-tile)
+    flex col-index, 0
+
+    walk case, is-below(col-index, tile-cols)
+      firm tile-x, multiply(col-index, safe-tile)
+      flex tile-sum, 0.0
+      flex tile-count, 0
+      firm y-limit, minimum-number(add(tile-y, safe-tile), height)
+      firm x-limit, minimum-number(add(tile-x, safe-tile), width)
+      flex py, tile-y
+
+      walk case, is-below(py, y-limit)
+        flex px, tile-x
+
+        walk case, is-below(px, x-limit)
+          firm flat, add(multiply(py, width), px)
+
+          case and(is-below(flat, previous-luminance.length), is-below(flat, current-luminance.length), is-below(flat, next-luminance.length))
+            firm second-diff
+              subtract
+                add(previous-luminance.get(flat), next-luminance.get(flat))
+                multiply(2.0, current-luminance.get(flat))
+
+            save tile-sum, add(tile-sum, absolute(second-diff))
+            save tile-count, add(tile-count, 1)
+
+          save px, add(px, 1)
+
+        save py, add(py, 1)
+
+      case is-above(tile-count, 0)
+        firm tile-mean, divide(divide(tile-sum, to-decimal(tile-count)), sqrt-six-divisor)
+
+        case is-above(tile-mean, best-mean)
+          save best-mean, tile-mean
+          save best-tile-x, tile-x
+          save best-tile-y, tile-y
+
+      save col-index, add(col-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  firm final-best, maximum-float(best-mean, 0.0)
+
+  back
+    make flicker-hotspot-tile
+      bind tile-x, best-tile-x
+      bind tile-y, best-tile-y
+      bind tile-size, safe-tile
+      bind mean-flicker, final-best
+      bind global-flicker
+
+# Compute RMS, p99.9, and maximum absolute error comparing a candidate
+# luminance buffer against an `unbiased-oracle` reference buffer.
+task compute-rms-and-tail-error
+  take candidate-luminance, like list float
+  take oracle-luminance, like list float
+  like image-error-metrics
+
+  firm count, minimum-number(candidate-luminance.length, oracle-luminance.length)
+
+  case is-maximum(count, 0)
+    back
+      make image-error-metrics
+        bind pixel-count, 0
+        bind rms-error, 0.0
+        bind percentile-999-error, 0.0
+        bind maximum-error, 0.0
+
+  flex squared-sum, 0.0
+  flex peak-error, 0.0
+  flex abs-errors, make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm diff, absolute(subtract(candidate-luminance.get(index), oracle-luminance.get(index)))
+
+    abs-errors.push(diff)
+    save squared-sum, add(squared-sum, multiply(diff, diff))
+    save peak-error, maximum-float(peak-error, diff)
+    save index, add(index, 1)
+
+  firm sorted-errors, sort-floats-ascending(abs-errors)
+  firm raw-tail, to-number(round-down(multiply(0.999, to-decimal(subtract(count, 1)))))
+  firm tail-index, minimum-number(raw-tail, subtract(count, 1))
+  firm rms, square-root(divide(squared-sum, to-decimal(count)))
+
+  back
+    make image-error-metrics
+      bind pixel-count, count
+      bind rms-error, rms
+      bind percentile-999-error, sorted-errors.get(tail-index)
+      bind maximum-error, peak-error
+
+task safe-ratio, mark private
+  take numerator, like float
+  take denominator, like float
+  like float
+
+  firm floor, 0.000001
+  firm safe-num, maximum-float(numerator, floor)
+  firm safe-den, maximum-float(denominator, floor)
+
+  back divide(safe-num, safe-den)
+
+# Compare baseline (`before`) and candidate (`after`) measurements under
+# strict equal-time discipline. Refuses comparison whenever scene identity,
+# version, render mode, resolution, or equal-time tolerance diverge.
+task compare-equal-time-shot
+  take before, like shot-quality-measurement
+  take after, like shot-quality-measurement
+  take wall-time-tolerance-ratio, like float
+  like equal-time-shot-verdict
+
+  case is-different(before.scene-identifier, after.scene-identifier)
+    back
+      make equal-time-shot-verdict
+        bind scene-identifier, after.scene-identifier
+        bind comparable, false
+        bind rejection-reason, 'scene-identifier-mismatch'
+        bind wall-time-ratio, 1.0
+        bind rms-ratio, 1.0
+        bind flicker-ratio, 1.0
+        bind passed, false
+
+  case is-different(before.scene-version, after.scene-version)
+    back
+      make equal-time-shot-verdict
+        bind scene-identifier, after.scene-identifier
+        bind comparable, false
+        bind rejection-reason, 'scene-version-mismatch'
+        bind wall-time-ratio, 1.0
+        bind rms-ratio, 1.0
+        bind flicker-ratio, 1.0
+        bind passed, false
+
+  case is-different(before.render-mode, after.render-mode)
+    back
+      make equal-time-shot-verdict
+        bind scene-identifier, after.scene-identifier
+        bind comparable, false
+        bind rejection-reason, 'render-mode-mismatch'
+        bind wall-time-ratio, 1.0
+        bind rms-ratio, 1.0
+        bind flicker-ratio, 1.0
+        bind passed, false
+
+  case or(is-different(before.width, after.width), is-different(before.height, after.height))
+    back
+      make equal-time-shot-verdict
+        bind scene-identifier, after.scene-identifier
+        bind comparable, false
+        bind rejection-reason, 'resolution-mismatch'
+        bind wall-time-ratio, 1.0
+        bind rms-ratio, 1.0
+        bind flicker-ratio, 1.0
+        bind passed, false
+
+  firm time-ratio, safe-ratio(after.wall-time-milliseconds, before.wall-time-milliseconds)
+  firm time-drift, absolute(subtract(time-ratio, 1.0))
+
+  case is-above(time-drift, wall-time-tolerance-ratio)
+    back
+      make equal-time-shot-verdict
+        bind scene-identifier, after.scene-identifier
+        bind comparable, false
+        bind rejection-reason, 'wall-time-budget-mismatch'
+        bind wall-time-ratio, time-ratio
+        bind rms-ratio, 1.0
+        bind flicker-ratio, 1.0
+        bind passed, false
+
+  firm rms-ratio, safe-ratio(after.rms-error, before.rms-error)
+  firm flicker-ratio, safe-ratio(after.temporal-flicker, before.temporal-flicker)
+  firm passed, and(is-maximum(rms-ratio, 1.01), is-maximum(flicker-ratio, 1.01))
+
+  back
+    make equal-time-shot-verdict
+      bind scene-identifier, after.scene-identifier
+      bind comparable, true
+      bind rejection-reason, ''
+      bind wall-time-ratio, time-ratio
+      bind rms-ratio
+      bind flicker-ratio
+      bind passed
+
+# Aggregate per-shot verdicts using geometric mean of before/after ratios so
+# no single noisy shot can mask regressions on clean shots.
+task aggregate-suite-geometric-mean
+  take verdicts, like list equal-time-shot-verdict
+  like quality-suite-summary
+
+  flex comparable-count, 0
+  flex passed-count, 0
+  flex rejected-count, 0
+  flex log-rms-sum, 0.0
+  flex log-flicker-sum, 0.0
+  flex log-time-sum, 0.0
+
+  walk verdicts
+    take verdict
+
+    case not(verdict.comparable)
+      save rejected-count, add(rejected-count, 1)
+
+    case verdict.comparable
+      save comparable-count, add(comparable-count, 1)
+      save log-rms-sum, add(log-rms-sum, natural-logarithm(maximum-float(verdict.rms-ratio, 0.000001)))
+      save log-flicker-sum, add(log-flicker-sum, natural-logarithm(maximum-float(verdict.flicker-ratio, 0.000001)))
+      save log-time-sum, add(log-time-sum, natural-logarithm(maximum-float(verdict.wall-time-ratio, 0.000001)))
+
+      case verdict.passed
+        save passed-count, add(passed-count, 1)
+
+  case is-maximum(comparable-count, 0)
+    back
+      make quality-suite-summary
+        bind total-shots, verdicts.length
+        bind comparable-shots, 0
+        bind passed-shots, 0
+        bind rejected-shots, rejected-count
+        bind geometric-mean-rms-ratio, 1.0
+        bind geometric-mean-flicker-ratio, 1.0
+        bind geometric-mean-time-ratio, 1.0
+        bind suite-passed, false
+
+  firm divisor, to-decimal(comparable-count)
+  firm geo-rms, exponent(divide(log-rms-sum, divisor))
+  firm geo-flicker, exponent(divide(log-flicker-sum, divisor))
+  firm geo-time, exponent(divide(log-time-sum, divisor))
+  firm suite-ok
+    and
+      is-same(rejected-count, 0)
+      is-maximum(geo-rms, 1.0)
+      is-maximum(geo-flicker, 1.0)
+
+  back
+    make quality-suite-summary
+      bind total-shots, verdicts.length
+      bind comparable-shots, comparable-count
+      bind passed-shots, passed-count
+      bind rejected-shots, rejected-count
+      bind geometric-mean-rms-ratio, geo-rms
+      bind geometric-mean-flicker-ratio, geo-flicker
+      bind geometric-mean-time-ratio, geo-time
+      bind suite-passed, suite-ok
