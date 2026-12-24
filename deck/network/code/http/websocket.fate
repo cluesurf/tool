@@ -27,6 +27,7 @@ load @fate/base/text
   find to-lower-case
   find contains
   find starts-with
+  find trim
 
 load ./http
   find request
@@ -104,7 +105,7 @@ form websocket-handler, mark shared
   link allowed-origins, like list, like text
     fall make list
   link require-origin, like boolean
-    fall false
+    fall true
 
 # A group of live WebSocket sockets for room fan-out and
 # broadcast, automatically removing sockets when they close.
@@ -449,10 +450,41 @@ task find-websocket-handler
 
   back make none
 
+# Infer the expected HTTP(S) scheme from a WebSocket upgrade
+# request's `raw-url` (`https://`/`wss://`/`http://`/`ws://`) or
+# `x-forwarded-proto` header.
+task infer-websocket-request-scheme, mark private
+  take req, like request
+  like text
+
+  firm lowered-url, to-lower-case(trim(req.raw-url))
+
+  case or(starts-with(lowered-url, 'https://'), starts-with(lowered-url, 'wss://'))
+    back 'https'
+  case or(starts-with(lowered-url, 'http://'), starts-with(lowered-url, 'ws://'))
+    back 'http'
+
+  sift get-header(req, 'x-forwarded-proto')
+    case some
+      take proto
+      firm parts, split(proto, ',')
+
+      case is-above(length(parts), 0)
+        firm first, to-lower-case(trim(get(parts, 0)))
+
+        case or(is-equal(first, 'https'), is-equal(first, 'wss'))
+          back 'https'
+        case or(is-equal(first, 'http'), is-equal(first, 'ws'))
+          back 'http'
+    case none
+      back ''
+
+  back ''
+
 # Validate an incoming WebSocket upgrade request's `Origin` header
-# against Cross-Site WebSocket Hijacking (CSWSH) using the
-# handler's `allowed-origins` policy (or same-origin against
-# `Host` by default).
+# against Cross-Site WebSocket Hijacking (CSWSH) using exact
+# `(scheme, host, port)` matching and the handler's
+# `allowed-origins` policy (requiring `Origin` by default).
 task is-websocket-origin-allowed
   take upgrade, like websocket-handler
   take req, like request
@@ -475,7 +507,15 @@ task is-websocket-origin-allowed
     case none
       save host, ''
 
-  back is-allowed-websocket-origin(origin, host, upgrade.allowed-origins, upgrade.require-origin)
+  firm expected-scheme, infer-websocket-request-scheme(req)
+
+  back
+    call is-allowed-websocket-origin
+      bind origin, origin
+      bind host, host
+      bind allowed-origins, upgrade.allowed-origins
+      bind require-origin, upgrade.require-origin
+      bind expected-scheme, expected-scheme
 
 # ---- Room / Broadcast Hub ----
 # Create an empty `websocket-hub` for tracking and broadcasting

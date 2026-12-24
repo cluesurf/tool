@@ -221,6 +221,14 @@ task evict-expired-challenges
       directory.pending-passkey-challenges.remove(challenge)
       save evicted, add(evicted, 1)
 
+  walk keys(directory.consumed-passkey-challenges)
+    take challenge
+    firm expires-at, directory.consumed-passkey-challenges.get(challenge)
+
+    case is-minimum(now-seconds, expires-at)
+      directory.consumed-passkey-challenges.remove(challenge)
+      save evicted, add(evicted, 1)
+
   back evicted
 
 # Issue a single-use, time-bounded WebAuthn passkey challenge
@@ -235,6 +243,10 @@ task begin-passkey-challenge
     halt defect
       bind thing, 'lifetime-seconds'
       bind expected, 'positive passkey challenge lifetime in seconds'
+  case is-maximum(now-seconds, 0)
+    halt defect
+      bind thing, 'now-seconds'
+      bind expected, 'positive Unix timestamp in seconds'
 
   evict-expired-challenges(directory, now-seconds)
 
@@ -388,10 +400,9 @@ task find-linked-identity
       back make none
 
 # Verify a WebAuthn passkey assertion using a caller-supplied
-# standard WebAuthn cryptographic verifier, consume single-use
-# challenges against replay (enforcing expiry when issued via
-# `begin-passkey-challenge`), and enforce monotonic
-# authenticator sign counts.
+# standard WebAuthn cryptographic verifier, failing closed on
+# unissued, evicted, expired, or replayed challenges and
+# non-positive timestamps, and enforcing monotonic sign counts.
 task verify-passkey-assertion
   take directory, like identity-directory
   take issuer, like text
@@ -411,21 +422,24 @@ task verify-passkey-assertion
   case is-absent(assertion.challenge)
     back make error, bind value, 'missing-passkey-challenge'
 
+  case is-maximum(now-seconds, 0)
+    back make error, bind value, 'invalid-passkey-timestamp'
+
   case directory.consumed-passkey-challenges.has(assertion.challenge)
     back make error, bind value, 'passkey-challenge-replayed'
 
-  case directory.pending-passkey-challenges.has(assertion.challenge)
-    firm expires-at, directory.pending-passkey-challenges.get(assertion.challenge)
+  case not(directory.pending-passkey-challenges.has(assertion.challenge))
+    back make error, bind value, 'unknown-passkey-challenge'
 
-    directory.pending-passkey-challenges.remove(assertion.challenge)
+  firm expires-at, directory.pending-passkey-challenges.get(assertion.challenge)
 
-    case
-      and
-        is-above(now-seconds, 0)
-        is-minimum(now-seconds, expires-at)
+  # Atomically consume the single-use challenge before verifying
+  # signatures or credentials so failed probes cannot replay it.
+  directory.pending-passkey-challenges.remove(assertion.challenge)
+  directory.consumed-passkey-challenges.set(assertion.challenge, expires-at)
 
-      directory.consumed-passkey-challenges.set(assertion.challenge, now-seconds)
-      back make error, bind value, 'passkey-challenge-expired'
+  case is-minimum(now-seconds, expires-at)
+    back make error, bind value, 'passkey-challenge-expired'
 
   firm composite-key, issuer-subject-key(issuer, subject)
 
@@ -459,8 +473,6 @@ task verify-passkey-assertion
       is-maximum(assertion.sign-count, stored.sign-count)
 
     back make error, bind value, 'passkey-sign-count-regression'
-
-  directory.consumed-passkey-challenges.set(assertion.challenge, now-seconds)
 
   firm updated
     make linked-identity

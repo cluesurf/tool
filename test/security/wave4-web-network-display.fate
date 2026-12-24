@@ -1,0 +1,670 @@
+# Wave 4 security regression and paired negative-control suite for
+# `@tool/web`, `@tool/network`, and `@tool/display`:
+#
+# - C-C5: Island lazy-chunk URL origin/path/prefix/extension validation
+# - C-C6: DOM URL allowlist, event/srcdoc/SVG-animate blocking, Trusted Types sanitization
+# - C-C7: Canonical IPv4/IPv6/hex/octal/trailing-dot SSRF guard, percent-decoded
+#         Cloudflare asset path check, WebSocket Origin default-true `(scheme, host, port)`
+# - C-H6: Inline HMR `<script>` JSON breakout escaping, 5-char `escape-attribute`,
+#         state-machine `sanitize-template-html`
+# - C-H7: Progressive form strict relative `redirect-location` and `action-url` allowlist
+# - C-H8: Iterative `escape-html` stack safety, monotonic O(1) fail-closed rate limiters,
+#         Rust HTTP/WS timeouts/RFC 6455/frame caps and Node WS `maxPayload`
+# - C-H16: Desktop/Android/Apple `native-open` scheme allowlists + FileProvider ownership
+#          + private `0700` `native-files.rs` temp directory
+# - C-M1: Bounded LRU static template cache and attribute filtering in `render-host.ts`
+
+load @fate/base/environment
+  find directory, name working-directory
+
+load @fate/base/file
+  find read, name read-file
+
+load @fate/base/hash
+  find hash
+  find get-or
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+  find rune-count
+
+load @fate/base/text/unicode
+  find from-runes
+
+load @tool/web/client/islands-runtime
+  find is-safe-island-chunk-url
+
+load @tool/web/dev/inject
+  find escape-inline-script-json
+  find build-hmr-browser-script
+
+load @tool/web/client/progressive-forms
+  find form-transport
+  find progressive-submission-result
+  find is-safe-relative-redirect
+  find is-safe-form-action-url
+  find make-progressive-form-contract
+  find render-progressive-form-open
+  find encode-progressive-response
+
+load @tool/network/http/http
+  find request
+
+load @tool/network/http/native/security
+  find is-private-or-local-host
+  find is-safe-upstream-url
+  find is-safe-cloudflare-asset-path
+  find is-allowed-websocket-origin
+
+load @tool/network/http/websocket
+  find make-websocket-handler
+  find is-websocket-origin-allowed
+
+load @tool/network/http/escape
+  find escape-html
+
+load @tool/network/http/rate-limit
+  find make-sliding-window-limiter
+  find check-sliding-window
+  find make-token-bucket-limiter
+  find check-token-bucket
+
+load @tool/display/view/render
+  find is-blocked-attribute-name
+  find sanitize-attribute-value
+
+load @tool/display/dom/native/node/html
+  find escape-attribute
+  find sanitize-template-html
+
+task repeat-unit
+  take unit, like text
+  take count, like number
+  like text
+
+  flex pieces, like list, like text
+    make list
+
+  flex position, 0
+
+  walk case, is-below(position, count)
+    pieces.push(unit)
+    save position, add(position, 1)
+
+  back pieces.join('')
+
+# ---- C-C5: Island chunk dynamic import validation ----
+
+test 'C-C5: island chunk URL validator permits same-origin allowlisted JS chunks and rejects cross-origin, traversal, and non-JS payloads'
+  firm origin, 'https://app.example.com'
+
+  # Positive controls
+  want is-safe-island-chunk-url('/_fate/counter.js', origin)
+  want is-safe-island-chunk-url('/_term/widget.mjs?v=42', origin)
+  want is-safe-island-chunk-url('/base/boot.js', origin)
+  want is-safe-island-chunk-url('https://app.example.com/chunks/card.js', origin)
+  want is-safe-island-chunk-url('http://localhost:3000/assets/demo.mjs', 'http://localhost:3000')
+
+  # Negative controls: cross-origin, schemes, traversal, non-allowlisted paths, controls
+  want not(is-safe-island-chunk-url('https://attacker.example/_fate/pwn.js', origin))
+  want not(is-safe-island-chunk-url('http://app.example.com/_fate/downgrade.js', origin))
+  want not(is-safe-island-chunk-url('data:text/javascript,alert(1)', origin))
+  want not(is-safe-island-chunk-url('blob:https://app.example.com/1234', origin))
+  want not(is-safe-island-chunk-url('javascript:alert(1)', origin))
+  want not(is-safe-island-chunk-url('//attacker.example/_fate/pwn.js', origin))
+  want not(is-safe-island-chunk-url('/\\attacker.example/_fate/pwn.js', origin))
+  want not(is-safe-island-chunk-url('/_fate/../secret.js', origin))
+  want not(is-safe-island-chunk-url('/_fate/%2e%2e/secret.js', origin))
+  want not(is-safe-island-chunk-url('/_fate/%252e%252e/secret.js', origin))
+  want not(is-safe-island-chunk-url('/_fate/%2f/evil.js', origin))
+  want not(is-safe-island-chunk-url('/_fate/%5cevil.js', origin))
+  want not(is-safe-island-chunk-url('/_fate/a%00.js', origin))
+  want not(is-safe-island-chunk-url('/api/users.js', origin))
+  want not(is-safe-island-chunk-url('/_fate/payload.html', origin))
+  want not(is-safe-island-chunk-url('/_fate/a\nb.js', origin))
+  want not(is-safe-island-chunk-url('/_fate/counter.js', 'null'))
+
+  # Browser runtime contract check
+  firm root, working-directory()
+  firm islands-src
+    read-file('{root}/deck/web/code/client/native/browser/runtime/islands-host.ts')
+
+  want contains(islands-src, 'resolveSafeIslandChunkUrl')
+  want contains(islands-src, 'new URL(trimmed, pageOrigin)')
+  want contains(islands-src, 'parsed.origin !== pageOrigin')
+  want contains(islands-src, 'hasUnsafeChunkPathSegment')
+  want contains(islands-src, 'DEFAULT_ISLAND_CHUNK_PREFIXES')
+  want contains(islands-src, 'readIslandChunkManifestAllowlist')
+
+# ---- C-C6: DOM Trusted Types, URL allowlist, SVG animate, CSS escaping ----
+
+test 'C-C6: DOM attribute sanitization enforces strict URL allowlist and browser host removes raw Trusted Types passthrough'
+  # Positive controls
+  want is-equal(sanitize-attribute-value('href', 'https://clue.surf/docs'), 'https://clue.surf/docs')
+  want is-equal(sanitize-attribute-value('href', 'http://clue.surf'), 'http://clue.surf')
+  want is-equal(sanitize-attribute-value('href', 'mailto:desk@clue.surf'), 'mailto:desk@clue.surf')
+  want is-equal(sanitize-attribute-value('href', 'tel:+15551234'), 'tel:+15551234')
+  want is-equal(sanitize-attribute-value('href', '/notes/42'), '/notes/42')
+  want is-equal(sanitize-attribute-value('href', '#section'), '#section')
+  want is-equal(sanitize-attribute-value('title', 'javascript: not a link'), 'javascript: not a link')
+  want not(is-blocked-attribute-name('href'))
+  want not(is-blocked-attribute-name('data-id'))
+
+  # Negative controls
+  want is-equal(sanitize-attribute-value('href', 'javascript:alert(1)'), 'about:blank')
+  want is-equal(sanitize-attribute-value('href', '  JaVa\tScRiPt:alert(1)'), 'about:blank')
+  want is-equal(sanitize-attribute-value('src', 'vbscript:msgbox(1)'), 'about:blank')
+  want is-equal(sanitize-attribute-value('src', 'data:text/javascript,alert(1)'), 'about:blank')
+  want is-equal(sanitize-attribute-value('href', 'data:text/html,<script>alert(1)</script>'), 'about:blank')
+  want is-equal(sanitize-attribute-value('src', 'blob:https://clue.surf/abc'), 'about:blank')
+  want is-equal(sanitize-attribute-value('href', 'file:///etc/passwd'), 'about:blank')
+  want is-equal(sanitize-attribute-value('href', '//evil.example/phish'), 'about:blank')
+  want is-equal(sanitize-attribute-value('href', '/\\evil.example/phish'), 'about:blank')
+  want is-equal(sanitize-attribute-value('xlink:href', 'javascript:alert(1)'), 'about:blank')
+  want is-blocked-attribute-name('onclick')
+  want is-blocked-attribute-name('ONERROR')
+  want is-blocked-attribute-name('srcdoc')
+  want is-blocked-attribute-name('')
+
+  # Browser dom-host.ts contract: no global raw passthrough policy, SVG animate blocked, CSS escaped
+  firm root, working-directory()
+  firm dom-src
+    read-file('{root}/deck/display/code/dom/native/browser/runtime/dom-host.ts')
+
+  want not(contains(dom-src, '__term_trusted_policy'))
+  want contains(dom-src, 'sanitizeBrowserHtml')
+  want contains(dom-src, 'DOM_SVG_ANIMATION_TAGS')
+  want contains(dom-src, 'isDangerousAnimationTarget')
+  want contains(dom-src, 'isSafeDomUrl')
+  want contains(dom-src, 'escapeCssString')
+
+# ---- C-C7: SSRF IPv4/IPv6/hex/octal/trailing-dot, CF asset path, WS origin ----
+
+test 'C-C7: canonical SSRF guard blocks all IPv4, IPv6, hex, octal, integer, NAT64, CGNAT, and trailing-dot bypasses'
+  # Positive controls: public hosts and public IPv4/IPv6 literals
+  want not(is-private-or-local-host('api.example.com'))
+  want not(is-private-or-local-host('api.example.com.'))
+  want not(is-private-or-local-host('93.184.216.34'))
+  want not(is-private-or-local-host('8.8.8.8'))
+  want not(is-private-or-local-host('[2606:4700:4700::1111]'))
+  want is-safe-upstream-url('https://api.example.com/v1/items')
+  want is-safe-upstream-url('https://[2606:4700:4700::1111]:443/dns-query')
+
+  # Negative controls: loopback, trailing dots, internal names
+  want is-private-or-local-host('127.0.0.1')
+  want is-private-or-local-host('127.0.0.1.')
+  want is-private-or-local-host('localhost')
+  want is-private-or-local-host('localhost.')
+  want is-private-or-local-host('sub.localhost.')
+  want is-private-or-local-host('localhost.localdomain')
+  want is-private-or-local-host('ip6-localhost')
+  want is-private-or-local-host('metadata.google.internal')
+  want is-private-or-local-host('metadata.goog')
+  want is-private-or-local-host('printer.local')
+  want is-private-or-local-host('db.internal')
+
+  # Negative controls: RFC1918, unspecified, CGNAT, link-local, multicast, reserved
+  want is-private-or-local-host('0.0.0.0')
+  want is-private-or-local-host('10.0.0.1')
+  want is-private-or-local-host('172.16.0.1')
+  want is-private-or-local-host('172.31.255.254')
+  want is-private-or-local-host('192.168.1.1')
+  want is-private-or-local-host('100.64.0.1')
+  want is-private-or-local-host('100.127.255.254')
+  want is-private-or-local-host('169.254.169.254')
+  want is-private-or-local-host('192.0.2.1')
+  want is-private-or-local-host('198.18.0.1')
+  want is-private-or-local-host('224.0.0.1')
+  want is-private-or-local-host('255.255.255.255')
+
+  # Negative controls: hex, decimal integer, octal, short, and mixed inet_aton forms
+  want is-private-or-local-host('0x7f000001')
+  want is-private-or-local-host('2130706433')
+  want is-private-or-local-host('0177.0.0.1')
+  want is-private-or-local-host('127.0.0.0x1')
+  want is-private-or-local-host('169.254.0xa9.0xfe')
+  want is-private-or-local-host('127.1')
+  want is-private-or-local-host('012.0.0.1')
+  want is-private-or-local-host('0xa9fea9fe')
+
+  # Negative controls: IPv6 loopback, mapped, compatible, NAT64, ULA, link-local, site-local, multicast, 6to4, malformed
+  want is-private-or-local-host('[::]')
+  want is-private-or-local-host('[::1]')
+  want is-private-or-local-host('[0:0:0:0:0:0:0:1]')
+  want is-private-or-local-host('[::127.0.0.1]')
+  want is-private-or-local-host('[::ffff:127.0.0.1]')
+  want is-private-or-local-host('[::ffff:7f00:1]')
+  want is-private-or-local-host('[0:0::ffff:169.254.169.254]')
+  want is-private-or-local-host('[::ffff:0:127.0.0.1]')
+  want is-private-or-local-host('[64:ff9b::7f00:1]')
+  want is-private-or-local-host('[64:ff9b::169.254.169.254]')
+  want is-private-or-local-host('[64:ff9b:1::1]')
+  want is-private-or-local-host('[fc00::1]')
+  want is-private-or-local-host('[fd12:3456::1]')
+  want is-private-or-local-host('[fe80::1]')
+  want is-private-or-local-host('[fe80::1%25eth0]')
+  want is-private-or-local-host('[fec0::1]')
+  want is-private-or-local-host('[ff02::1]')
+  want is-private-or-local-host('[2002:7f00:0001::1]')
+  want is-private-or-local-host('[2001:db8::1]')
+  want is-private-or-local-host('[2001::1]')
+  want is-private-or-local-host('[::1::2]')
+
+  # End-to-end upstream URL rejection
+  want not(is-safe-upstream-url('http://0x7f000001/admin'))
+  want not(is-safe-upstream-url('http://2130706433/admin'))
+  want not(is-safe-upstream-url('http://0177.0.0.1/admin'))
+  want not(is-safe-upstream-url('http://localhost./admin'))
+  want not(is-safe-upstream-url('http://[::ffff:7f00:1]/admin'))
+  want not(is-safe-upstream-url('http://[64:ff9b::169.254.169.254]/latest/meta-data/'))
+  want not(is-safe-upstream-url('https://api.example.com:0/v1'))
+  want not(is-safe-upstream-url('https://api.example.com:99999/v1'))
+  want not(is-safe-upstream-url('https://user@api.example.com/v1'))
+
+test 'C-C7: Cloudflare asset path percent-decoding blocks encoded traversal and WebSocket Origin defaults require-origin true with full tuple check'
+  # Positive Cloudflare asset paths
+  want is-safe-cloudflare-asset-path('/base')
+  want is-safe-cloudflare-asset-path('/base/app.js')
+  want is-safe-cloudflare-asset-path('/base/hello%20world.css')
+
+  # Negative Cloudflare asset paths (single/double encoded traversal, slashes, NUL, invalid %, overlong UTF-8)
+  want not(is-safe-cloudflare-asset-path('/base/%2e%2e/secret'))
+  want not(is-safe-cloudflare-asset-path('/base/.%2e/secret'))
+  want not(is-safe-cloudflare-asset-path('/base/%252e%252e/secret'))
+  want not(is-safe-cloudflare-asset-path('/base/%2f/evil.com/x.js'))
+  want not(is-safe-cloudflare-asset-path('/base/%5cevil.com/x.js'))
+  want not(is-safe-cloudflare-asset-path('/base/a%00.js'))
+  want not(is-safe-cloudflare-asset-path('/base/%ZZ/a.js'))
+  want not(is-safe-cloudflare-asset-path('/base/%c0%af/secret'))
+
+  firm root, working-directory()
+  firm cf-src
+    read-file('{root}/deck/network/code/http/native/cloudflare/runtime/cloudflare-http.ts')
+
+  want contains(cf-src, 'decodeURIComponent')
+  want contains(cf-src, 'decodedTwice')
+  want contains(cf-src, '[rawPathname, decodedOnce, decodedTwice]')
+
+  # WebSocket handler defaults require-origin to true
+  firm handler, make-websocket-handler('/ws')
+
+  want handler.require-origin
+
+  flex empty-allowed, like list, like text
+    make list
+
+  # Positive exact (scheme, host, port) matches
+  want is-allowed-websocket-origin('https://app.example.com', 'app.example.com', empty-allowed, true, 'https')
+  want is-allowed-websocket-origin('https://app.example.com', 'app.example.com:443', empty-allowed, true, 'https')
+  want is-allowed-websocket-origin('https://app.example.com:8443', 'app.example.com:8443', empty-allowed, true, 'https')
+  want is-allowed-websocket-origin('http://localhost:3000', 'localhost:3000', empty-allowed, true, 'http')
+
+  # Negative controls: missing origin, null origin, scheme downgrade, port mismatch, cross-host
+  want not(is-allowed-websocket-origin('', 'app.example.com', empty-allowed, true, 'https'))
+  want not(is-allowed-websocket-origin('null', 'app.example.com', empty-allowed, false, 'https'))
+  want not(is-allowed-websocket-origin('http://app.example.com', 'app.example.com', empty-allowed, true, 'https'))
+  want not(is-allowed-websocket-origin('https://app.example.com:8443', 'app.example.com', empty-allowed, true, 'https'))
+  want not(is-allowed-websocket-origin('https://evil.example.com', 'app.example.com', empty-allowed, true, 'https'))
+
+  # Handler-level enforcement rejects omitted Origin by default and rejects HTTP downgrade against HTTPS raw-url
+  flex no-origin-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  no-origin-headers.set('host', 'app.example.com')
+
+  firm no-origin-req
+    make request
+      bind method, 'GET'
+      bind path, '/ws'
+      bind body, ''
+      bind headers, no-origin-headers
+      bind raw-url, 'https://app.example.com/ws'
+
+  want not(is-websocket-origin-allowed(handler, no-origin-req))
+
+  flex downgrade-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  downgrade-headers.set('host', 'app.example.com')
+  downgrade-headers.set('origin', 'http://app.example.com')
+
+  firm downgrade-req
+    make request
+      bind method, 'GET'
+      bind path, '/ws'
+      bind body, ''
+      bind headers, downgrade-headers
+      bind raw-url, 'https://app.example.com/ws'
+
+  want not(is-websocket-origin-allowed(handler, downgrade-req))
+
+  flex valid-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  valid-headers.set('host', 'app.example.com')
+  valid-headers.set('origin', 'https://app.example.com')
+
+  firm valid-req
+    make request
+      bind method, 'GET'
+      bind path, '/ws'
+      bind body, ''
+      bind headers, valid-headers
+      bind raw-url, 'https://app.example.com/ws'
+
+  want is-websocket-origin-allowed(handler, valid-req)
+
+# ---- C-H6: Inline HMR script breakout, 5-char escape-attribute, template tokenizer ----
+
+test 'C-H6: HMR inline script escapes script breakouts, escape-attribute escapes all 5 chars, and state-machine template sanitizer defeats comment/attribute/tag XSS'
+  # HMR inline script JSON escaping
+  firm benign-script, build-hmr-browser-script('/__hmr')
+
+  want contains(benign-script, '"/__hmr"')
+
+  firm hostile-script, build-hmr-browser-script('/__hmr</script><script>alert(1)</script>')
+
+  want contains(hostile-script, '\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e')
+  want not(contains(hostile-script, '</script><script>alert(1)</script>'))
+
+  flex line-sep-codes, like list, like number
+    make list
+
+  line-sep-codes.push(8232)
+  firm line-sep, from-runes(line-sep-codes)
+  firm escaped-json, escape-inline-script-json('a<b&c>{line-sep}')
+
+  want contains(escaped-json, '\\u003c')
+  want contains(escaped-json, '\\u0026')
+  want contains(escaped-json, '\\u003e')
+  want contains(escaped-json, '\\u2028')
+
+  # 5-character HTML attribute escaping
+  firm escaped-attr, escape-attribute('&<>"\'')
+
+  want is-equal(escaped-attr, '&amp;&lt;&gt;&quot;&#39;')
+
+  # State-machine SSR template sanitizer: positive + negative controls
+  firm benign-html, sanitize-template-html('<p class="ok">Hello</p>')
+
+  want is-equal(benign-html, '<p class="ok">Hello</p>')
+
+  firm nested-tpl, sanitize-template-html('<template><p>Inner</p></template>')
+
+  want is-equal(nested-tpl, '<template><p>Inner</p></template>')
+
+  want is-equal(sanitize-template-html('</template><script>x</script>'), '&lt;/template>&lt;script>x&lt;/script>')
+
+  firm comment-spoof, sanitize-template-html('<!--<template>--></template><script>alert(1)</script>')
+
+  want not(contains(comment-spoof, '</template>'))
+  want not(contains(comment-spoof, '<script>'))
+  want contains(comment-spoof, '&lt;/template>')
+  want contains(comment-spoof, '&lt;script>')
+
+  firm attr-spoof, sanitize-template-html('<div title="<template>"></template>')
+
+  want not(contains(attr-spoof, '</template>'))
+  want contains(attr-spoof, '&lt;/template>')
+
+  firm img-xss, sanitize-template-html('<img src="https://clue.surf/a.png" onerror="alert(1)">')
+
+  want contains(img-xss, '<img')
+  want not(contains(img-xss, 'onerror'))
+
+  firm iframe-xss, sanitize-template-html('<iframe srcdoc="<script>alert(1)</script>"></iframe><p>safe</p>')
+
+  want not(contains(iframe-xss, '<iframe'))
+  want not(contains(iframe-xss, 'srcdoc'))
+  want contains(iframe-xss, '<p>safe</p>')
+
+  firm svg-xss, sanitize-template-html('<svg onload="alert(1)"></svg><p>ok</p>')
+
+  want not(contains(svg-xss, '<svg'))
+  want not(contains(svg-xss, 'onload'))
+  want contains(svg-xss, '<p>ok</p>')
+
+  firm entity-uri-xss, sanitize-template-html('<a href="&#106;avascript:alert(1)">click</a>')
+
+  want contains(entity-uri-xss, '<a')
+  want not(contains(entity-uri-xss, 'href='))
+
+  firm style-xss, sanitize-template-html('<style>body\{background:url(javascript:alert(1))\}</style><p>clean</p>')
+
+  want not(contains(style-xss, '<style'))
+  want not(contains(style-xss, 'javascript:'))
+  want contains(style-xss, '<p>clean</p>')
+
+  firm eof-unclosed, sanitize-template-html('<img onerror=alert(1)')
+
+  want not(contains(eof-unclosed, '<img'))
+  want contains(eof-unclosed, '&lt;img')
+
+# ---- C-H7: Progressive form redirect and action-url validation ----
+
+test 'C-H7: progressive forms allow strict relative redirects and safe action URLs while failing closed on open redirects, CRLF, and javascript actions'
+  # Positive controls
+  want is-safe-relative-redirect('/notes?tab=1')
+  want is-safe-form-action-url('/notes/create!')
+  want is-safe-form-action-url('https://app.example.com/submit')
+
+  # Negative controls: redirect and action-url validators
+  want not(is-safe-relative-redirect('https://evil.example/phish'))
+  want not(is-safe-relative-redirect('//evil.example/phish'))
+  want not(is-safe-relative-redirect('/\\evil.example/phish'))
+  want not(is-safe-relative-redirect('/ok\r\nSet-Cookie: a=1'))
+  want not(is-safe-relative-redirect(''))
+  want not(is-safe-form-action-url('javascript:alert(1)'))
+  want not(is-safe-form-action-url('vbscript:msgbox(1)'))
+  want not(is-safe-form-action-url('data:text/html,<script>'))
+  want not(is-safe-form-action-url('//evil.example/submit'))
+  want not(is-safe-form-action-url('/\\evil.example/submit'))
+  want not(is-safe-form-action-url('https://user@evil.example/submit'))
+
+  # Form contract neutralizes hostile action-url and redirect-on-success
+  firm hostile-contract
+    make-progressive-form-contract('javascript:alert(1)', 'csrf-1', 'op-1', 'https://evil.example')
+  firm hostile-html, render-progressive-form-open(hostile-contract)
+
+  want is-equal(hostile-contract.action-url, '/')
+  want is-equal(hostile-contract.redirect-on-success, '/')
+  want contains(hostile-html, 'action="/"')
+  want not(contains(hostile-html, 'javascript:'))
+
+  # Native HTML 303 redirect fails closed (400, no Location header) on unsafe redirect-location
+  firm native-transport, like form-transport
+    make native-html
+
+  firm safe-outcome, like progressive-submission-result
+    make saved
+      bind status, 201
+      bind redirect-location, '/notes'
+      bind data-json, '\{"ok":true\}'
+  firm safe-reply, encode-progressive-response(native-transport, safe-outcome)
+
+  want is-equal(safe-reply.status, 303)
+  want is-equal(get-or(safe-reply.headers, 'location', ''), '/notes')
+
+  firm open-redirect-outcome, like progressive-submission-result
+    make saved
+      bind status, 201
+      bind redirect-location, 'https://evil.example/steal'
+      bind data-json, '\{"ok":true\}'
+  firm open-redirect-reply, encode-progressive-response(native-transport, open-redirect-outcome)
+
+  want is-equal(open-redirect-reply.status, 400)
+  want is-equal(get-or(open-redirect-reply.headers, 'location', ''), '')
+
+  firm proto-rel-outcome, like progressive-submission-result
+    make saved
+      bind status, 201
+      bind redirect-location, '//evil.example/steal'
+      bind data-json, '\{"ok":true\}'
+  firm proto-rel-reply, encode-progressive-response(native-transport, proto-rel-outcome)
+
+  want is-equal(proto-rel-reply.status, 400)
+  want is-equal(get-or(proto-rel-reply.headers, 'location', ''), '')
+
+  firm crlf-outcome, like progressive-submission-result
+    make saved
+      bind status, 201
+      bind redirect-location, '/ok\r\nSet-Cookie: evil=1'
+      bind data-json, '\{"ok":true\}'
+  firm crlf-reply, encode-progressive-response(native-transport, crlf-outcome)
+
+  want is-equal(crlf-reply.status, 400)
+  want is-equal(get-or(crlf-reply.headers, 'location', ''), '')
+
+# ---- C-H8: Iterative escape-html, monotonic O(1) fail-closed rate limiters, Rust/Node HTTP/WS ----
+
+test 'C-H8: iterative escape-html handles large input without stack overflow and rate limiters resist clock rollback and key-flooding eviction'
+  # Large input stress for iterative escape-html (12,000 chars)
+  firm large-payload, repeat-unit('<a>"x\'&', 1500)
+  firm large-escaped, escape-html(large-payload)
+
+  want is-above(rune-count(large-escaped), 12000)
+  want not(contains(large-escaped, '<'))
+  want not(contains(large-escaped, '>'))
+  want contains(large-escaped, '&lt;a&gt;&quot;x&#39;&amp;')
+
+  # Sliding-window: backward clock skew preserves quota; key flooding fails closed without evicting active buckets
+  firm sliding
+    make-sliding-window-limiter
+      bind limit, 1
+      bind window-milliseconds, 10000
+      bind maximum-keys, 2
+
+  firm sw-a1, check-sliding-window(sliding, 'caller-a', 10000, 1)
+  firm sw-b1, check-sliding-window(sliding, 'caller-b', 10000, 1)
+  firm sw-a-backwards, check-sliding-window(sliding, 'caller-a', 0, 1)
+
+  want sw-a1.allowed
+  want sw-b1.allowed
+  want not(sw-a-backwards.allowed)
+
+  # Flood with 12 unseen keys while caller-a and caller-b are active: must fail closed and keep caller-a blocked
+  flex flood-index, 0
+
+  walk case, is-below(flood-index, 12)
+    firm flood-res, check-sliding-window(sliding, 'flood-{flood-index}', 11000, 1)
+
+    want not(flood-res.allowed)
+    save flood-index, add(flood-index, 1)
+
+  firm sw-a-still-blocked, check-sliding-window(sliding, 'caller-a', 12000, 1)
+
+  want not(sw-a-still-blocked.allowed)
+
+  # After 2 * window elapsed, O(1) ring reclaims expired slot for a fresh caller
+  firm sw-reclaimed, check-sliding-window(sliding, 'caller-c', 40000, 1)
+
+  want sw-reclaimed.allowed
+
+  # Token-bucket: backward clock skew never mints tokens; key flooding never evicts depleted buckets
+  firm bucket
+    make-token-bucket-limiter
+      bind capacity, 1
+      bind refill-tokens-per-second, 1.0
+      bind maximum-keys, 2
+
+  firm tb-a1, check-token-bucket(bucket, 'caller-a', 5000, 1)
+  firm tb-b1, check-token-bucket(bucket, 'caller-b', 5000, 1)
+  firm tb-a-rollback, check-token-bucket(bucket, 'caller-a', 1000, 1)
+  firm tb-a-after-rollback, check-token-bucket(bucket, 'caller-a', 5000, 1)
+
+  want tb-a1.allowed
+  want tb-b1.allowed
+  want not(tb-a-rollback.allowed)
+  want not(tb-a-after-rollback.allowed)
+
+  firm tb-flood, check-token-bucket(bucket, 'attacker-1', 5100, 1)
+  firm tb-a-still-depleted, check-token-bucket(bucket, 'caller-a', 5100, 1)
+
+  want not(tb-flood.allowed)
+  want not(tb-a-still-depleted.allowed)
+
+  # After full refill (>= 1000ms for capacity 1 @ 1/s), expired/full bucket slot is reclaimed
+  firm tb-reclaimed, check-token-bucket(bucket, 'caller-c', 7000, 1)
+
+  want tb-reclaimed.allowed
+
+  # Rust HTTP/WS & Node WS runtime hardening contracts
+  firm root, working-directory()
+  firm rust-http-src
+    read-file('{root}/deck/network/code/http/native/rust/runtime/rust-http.rs')
+  firm node-ws-src
+    read-file('{root}/deck/network/code/http/native/node/runtime/node-websocket.ts')
+
+  want contains(rust-http-src, 'HTTP_HEADER_READ_TIMEOUT')
+  want contains(rust-http-src, 'HTTP_BODY_READ_TIMEOUT')
+  want contains(rust-http-src, 'TokioTimer::new()')
+  want contains(rust-http-src, 'header_read_timeout')
+  want contains(rust-http-src, 'max_buf_size')
+  want contains(rust-http-src, 'is_valid_rfc6455_key')
+  want contains(rust-http-src, 'connection_has_upgrade_token')
+  want contains(rust-http-src, 'WS_MAX_MESSAGE_BYTES')
+  want contains(rust-http-src, 'default_ws_config')
+  want contains(node-ws-src, 'DEFAULT_MAX_WS_PAYLOAD_BYTES')
+  want contains(node-ws-src, 'maxPayload')
+
+# ---- C-H16 & C-M1: native-open, native-files 0700 mkdtemp, render-host LRU ----
+
+test 'C-H16 and C-M1: native-open enforces scheme allowlists and FileProvider ownership, native-files uses 0700 private dirs, and render-host bounds template cache'
+  firm root, working-directory()
+  firm rust-open-src
+    read-file('{root}/deck/display/code/view/native/rust/runtime/native-open.rs')
+  firm android-open-src
+    read-file('{root}/deck/display/code/view/native/toolkit/runtime/native-open.kt')
+  firm compose-open-src
+    read-file('{root}/deck/display/code/view/native/toolkit/runtime/compose/native-open.kt')
+  firm swift-open-src
+    read-file('{root}/deck/display/code/view/native/toolkit/runtime/native-open.swift')
+  firm rust-files-src
+    read-file('{root}/deck/display/code/view/native/rust/runtime/native-files.rs')
+  firm render-host-src
+    read-file('{root}/deck/display/code/view/native/browser/runtime/render-host.ts')
+
+  # Desktop Rust native-open
+  want contains(rust-open-src, 'is_allowed_address')
+  want contains(rust-open-src, '"https" | "http"')
+  want contains(rust-open-src, '"mailto"')
+  want contains(rust-open-src, '.args(["--", &address])')
+  want contains(rust-open-src, 'ShellExecuteW')
+  want not(contains(rust-open-src, 'Command::new("rundll32")'))
+  want not(contains(rust-open-src, 'url.dll,FileProtocolHandler'))
+
+  # Android, Compose, and Apple native-open
+  want contains(android-open-src, 'allowedSchemes')
+  want contains(android-open-src, 'CATEGORY_BROWSABLE')
+  want contains(android-open-src, '.fileprovider')
+  want contains(android-open-src, 'isInsideOwnedDirectory')
+  want contains(android-open-src, 'canonicalFile')
+  want contains(compose-open-src, 'allowedSchemes')
+  want contains(swift-open-src, 'allowedSchemes')
+
+  # Rust native-files private temp dir + exclusive copy
+  want contains(rust-files-src, 'create_private_temp_dir')
+  want contains(rust-files-src, '0o700')
+  want contains(rust-files-src, '0o600')
+  want contains(rust-files-src, 'create_new(true)')
+  want contains(rust-files-src, 'is_safe_single_filename')
+  want not(contains(rust-files-src, 'create_dir_all'))
+
+  # Browser render-host bounded LRU cache + attribute filter
+  want contains(render-host-src, 'RENDER_TEMPLATE_CACHE_LIMIT')
+  want contains(render-host-src, 'renderTemplateCache')
+  want contains(render-host-src, 'isSafeCopiedAttribute')
+  want contains(render-host-src, 'sanitizeStaticTemplateMarkup')
+  want not(contains(render-host-src, '__term_tpl_cache'))

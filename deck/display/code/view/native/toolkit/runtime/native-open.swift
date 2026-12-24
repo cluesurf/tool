@@ -13,10 +13,20 @@ import AppKit
 #endif
 
 enum nativeOpen {
-    // opened, or unavailable when nothing handles the address (or it is not one)
+    private static let allowedSchemes: Set<String> = ["https", "http", "mailto"]
+
+    // opened, or unavailable when nothing handles the address (or it fails the scheme allowlist)
     @MainActor
     static func address(_ address: String) async -> String {
-        guard let url = URL(string: address), url.scheme != nil else { return "unavailable" }
+        guard !address.isEmpty, address.count <= 8192,
+              address == address.trimmingCharacters(in: .whitespacesAndNewlines),
+              !address.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7f }),
+              let url = URL(string: address),
+              let scheme = url.scheme?.lowercased(),
+              allowedSchemes.contains(scheme) else { return "unavailable" }
+        if (scheme == "http" || scheme == "https") && (url.host ?? "").isEmpty {
+            return "unavailable"
+        }
         #if canImport(UIKit)
         return await UIApplication.shared.open(url) ? "opened" : "unavailable"
         #else

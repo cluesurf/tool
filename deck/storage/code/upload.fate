@@ -11,6 +11,10 @@
 # attachment binding.
 mark unstable
 
+load @fate/base/bytes
+  find from-text
+  find length, name bytes-length
+
 load @fate/base/maybe
   find maybe
 
@@ -21,6 +25,9 @@ load @fate/base/hash
   find hash
   find keys
 
+load @fate/base/text
+  find contains
+
 load @fate/base/exception
   find defect
 
@@ -30,6 +37,7 @@ load @tool/network/http/session
 load ./storage
   find object-store
   find is-content-type-allowed
+  find normalize-object-key
   find put-object
   find delete-object
 
@@ -88,6 +96,11 @@ form upload-manager, mark shared
     like hash
       like text
       like number
+  link workspace-reserved-bytes
+    like hash
+      like text
+      like number
+    fall make hash
   link workspace-quota-bytes, like number
   link default-expiry-seconds, like number
 
@@ -198,13 +211,37 @@ task make-upload-manager
       like text
       like number
     make hash
+  flex workspace-reserved-bytes
+    like hash
+      like text
+      like number
+    make hash
 
   back
     make upload-manager
       bind uploads, uploads
       bind workspace-used-bytes, workspace-used-bytes
+      bind workspace-reserved-bytes, workspace-reserved-bytes
       bind workspace-quota-bytes, workspace-quota-bytes
       bind default-expiry-seconds, default-expiry-seconds
+
+# Release previously reserved workspace bytes when an upload
+# finalizes, rejects, or expires.
+task release-workspace-reservation, mark private
+  take manager, like upload-manager
+  take workspace-identifier, like text
+  take reserved-amount, like number
+
+  case not(manager.workspace-reserved-bytes.has(workspace-identifier))
+    back
+
+  firm current, manager.workspace-reserved-bytes.get(workspace-identifier)
+  flex next-reserved, subtract(current, reserved-amount)
+
+  case is-below(next-reserved, 0)
+    save next-reserved, 0
+
+  manager.workspace-reserved-bytes.set(workspace-identifier, next-reserved)
 
 # Canonical lowercase state name for diagnostics and assertions.
 task upload-state-name
@@ -348,6 +385,34 @@ task begin-upload
 
   case or(is-absent(workspace-identifier), is-absent(actor-account-identifier))
     back make upload-transition-refused, bind reason, 'missing-workspace-or-actor'
+  case or(contains(workspace-identifier, '/'), contains(file-name, '/'))
+    back make upload-transition-refused, bind reason, 'illegal-upload-segment'
+
+  flex safe-file-name, ''
+  flex file-name-ok, false
+
+  sift normalize-object-key(file-name)
+    case key-valid
+      take normalized-key
+      save safe-file-name, normalized-key
+      save file-name-ok, true
+    case key-invalid
+      save file-name-ok, false
+
+  case not(file-name-ok)
+    back make upload-transition-refused, bind reason, 'invalid-file-name'
+
+  flex ws-ok, false
+
+  sift normalize-object-key(workspace-identifier)
+    case key-valid
+      save ws-ok, true
+    case key-invalid
+      save ws-ok, false
+
+  case not(ws-ok)
+    back make upload-transition-refused, bind reason, 'invalid-workspace-identifier'
+
   case
     not
       is-content-type-allowed(store.policy.allowed-content-types, expected-content-type)
@@ -365,11 +430,26 @@ task begin-upload
   case manager.workspace-used-bytes.has(workspace-identifier)
     save used-bytes, manager.workspace-used-bytes.get(workspace-identifier)
 
-  case is-above(add(used-bytes, expected-bytes), manager.workspace-quota-bytes)
+  flex reserved-bytes, 0
+
+  case manager.workspace-reserved-bytes.has(workspace-identifier)
+    save reserved-bytes, manager.workspace-reserved-bytes.get(workspace-identifier)
+
+  case
+    is-above
+      add(add(used-bytes, reserved-bytes), expected-bytes)
+      manager.workspace-quota-bytes
+
     back make upload-transition-refused, bind reason, 'workspace-quota-exceeded'
 
+  # Atomically reserve `expected-bytes` at initiation so concurrent
+  # uploads cannot exceed `workspace-quota-bytes`.
+  manager.workspace-reserved-bytes.set
+    workspace-identifier
+    add(reserved-bytes, expected-bytes)
+
   firm upload-id, 'upl-{random-secret-hex(8)}'
-  firm object-key, 'workspaces/{workspace-identifier}/uploads/{upload-id}/{file-name}'
+  firm object-key, 'workspaces/{workspace-identifier}/uploads/{upload-id}/{safe-file-name}'
   firm record
     make upload-record
       bind upload-identifier, upload-id
@@ -447,7 +527,14 @@ task complete-upload-transfer
     back make upload-transition-refused, bind reason, 'upload-expired'
   case not(is-valid-upload-transition(existing.state, make upload-uploaded))
     back make upload-transition-refused, bind reason, 'invalid-state-transition'
-  case is-above(actual-bytes, existing.expected-bytes)
+
+  firm measured-bytes, bytes-length(from-text(payload))
+  flex effective-bytes, measured-bytes
+
+  case is-above(actual-bytes, effective-bytes)
+    save effective-bytes, actual-bytes
+
+  case or(is-below(actual-bytes, 0), is-above(effective-bytes, existing.expected-bytes))
     back make upload-transition-refused, bind reason, 'actual-bytes-exceed-intent'
 
   firm put-result
@@ -456,7 +543,7 @@ task complete-upload-transfer
       existing.object-key
       existing.expected-content-type
       payload
-      actual-bytes
+      effective-bytes
       make put-if-absent
       now-seconds
 
@@ -556,11 +643,20 @@ task finalize-upload-scan
 
   fork
     case passed
+      release-workspace-reservation
+        bind manager, manager
+        bind workspace-identifier, existing.workspace-identifier
+        bind reserved-amount, existing.expected-bytes
+
       flex used-bytes, 0
 
       case manager.workspace-used-bytes.has(existing.workspace-identifier)
         save used-bytes
           manager.workspace-used-bytes.get(existing.workspace-identifier)
+
+      case is-above(add(used-bytes, existing.actual-bytes), manager.workspace-quota-bytes)
+        delete-object(store, existing.object-key)
+        back make upload-transition-refused, bind reason, 'workspace-quota-exceeded'
 
       manager.workspace-used-bytes.set existing.workspace-identifier
         add(used-bytes, existing.actual-bytes)
@@ -585,6 +681,10 @@ task finalize-upload-scan
       manager.uploads.set(upload-identifier, ready-record)
       back make upload-updated, bind record, ready-record
     miss
+      release-workspace-reservation
+        bind manager, manager
+        bind workspace-identifier, existing.workspace-identifier
+        bind reserved-amount, existing.expected-bytes
       delete-object(store, existing.object-key)
 
       firm rejected-record
@@ -628,6 +728,10 @@ task collect-expired-uploads
         is-valid-upload-transition(entry.state, make upload-expired)
         is-minimum(now-seconds, entry.expires-at-seconds)
 
+      release-workspace-reservation
+        bind manager, manager
+        bind workspace-identifier, entry.workspace-identifier
+        bind reserved-amount, entry.expected-bytes
       delete-object(store, entry.object-key)
 
       firm updated

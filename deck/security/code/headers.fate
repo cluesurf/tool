@@ -2,6 +2,11 @@
 # security header presets.
 mark stable
 
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
 load @fate/base/hash
   find hash
 
@@ -13,6 +18,7 @@ load @fate/base/maybe
 
 load @fate/base/text
   find is-empty
+  find trim
 
 load @fate/base/text-builder
   find make-text-builder
@@ -86,15 +92,132 @@ task join-text-list, mark private
 
   back builder.finish()
 
+task has-header-control-char, mark private
+  take value, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+
+    case or(is-maximum(code, 31), is-equal(code, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task is-safe-csp-source, mark private
+  take value, like text
+  like boolean
+
+  firm cleaned, trim(value)
+
+  case is-empty(cleaned)
+    back false
+
+  firm raw-bytes, bytes-from-text(cleaned)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+
+    case
+      or
+        is-maximum(code, 31)
+        is-equal(code, 127)
+        is-equal(code, 59)
+        is-equal(code, 44)
+
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-safe-csp-report-uri, mark private
+  take value, like text
+  like boolean
+
+  firm cleaned, trim(value)
+
+  case is-empty(cleaned)
+    back false
+
+  firm raw-bytes, bytes-from-text(cleaned)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+
+    case
+      or
+        is-maximum(code, 32)
+        is-equal(code, 127)
+        is-equal(code, 59)
+        is-equal(code, 44)
+
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-safe-csp-nonce, mark private
+  take nonce, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(nonce)
+  firm total, bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+    firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-b64-extra
+      or
+        is-equal(code, 43)
+        is-equal(code, 45)
+        is-equal(code, 47)
+        is-equal(code, 61)
+        is-equal(code, 95)
+
+    case not(or(is-upper, is-lower, is-digit, is-b64-extra))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
 task format-directive, mark private
   take name, like text
   take sources, like list, like text
   like text
 
-  case is-equal(sources.length, 0)
+  flex safe-sources, like list, like text
+    make list
+
+  walk sources
+    take source
+
+    case is-safe-csp-source(source)
+      safe-sources.push(trim(source))
+
+  case is-equal(safe-sources.length, 0)
     back ''
 
-  firm joined, join-text-list(sources, ' ')
+  firm joined, join-text-list(safe-sources, ' ')
   back '{name} {joined}'
 
 # Format a `csp-policy` into a standards-compliant header value.
@@ -132,8 +255,8 @@ task format-csp-header
     case some
       take value
 
-      case not(is-empty(value))
-        directives.push('report-uri {value}')
+      case is-safe-csp-report-uri(value)
+        directives.push('report-uri {trim(value)}')
     case none
       void
 
@@ -166,19 +289,39 @@ task build-security-headers
 
     headers.set('Strict-Transport-Security', hsts)
 
-  case not(is-empty(policy.referrer-policy))
+  case
+    and
+      not(is-empty(policy.referrer-policy))
+      not(has-header-control-char(policy.referrer-policy))
+
     headers.set('Referrer-Policy', policy.referrer-policy)
 
-  case not(is-empty(policy.frame-options))
+  case
+    and
+      not(is-empty(policy.frame-options))
+      not(has-header-control-char(policy.frame-options))
+
     headers.set('X-Frame-Options', policy.frame-options)
 
-  case not(is-empty(policy.permissions-policy))
+  case
+    and
+      not(is-empty(policy.permissions-policy))
+      not(has-header-control-char(policy.permissions-policy))
+
     headers.set('Permissions-Policy', policy.permissions-policy)
 
-  case not(is-empty(policy.coop))
+  case
+    and
+      not(is-empty(policy.coop))
+      not(has-header-control-char(policy.coop))
+
     headers.set('Cross-Origin-Opener-Policy', policy.coop)
 
-  case not(is-empty(policy.corp))
+  case
+    and
+      not(is-empty(policy.corp))
+      not(has-header-control-char(policy.corp))
+
     headers.set('Cross-Origin-Resource-Policy', policy.corp)
 
   sift policy.csp
@@ -209,6 +352,8 @@ task single-source, mark private
   back items
 
 # Nonce-locked strict web application security headers preset.
+# Rejects non-base64/token nonces so CSP directive injection is
+# impossible.
 task strict-webapp-headers
   take nonce, like text
   like security-headers-policy
@@ -217,7 +362,10 @@ task strict-webapp-headers
     make list
 
   script-sources.push('\'self\'')
-  script-sources.push('\'nonce-{nonce}\'')
+
+  case is-safe-csp-nonce(nonce)
+    script-sources.push('\'nonce-{nonce}\'')
+
   script-sources.push('\'strict-dynamic\'')
 
   flex img-sources, like list, like text

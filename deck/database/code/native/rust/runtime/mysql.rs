@@ -56,13 +56,29 @@ mod mysql {
         max_connections: i64,
         connect_timeout_milliseconds: i64,
     ) -> Rc<dyn Any> {
+        if host.trim().is_empty()
+            || host.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'/' | b'#' | b'@'))
+        {
+            return Rc::new(empty_state(
+                "invalid MySQL host".to_string(),
+                "connection_failed".to_string(),
+                "08S01".to_string(),
+            )) as Rc<dyn Any>;
+        }
+        if !(1..=65535).contains(&port) {
+            return Rc::new(empty_state(
+                format!("invalid MySQL port: {}", port),
+                "connection_failed".to_string(),
+                "08S01".to_string(),
+            )) as Rc<dyn Any>;
+        }
         let mut opts = sqlx::mysql::MySqlConnectOptions::new()
             .host(&host)
             .port(port as u16)
             .username(&user)
             .password(&password)
             .ssl_mode(if tls {
-                sqlx::mysql::MySqlSslMode::Required
+                sqlx::mysql::MySqlSslMode::VerifyIdentity
             } else {
                 sqlx::mysql::MySqlSslMode::Disabled
             });

@@ -19,13 +19,20 @@ load @fate/base/hash
   find keys
 
 load @fate/base/text
-  find replace-all
   find contains
-  find trim
+  find ends-with
+  find index-of
+  find replace-all
+  find rune-count
+  find split
+  find starts-with
+  find substring
   find to-lower-case
+  find trim
 
 load @fate/base/text/unicode
   find from-runes
+  find to-runes
 
 load @fate/base/exception
   find defect
@@ -241,14 +248,135 @@ task escape-html-text
 
   back out
 
-# Strip CR/LF from email header and subject values to prevent
-# header injection.
+# Strip CR, LF, NUL, and all ASCII control characters from email
+# header and subject values to prevent header injection.
 task sanitize-mail-header
   take value, like text
   like text
 
-  firm cleaned, replace-all(value, '\r', '')
-  back replace-all(cleaned, '\n', '')
+  firm runes, to-runes(value)
+  flex kept, like list, like number
+    make list
+
+  walk runes
+    take code-point
+
+    case and(is-minimum(code-point, 32), is-unequal(code-point, 127))
+      kept.push(code-point)
+
+  back from-runes(kept)
+
+# True when `code-point` is an RFC 5322 `atext` or `.` character
+# permitted in an unquoted email local-part.
+task is-mail-local-rune, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    or
+      and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+      and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+      and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+      is-equal(code-point, 33)
+      is-equal(code-point, 35)
+      is-equal(code-point, 36)
+      is-equal(code-point, 37)
+      is-equal(code-point, 38)
+      is-equal(code-point, 39)
+      is-equal(code-point, 42)
+      is-equal(code-point, 43)
+      is-equal(code-point, 45)
+      is-equal(code-point, 46)
+      is-equal(code-point, 47)
+      is-equal(code-point, 61)
+      is-equal(code-point, 63)
+      is-equal(code-point, 94)
+      is-equal(code-point, 95)
+      is-equal(code-point, 96)
+      is-equal(code-point, 123)
+      is-equal(code-point, 124)
+      is-equal(code-point, 125)
+      is-equal(code-point, 126)
+
+# Strict RFC 5321 / RFC 5322 email address validation rejecting
+# CR, LF, NUL, control characters, whitespace, angle brackets
+# (`<`, `>`), multiple `@`, and malformed local or domain labels.
+task is-valid-mail-address
+  take raw-address, like text
+  like boolean
+
+  case
+    or
+      is-absent(raw-address)
+      is-above(rune-count(raw-address), 254)
+
+    back false
+
+  firm raw-runes, to-runes(raw-address)
+
+  walk raw-runes
+    take code-point
+
+    case or(is-maximum(code-point, 32), is-minimum(code-point, 127))
+      back false
+
+  firm at-index, index-of(raw-address, '@')
+
+  case is-below(at-index, 1)
+    back false
+
+  firm local-part, substring(raw-address, 0, at-index)
+  firm domain-part, substring(raw-address, add(at-index, 1), rune-count(raw-address))
+
+  case
+    or
+      is-above(rune-count(local-part), 64)
+      is-absent(domain-part)
+      is-above(rune-count(domain-part), 253)
+      contains(domain-part, '@')
+      starts-with(local-part, '.')
+      ends-with(local-part, '.')
+      contains(local-part, '..')
+      starts-with(domain-part, '.')
+      ends-with(domain-part, '.')
+      contains(domain-part, '..')
+      not(contains(domain-part, '.'))
+
+    back false
+
+  walk to-runes(local-part)
+    take code-point
+
+    case not(is-mail-local-rune(code-point))
+      back false
+
+  firm labels, split(domain-part, '.')
+
+  walk labels
+    take label
+
+    case
+      or
+        is-absent(label)
+        is-above(rune-count(label), 63)
+        starts-with(label, '-')
+        ends-with(label, '-')
+
+      back false
+
+    walk to-runes(label)
+      take code-point
+      firm ok
+        or
+          and(is-minimum(code-point, 65), is-maximum(code-point, 90))
+          and(is-minimum(code-point, 97), is-maximum(code-point, 122))
+          and(is-minimum(code-point, 48), is-maximum(code-point, 57))
+          is-equal(code-point, 45)
+
+      case not(ok)
+        back false
+
+  back true
 
 # Composite lookup key for `(template-name, locale)`.
 task mail-template-key, mark private
@@ -421,14 +549,25 @@ task send-mail
 
     back gateway.deliveries-by-receipt.get(receipt-key)
 
+  firm normalized-from, trim(from-address)
   firm normalized-to, to-lower-case(trim(to-address))
   firm message-id, 'mail-{random-secret-hex(8)}'
 
-  case
-    or
-      is-absent(normalized-to)
-      not(contains(normalized-to, '@'))
+  case not(is-valid-mail-address(normalized-from))
+    firm invalid-sender
+      make mail-delivery-record
+        bind message-identifier, message-id
+        bind receipt-key, receipt-key
+        bind to-address, to-address
+        bind subject, rendered.subject
+        bind status
+          make mail-failed, bind reason, 'invalid-sender-address'
+        bind sent-at-seconds, now-seconds
 
+    gateway.delivery-history.push(invalid-sender)
+    back invalid-sender
+
+  case not(is-valid-mail-address(normalized-to))
     firm invalid-record
       make mail-delivery-record
         bind message-identifier, message-id

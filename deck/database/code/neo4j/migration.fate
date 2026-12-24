@@ -13,6 +13,10 @@ load @fate/base/list
   find join
   find list
 
+load @fate/base/text
+  find rune-code-at
+  find rune-count
+
 load ./base
   find cypher-create-index
   find cypher-create-unique-constraint
@@ -183,9 +187,41 @@ task index-neo4j-migrations, mark private
 
   back lookup
 
+# Validate a Neo4j migration version string against strict
+# `[A-Za-z0-9._-]+` characters (length 1..128) to prevent Cypher
+# injection through migration metadata.
+task is-valid-neo4j-version
+  take version, like text
+  like boolean
+
+  firm total, rune-count(version)
+
+  case or(is-equal(total, 0), is-above(total, 128))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(version, index)
+    firm allowed
+      or
+        and is-minimum(code, 65), is-maximum(code, 90)
+        and is-minimum(code, 97), is-maximum(code, 122)
+        and is-minimum(code, 48), is-maximum(code, 57)
+        is-equal(code, 46)
+        is-equal(code, 95)
+        is-equal(code, 45)
+
+    case not(allowed)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
 # Apply all pending Neo4j migrations in order. Verifies every
 # already-applied `TermSchemaMigration` node checksum first and aborts
-# fail-closed with zero writes on any checksum drift.
+# fail-closed with zero writes on any checksum drift or invalid version.
 task neo4j-migrate-rise
   take migrations, like list, like neo4j-migration
   take store, like neo4j-store
@@ -203,6 +239,16 @@ task neo4j-migrate-rise
 
   walk migrations
     take migration
+
+    case not(is-valid-neo4j-version(migration.version))
+      back
+        make neo4j-migration-report
+          bind succeeded, false
+          bind applied-versions, applied-versions
+          bind skipped-versions, skipped-versions
+          bind reverted-versions, reverted-versions
+          bind error-message, 'Invalid Neo4j migration version identifier'
+          bind drifted-version, migration.version
 
     firm expected, compute-neo4j-migration-checksum(migration)
 
@@ -276,6 +322,16 @@ task neo4j-migrate-fall
   walk migrations
     take migration
 
+    case not(is-valid-neo4j-version(migration.version))
+      back
+        make neo4j-migration-report
+          bind succeeded, false
+          bind applied-versions, applied-versions
+          bind skipped-versions, skipped-versions
+          bind reverted-versions, reverted-versions
+          bind error-message, 'Invalid Neo4j migration version identifier'
+          bind drifted-version, migration.version
+
     case lookup.has(migration.version)
       firm expected, compute-neo4j-migration-checksum(migration)
       firm node, lookup.get(migration.version)
@@ -311,8 +367,7 @@ task neo4j-migrate-fall
 
         store.delete-node('migration:{migration.version}')
         firm match-clause, 'MATCH (migration:TermSchemaMigration '
-        firm filter-clause
-          '\{version: \'{migration.version}\'\}) DELETE migration'
+        firm filter-clause, '\{version: $version\}) DELETE migration'
         store.record-cypher('{match-clause}{filter-clause}')
         reverted-versions.push(migration.version)
         save remaining-steps, subtract(remaining-steps, 1)

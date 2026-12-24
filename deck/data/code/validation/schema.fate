@@ -24,7 +24,9 @@ load @fate/base/result
 
 load @fate/base/text
   find trim
+  find rune-code-at
   find rune-count
+  find split
   find starts-with
   find ends-with
   find index-of
@@ -266,7 +268,13 @@ form schema
     firm collector, make validation-collector, bind issues, make list
     flex path, like list, like text
       make list
-    firm parsed, validate-schema-node(self, input, path, collector)
+    firm parsed
+      validate-schema-node
+        bind validator, self
+        bind input, input
+        bind path, path
+        bind collector, collector
+        bind depth, 0
 
     case is-above(collector.issues.length, 0)
       back make error, bind value, collector.issues
@@ -355,44 +363,141 @@ task push-issue, mark private
       bind code, code
       bind message, message
 
+firm schema-max-recursion-depth, 64
+
+task has-control-or-whitespace-rune, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(value, index)
+
+    case or(is-maximum(code, 32), is-minimum(code, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+task is-valid-email-local-rune, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      and is-minimum(code, 48), is-maximum(code, 57)
+      is-equal(code, 33)
+      is-equal(code, 35)
+      is-equal(code, 36)
+      is-equal(code, 37)
+      is-equal(code, 38)
+      is-equal(code, 39)
+      is-equal(code, 42)
+      is-equal(code, 43)
+      is-equal(code, 45)
+      is-equal(code, 46)
+      is-equal(code, 47)
+      is-equal(code, 61)
+      is-equal(code, 63)
+      is-equal(code, 94)
+      is-equal(code, 95)
+      is-equal(code, 96)
+      is-equal(code, 123)
+      is-equal(code, 124)
+      is-equal(code, 125)
+      is-equal(code, 126)
+
+task is-valid-domain-label-rune, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      and is-minimum(code, 48), is-maximum(code, 57)
+      is-equal(code, 45)
+
 task is-valid-email-text, mark private
   take value, like text
   like boolean
 
-  case
-    or
-      is-absent(value)
-      contains(value, ' ')
-      contains(value, '\t')
-      contains(value, '\n')
-      contains(value, '\r')
+  firm total, rune-count(value)
 
+  case or(is-equal(total, 0), is-above(total, 254), has-control-or-whitespace-rune(value))
     back false
 
   firm at-index, index-of(value, '@', 0)
 
-  case is-below(at-index, 1)
+  case or(is-below(at-index, 1), is-above(at-index, 64))
     back false
 
-  firm total, rune-count(value)
   firm second-at, index-of(value, '@', add(at-index, 1))
 
   case is-minimum(second-at, 0)
     back false
 
+  firm local-part, substring(value, 0, at-index)
+
+  case
+    or
+      starts-with(local-part, '.')
+      ends-with(local-part, '.')
+      contains(local-part, '..')
+
+    back false
+
+  flex local-index, 0
+
+  walk case, is-below(local-index, at-index)
+    case not(is-valid-email-local-rune(rune-code-at(local-part, local-index)))
+      back false
+
+    save local-index, add(local-index, 1)
+
   firm domain, substring(value, add(at-index, 1), total)
-  firm dot-index, index-of(domain, '.', 0)
   firm domain-length, rune-count(domain)
 
   case
     or
-      is-below(dot-index, 1)
-      is-minimum(add(dot-index, 1), domain-length)
+      is-below(domain-length, 3)
+      is-above(domain-length, 253)
       starts-with(domain, '.')
       ends-with(domain, '.')
       contains(domain, '..')
 
     back false
+
+  firm labels, split(domain, '.')
+
+  case is-below(labels.length, 2)
+    back false
+
+  walk labels
+    take label
+    firm label-len, rune-count(label)
+
+    case
+      or
+        is-equal(label-len, 0)
+        is-above(label-len, 63)
+        starts-with(label, '-')
+        ends-with(label, '-')
+
+      back false
+
+    flex li, 0
+
+    walk case, is-below(li, label-len)
+      case not(is-valid-domain-label-rune(rune-code-at(label, li)))
+        back false
+
+      save li, add(li, 1)
 
   back true
 
@@ -400,15 +505,32 @@ task is-valid-url-text, mark private
   take value, like text
   like boolean
 
-  case
-    or
-      is-absent(value)
-      contains(value, ' ')
-      contains(value, '\t')
-      contains(value, '\n')
-      contains(value, '\r')
+  firm total, rune-count(value)
 
+  case or(is-equal(total, 0), is-above(total, 2048), has-control-or-whitespace-rune(value))
     back false
+
+  # Reject backslashes and unsafe unencoded delimiters (`<`, `>`, `"`, `{`, `}`, `|`, `^`, `` ` ``).
+  flex idx, 0
+
+  walk case, is-below(idx, total)
+    firm code, rune-code-at(value, idx)
+    firm unsafe
+      or
+        is-equal(code, 92)
+        is-equal(code, 60)
+        is-equal(code, 62)
+        is-equal(code, 34)
+        is-equal(code, 123)
+        is-equal(code, 125)
+        is-equal(code, 124)
+        is-equal(code, 94)
+        is-equal(code, 96)
+
+    case unsafe
+      back false
+
+    save idx, add(idx, 1)
 
   firm lowered, to-lower-case(value)
   flex rest, ''
@@ -426,11 +548,51 @@ task is-valid-url-text, mark private
   case is-absent(rest)
     back false
 
+  # Extract authority stopping at `/`, `?`, or `#`.
+  flex auth-end, rune-count(rest)
   firm slash-at, index-of(rest, '/', 0)
-  flex host, rest
+  firm query-at, index-of(rest, '?', 0)
+  firm hash-at, index-of(rest, '#', 0)
 
-  case is-minimum(slash-at, 0)
-    save host, substring(rest, 0, slash-at)
+  case and(is-minimum(slash-at, 0), is-below(slash-at, auth-end))
+    save auth-end, slash-at
+  case and(is-minimum(query-at, 0), is-below(query-at, auth-end))
+    save auth-end, query-at
+  case and(is-minimum(hash-at, 0), is-below(hash-at, auth-end))
+    save auth-end, hash-at
+
+  firm authority, substring(rest, 0, auth-end)
+
+  case or(is-absent(authority), contains(authority, '@'))
+    back false
+
+  # Strip optional `:port` on non-IPv6 host.
+  flex host, authority
+  firm colon-at, index-of(authority, ':', 0)
+
+  case and(is-minimum(colon-at, 0), not(starts-with(authority, '[')))
+    firm port-part, substring(authority, add(colon-at, 1), rune-count(authority))
+    firm port-len, rune-count(port-part)
+
+    case or(is-equal(port-len, 0), is-above(port-len, 5))
+      back false
+
+    flex port-num, 0
+    flex pi, 0
+
+    walk case, is-below(pi, port-len)
+      firm pc, rune-code-at(port-part, pi)
+
+      case or(is-below(pc, 48), is-above(pc, 57))
+        back false
+
+      save port-num, add(multiply(port-num, 10), subtract(pc, 48))
+      save pi, add(pi, 1)
+
+    case or(is-below(port-num, 1), is-above(port-num, 65535))
+      back false
+
+    save host, substring(authority, 0, colon-at)
 
   case
     or
@@ -440,6 +602,24 @@ task is-valid-url-text, mark private
       contains(host, '..')
 
     back false
+
+  flex hi, 0
+  firm host-len, rune-count(host)
+
+  walk case, is-below(hi, host-len)
+    firm hc, rune-code-at(host, hi)
+    firm host-char-ok
+      or
+        is-valid-domain-label-rune(hc)
+        is-equal(hc, 46)
+        is-equal(hc, 91)
+        is-equal(hc, 93)
+        is-equal(hc, 58)
+
+    case not(host-char-ok)
+      back false
+
+    save hi, add(hi, 1)
 
   back true
 
@@ -518,11 +698,21 @@ task validate-numeric-value, mark private
   take collector, like validation-collector
   like data
 
+  # Always fail closed on NaN so NaN can never silently bypass
+  # min/max/integer comparisons.
+  case not(is-equal(value, value))
+    push-issue(collector, path, 'not_finite', 'expected a valid non-NaN number')
+    back original
+
   case and(validator.require-finite, not(is-finite-decimal(value)))
     push-issue(collector, path, 'not_finite', 'expected a finite number')
     back original
 
   case validator.require-integer
+    case not(is-finite-decimal(value))
+      push-issue(collector, path, 'not_integer', 'expected a finite integer number')
+      back original
+
     firm whole, to-decimal(to-number(value))
 
     case is-unequal(whole, value)
@@ -532,7 +722,7 @@ task validate-numeric-value, mark private
     case some
       take bound
 
-      case is-below(value, bound)
+      case not(is-minimum(value, bound))
         push-issue collector, path, 'too_small'
           'expected number of at least {bound}'
     case none
@@ -542,7 +732,7 @@ task validate-numeric-value, mark private
     case some
       take bound
 
-      case is-above(value, bound)
+      case not(is-maximum(value, bound))
         push-issue collector, path, 'too_big'
           'expected number of at most {bound}'
     case none
@@ -557,7 +747,12 @@ task validate-schema-node
   take input, like data
   take path, like list, like text
   take collector, like validation-collector
+  take depth, like number
   like data
+
+  case is-above(depth, schema-max-recursion-depth)
+    push-issue(collector, path, 'max_depth_exceeded', 'schema validation exceeded maximum nesting depth')
+    back input
 
   sift validator.kind
     case kind-text
@@ -629,7 +824,12 @@ task validate-schema-node
 
                 child-path.push('{index}')
                 validated-items.push
-                  validate-schema-node(elem-schema, item, child-path, collector)
+                  validate-schema-node
+                    bind validator, elem-schema
+                    bind input, item
+                    bind path, child-path
+                    bind collector, collector
+                    bind depth, add(depth, 1)
               miss
                 validated-items.push(item)
 
@@ -658,7 +858,12 @@ task validate-schema-node
               case some
                 take field-value
                 firm checked
-                  validate-schema-node(field-validator, field-value, child-path, collector)
+                  validate-schema-node
+                    bind validator, field-validator
+                    bind input, field-value
+                    bind path, child-path
+                    bind collector, collector
+                    bind depth, add(depth, 1)
 
                 validated-entries.push
                   make data-entry
@@ -687,7 +892,13 @@ task validate-schema-node
         miss
           case is-above(validator.item-schema.length, 0)
             firm inner-schema, get(validator.item-schema, 0)
-            back validate-schema-node(inner-schema, input, path, collector)
+            back
+              validate-schema-node
+                bind validator, inner-schema
+                bind input, input
+                bind path, path
+                bind collector, collector
+                bind depth, add(depth, 1)
 
           back input
 
@@ -695,7 +906,13 @@ task validate-schema-node
       walk validator.union-variants
         take candidate
         firm probe-collector, make validation-collector, bind issues, make list
-        firm probe-result, validate-schema-node(candidate, input, path, probe-collector)
+        firm probe-result
+          validate-schema-node
+            bind validator, candidate
+            bind input, input
+            bind path, path
+            bind collector, probe-collector
+            bind depth, add(depth, 1)
 
         case is-equal(probe-collector.issues.length, 0)
           back probe-result

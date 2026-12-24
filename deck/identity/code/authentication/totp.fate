@@ -12,11 +12,15 @@ mark unstable
 load @fate/base/maybe
   find maybe
 
+load @fate/base/hash
+  find hash
+
 load @fate/base/list
   find list
 
 load @fate/base/bytes
   find from-text
+  find to-text, name bytes-to-text
   find to-byte-list
   find from-byte-list
   find length, name bytes-length
@@ -355,6 +359,16 @@ task verify-totp, mark async
     fall make totp-options
   like boolean
 
+  case
+    or
+      is-maximum(options.period-seconds, 0)
+      is-below(options.skew-windows, 0)
+      is-below(timestamp-seconds, 0)
+      is-below(options.digits, 6)
+      is-above(options.digits, 8)
+
+    back false
+
   firm clean-code, trim(code)
 
   case is-unequal(rune-count(clean-code), options.digits)
@@ -374,6 +388,87 @@ task verify-totp, mark async
     save delta, add(delta, 1)
 
   back matched
+
+# Per-subject replay tracker recording the highest accepted RFC
+# 6238 TOTP time-step so a valid code can never be replayed
+# within its time window or skew band.
+form totp-replay-tracker, mark shared
+  link last-accepted-step
+    like hash
+      like text
+      like number
+
+# Construct an empty `totp-replay-tracker`.
+task make-totp-replay-tracker
+  like totp-replay-tracker
+
+  flex accepted
+    like hash
+      like text
+      like number
+    make hash
+
+  back
+    make totp-replay-tracker
+      bind last-accepted-step, accepted
+
+# Verify a TOTP `code` once for `subject-id` and atomically record
+# the matched time-step so replays of the same or earlier
+# time-steps are unconditionally rejected.
+task verify-totp-once, mark async
+  take tracker, like totp-replay-tracker
+  take subject-id, like text
+  take secret, like bytes
+  take code, like text
+  take timestamp-seconds, like number
+  take options, like totp-options
+    fall make totp-options
+  like boolean
+
+  firm clean-subject, trim(subject-id)
+
+  case
+    or
+      is-absent(clean-subject)
+      is-maximum(options.period-seconds, 0)
+      is-below(options.skew-windows, 0)
+      is-below(timestamp-seconds, 0)
+      is-below(options.digits, 6)
+      is-above(options.digits, 8)
+
+    back false
+
+  firm clean-code, trim(code)
+
+  case is-unequal(rune-count(clean-code), options.digits)
+    back false
+
+  firm base-step, divide(timestamp-seconds, options.period-seconds)
+  flex delta, subtract(0, options.skew-windows)
+  flex matched, false
+  flex matched-step, subtract(0, 1)
+
+  walk case, is-maximum(delta, options.skew-windows)
+    firm step, add(base-step, delta)
+    case is-minimum(step, 0)
+      firm expected
+        generate-hotp(secret, step, options.digits, options.algorithm, wait true)
+      case constant-time-match(expected, clean-code)
+        save matched, true
+        save matched-step, step
+    save delta, add(delta, 1)
+
+  case not(matched)
+    back false
+
+  case tracker.last-accepted-step.has(clean-subject)
+    firm prior-step, tracker.last-accepted-step.get(clean-subject)
+
+    case is-maximum(matched-step, prior-step)
+      back false
+
+  tracker.last-accepted-step.set(clean-subject, matched-step)
+  back true
 
 # RFC 4648 Base32 encode (unpadded uppercase alphabet `A-Z2-7`,
 # standard for `otpauth://` authenticator secrets).
@@ -445,8 +540,52 @@ task base32-decode
 
   back make some, bind value, from-byte-list(out)
 
+# RFC 3986 percent-encoder for `otpauth://` path labels and query
+# components. Encodes every reserved delimiter (`&`, `=`, `?`,
+# `#`, `/`, `:`, `%`, `\`, `+`, whitespace, controls, and
+# non-ASCII bytes) so attacker-controlled issuers or account
+# names can never inject `otpauth://` query parameters.
+task encode-otpauth-component, mark private
+  take value, like text
+  take allow-at-sign, like boolean
+  like text
+
+  firm hex-digits, '0123456789ABCDEF'
+  firm raw-bytes, to-byte-list(from-text(value))
+  flex out, like list, like text
+    make list
+
+  walk raw-bytes
+    take octet
+    firm is-upper, and(is-minimum(octet, 65), is-maximum(octet, 90))
+    firm is-lower, and(is-minimum(octet, 97), is-maximum(octet, 122))
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+    firm is-unreserved
+      or
+        is-equal(octet, 45)
+        is-equal(octet, 46)
+        is-equal(octet, 95)
+        is-equal(octet, 126)
+    firm is-allowed-at, and(allow-at-sign, is-equal(octet, 64))
+
+    fork
+      case or(is-upper, is-lower, is-digit, is-unreserved, is-allowed-at)
+        flex single, like list, like number
+          make list
+        single.push(octet)
+        out.push(bytes-to-text(from-byte-list(single)))
+      miss
+        firm hi, bitwise-and(unsigned-shift-right(octet, 4), 15)
+        firm lo, bitwise-and(octet, 15)
+        firm hi-ch, substring(hex-digits, hi, add(hi, 1))
+        firm lo-ch, substring(hex-digits, lo, add(lo, 1))
+        out.push('%{hi-ch}{lo-ch}')
+
+  back out.join('')
+
 # Format a standard `otpauth://totp/...` provisioning URI for QR
-# codes and authenticator apps.
+# codes and authenticator apps with strict RFC 3986 percent-
+# encoding on both label and query components.
 task format-otpauth-uri
   take issuer, like text
   take account-name, like text
@@ -466,8 +605,8 @@ task format-otpauth-uri
     case totp-sha512
       save alg-label, 'SHA512'
 
-  firm clean-issuer, replace-all(trim(issuer), ' ', '%20')
-  firm clean-account, replace-all(trim(account-name), ' ', '%20')
+  firm clean-issuer, encode-otpauth-component(trim(issuer), false)
+  firm clean-account, encode-otpauth-component(trim(account-name), true)
 
   back
     'otpauth://totp/{clean-issuer}:{clean-account}?secret={secret-b32}&issuer={clean-issuer}&algorithm={alg-label}&digits={options.digits}&period={options.period-seconds}'

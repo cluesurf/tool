@@ -20,6 +20,7 @@ load @fate/base/hash
   find hash
 
 load @fate/base/text
+  find rune-count
   find to-lower-case
   find trim
 
@@ -109,7 +110,28 @@ task make-scim-directory
       bind group-mappings, mappings
       bind workspace-cursors, cursors
 
-# Register a mapping from a SCIM group display name to a
+# Build a collision-free tenant-scoped storage key for
+# `(workspace-identifier, external-identifier)` so distinct
+# workspaces can never collide or deprovision across tenants.
+task scim-tenant-user-key, mark private
+  take workspace-identifier, like text
+  take external-identifier, like text
+  like text
+
+  firm clean-ws, trim(workspace-identifier)
+  firm clean-ext, trim(external-identifier)
+  back '{rune-count(clean-ws)}:{clean-ws}|{clean-ext}'
+
+# Build a collision-free tenant-scoped group mapping key.
+task scim-tenant-group-key, mark private
+  take workspace-identifier, like text
+  take clean-group-name, like text
+  like text
+
+  firm clean-ws, trim(workspace-identifier)
+  back 'ws:{rune-count(clean-ws)}:{clean-ws}|{clean-group-name}'
+
+# Register a global mapping from a SCIM group display name to a
 # `workspace-role`.
 task map-scim-group-role
   take directory, like scim-directory
@@ -125,6 +147,29 @@ task map-scim-group-role
       bind expected, 'non-empty SCIM group name'
 
   directory.group-mappings.set(clean-name, role)
+
+# Register a workspace-scoped mapping from a SCIM group display
+# name to a `workspace-role`, isolating tenant group names.
+task map-scim-workspace-group-role
+  take directory, like scim-directory
+  take workspace-identifier, like text
+  take scim-group-name, like text
+  take role, like workspace-role
+  like void
+
+  firm clean-ws, trim(workspace-identifier)
+  firm clean-name, to-lower-case(trim(scim-group-name))
+
+  case is-absent(clean-ws)
+    halt defect
+      bind thing, 'workspace-identifier'
+      bind expected, 'non-empty workspace identifier'
+  case is-absent(clean-name)
+    halt defect
+      bind thing, 'scim-group-name'
+      bind expected, 'non-empty SCIM group name'
+
+  directory.group-mappings.set(scim-tenant-group-key(clean-ws, clean-name), role)
 
 # Resolve the highest-privilege `workspace-role` granted by
 # `groups` under `directory.group-mappings` (defaulting to
@@ -150,8 +195,44 @@ task resolve-scim-effective-role
 
   back best-role
 
+# Resolve the highest-privilege `workspace-role` for `groups`
+# within `workspace-identifier`, preferring workspace-scoped
+# mappings before falling back to global group mappings.
+task resolve-scim-workspace-effective-role
+  take directory, like scim-directory
+  take workspace-identifier, like text
+  take groups, like list, like text
+  like workspace-role
+
+  flex best-role, make role-viewer
+  flex best-rank, workspace-role-rank(best-role)
+
+  walk groups
+    take raw-group
+    firm clean-group, to-lower-case(trim(raw-group))
+    firm scoped-key, scim-tenant-group-key(workspace-identifier, clean-group)
+
+    fork
+      case directory.group-mappings.has(scoped-key)
+        firm candidate, directory.group-mappings.get(scoped-key)
+        firm rank, workspace-role-rank(candidate)
+
+        case is-above(rank, best-rank)
+          save best-role, candidate
+          save best-rank, rank
+      miss
+        case directory.group-mappings.has(clean-group)
+          firm candidate, directory.group-mappings.get(clean-group)
+          firm rank, workspace-role-rank(candidate)
+
+          case is-above(rank, best-rank)
+            save best-role, candidate
+            save best-rank, rank
+
+  back best-role
+
 # Apply one SCIM 2.0 delta page to both `scim` and
-# `memberships`.
+# `memberships`, strictly isolating user records per workspace.
 #
 # - Active users not yet in `memberships` are provisioned with their highest
 #   mapped group role.
@@ -178,7 +259,9 @@ task sync-scim-delta-page
 
   walk page.users
     take user
-    scim.users-by-external-identifier.set(user.external-identifier, user)
+    firm tenant-user-key
+      scim-tenant-user-key(page.workspace-identifier, user.external-identifier)
+    scim.users-by-external-identifier.set(tenant-user-key, user)
 
     firm existing
       read-membership(memberships, page.workspace-identifier, user.account-identifier)
@@ -199,7 +282,8 @@ task sync-scim-delta-page
           case none
             save unchanged, add(unchanged, 1)
       miss
-        firm target-role, resolve-scim-effective-role(scim, user.groups)
+        firm target-role
+          resolve-scim-workspace-effective-role(scim, page.workspace-identifier, user.groups)
 
         sift existing
           case none
@@ -237,8 +321,29 @@ task sync-scim-delta-page
       bind unchanged-count, unchanged
       bind next-cursor, page.next-cursor
 
-# Immediately deprovision one SCIM user by `external-identifier`
-# and revoke their active membership in `workspace-identifier`.
+# Look up a tenant-scoped SCIM user record for
+# `(workspace-identifier, external-identifier)`.
+task read-scim-user
+  take scim, like scim-directory
+  take workspace-identifier, like text
+  take external-identifier, like text
+  like maybe, like scim-user-record
+
+  case or(is-absent(trim(workspace-identifier)), is-absent(trim(external-identifier)))
+    back make none
+
+  firm tenant-user-key
+    scim-tenant-user-key(workspace-identifier, external-identifier)
+
+  fork
+    case scim.users-by-external-identifier.has(tenant-user-key)
+      back make some, bind value, scim.users-by-external-identifier.get(tenant-user-key)
+    miss
+      back make none
+
+# Immediately deprovision one SCIM user strictly within
+# `workspace-identifier` by `external-identifier` and revoke
+# their active membership in that workspace.
 task deprovision-scim-user
   take scim, like scim-directory
   take memberships, like membership-directory
@@ -247,10 +352,16 @@ task deprovision-scim-user
   take now-seconds, like number
   like boolean
 
-  case not(scim.users-by-external-identifier.has(external-identifier))
+  case or(is-absent(trim(workspace-identifier)), is-absent(trim(external-identifier)))
     back false
 
-  firm existing, scim.users-by-external-identifier.get(external-identifier)
+  firm tenant-user-key
+    scim-tenant-user-key(workspace-identifier, external-identifier)
+
+  case not(scim.users-by-external-identifier.has(tenant-user-key))
+    back false
+
+  firm existing, scim.users-by-external-identifier.get(tenant-user-key)
   firm deactivated
     make scim-user-record
       bind external-identifier, existing.external-identifier
@@ -260,7 +371,7 @@ task deprovision-scim-user
       bind active, false
       bind groups, existing.groups
 
-  scim.users-by-external-identifier.set(external-identifier, deactivated)
+  scim.users-by-external-identifier.set(tenant-user-key, deactivated)
   revoke-membership memberships
     workspace-identifier
     existing.account-identifier

@@ -14,6 +14,44 @@ mod rust_http {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
 
+    const HTTP_HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+    const HTTP_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    const HTTP_MAX_HEADER_BUFFER_BYTES: usize = 64 * 1024;
+    const WS_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+    const WS_MAX_FRAME_BYTES: usize = 1024 * 1024;
+    const WS_MAX_WRITE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
+    fn connection_has_upgrade_token(headers: &hyper::HeaderMap) -> bool {
+        headers.get_all(hyper::header::CONNECTION).iter().any(|val| {
+            val.to_str().ok().is_some_and(|text| {
+                text.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        })
+    }
+
+    fn is_valid_rfc6455_key(raw: &str) -> bool {
+        let bytes = raw.as_bytes();
+        if bytes.len() != 24 || bytes[22] != b'=' || bytes[23] != b'=' {
+            return false;
+        }
+        for &b in &bytes[..22] {
+            let ok = b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+            if !ok {
+                return false;
+            }
+        }
+        matches!(bytes[21], b'A' | b'Q' | b'g' | b'w')
+    }
+
+    fn default_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+        let mut cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+        cfg.max_message_size = Some(WS_MAX_MESSAGE_BYTES);
+        cfg.max_frame_size = Some(WS_MAX_FRAME_BYTES);
+        cfg.max_write_buffer_size = WS_MAX_WRITE_BUFFER_BYTES;
+        cfg
+    }
+
     struct TermChunkStream {
         rx: tokio::sync::mpsc::Receiver<(bytes::Bytes, tokio::sync::OwnedSemaphorePermit)>,
         _drop_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -220,14 +258,64 @@ mod rust_http {
                                             .get(hyper::header::UPGRADE)
                                             .and_then(|v| v.to_str().ok())
                                             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+                                        let ws_has_conn_upgrade = connection_has_upgrade_token(req.headers());
+                                        let ws_version = req
+                                            .headers()
+                                            .get("sec-websocket-version")
+                                            .and_then(|v| v.to_str().ok())
+                                            .map(|s| s.trim().to_string());
                                         let ws_key = req
                                             .headers()
                                             .get("sec-websocket-key")
                                             .and_then(|v| v.to_str().ok())
-                                            .map(|s| s.to_string());
+                                            .map(|s| s.trim().to_string());
+                                        let ws_has_host = req
+                                            .headers()
+                                            .get(hyper::header::HOST)
+                                            .and_then(|v| v.to_str().ok())
+                                            .is_some_and(|s| !s.trim().is_empty());
+                                        let ws_valid_method_version = *req.method() == hyper::Method::GET
+                                            && req.version() == hyper::Version::HTTP_11;
                                         let header_rc = Rc::new(RefCell::new(header_map));
                                         if is_ws_upgrade {
-                                            if let Some(client_key) = ws_key {
+                                            if ws_version.as_deref() != Some("13") {
+                                                let reply = hyper::Response::builder()
+                                                    .status(hyper::StatusCode::UPGRADE_REQUIRED)
+                                                    .header("sec-websocket-version", "13")
+                                                    .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                                    .body(http_body_util::Either::Left(http_body_util::Full::new(
+                                                        bytes::Bytes::from_static(b"websocket version 13 required"),
+                                                    )))
+                                                    .unwrap_or_else(|_| {
+                                                        hyper::Response::new(http_body_util::Either::Left(
+                                                            http_body_util::Full::new(bytes::Bytes::new()),
+                                                        ))
+                                                    });
+                                                return Ok::<_, std::convert::Infallible>(reply);
+                                            }
+                                            let valid_key = ws_key
+                                                .as_deref()
+                                                .filter(|k| is_valid_rfc6455_key(k))
+                                                .map(|k| k.to_string());
+                                            if !ws_valid_method_version
+                                                || !ws_has_conn_upgrade
+                                                || !ws_has_host
+                                                || valid_key.is_none()
+                                            {
+                                                let reply = hyper::Response::builder()
+                                                    .status(hyper::StatusCode::BAD_REQUEST)
+                                                    .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                                    .body(http_body_util::Either::Left(http_body_util::Full::new(
+                                                        bytes::Bytes::from_static(b"invalid websocket handshake"),
+                                                    )))
+                                                    .unwrap_or_else(|_| {
+                                                        hyper::Response::new(http_body_util::Either::Left(
+                                                            http_body_util::Full::new(bytes::Bytes::new()),
+                                                        ))
+                                                    });
+                                                return Ok::<_, std::convert::Infallible>(reply);
+                                            }
+                                            if let Some(client_key) = valid_key {
                                                 if let Maybe::Some { value: ws_upgrade } =
                                                     req_ws_matcher(req_ws_list.clone(), path.clone())
                                                 {
@@ -265,7 +353,7 @@ mod rust_http {
                                                                 tokio_tungstenite::WebSocketStream::from_raw_socket(
                                                                     ws_io,
                                                                     tokio_tungstenite::tungstenite::protocol::Role::Server,
-                                                                    None,
+                                                                    Some(default_ws_config()),
                                                                 )
                                                                 .await;
                                                             let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<
@@ -419,26 +507,48 @@ mod rust_http {
                                             let mut incoming_body = req.into_body();
                                             let mut too_large = false;
                                             let mut body_read_failed = false;
-                                            while let Some(frame_res) =
-                                                http_body_util::BodyExt::frame(&mut incoming_body).await
-                                            {
-                                                match frame_res {
-                                                    Ok(frame) => {
-                                                        if let Some(data) = frame.data_ref() {
-                                                            if req_max_wire > 0
-                                                                && body_bytes.len().saturating_add(data.len()) > req_max_wire
-                                                            {
-                                                                too_large = true;
-                                                                break;
+                                            let mut body_timed_out = false;
+                                            let read_outcome = tokio::time::timeout(HTTP_BODY_READ_TIMEOUT, async {
+                                                while let Some(frame_res) =
+                                                    http_body_util::BodyExt::frame(&mut incoming_body).await
+                                                {
+                                                    match frame_res {
+                                                        Ok(frame) => {
+                                                            if let Some(data) = frame.data_ref() {
+                                                                if req_max_wire > 0
+                                                                    && body_bytes.len().saturating_add(data.len()) > req_max_wire
+                                                                {
+                                                                    too_large = true;
+                                                                    break;
+                                                                }
+                                                                body_bytes.extend_from_slice(data);
                                                             }
-                                                            body_bytes.extend_from_slice(data);
+                                                        }
+                                                        Err(_) => {
+                                                            body_read_failed = true;
+                                                            break;
                                                         }
                                                     }
-                                                    Err(_) => {
-                                                        body_read_failed = true;
-                                                        break;
-                                                    }
                                                 }
+                                            })
+                                            .await;
+                                            if read_outcome.is_err() {
+                                                body_timed_out = true;
+                                            }
+                                            if body_timed_out {
+                                                let reply = hyper::Response::builder()
+                                                    .status(hyper::StatusCode::REQUEST_TIMEOUT)
+                                                    .header(hyper::header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                                                    .header(hyper::header::CONNECTION, "close")
+                                                    .body(http_body_util::Either::Left(http_body_util::Full::new(
+                                                        bytes::Bytes::from_static(b"request body timeout"),
+                                                    )))
+                                                    .unwrap_or_else(|_| {
+                                                        hyper::Response::new(http_body_util::Either::Left(
+                                                            http_body_util::Full::new(bytes::Bytes::new()),
+                                                        ))
+                                                    });
+                                                return Ok::<_, std::convert::Infallible>(reply);
                                             }
                                             if body_read_failed {
                                                 let reply = hyper::Response::builder()
@@ -651,6 +761,9 @@ mod rust_http {
                                     }
                                 });
                                 let _ = hyper::server::conn::http1::Builder::new()
+                                    .timer(hyper_util::rt::TokioTimer::new())
+                                    .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+                                    .max_buf_size(HTTP_MAX_HEADER_BUFFER_BYTES)
                                     .serve_connection(io, svc)
                                     .with_upgrades()
                                     .await;
@@ -724,7 +837,15 @@ mod rust_http {
                                             .unwrap_or_else(|_| hyper::Response::new(http_body_util::Full::new(bytes::Bytes::new())));
                                         Ok::<_, std::convert::Infallible>(reply)
                                     });
-                                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+                                    let _ = tokio::time::timeout(
+                                        HTTP_BODY_READ_TIMEOUT,
+                                        hyper::server::conn::http1::Builder::new()
+                                            .timer(hyper_util::rt::TokioTimer::new())
+                                            .header_read_timeout(HTTP_HEADER_READ_TIMEOUT)
+                                            .max_buf_size(HTTP_MAX_HEADER_BUFFER_BYTES)
+                                            .serve_connection(io, svc),
+                                    )
+                                    .await;
                                     let prev = req_in_flight.fetch_sub(1, Ordering::SeqCst);
                                     if prev <= 1 {
                                         let _g = req_idle.0.lock().ok();

@@ -2,6 +2,9 @@
 # builders, and deterministic in-memory property graph store.
 mark stable
 
+load @fate/base/exception
+  find defect
+
 load @fate/base/hash
   find hash
 
@@ -11,6 +14,8 @@ load @fate/base/list
 
 load @fate/base/text
   find replace-all
+  find rune-code-at
+  find rune-count
 
 # Connection configuration for a Neo4j Bolt endpoint.
 form neo4j-connection
@@ -27,10 +32,109 @@ form neo4j-connection
   link use-tls, like boolean
     fall false
 
+# Return whether `value` contains any ASCII control character
+# (`0x00..0x1F` or `0x7F`, including NUL, CR, and LF).
+task has-cypher-control-rune, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(value, index)
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Return whether `name` is a strict ASCII Cypher identifier
+# matching `^[A-Za-z_][A-Za-z0-9_]*$`.
+task is-valid-cypher-identifier
+  take name, like text
+  like boolean
+
+  firm total, rune-count(name)
+
+  case or(is-equal(total, 0), is-above(total, 128))
+    back false
+
+  firm first, rune-code-at(name, 0)
+  firm first-ok
+    or
+      and is-minimum(first, 65), is-maximum(first, 90)
+      and is-minimum(first, 97), is-maximum(first, 122)
+      is-equal(first, 95)
+
+  case not(first-ok)
+    back false
+
+  flex index, 1
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(name, index)
+    firm char-ok
+      or
+        and is-minimum(code, 65), is-maximum(code, 90)
+        and is-minimum(code, 97), is-maximum(code, 122)
+        and is-minimum(code, 48), is-maximum(code, 57)
+        is-equal(code, 95)
+
+    case not(char-ok)
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Halt with `defect` when `name` is not a valid Cypher
+# identifier.
+task assert-cypher-identifier, mark private
+  take name, like text
+  take role, like text
+
+  case not(is-valid-cypher-identifier(name))
+    halt defect
+      bind thing, role
+      bind expected, 'ASCII Cypher identifier matching [A-Za-z_][A-Za-z0-9_]*'
+
+# Return whether `value` is safe as a Bolt URI host segment.
+task assert-valid-neo4j-segment, mark private
+  take value, like text
+  take role, like text
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(value, index)
+    firm forbidden
+      or
+        is-maximum(code, 32)
+        is-equal(code, 127)
+        is-equal(code, 64)
+        is-equal(code, 47)
+        is-equal(code, 63)
+        is-equal(code, 35)
+        is-equal(code, 92)
+
+    case forbidden
+      halt defect
+        bind thing, role
+        bind expected, 'URI-safe Neo4j connection segment without delimiters or control bytes'
+
+    save index, add(index, 1)
+
 # Build a Bolt URI (`bolt://` or `bolt+s://`) from a `neo4j-connection`.
 task build-neo4j-url
   take connection, like neo4j-connection
   like text
+
+  assert-valid-neo4j-segment(connection.host, 'neo4j-host')
+  assert-valid-neo4j-segment(connection.database, 'neo4j-database')
 
   flex scheme, 'bolt'
 
@@ -42,20 +146,43 @@ task build-neo4j-url
 
   back '{scheme}://{connection.host}:{connection.port}'
 
-# Backtick-escape a Cypher identifier.
+# Backtick-escape a Cypher identifier, rejecting control characters.
 task quote-cypher-identifier
   take name, like text
   like text
 
+  case or(is-absent(name), has-cypher-control-rune(name))
+    halt defect
+      bind thing, 'cypher-identifier'
+      bind expected, 'non-empty Cypher identifier without control characters'
+
   firm escaped, replace-all(name, '`', '``')
   back '`{escaped}`'
 
-# Escape single quotes inside a Cypher string literal.
-task escape-cypher-literal, mark private
+# Escape backslashes, single quotes, and control sequences inside a
+# Cypher string literal, escaping `\` strictly before `'` and
+# rejecting NUL bytes.
+task escape-cypher-literal
   take value, like text
   like text
 
-  back replace-all(value, '\'', '\\\'')
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-equal(rune-code-at(value, index), 0)
+      halt defect
+        bind thing, 'cypher-literal'
+        bind expected, 'Cypher string literal without NUL bytes'
+
+    save index, add(index, 1)
+
+  flex escaped, replace-all(value, '\\', '\\\\')
+  save escaped, replace-all(escaped, '\'', '\\\'')
+  save escaped, replace-all(escaped, '\r', '\\r')
+  save escaped, replace-all(escaped, '\n', '\\n')
+  save escaped, replace-all(escaped, '\t', '\\t')
+  back escaped
 
 # Build a parameterized Cypher `CREATE` node statement.
 task cypher-create-node
@@ -64,6 +191,11 @@ task cypher-create-node
   take key-property, like text
   take key-param, like text
   like text
+
+  assert-cypher-identifier(variable, 'cypher-variable')
+  assert-cypher-identifier(label, 'cypher-label')
+  assert-cypher-identifier(key-property, 'cypher-property')
+  assert-cypher-identifier(key-param, 'cypher-parameter')
 
   firm quoted-label, quote-cypher-identifier(label)
   firm quoted-key, quote-cypher-identifier(key-property)
@@ -77,6 +209,11 @@ task cypher-match-node
   take key-property, like text
   take key-param, like text
   like text
+
+  assert-cypher-identifier(variable, 'cypher-variable')
+  assert-cypher-identifier(label, 'cypher-label')
+  assert-cypher-identifier(key-property, 'cypher-property')
+  assert-cypher-identifier(key-param, 'cypher-parameter')
 
   firm quoted-label, quote-cypher-identifier(label)
   firm quoted-key, quote-cypher-identifier(key-property)
@@ -92,6 +229,12 @@ task cypher-create-relationship
   take to-label, like text
   take to-key, like text
   like text
+
+  assert-cypher-identifier(from-label, 'cypher-from-label')
+  assert-cypher-identifier(from-key, 'cypher-from-key')
+  assert-cypher-identifier(rel-type, 'cypher-relationship-type')
+  assert-cypher-identifier(to-label, 'cypher-to-label')
+  assert-cypher-identifier(to-key, 'cypher-to-key')
 
   firm quoted-from-label, quote-cypher-identifier(from-label)
   firm quoted-from-key, quote-cypher-identifier(from-key)
@@ -113,6 +256,10 @@ task cypher-create-unique-constraint
     fall true
   like text
 
+  assert-cypher-identifier(constraint-name, 'cypher-constraint-name')
+  assert-cypher-identifier(label, 'cypher-label')
+  assert-cypher-identifier(property, 'cypher-property')
+
   firm quoted-name, quote-cypher-identifier(constraint-name)
   firm quoted-label, quote-cypher-identifier(label)
   firm quoted-property, quote-cypher-identifier(property)
@@ -130,6 +277,7 @@ task cypher-drop-constraint
     fall true
   like text
 
+  assert-cypher-identifier(constraint-name, 'cypher-constraint-name')
   firm quoted-name, quote-cypher-identifier(constraint-name)
 
   case safe
@@ -145,6 +293,10 @@ task cypher-create-index
   take safe, like boolean
     fall true
   like text
+
+  assert-cypher-identifier(index-name, 'cypher-index-name')
+  assert-cypher-identifier(label, 'cypher-label')
+  assert-cypher-identifier(property, 'cypher-property')
 
   firm quoted-name, quote-cypher-identifier(index-name)
   firm quoted-label, quote-cypher-identifier(label)
@@ -163,6 +315,7 @@ task cypher-drop-index
     fall true
   like text
 
+  assert-cypher-identifier(index-name, 'cypher-index-name')
   firm quoted-name, quote-cypher-identifier(index-name)
 
   case safe
@@ -228,6 +381,8 @@ form neo4j-store, mark shared
         like text
     like graph-node
 
+    assert-cypher-identifier(label, 'cypher-label')
+    firm quoted-label, quote-cypher-identifier(label)
     firm existed, self.nodes.has(identifier)
     firm node
       make graph-node
@@ -239,10 +394,8 @@ form neo4j-store, mark shared
     case not(existed)
       self.node-order.push(identifier)
 
-    firm quoted-label, quote-cypher-identifier(label)
-    firm escaped-identifier, escape-cypher-literal(identifier)
     firm statement
-      'CREATE (node:{quoted-label} \{identifier: \'{escaped-identifier}\'\})'
+      'CREATE (node:{quoted-label} \{identifier: $identifier\})'
     self.executed-cypher.push(statement)
     back node
 
@@ -313,6 +466,8 @@ form neo4j-store, mark shared
         like text
     like graph-edge
 
+    assert-cypher-identifier(relationship-type, 'cypher-relationship-type')
+    firm quoted-relationship, quote-cypher-identifier(relationship-type)
     firm edge-number, self.next-edge-number
     save self.next-edge-number, add(edge-number, 1)
     firm edge-identifier, 'edge-{edge-number}'
@@ -324,11 +479,8 @@ form neo4j-store, mark shared
         bind relationship-type, relationship-type
         bind properties, properties
     self.edges.push(edge)
-    firm quoted-relationship, quote-cypher-identifier(relationship-type)
-    firm escaped-from, escape-cypher-literal(from-identifier)
-    firm escaped-to, escape-cypher-literal(to-identifier)
-    firm match-head, 'MATCH (a \{identifier: \'{escaped-from}\'\}), '
-    firm match-tail, '(b \{identifier: \'{escaped-to}\'\}) '
+    firm match-head, 'MATCH (a \{identifier: $fromIdentifier\}), '
+    firm match-tail, '(b \{identifier: $toIdentifier\}) '
     firm create-part, 'CREATE (a)-[:{quoted-relationship}]->(b)'
     self.executed-cypher.push('{match-head}{match-tail}{create-part}')
     back edge

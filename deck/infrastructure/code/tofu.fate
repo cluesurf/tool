@@ -7,6 +7,14 @@
 # is always required before applying or destroying infrastructure.
 mark stable
 
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/exception
+  find defect
+
 load @fate/base/file
   find write-options
   find write-text
@@ -48,6 +56,10 @@ load @fate/base/result
   find result
 
 load @fate/base/text
+  find contains
+  find lower
+  find split
+  find starts-with
   find trim
 
 load ./stack
@@ -239,19 +251,130 @@ form tofu-action
   case tofu-destroy
   case tofu-output-json
 
+# True when `value` contains any ASCII control character (`< 32` or `127`).
+task has-control-character, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 32), is-equal(code-point, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# True when `raw-path` contains any `..` traversal path segment.
+task has-parent-traversal, mark private
+  take raw-path, like text
+  like boolean
+
+  firm segments, split(raw-path, '/')
+  flex index, 0
+
+  walk case, is-below(index, segments.length)
+    case is-equal(get(segments, index), '..')
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Validate an OpenTofu CLI path or plan argument, rejecting
+# leading `-` option injection (including `-auto-approve`, `-y`,
+# `--yes`), NUL/CR/LF/control bytes, backslashes, and `..`
+# traversal segments.
+task validate-tofu-path-argument
+  take label, like text
+  take raw-value, like text
+  take allow-absolute, like boolean
+  like result
+    like text
+    like text
+
+  firm trimmed, trim(raw-value)
+
+  case is-absent(trimmed)
+    back make okay, bind value, ''
+
+  case has-control-character(raw-value)
+    back make error, bind value, '{label} must not contain NUL, newline, or control characters'
+
+  case contains(trimmed, '\\')
+    back make error, bind value, '{label} must not contain backslash separators'
+
+  case starts-with(trimmed, '-')
+    back make error, bind value, '{label} must not start with "-" (option injection rejected)'
+
+  case has-parent-traversal(trimmed)
+    back make error, bind value, '{label} must not contain ".." path traversal segments'
+
+  case and(not(allow-absolute), starts-with(trimmed, '/'))
+    back make error, bind value, '{label} must be a relative path inside the working directory'
+
+  back make okay, bind value, trimmed
+
+# Assert the safety invariant that no assembled OpenTofu CLI
+# argument ever contains `-auto-approve`, `--auto-approve`, `-y`,
+# `--yes`, or control characters.
+task assert-no-auto-approve-argv
+  take arguments, like list, like text
+  like void
+
+  walk arguments
+    take argument
+
+    case has-control-character(argument)
+      halt defect
+        bind thing, 'tofu-arguments'
+        bind expected, 'OpenTofu CLI argument without control characters'
+
+    firm lowered, lower(trim(argument))
+
+    case
+      or
+        is-equal(lowered, '-auto-approve')
+        is-equal(lowered, '--auto-approve')
+        starts-with(lowered, '-auto-approve=')
+        starts-with(lowered, '--auto-approve=')
+        is-equal(lowered, '-y')
+        is-equal(lowered, '--yes')
+
+      halt defect
+        bind thing, 'tofu-arguments'
+        bind expected, 'human-reviewed OpenTofu arguments without auto-approve flags'
+
 # Build a safe OpenTofu CLI argument array for `action` in
-# `working-directory`. Never emits `-auto-approve`, `-y`, or
-# `--yes`.
-task build-tofu-arguments
+# `working-directory`, returning a typed `error` on leading `-`,
+# NUL/newline, or `..` traversal in any path argument.
+task build-tofu-arguments-safe
   take action, like tofu-action
   take working-directory, like text
-  like list, like text
+  like result
+    like list, like text
+    like text
+
+  firm checked-dir, validate-tofu-path-argument('working-directory', working-directory, true)
+  firm safe-dir
+    sift checked-dir
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make error, bind value, reason
 
   flex arguments, like list, like text
     make list
 
-  case is-unequal(trim(working-directory), '')
-    arguments.push('-chdir={working-directory}')
+  case is-present(safe-dir)
+    arguments.push('-chdir={safe-dir}')
 
   sift action
     case tofu-init
@@ -262,28 +385,82 @@ task build-tofu-arguments
       arguments.push('-json')
 
     case tofu-plan
+      firm checked-out, validate-tofu-path-argument('out-file', out-file, false)
+      firm safe-out
+        sift checked-out
+          case okay
+            take value
+            value
+          case error
+            take reason
+            back make error, bind value, reason
+
       arguments.push('plan')
       arguments.push('-input=false')
 
-      case is-unequal(trim(out-file), '')
-        arguments.push('-out={out-file}')
+      case is-present(safe-out)
+        arguments.push('-out={safe-out}')
 
     case tofu-show-plan-json
+      firm checked-plan, validate-tofu-path-argument('plan-file', plan-file, false)
+      firm safe-plan
+        sift checked-plan
+          case okay
+            take value
+            value
+          case error
+            take reason
+            back make error, bind value, reason
+
+      case is-absent(safe-plan)
+        back make error, bind value, 'plan-file must not be empty for tofu show -json'
+
       arguments.push('show')
       arguments.push('-json')
-      arguments.push(plan-file)
+      arguments.push(safe-plan)
+
     case tofu-apply
+      firm checked-plan, validate-tofu-path-argument('plan-file', plan-file, false)
+      firm safe-plan
+        sift checked-plan
+          case okay
+            take value
+            value
+          case error
+            take reason
+            back make error, bind value, reason
+
       arguments.push('apply')
 
-      case is-unequal(trim(plan-file), '')
-        arguments.push(plan-file)
+      case is-present(safe-plan)
+        arguments.push(safe-plan)
+
     case tofu-destroy
       arguments.push('destroy')
     case tofu-output-json
       arguments.push('output')
       arguments.push('-json')
 
-  back arguments
+  assert-no-auto-approve-argv(arguments)
+  back make okay, bind value, arguments
+
+# Build a safe OpenTofu CLI argument array for `action` in
+# `working-directory`. Halts with `defect` on option injection,
+# traversal, or any auto-approve flag.
+task build-tofu-arguments
+  take action, like tofu-action
+  take working-directory, like text
+  like list, like text
+
+  sift build-tofu-arguments-safe(action, working-directory)
+    case okay
+      take arguments
+      back arguments
+    case error
+      take reason
+      halt defect
+        bind thing, 'tofu-arguments'
+        bind expected, reason
 
 # Classification of a single resource change in an OpenTofu
 # plan.
@@ -485,8 +662,36 @@ task write-stack-to-disk, mark async
     like text
     like text
 
+  firm checked-dir, validate-tofu-path-argument('output-directory', output-directory, true)
+
+  sift checked-dir
+    case error
+      take reason
+      back make error, bind value, reason
+    case okay
+      take ignored
+      read ignored
+
+  firm checked-file, validate-tofu-path-argument('file-name', file-name, false)
+  firm safe-file-name
+    sift checked-file
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make error, bind value, reason
+
+  case
+    or
+      is-absent(safe-file-name)
+      contains(safe-file-name, '/')
+      contains(safe-file-name, '\\')
+
+    back make error, bind value, 'file-name must be a single non-empty filename without directory separators'
+
   firm compiled, compile-tofu-json(stack)
-  firm output-path, path-join(output-directory, file-name)
+  firm output-path, path-join(output-directory, safe-file-name)
   firm options
     make write-options
       bind create-directories, true
@@ -499,7 +704,7 @@ task write-stack-to-disk, mark async
     case error
       back make error, bind value, 'failed to write stack file: {output-path}'
 
-# Execute one OpenTofu CLI action using `build-tofu-arguments`.
+# Execute one OpenTofu CLI action using `build-tofu-arguments-safe`.
 # Never passes `-auto-approve`, `-y`, or `--yes`.
 task execute-tofu-action, mark async
   mark private
@@ -511,7 +716,26 @@ task execute-tofu-action, mark async
     like tofu-command-result
     like text
 
-  firm arguments, build-tofu-arguments(action, working-directory)
+  firm clean-binary, trim(binary-path)
+
+  case
+    or
+      is-absent(clean-binary)
+      has-control-character(binary-path)
+      starts-with(clean-binary, '-')
+
+    back make error, bind value, 'invalid OpenTofu binary path'
+
+  firm args-outcome, build-tofu-arguments-safe(action, working-directory)
+  firm arguments
+    sift args-outcome
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back make error, bind value, reason
+
   flex empty-environment
     like hash
       like text
@@ -520,9 +744,11 @@ task execute-tofu-action, mark async
 
   fork
     mark unsafe
+    assert-no-auto-approve-argv(arguments)
+
     firm process-result
       run-subprocess
-        bind command, binary-path
+        bind command, clean-binary
         bind argument-list, arguments
         bind directory, ''
         bind environment, empty-environment

@@ -59,9 +59,17 @@ load @fate/base/calendar/civil
 load @fate/base/network/http
   find request
 
+load @fate/base/confined-directory
+  find normalize-confined-path
+  find open-confined-directory
+  find read-confined-text
+  find resolve-confined-path
+  find write-confined-text
+
 load @fate/base/file/blocking
   find read, name read-file-text
   find exists, name file-exists
+  find try-path-kind-name
   find write-path
 
 load @fate/base/file/directory
@@ -73,6 +81,9 @@ load @fate/base/file/remove
 
 load @fate/base/exception
   find defect
+
+load @tool/network/http/native/security
+  find is-private-or-local-host
 
 load ./storage
   find normalize-object-key
@@ -515,12 +526,83 @@ task extract-endpoint-host, mark private
 
   back rest
 
+# Extract bare hostname (without optional `:port`) from a host authority.
+task extract-bare-endpoint-hostname, mark private
+  take authority, like text
+  like text
+
+  flex host, trim(authority)
+
+  case starts-with(host, '[')
+    firm bracket-parts, split(host, ']')
+
+    case is-above(bracket-parts.length, 0)
+      back '{bracket-parts.get(0)}]'
+
+    back host
+
+  firm colon-parts, split(host, ':')
+
+  case is-above(colon-parts.length, 0)
+    back colon-parts.get(0)
+
+  back host
+
+# Validate an S3/R2/GCS endpoint URL against SSRF, non-HTTPS schemes,
+# userinfo smuggling, query/fragment injection, and private/metadata IPs.
+task validate-s3-endpoint-url
+  take endpoint-url, like text
+  like result
+    like text
+    like text
+
+  firm trimmed, trim(endpoint-url)
+
+  case is-absent(trimmed)
+    back make error, bind value, 'empty-endpoint-url'
+
+  firm total, rune-count(trimmed)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(trimmed, index)
+
+    case
+      or
+        is-maximum(code, 32)
+        is-equal(code, 127)
+        is-equal(code, 64)
+        is-equal(code, 63)
+        is-equal(code, 35)
+        is-equal(code, 92)
+
+      back make error, bind value, 'invalid-endpoint-url-character'
+
+    save index, add(index, 1)
+
+  firm lowered, to-lower-case(trimmed)
+
+  case not(starts-with(lowered, 'https://'))
+    back make error, bind value, 'https-required-for-s3-endpoint'
+
+  firm authority, extract-endpoint-host(trimmed)
+
+  case is-absent(authority)
+    back make error, bind value, 'missing-endpoint-host'
+
+  firm hostname, extract-bare-endpoint-hostname(authority)
+
+  case is-private-or-local-host(hostname)
+    back make error, bind value, 'ssrf-blocked-s3-endpoint'
+
+  back make okay, bind value, trimmed
+
 # Extract URL scheme (`https` or `http`) from an endpoint URL.
 task extract-endpoint-scheme, mark private
   take endpoint-url, like text
   like text
 
-  case starts-with(trim(endpoint-url), 'http://')
+  case starts-with(to-lower-case(trim(endpoint-url)), 'http://')
     back 'http'
 
   back 'https'
@@ -632,6 +714,17 @@ form s3-client
     take now-seconds, like number
     like object-transport-result
 
+    sift validate-s3-endpoint-url(self.endpoint-url)
+      case error
+        take reason
+        back
+          make transport-failed
+            bind status-code, 0
+            bind reason, reason
+      case okay
+        take safe-endpoint
+        read safe-endpoint
+
     sift normalize-object-key(raw-key)
       case key-invalid
         take reason
@@ -653,8 +746,9 @@ form s3-client
                 bind reason, reason
           case okay
             take signed
+            firm canonical-uri, sigv4-uri-encode(self.object-path(normalized-key), false)
             firm target-url
-              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{self.object-path(normalized-key)}'
+              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{canonical-uri}'
             flex answer-status, 0
             flex answer-body, ''
             flex answer-etag, ''
@@ -698,6 +792,17 @@ form s3-client
     take now-seconds, like number
     like object-transport-result
 
+    sift validate-s3-endpoint-url(self.endpoint-url)
+      case error
+        take reason
+        back
+          make transport-failed
+            bind status-code, 0
+            bind reason, reason
+      case okay
+        take safe-endpoint
+        read safe-endpoint
+
     sift normalize-object-key(raw-key)
       case key-invalid
         take reason
@@ -719,8 +824,9 @@ form s3-client
                 bind reason, reason
           case okay
             take signed
+            firm canonical-uri, sigv4-uri-encode(self.object-path(normalized-key), false)
             firm target-url
-              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{self.object-path(normalized-key)}'
+              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{canonical-uri}'
             flex answer-status, 0
             flex answer-body, ''
             flex answer-etag, ''
@@ -767,6 +873,17 @@ form s3-client
     take now-seconds, like number
     like object-transport-result
 
+    sift validate-s3-endpoint-url(self.endpoint-url)
+      case error
+        take reason
+        back
+          make transport-failed
+            bind status-code, 0
+            bind reason, reason
+      case okay
+        take safe-endpoint
+        read safe-endpoint
+
     sift normalize-object-key(raw-key)
       case key-invalid
         take reason
@@ -788,8 +905,9 @@ form s3-client
                 bind reason, reason
           case okay
             take signed
+            firm canonical-uri, sigv4-uri-encode(self.object-path(normalized-key), false)
             firm target-url
-              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{self.object-path(normalized-key)}'
+              '{extract-endpoint-scheme(self.endpoint-url)}://{extract-endpoint-host(self.endpoint-url)}{canonical-uri}'
             flex answer-status, 0
             flex answer-body, ''
             flex failed-note, ''
@@ -842,21 +960,30 @@ task make-s3-client
       bind thing, 's3-client'
       bind expected, 'non-empty endpoint-url and bucket-name'
 
-  back
-    make s3-client
-      bind endpoint-url, trim(endpoint-url)
-      bind bucket-name, trim(bucket-name)
-      bind credentials, credentials
-      bind path-style, path-style
-      bind timeout-milliseconds, timeout-milliseconds
+  sift validate-s3-endpoint-url(endpoint-url)
+    case error
+      take reason
+      halt defect
+        bind thing, 's3-endpoint-url'
+        bind expected, 'valid public HTTPS S3 endpoint ({reason})'
+    case okay
+      take validated-endpoint
+      back
+        make s3-client
+          bind endpoint-url, validated-endpoint
+          bind bucket-name, trim(bucket-name)
+          bind credentials, credentials
+          bind path-style, path-style
+          bind timeout-milliseconds, timeout-milliseconds
 
 # Real local-disk object store driver writing normalized object
-# keys under a confined base directory without ever pretending
-# an in-memory map is durable disk storage.
+# keys under a `@fate/base/confined-directory` root (CWE-22 +
+# symlink-escape refusal).
 form disk-object-store
   link base-directory, like text
 
-  # Resolve a normalized key to a safe path under `base-directory`.
+  # Resolve a normalized key to a confined path strictly under
+  # `base-directory`, refusing path traversal and symlinks.
   task resolve-path
     take self
     take raw-key, like text
@@ -870,15 +997,28 @@ form disk-object-store
         back make error, bind value, reason
       case key-valid
         take normalized-key
-        flex base, trim(self.base-directory)
+        firm opened, open-confined-directory(self.base-directory)
 
-        walk case, and(is-above(rune-count(base), 1), ends-with(base, '/'))
-          save base, substring(base, 0, subtract(rune-count(base), 1))
+        case opened.ok
+          firm resolved, resolve-confined-path(opened.directory, normalized-key)
 
-        back make okay, bind value, '{base}/{normalized-key}'
+          case not(resolved.ok)
+            back make error, bind value, resolved.code
 
-  # Write `payload` to local disk under `raw-key`, creating parent
-  # directories safely.
+          case is-equal(try-path-kind-name(resolved.path), 'link')
+            back make error, bind value, 'symlink-refused'
+
+          back make okay, bind value, resolved.path
+
+        firm lexical, normalize-confined-path(self.base-directory, normalized-key)
+
+        case or(not(lexical.ok), lexical.escapes-root)
+          back make error, bind value, lexical.reason
+
+        back make okay, bind value, lexical.normalized
+
+  # Write `payload` to local disk under `raw-key`, enforcing
+  # confined-directory checks and refusing symlink traversal.
   task put
     take self
     take raw-key, like text
@@ -887,81 +1027,121 @@ form disk-object-store
       like text
       like text
 
-    sift self.resolve-path(raw-key)
-      case error
+    sift normalize-object-key(raw-key)
+      case key-invalid
         take reason
         back make error, bind value, reason
-      case okay
-        take full-path
-        firm segments, split(full-path, '/')
-        case is-above(segments.length, 1)
-          firm parent-parts, segments.slice(0, subtract(segments.length, 1))
-          firm parent-dir, parent-parts.join('/')
-          case is-present(parent-dir)
-            make-directory(parent-dir)
+      case key-valid
+        take normalized-key
 
-        firm wrote, write-path(full-path, payload)
-        fork
-          case wrote
-            back make okay, bind value, full-path
-          miss
-            back make error, bind value, 'disk-write-failed'
+        case is-equal(try-path-kind-name(self.base-directory), 'link')
+          back make error, bind value, 'symlink-base-directory-refused'
 
-  # Read `payload` from local disk for `raw-key`.
+        case not(file-exists(self.base-directory))
+          make-directory(self.base-directory)
+
+        firm opened, open-confined-directory(self.base-directory)
+
+        case not(opened.ok)
+          back make error, bind value, opened.code
+
+        firm resolved, resolve-confined-path(opened.directory, normalized-key)
+
+        case not(resolved.ok)
+          back make error, bind value, resolved.code
+
+        # Ensure intermediate parent directories exist without traversing any symlink.
+        firm key-segments, split(normalized-key, '/')
+
+        case is-above(key-segments.length, 1)
+          flex cursor-path, opened.directory.root-path
+          flex seg-index, 0
+          firm parent-count, subtract(key-segments.length, 1)
+
+          walk case, is-below(seg-index, parent-count)
+            firm seg, key-segments.get(seg-index)
+            save cursor-path, '{cursor-path}/{seg}'
+            firm kind, try-path-kind-name(cursor-path)
+
+            case is-equal(kind, 'link')
+              back make error, bind value, 'symlink-parent-refused'
+
+            case not(file-exists(cursor-path))
+              make-directory(cursor-path)
+
+            save seg-index, add(seg-index, 1)
+
+        firm wrote, write-confined-text(opened.directory, normalized-key, payload)
+
+        case not(wrote.ok)
+          back make error, bind value, wrote.code
+
+        back make okay, bind value, resolved.path
+
+  # Read `payload` from local disk for `raw-key`, refusing symlinks.
   task get
     take self
     take raw-key, like text
     like maybe, like text
 
-    sift self.resolve-path(raw-key)
-      case error
-        take reason
-        read reason
+    sift normalize-object-key(raw-key)
+      case key-invalid
         back make none
-      case okay
-        take full-path
-        case not(file-exists(full-path))
+      case key-valid
+        take normalized-key
+        firm opened, open-confined-directory(self.base-directory)
+
+        case not(opened.ok)
           back make none
 
-        flex content, ''
-        flex loaded, false
+        firm resolved, resolve-confined-path(opened.directory, normalized-key)
+
+        case not(resolved.ok)
+          back make none
+
+        case is-equal(try-path-kind-name(resolved.path), 'link')
+          back make none
+
+        firm outcome, read-confined-text(opened.directory, normalized-key)
 
         fork
-          mark unsafe
-          save content, read-file-text(full-path)
-          save loaded, true
-
-        halt take
-          take problem
-          read problem
-
-        fork
-          case loaded
-            back make some, bind value, content
+          case outcome.ok
+            back make some, bind value, outcome.content
           miss
             back make none
 
-  # Delete the file stored at `raw-key` if it exists.
+  # Delete the regular file stored at `raw-key` strictly inside the
+  # confined directory, refusing symlinks and directories.
   task remove
     take self
     take raw-key, like text
     like boolean
 
-    sift self.resolve-path(raw-key)
-      case error
-        take reason
-        read reason
+    sift normalize-object-key(raw-key)
+      case key-invalid
         back false
-      case okay
-        take full-path
-        case not(file-exists(full-path))
+      case key-valid
+        take normalized-key
+        firm opened, open-confined-directory(self.base-directory)
+
+        case not(opened.ok)
+          back false
+
+        firm resolved, resolve-confined-path(opened.directory, normalized-key)
+
+        case not(resolved.ok)
+          back false
+
+        firm kind, try-path-kind-name(resolved.path)
+
+        case is-unequal(kind, 'file')
           back false
 
         flex removed, false
 
         fork
           mark unsafe
-          remove-all(full-path)
+          remove-all(resolved.path)
           save removed, true
 
         halt take
@@ -978,14 +1158,12 @@ form disk-object-store
     flex found, like list, like text
       make list
 
-    case not(file-exists(self.base-directory))
+    firm opened, open-confined-directory(self.base-directory)
+
+    case not(opened.ok)
       back found
 
-    flex prefix, trim(self.base-directory)
-
-    walk case, and(is-above(rune-count(prefix), 1), ends-with(prefix, '/'))
-      save prefix, substring(prefix, 0, subtract(rune-count(prefix), 1))
-
+    firm prefix, opened.directory.root-path
     firm prefix-slash, '{prefix}/'
     firm prefix-len, rune-count(prefix-slash)
     firm entries, walk-directory(prefix)
@@ -994,9 +1172,10 @@ form disk-object-store
       take entry-path
       firm clean-path, replace-all(entry-path, '\\', '/')
       case starts-with(clean-path, prefix-slash)
-        firm relative, substring(clean-path, prefix-len)
-        case is-present(relative)
-          found.push(relative)
+        case is-unequal(try-path-kind-name(entry-path), 'link')
+          firm relative, substring(clean-path, prefix-len)
+          case is-present(relative)
+            found.push(relative)
 
     back sort(found, from-texts)
 
@@ -1005,9 +1184,24 @@ task make-disk-object-store
   take base-directory, like text
   like disk-object-store
 
-  case is-equal(trim(base-directory), '')
+  firm trimmed, trim(base-directory)
+
+  case is-absent(trimmed)
     halt defect
       bind thing, 'base-directory'
       bind expected, 'non-empty local disk storage directory'
 
-  back make disk-object-store, bind base-directory, trim(base-directory)
+  firm total, rune-count(trimmed)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(trimmed, index)
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      halt defect
+        bind thing, 'base-directory'
+        bind expected, 'local disk storage directory without control characters'
+
+    save index, add(index, 1)
+
+  back make disk-object-store, bind base-directory, trimmed

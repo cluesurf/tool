@@ -7,6 +7,44 @@ mod redis_wire {
     use std::sync::Arc;
     use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+    const RESP2_MAX_LINE_BYTES: usize = 65_536;
+    const RESP2_MAX_BULK_BYTES: usize = 16 * 1024 * 1024;
+    const RESP2_MAX_ARRAY_ITEMS: usize = 65_536;
+    const RESP2_MAX_DEPTH: usize = 32;
+    const RESP2_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+    const RESP2_MAX_ELEMENTS: usize = 65_536;
+    const RESP2_INIT_CAP: usize = 64 * 1024;
+
+    struct Resp2Limits {
+        total_bytes: usize,
+        elements_seen: usize,
+    }
+
+    impl Resp2Limits {
+        fn new() -> Self {
+            Self {
+                total_bytes: 0,
+                elements_seen: 0,
+            }
+        }
+
+        fn charge_bytes(&mut self, n: usize) -> Result<(), String> {
+            self.total_bytes = self.total_bytes.saturating_add(n);
+            if self.total_bytes > RESP2_MAX_TOTAL_BYTES {
+                return Err("RESP2 total frame size exceeds maximum byte limit".to_string());
+            }
+            Ok(())
+        }
+
+        fn charge_element(&mut self) -> Result<(), String> {
+            self.elements_seen = self.elements_seen.saturating_add(1);
+            if self.elements_seen > RESP2_MAX_ELEMENTS {
+                return Err("RESP2 frame element count exceeds maximum limit".to_string());
+            }
+            Ok(())
+        }
+    }
+
     enum Resp2Frame {
         Text(String),
         Error(String),
@@ -14,23 +52,39 @@ mod redis_wire {
         Array(Vec<serde_json::Value>),
     }
 
-    async fn read_crlf_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<String, String> {
-        let mut line = Vec::new();
-        let n = reader.read_until(b'\n', &mut line).await.map_err(|e| e.to_string())?;
+    async fn read_crlf_line<R: AsyncBufRead + Unpin>(
+        reader: &mut R,
+        limits: &mut Resp2Limits,
+    ) -> Result<String, String> {
+        let mut line = Vec::with_capacity(64);
+        let max_read = (RESP2_MAX_LINE_BYTES + 2) as u64;
+        let n = reader
+            .take(max_read)
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             return Err("redis connection closed before reply".to_string());
         }
-        while line.ends_with(b"\n") || line.ends_with(b"\r") {
-            line.pop();
+        if line.len() > RESP2_MAX_LINE_BYTES + 2 || !line.ends_with(b"\r\n") {
+            return Err("RESP2 header line exceeds maximum byte limit or lacks CRLF".to_string());
         }
+        limits.charge_bytes(n)?;
+        line.truncate(line.len() - 2);
         Ok(String::from_utf8_lossy(&line).into_owned())
     }
 
     fn read_resp2_frame<'a, R: AsyncBufRead + Unpin + Send + 'a>(
         reader: &'a mut R,
+        depth: usize,
+        limits: &'a mut Resp2Limits,
     ) -> Pin<Box<dyn Future<Output = Result<Resp2Frame, String>> + Send + 'a>> {
         Box::pin(async move {
-            let line = read_crlf_line(reader).await?;
+            if depth > RESP2_MAX_DEPTH {
+                return Err("RESP2 nesting depth limit exceeded".to_string());
+            }
+            limits.charge_element()?;
+            let line = read_crlf_line(reader, limits).await?;
             let mut chars = line.chars();
             let prefix = chars.next().ok_or_else(|| "empty RESP2 line".to_string())?;
             let rest = chars.as_str();
@@ -38,24 +92,61 @@ mod redis_wire {
                 '+' | ':' => Ok(Resp2Frame::Text(rest.to_string())),
                 '-' => Ok(Resp2Frame::Error(rest.to_string())),
                 '$' => {
-                    let len = rest.trim().parse::<i64>().unwrap_or(-1);
-                    if len < 0 {
+                    let len = rest
+                        .parse::<i64>()
+                        .map_err(|_| "invalid RESP2 bulk length".to_string())?;
+                    if len == -1 {
                         return Ok(Resp2Frame::Null);
                     }
-                    let mut payload = vec![0u8; len as usize];
-                    reader.read_exact(&mut payload).await.map_err(|e| e.to_string())?;
+                    if len < -1 {
+                        return Err("invalid negative RESP2 bulk length".to_string());
+                    }
+                    let len_usize = usize::try_from(len)
+                        .map_err(|_| "RESP2 bulk length overflow".to_string())?;
+                    if len_usize > RESP2_MAX_BULK_BYTES {
+                        return Err("RESP2 bulk string exceeds maximum byte limit".to_string());
+                    }
+                    limits.charge_bytes(len_usize.saturating_add(2))?;
+                    let mut payload = Vec::with_capacity(len_usize.min(RESP2_INIT_CAP));
+                    let mut remaining = len_usize;
+                    let mut chunk = [0u8; 8192];
+                    while remaining > 0 {
+                        let want = remaining.min(chunk.len());
+                        let got = reader
+                            .read(&mut chunk[..want])
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if got == 0 {
+                            return Err("truncated RESP2 bulk string".to_string());
+                        }
+                        payload.extend_from_slice(&chunk[..got]);
+                        remaining -= got;
+                    }
                     let mut tail = [0u8; 2];
                     reader.read_exact(&mut tail).await.map_err(|e| e.to_string())?;
+                    if tail != *b"\r\n" {
+                        return Err("malformed RESP2 bulk terminator".to_string());
+                    }
                     Ok(Resp2Frame::Text(String::from_utf8_lossy(&payload).into_owned()))
                 }
                 '*' => {
-                    let count = rest.trim().parse::<i64>().unwrap_or(-1);
-                    if count < 0 {
+                    let count = rest
+                        .parse::<i64>()
+                        .map_err(|_| "invalid RESP2 array length".to_string())?;
+                    if count == -1 {
                         return Ok(Resp2Frame::Null);
                     }
-                    let mut items = Vec::with_capacity(count as usize);
-                    for _ in 0..count {
-                        let elem = read_resp2_frame(reader).await?;
+                    if count < -1 {
+                        return Err("invalid negative RESP2 array length".to_string());
+                    }
+                    let count_usize = usize::try_from(count)
+                        .map_err(|_| "RESP2 array length overflow".to_string())?;
+                    if count_usize > RESP2_MAX_ARRAY_ITEMS {
+                        return Err("RESP2 array length exceeds maximum element limit".to_string());
+                    }
+                    let mut items = Vec::with_capacity(count_usize.min(1024));
+                    for _ in 0..count_usize {
+                        let elem = read_resp2_frame(reader, depth + 1, limits).await?;
                         items.push(match elem {
                             Resp2Frame::Text(s) => serde_json::Value::String(s),
                             Resp2Frame::Null => serde_json::Value::Null,
@@ -65,7 +156,7 @@ mod redis_wire {
                     }
                     Ok(Resp2Frame::Array(items))
                 }
-                _ => Ok(Resp2Frame::Text(line)),
+                _ => Err(format!("unexpected RESP2 prefix: {}", prefix)),
             }
         })
     }
@@ -81,7 +172,8 @@ mod redis_wire {
         if !auth_wire.is_empty() {
             reader.get_mut().write_all(auth_wire.as_bytes()).await.map_err(|e| e.to_string())?;
             reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-            if let Resp2Frame::Error(msg) = read_resp2_frame(&mut reader).await? {
+            let mut auth_limits = Resp2Limits::new();
+            if let Resp2Frame::Error(msg) = read_resp2_frame(&mut reader, 0, &mut auth_limits).await? {
                 return Err(msg);
             }
         }
@@ -96,13 +188,15 @@ mod redis_wire {
         if !effective_select.is_empty() {
             reader.get_mut().write_all(effective_select.as_bytes()).await.map_err(|e| e.to_string())?;
             reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-            if let Resp2Frame::Error(msg) = read_resp2_frame(&mut reader).await? {
+            let mut select_limits = Resp2Limits::new();
+            if let Resp2Frame::Error(msg) = read_resp2_frame(&mut reader, 0, &mut select_limits).await? {
                 return Err(msg);
             }
         }
         reader.get_mut().write_all(wire_payload.as_bytes()).await.map_err(|e| e.to_string())?;
         reader.get_mut().flush().await.map_err(|e| e.to_string())?;
-        read_resp2_frame(&mut reader).await
+        let mut reply_limits = Resp2Limits::new();
+        read_resp2_frame(&mut reader, 0, &mut reply_limits).await
     }
 
     #[allow(clippy::too_many_arguments)]

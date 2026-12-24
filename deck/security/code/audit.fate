@@ -5,9 +5,19 @@ mark stable
 load @fate/base/cryptography/digest
   find digest-sha256-text
 
+load @fate/base/float
+  find to-decimal
+
 load @fate/base/hash
   find hash
   find keys
+
+load @fate/base/json
+  find format, name json-format
+  find from-number, name json-from-number
+  find from-text, name json-from-text
+  find make-array
+  find push-item
 
 load @fate/base/list
   find list
@@ -16,8 +26,9 @@ load @fate/base/list
 load @fate/base/ordering
   find from-texts
 
-load @fate/base/text-builder
-  find make-text-builder
+load ./crypto
+  find constant-time-equal
+  find sign-hmac-sha256
 
 load ./redact
   find default-redaction-policy
@@ -47,8 +58,11 @@ form audit-chain-verification
   link first-invalid-index, like number
   link reason, like text
 
-# Compute the deterministic SHA-256 hash for a security audit
-# event with lexicographically sorted metadata keys.
+# Compute the deterministic SHA-256 (or keyed HMAC-SHA256 when
+# `hmac-key` is non-empty) digest for a security audit event
+# serialized as canonical JSON with lexicographically sorted
+# metadata key-value pairs so field delimiter collisions are
+# impossible.
 task compute-audit-event-hash
   take sequence, like number
   take timestamp-seconds, like number
@@ -61,27 +75,48 @@ task compute-audit-event-hash
       like text
       like text
   take previous-hash, like text
+  take hmac-key, like text
+    fall ''
   like text
 
-  firm builder, make-text-builder()
+  firm envelope, make-array()
 
-  builder.append('{previous-hash}|{sequence}|{timestamp-seconds}')
-  builder.append('|{actor-identifier}|{action}|{resource}|{outcome}')
+  push-item(envelope, json-from-text(previous-hash))
+  push-item(envelope, json-from-number(to-decimal(sequence)))
+  push-item(envelope, json-from-number(to-decimal(timestamp-seconds)))
+  push-item(envelope, json-from-text(actor-identifier))
+  push-item(envelope, json-from-text(action))
+  push-item(envelope, json-from-text(resource))
+  push-item(envelope, json-from-text(outcome))
 
+  firm metadata-pairs, make-array()
   firm sorted-keys, sort(keys(metadata), from-texts)
 
   walk sorted-keys
     take key
     firm value, metadata.get(key)
-    builder.append('|{key}={value}')
+    firm entry, make-array()
 
-  back digest-sha256-text(builder.finish())
+    push-item(entry, json-from-text(key))
+    push-item(entry, json-from-text(value))
+    push-item(metadata-pairs, entry)
+
+  push-item(envelope, metadata-pairs)
+
+  firm canonical-payload, json-format(envelope)
+
+  case is-present(hmac-key)
+    back sign-hmac-sha256(hmac-key, canonical-payload)
+
+  back digest-sha256-text(canonical-payload)
 
 # Append-only hash-chained security audit log.
 form security-audit-log, mark shared
   link events, like list, like security-audit-event
   link redaction-policy, like redaction-policy
   link genesis-hash, like text
+  link hmac-key, like text
+    fall ''
 
   # Auto-redact `metadata`, link to the previous event hash, and
   # append a new `security-audit-event`.
@@ -116,6 +151,7 @@ form security-audit-log, mark shared
         bind outcome, outcome
         bind metadata, safe-metadata
         bind previous-hash, previous-hash
+        bind hmac-key, self.hmac-key
     firm event
       make security-audit-event
         bind sequence, sequence
@@ -139,12 +175,14 @@ form security-audit-log, mark shared
     back self.events
 
 # Create an empty `security-audit-log` with optional custom
-# redaction policy and genesis hash.
+# redaction policy, genesis hash, and keyed HMAC-SHA256 secret.
 task make-security-audit-log
   take policy, like redaction-policy
     fall default-redaction-policy()
   take genesis-hash, like text
     fall '0000000000000000000000000000000000000000000000000000000000000000'
+  take hmac-key, like text
+    fall ''
   like security-audit-log
 
   flex events, like list, like security-audit-event
@@ -155,13 +193,16 @@ task make-security-audit-log
       bind events, events
       bind redaction-policy, policy
       bind genesis-hash, genesis-hash
+      bind hmac-key, hmac-key
 
 # Verify every sequence number, previous-hash link, and SHA-256
-# digest across `events` in O(N) time.
+# or keyed HMAC-SHA256 digest across `events` in O(N) time.
 task verify-audit-chain
   take events, like list, like security-audit-event
   take genesis-hash, like text
     fall '0000000000000000000000000000000000000000000000000000000000000000'
+  take hmac-key, like text
+    fall ''
   like audit-chain-verification
 
   flex expected-previous, genesis-hash
@@ -177,7 +218,7 @@ task verify-audit-chain
           bind checked-count, index
           bind first-invalid-index, index
           bind reason, 'Sequence number mismatch'
-    case is-unequal(event.previous-hash, expected-previous)
+    case not(constant-time-equal(event.previous-hash, expected-previous))
       back
         make audit-chain-verification
           bind valid, false
@@ -195,8 +236,9 @@ task verify-audit-chain
         bind outcome, event.outcome
         bind metadata, event.metadata
         bind previous-hash, event.previous-hash
+        bind hmac-key, hmac-key
 
-    case is-unequal(event.event-hash, computed)
+    case not(constant-time-equal(event.event-hash, computed))
       back
         make audit-chain-verification
           bind valid, false

@@ -32,6 +32,9 @@ load @fate/base/network/sse
   find feed-sse-chunk
   find make-sse-parser
 
+load @fate/base/result
+  find result
+
 load @fate/base/text
   find contains
   find lines
@@ -42,6 +45,10 @@ load @fate/base/text
 
 load @fate/base/text-builder
   find make-text-builder
+
+load ../base/network-guard
+  find is-valid-header-value
+  find validate-https-endpoint-url
 
 load ./mcp
   find mcp-client
@@ -198,10 +205,41 @@ task with-mcp-session-id, mark private
       bind result-json, response.result-json
       bind session-id, session-identifier
 
+# Validate an MCP Streamable-HTTP endpoint URL, enforcing HTTPS
+# and blocking loopback, private, link-local, metadata, and
+# non-canonical numeric IP SSRF targets.
+task validate-mcp-endpoint-url
+  take endpoint, like text
+  like result
+    like text
+    like text
+
+  back validate-https-endpoint-url(endpoint)
+
+# Apply an MCP HTTP response's `session-id` update to `client`
+# ONLY when the response succeeded (`not(response.is-error)`) and
+# carries a valid header value free of CR/LF/control characters.
+task apply-mcp-session-update
+  take client, like mcp-client
+  take response, like mcp-response
+  like boolean
+
+  case response.is-error
+    back false
+
+  firm candidate, trim(response.session-id)
+
+  case or(is-absent(candidate), not(is-valid-header-value(candidate)))
+    back false
+
+  save client.session-id, candidate
+  back true
+
 # Send a JSON-RPC 2.0 request to an MCP Streamable-HTTP
-# `endpoint`, capture any `mcp-session-id` response header, and
-# decode either a direct JSON response or an SSE `data: {...}`
-# event envelope into `mcp-response`.
+# `endpoint`, capture any `mcp-session-id` response header on
+# authenticated 2xx responses only, and decode either a direct
+# JSON response or an SSE `data: {...}` event envelope into
+# `mcp-response`.
 task send-mcp-http
   mark async
   mark roam
@@ -215,6 +253,51 @@ task send-mcp-http
     fall ''
   like mcp-response
 
+  firm checked-endpoint, validate-mcp-endpoint-url(endpoint)
+  firm safe-endpoint
+    sift checked-endpoint
+      case okay
+        take value
+        value
+      case error
+        take reason
+        back
+          make mcp-response
+            bind request-id, 0
+            bind is-error, true
+            bind error-code, -32001
+            bind error-message, 'MCP endpoint rejected: {reason}'
+            bind result-json, ''
+            bind session-id, ''
+
+  case
+    or
+      is-absent(trim(protocol-version))
+      not(is-valid-header-value(protocol-version))
+
+    back
+      make mcp-response
+        bind request-id, 0
+        bind is-error, true
+        bind error-code, -32002
+        bind error-message, 'MCP protocol-version header contains invalid control characters'
+        bind result-json, ''
+        bind session-id, ''
+
+  case
+    and
+      is-present(session-identifier)
+      not(is-valid-header-value(session-identifier))
+
+    back
+      make mcp-response
+        bind request-id, 0
+        bind is-error, true
+        bind error-code, -32002
+        bind error-message, 'MCP session-identifier header contains invalid control characters'
+        bind result-json, ''
+        bind session-id, ''
+
   flex headers
     like hash
       like text
@@ -223,28 +306,19 @@ task send-mcp-http
 
   headers.set('content-type', 'application/json')
   headers.set('accept', 'application/json, text/event-stream')
-  headers.set('mcp-protocol-version', protocol-version)
+  headers.set('mcp-protocol-version', trim(protocol-version))
 
   case is-unequal(trim(session-identifier), '')
-    headers.set('mcp-session-id', session-identifier)
+    headers.set('mcp-session-id', trim(session-identifier))
 
   firm http-answer
     request 'POST'
-      endpoint
+      safe-endpoint
       request-json
       headers
       timeout-milliseconds
       wait true
       halt kink
-
-  firm captured-session
-    trim(read-mcp-header(http-answer.headers, 'mcp-session-id', 'Mcp-Session-Id'))
-  firm effective-session
-    fork
-      case is-present(captured-session)
-        captured-session
-      miss
-        trim(session-identifier)
 
   case
     or
@@ -253,6 +327,7 @@ task send-mcp-http
 
     firm detail, trim(http-answer.body)
 
+    # Never accept or propagate `mcp-session-id` from non-2xx responses.
     back
       make mcp-response
         bind request-id, 0
@@ -260,16 +335,35 @@ task send-mcp-http
         bind error-code, http-answer.status
         bind error-message, 'HTTP {http-answer.status}: {detail}'
         bind result-json, ''
-        bind session-id, effective-session
+        bind session-id, ''
+
+  firm captured-session
+    trim(read-mcp-header(http-answer.headers, 'mcp-session-id', 'Mcp-Session-Id'))
+  firm safe-captured-session
+    fork
+      case and(is-present(captured-session), is-valid-header-value(captured-session))
+        captured-session
+      miss
+        ''
+  firm effective-session
+    fork
+      case is-present(safe-captured-session)
+        safe-captured-session
+      miss
+        trim(session-identifier)
 
   firm response-content-type
     read-mcp-header(http-answer.headers, 'content-type', 'Content-Type')
   firm decoded, parse-mcp-http-body(http-answer.body, response-content-type)
 
+  case decoded.is-error
+    back with-mcp-session-id(decoded, '')
+
   back with-mcp-session-id(decoded, effective-session)
 
 # Send an HTTP payload using `client`'s active `session-id` and
-# persist any updated `mcp-session-id` header back onto `client`.
+# persist any updated `mcp-session-id` header back onto `client`
+# ONLY on authenticated 2xx non-error responses.
 task send-client-mcp-http
   mark async
   mark roam
@@ -289,8 +383,7 @@ task send-client-mcp-http
       wait true
       halt kink
 
-  case is-unequal(trim(response.session-id), '')
-    save client.session-id, trim(response.session-id)
+  apply-mcp-session-update(client, response)
 
   back response
 

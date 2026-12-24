@@ -16,6 +16,7 @@ load @fate/base/hash
 
 load @fate/base/bytes
   find from-text
+  find length, name bytes-length
   find to-hex
 
 load @fate/base/cryptography/hmac
@@ -28,6 +29,7 @@ load @fate/base/text
   find contains
   find starts-with
   find replace-all
+  find rune-code-at
   find rune-count
 
 load @fate/base/exception
@@ -214,12 +216,51 @@ task make-object-store
       bind objects, objects
       bind versions, versions
 
+# Return whether `value` contains any ASCII control character
+# (`0x00..0x1F` or `0x7F`, including NUL, CR, LF, and TAB).
+task has-key-control-rune, mark private
+  take value, like text
+  like boolean
+
+  firm total, rune-count(value)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(value, index)
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Return whether `value` begins with a Windows drive prefix (`C:`).
+task has-key-drive-prefix, mark private
+  take value, like text
+  like boolean
+
+  case is-below(rune-count(value), 2)
+    back false
+
+  firm first, rune-code-at(value, 0)
+  firm second, rune-code-at(value, 1)
+  firm is-letter
+    or
+      and is-minimum(first, 65), is-maximum(first, 90)
+      and is-minimum(first, 97), is-maximum(first, 122)
+
+  back and(is-letter, is-equal(second, 58))
+
 # Normalize an object key and reject path traversal (`..`, `.`),
-# backslashes, control characters, empty segments, or leading
-# slashes.
+# backslashes, NUL/control characters, Windows drive prefixes,
+# empty segments, or leading slashes.
 task normalize-object-key
   take raw-key, like text
   like key-normalization-result
+
+  case has-key-control-rune(raw-key)
+    back make key-invalid, bind reason, 'illegal-key-character'
 
   firm trimmed, trim(raw-key)
 
@@ -230,9 +271,10 @@ task normalize-object-key
       contains(trimmed, '\\')
       contains(trimmed, '\r')
       contains(trimmed, '\n')
+      has-key-control-rune(trimmed)
 
     back make key-invalid, bind reason, 'illegal-key-character'
-  case starts-with(trimmed, '/')
+  case or(starts-with(trimmed, '/'), has-key-drive-prefix(trimmed))
     back make key-invalid, bind reason, 'leading-slash-forbidden'
 
   firm segments, split(trimmed, '/')
@@ -314,7 +356,14 @@ task put-object
     back make storage-put-rejected, bind reason, key-error
   case not(is-content-type-allowed(store.policy.allowed-content-types, content-type))
     back make storage-put-rejected, bind reason, 'content-type-not-allowed'
-  case or(is-below(byte-size, 0), is-above(byte-size, store.policy.maximum-bytes))
+
+  firm measured-bytes, bytes-length(from-text(payload))
+  flex effective-bytes, measured-bytes
+
+  case is-above(byte-size, effective-bytes)
+    save effective-bytes, byte-size
+
+  case or(is-below(byte-size, 0), is-above(effective-bytes, store.policy.maximum-bytes))
     back make storage-put-rejected, bind reason, 'byte-size-exceeds-limit'
 
   flex existing-version, 0
@@ -353,7 +402,7 @@ task put-object
       bind workspace-identifier, workspace-identifier
       bind content-type, to-lower-case(trim(content-type))
       bind content-digest, digest
-      bind byte-size, byte-size
+      bind byte-size, effective-bytes
       bind version, next-version
       bind payload, payload
       bind created-at-seconds, now-seconds

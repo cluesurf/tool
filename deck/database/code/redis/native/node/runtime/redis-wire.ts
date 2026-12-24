@@ -12,6 +12,20 @@ interface RedisPooledSocket {
 const redisWirePool = new Map<string, RedisPooledSocket[]>()
 const REDIS_POOL_MAX_PER_KEY = 8
 const REDIS_POOL_IDLE_MS = 30_000
+const RESP2_MAX_LINE_BYTES = 65_536
+const RESP2_MAX_BULK_BYTES = 16 * 1024 * 1024
+const RESP2_MAX_ARRAY_ITEMS = 65_536
+const RESP2_MAX_DEPTH = 32
+const RESP2_MAX_BUFFER_BYTES = 32 * 1024 * 1024
+const RESP2_MAX_ELEMENTS = 65_536
+
+function hashRedisAuthKey(authWire: string): string {
+  if (!authWire) return ''
+  const cryptoMod = process.getBuiltinModule(
+    'node:crypto',
+  ) as typeof import('node:crypto')
+  return cryptoMod.createHash('sha256').update(authWire, 'utf8').digest('hex')
+}
 
 function acquireRedisSocket(
   host: string,
@@ -20,7 +34,8 @@ function acquireRedisSocket(
   db = 0,
   authKey = '',
 ): RedisPooledSocket {
-  const key = `${useTls ? 'tls' : 'tcp'}://${host}:${port}/${db}#${authKey}`
+  const authDigest = hashRedisAuthKey(authKey)
+  const key = `${useTls ? 'tls' : 'tcp'}://${host}:${port}/${db}#${authDigest}`
   const bucket = redisWirePool.get(key)
   while (bucket && bucket.length > 0) {
     const entry = bucket.pop()!
@@ -110,49 +125,97 @@ type Resp2Frame =
   | { kind: 'null' }
   | { kind: 'array'; items: unknown[] }
 
-function findCrlf(buf: Buffer, start: number): number {
-  for (let i = start; i + 1 < buf.length; i++) {
+type Resp2ParseOutcome =
+  | { kind: 'ok'; frame: Resp2Frame; next: number }
+  | { kind: 'incomplete' }
+  | { kind: 'protocol_error'; error: string }
+
+function findCrlfBounded(buf: Buffer, start: number, maxBytes: number): number {
+  const limit = Math.min(buf.length - 1, start + maxBytes)
+  for (let i = start; i < limit; i++) {
     if (buf[i] === 0x0d && buf[i + 1] === 0x0a) return i
   }
   return -1
 }
 
+function parseStrictResp2Int(header: string): number | null {
+  if (!/^-?\d{1,10}$/.test(header)) return null
+  const value = Number.parseInt(header, 10)
+  if (!Number.isSafeInteger(value) || value < -2147483648 || value > 2147483647) return null
+  return value
+}
+
 function parseResp2Frame(
   buf: Buffer,
   offset: number,
-): { frame: Resp2Frame; next: number } | null {
-  const crlf = findCrlf(buf, offset)
-  if (crlf < 0) return null
+  depth = 0,
+  budget = { elements: 0 },
+): Resp2ParseOutcome {
+  if (depth > RESP2_MAX_DEPTH) {
+    return { kind: 'protocol_error', error: 'RESP2 nesting depth limit exceeded' }
+  }
+  budget.elements += 1
+  if (budget.elements > RESP2_MAX_ELEMENTS) {
+    return { kind: 'protocol_error', error: 'RESP2 element budget exceeded' }
+  }
+  if (offset >= buf.length) return { kind: 'incomplete' }
+  const crlf = findCrlfBounded(buf, offset, RESP2_MAX_LINE_BYTES)
+  if (crlf < 0) {
+    if (buf.length - offset > RESP2_MAX_LINE_BYTES) {
+      return { kind: 'protocol_error', error: 'RESP2 header line exceeds maximum byte limit' }
+    }
+    return { kind: 'incomplete' }
+  }
   const prefix = buf[offset]
   const header = buf.subarray(offset + 1, crlf).toString('utf8')
   const after = crlf + 2
-  if (prefix === 0x2b) return { frame: { kind: 'simple', value: header }, next: after }
-  if (prefix === 0x3a) return { frame: { kind: 'int', value: header }, next: after }
-  if (prefix === 0x2d) return { frame: { kind: 'error', value: header }, next: after }
+  if (prefix === 0x2b) return { kind: 'ok', frame: { kind: 'simple', value: header }, next: after }
+  if (prefix === 0x3a) return { kind: 'ok', frame: { kind: 'int', value: header }, next: after }
+  if (prefix === 0x2d) return { kind: 'ok', frame: { kind: 'error', value: header }, next: after }
   if (prefix === 0x24) {
-    const len = parseInt(header, 10)
-    if (Number.isNaN(len) || len < 0) return { frame: { kind: 'null' }, next: after }
+    const len = parseStrictResp2Int(header)
+    if (len === null) return { kind: 'protocol_error', error: 'invalid RESP2 bulk length' }
+    if (len === -1) return { kind: 'ok', frame: { kind: 'null' }, next: after }
+    if (len < -1) return { kind: 'protocol_error', error: 'invalid negative RESP2 bulk length' }
+    if (len > RESP2_MAX_BULK_BYTES) {
+      return { kind: 'protocol_error', error: 'RESP2 bulk string exceeds maximum byte limit' }
+    }
     const end = after + len + 2
-    if (buf.length < end) return null
-    return { frame: { kind: 'bulk', value: buf.subarray(after, after + len).toString('utf8') }, next: end }
+    if (buf.length < end) return { kind: 'incomplete' }
+    if (buf[after + len] !== 0x0d || buf[after + len + 1] !== 0x0a) {
+      return { kind: 'protocol_error', error: 'malformed RESP2 bulk terminator' }
+    }
+    return {
+      kind: 'ok',
+      frame: { kind: 'bulk', value: buf.subarray(after, after + len).toString('utf8') },
+      next: end,
+    }
   }
   if (prefix === 0x2a) {
-    const count = parseInt(header, 10)
-    if (Number.isNaN(count) || count < 0) return { frame: { kind: 'null' }, next: after }
+    const count = parseStrictResp2Int(header)
+    if (count === null) return { kind: 'protocol_error', error: 'invalid RESP2 array length' }
+    if (count === -1) return { kind: 'ok', frame: { kind: 'null' }, next: after }
+    if (count < -1) return { kind: 'protocol_error', error: 'invalid negative RESP2 array length' }
+    if (count > RESP2_MAX_ARRAY_ITEMS) {
+      return { kind: 'protocol_error', error: 'RESP2 array length exceeds maximum element limit' }
+    }
     const items: unknown[] = []
     let cursor = after
     for (let i = 0; i < count; i++) {
-      const parsed = parseResp2Frame(buf, cursor)
-      if (!parsed) return null
+      const parsed = parseResp2Frame(buf, cursor, depth + 1, budget)
+      if (parsed.kind !== 'ok') return parsed
       cursor = parsed.next
       if (parsed.frame.kind === 'null') items.push(null)
       else if (parsed.frame.kind === 'array') items.push(parsed.frame.items)
       else if (parsed.frame.kind === 'error') items.push({ error: parsed.frame.value })
       else items.push(parsed.frame.value)
     }
-    return { frame: { kind: 'array', items }, next: cursor }
+    return { kind: 'ok', frame: { kind: 'array', items }, next: cursor }
   }
-  return { frame: { kind: 'simple', value: buf.subarray(offset, crlf).toString('utf8') }, next: after }
+  return {
+    kind: 'protocol_error',
+    error: `unexpected RESP2 prefix: ${String.fromCharCode(prefix)}`,
+  }
 }
 
 function encodeResp2ReplyJson(frame: Resp2Frame): { ok: boolean; json: string } {
@@ -219,10 +282,18 @@ function sendFramesOnSocket(
 
     const onData = (chunk: Buffer) => {
       receivedAnyBytes = true
+      if (buffered.length + chunk.length > RESP2_MAX_BUFFER_BYTES) {
+        finishFail('RESP2 reply exceeds maximum buffer byte limit', false)
+        return
+      }
       buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk])
       while (!settled) {
         const parsed = parseResp2Frame(buffered, 0)
-        if (!parsed) return
+        if (parsed.kind === 'incomplete') return
+        if (parsed.kind === 'protocol_error') {
+          finishFail(parsed.error, false)
+          return
+        }
         buffered = parsed.next < buffered.length ? buffered.subarray(parsed.next) : Buffer.alloc(0)
         const encoded = encodeResp2ReplyJson(parsed.frame)
         if (stepIndex + 1 < framesToSend.length) {
@@ -244,12 +315,16 @@ function sendFramesOnSocket(
     const onEnd = () => {
       if (!settled) {
         const parsed = parseResp2Frame(buffered, 0)
-        if (parsed && stepIndex + 1 >= framesToSend.length) {
+        if (parsed.kind === 'ok' && stepIndex + 1 >= framesToSend.length) {
           settled = true
           cleanup()
           entry.broken = true
           if (!socket.destroyed) socket.destroy()
           resolve({ ok: true, reply: encodeResp2ReplyJson(parsed.frame).json })
+          return
+        }
+        if (parsed.kind === 'protocol_error') {
+          finishFail(parsed.error, false)
           return
         }
         finishFail('redis connection closed before reply', wasReused && !receivedAnyBytes)

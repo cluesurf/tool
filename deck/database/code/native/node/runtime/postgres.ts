@@ -76,6 +76,32 @@ interface PgPoolDock {
   closePool: () => Promise<void>
 }
 
+function parsePostgresSslMode(connectionString: string): string {
+  const trimmed = connectionString.trim()
+  if (/^postgres(?:ql)?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      for (const [k, v] of parsed.searchParams.entries()) {
+        if (k.toLowerCase() === 'sslmode') {
+          return v.trim().toLowerCase()
+        }
+      }
+      return ''
+    } catch {
+      return ''
+    }
+  }
+  const tokens = trimmed.match(/(?:[^\s']+|'[^']*')+/g) ?? []
+  for (const token of tokens) {
+    const eq = token.indexOf('=')
+    if (eq > 0 && token.slice(0, eq).trim().toLowerCase() === 'sslmode') {
+      const rawVal = token.slice(eq + 1).trim()
+      return rawVal.replace(/^['"]|['"]$/g, '').toLowerCase()
+    }
+  }
+  return ''
+}
+
 const postgres = {
   takeError: (_dock: unknown): string => '',
 
@@ -208,7 +234,8 @@ const postgres = {
               opts.idle_in_transaction_session_timeout = this.idleInTransactionTimeoutMillis
             }
             if (this.startupOptions) opts.options = this.startupOptions
-            if (!this.connectionString.toLowerCase().includes('sslmode=disable')) {
+            const sslMode = parsePostgresSslMode(this.connectionString)
+            if (sslMode !== 'disable') {
               let caPem = this.sslCaPem
               if (!caPem && typeof process !== 'undefined' && process.env?.PGSSLROOTCERT) {
                 const fsMod = (process as unknown as { getBuiltinModule?: (m: string) => unknown }).getBuiltinModule?.('node:fs') as { readFileSync: (p: string, e: string) => string } | undefined

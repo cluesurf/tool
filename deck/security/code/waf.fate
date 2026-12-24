@@ -9,7 +9,9 @@ load @fate/base/list
   find list
 
 load @fate/base/bytes
+  find from-byte-list
   find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
   find length, name bytes-length
   find byte-at-or
 
@@ -17,8 +19,13 @@ load @fate/base/text
   find contains
   find rune-count
   find starts-with
+  find substring
   find to-lower-case
   find to-upper-case
+
+load @fate/base/text-builder
+  find make-text-builder
+  find text-builder
 
 # Enforcement verdict produced by the WAF request inspector.
 form waf-action
@@ -45,9 +52,11 @@ form waf-request-snapshot
     fall make hash
 
 # Lazily populated O(1) hash-set index for a `waf-policy`'s IP
-# allowlist, IP denylist, and allowed HTTP methods.
+# allowlist, IP denylist, and allowed HTTP methods, invalidated
+# by a content fingerprint whenever policy lists change.
 form waf-policy-index, mark shared
   link populated, like boolean
+  link fingerprint, like text
   link allowed-ip-count, like number
   link denied-ip-count, like number
   link allowed-method-count, like number
@@ -88,6 +97,7 @@ task empty-waf-policy-index
   back
     make waf-policy-index
       bind populated, false
+      bind fingerprint, ''
       bind allowed-ip-count, 0
       bind denied-ip-count, 0
       bind allowed-method-count, 0
@@ -164,30 +174,52 @@ task build-text-set, mark private
 
   back out
 
+task append-list-fingerprint, mark private
+  take builder, like text-builder
+  take items, like list, like text
+
+  builder.append('{items.length}:')
+
+  walk items
+    take item
+    builder.append('{rune-count(item)}:{item};')
+
+task compute-waf-policy-fingerprint, mark private
+  take policy, like waf-policy
+  like text
+
+  firm builder, make-text-builder()
+
+  builder.append('A|')
+  append-list-fingerprint(builder, policy.allowed-ips)
+  builder.append('|D|')
+  append-list-fingerprint(builder, policy.denied-ips)
+  builder.append('|M|')
+  append-list-fingerprint(builder, policy.allowed-methods)
+
+  back builder.finish()
+
 task ensure-waf-policy-index, mark private
   take policy, like waf-policy
   like waf-policy-index
 
   firm idx, policy.index
-  firm allowed-len, policy.allowed-ips.length
-  firm denied-len, policy.denied-ips.length
-  firm methods-len, policy.allowed-methods.length
+  firm fingerprint, compute-waf-policy-fingerprint(policy)
 
   case
     and
       idx.populated
-      is-equal(idx.allowed-ip-count, allowed-len)
-      is-equal(idx.denied-ip-count, denied-len)
-      is-equal(idx.allowed-method-count, methods-len)
+      is-equal(idx.fingerprint, fingerprint)
 
     back idx
 
   save idx.allowed-ip-set, build-text-set(policy.allowed-ips)
   save idx.denied-ip-set, build-text-set(policy.denied-ips)
   save idx.allowed-method-set, build-text-set(policy.allowed-methods)
-  save idx.allowed-ip-count, allowed-len
-  save idx.denied-ip-count, denied-len
-  save idx.allowed-method-count, methods-len
+  save idx.allowed-ip-count, policy.allowed-ips.length
+  save idx.denied-ip-count, policy.denied-ips.length
+  save idx.allowed-method-count, policy.allowed-methods.length
+  save idx.fingerprint, fingerprint
   save idx.populated, true
 
   back idx
@@ -215,40 +247,274 @@ task has-crlf-or-null, mark private
 
   back false
 
-task has-traversal-pattern, mark private
-  take lowered, like text
+task hex-nibble, mark private
+  take code, like number
+  like number
+
+  case and(is-minimum(code, 48), is-maximum(code, 57))
+    back subtract(code, 48)
+  case and(is-minimum(code, 65), is-maximum(code, 70))
+    back add(subtract(code, 65), 10)
+  case and(is-minimum(code, 97), is-maximum(code, 102))
+    back add(subtract(code, 97), 10)
+
+  back -1
+
+task decode-percent-once, mark private
+  take value, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+
+  flex out-bytes, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+
+    fork
+      case
+        and
+          is-equal(code, 37)
+          is-below(add(index, 2), total)
+
+        firm hi, hex-nibble(byte-at-or(raw-bytes, add(index, 1), 0))
+        firm lo, hex-nibble(byte-at-or(raw-bytes, add(index, 2), 0))
+
+        fork
+          case and(is-minimum(hi, 0), is-minimum(lo, 0))
+            out-bytes.push(add(multiply(hi, 16), lo))
+            save index, add(index, 3)
+          miss
+            out-bytes.push(code)
+            save index, add(index, 1)
+      miss
+        out-bytes.push(code)
+        save index, add(index, 1)
+
+  back bytes-to-text(from-byte-list(out-bytes))
+
+task normalize-slashes, mark private
+  take value, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+
+  flex out-bytes, like list, like number
+    make list
+
+  flex index, 0
+  flex previous-was-slash, false
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+    firm normalized-code
+      fork
+        case is-equal(code, 92)
+          47
+        miss
+          code
+
+    fork
+      case is-equal(normalized-code, 47)
+        case not(previous-was-slash)
+          out-bytes.push(47)
+          save previous-was-slash, true
+      miss
+        out-bytes.push(normalized-code)
+        save previous-was-slash, false
+
+    save index, add(index, 1)
+
+  back bytes-to-text(from-byte-list(out-bytes))
+
+task has-dot-dot-segment, mark private
+  take value, like text
   like boolean
 
-  case has-crlf-or-null(lowered)
+  firm normalized, normalize-slashes(value)
+  firm raw-bytes, bytes-from-text(normalized)
+  firm total, bytes-length(raw-bytes)
+
+  flex seg-start, 0
+  flex index, 0
+
+  walk case, is-maximum(index, total)
+    firm at-end, is-equal(index, total)
+    firm is-sep
+      fork
+        case at-end
+          true
+        miss
+          is-equal(byte-at-or(raw-bytes, index, 0), 47)
+
+    case is-sep
+      firm seg-len, subtract(index, seg-start)
+
+      case is-equal(seg-len, 2)
+        firm c0, byte-at-or(raw-bytes, seg-start, 0)
+        firm c1, byte-at-or(raw-bytes, add(seg-start, 1), 0)
+
+        case and(is-equal(c0, 46), is-equal(c1, 46))
+          back true
+
+      save seg-start, add(index, 1)
+
+    save index, add(index, 1)
+
+  back false
+
+task has-traversal-pattern, mark private
+  take raw-value, like text
+  take reject-double-encoding, like boolean
+  like boolean
+
+  case has-crlf-or-null(raw-value)
     back true
+
+  firm lowered-raw, to-lower-case(raw-value)
+
   case
     or
-      contains(lowered, '../')
-      contains(lowered, '..\\')
-      contains(lowered, '%2e%2e')
-      contains(lowered, '%252e%252e')
-      contains(lowered, '%00')
+      contains(lowered-raw, '../')
+      contains(lowered-raw, '..\\')
+      contains(lowered-raw, '%2e%2e')
+      contains(lowered-raw, '%252e%252e')
+      contains(lowered-raw, '%00')
+      contains(lowered-raw, '%0d')
+      contains(lowered-raw, '%0a')
+      has-dot-dot-segment(lowered-raw)
+
+    back true
+
+  firm pass1, decode-percent-once(raw-value)
+
+  case
+    or
+      has-crlf-or-null(pass1)
+      has-dot-dot-segment(pass1)
+
+    back true
+
+  firm pass2, decode-percent-once(pass1)
+
+  case and(reject-double-encoding, is-unequal(pass2, pass1))
+    back true
+
+  case
+    or
+      has-crlf-or-null(pass2)
+      has-dot-dot-segment(pass2)
+
+    back true
+
+  firm pass3, decode-percent-once(pass2)
+
+  case
+    or
+      has-crlf-or-null(pass3)
+      has-dot-dot-segment(pass3)
+
+    back true
+
+  firm pass4, decode-percent-once(pass3)
+
+  case
+    or
+      has-crlf-or-null(pass4)
+      has-dot-dot-segment(pass4)
 
     back true
 
   back false
 
-task has-sensitive-dotfile, mark private
-  take lowered-path, like text
+task is-safe-acme-token, mark private
+  take token, like text
   like boolean
 
-  case starts-with(lowered-path, '/.well-known/')
+  firm raw-bytes, bytes-from-text(token)
+  firm total, bytes-length(raw-bytes)
+
+  case is-equal(total, 0)
     back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw-bytes, index, 0)
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-token-sym, or(is-equal(code, 45), is-equal(code, 95))
+
+    case not(or(is-digit, is-lower, is-token-sym))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task is-allowed-well-known-path, mark private
+  take normalized-lower-path, like text
+  like boolean
+
+  case not(starts-with(normalized-lower-path, '/.well-known/'))
+    back false
+
+  firm total-len, rune-count(normalized-lower-path)
+  firm rest, substring(normalized-lower-path, 13, total-len)
+
+  sift rest
+    case 'security.txt'
+      back true
+    case 'openid-configuration'
+      back true
+    case 'oauth-authorization-server'
+      back true
+    case 'jwks.json'
+      back true
+    case 'assetlinks.json'
+      back true
+    case 'apple-app-site-association'
+      back true
+    case 'webauthn'
+      back true
+    case 'change-password'
+      back true
+    case 'robots.txt'
+      back true
+    miss
+      case starts-with(rest, 'acme-challenge/')
+        firm rest-len, rune-count(rest)
+        firm token, substring(rest, 15, rest-len)
+
+        back is-safe-acme-token(token)
+
+      back false
+
+task has-sensitive-dotfile, mark private
+  take raw-path, like text
+  like boolean
+
+  firm decoded, decode-percent-once(raw-path)
+  firm normalized, normalize-slashes(to-lower-case(decoded))
+
+  case starts-with(normalized, '/.well-known/')
+    back not(is-allowed-well-known-path(normalized))
+
   case
     or
-      contains(lowered-path, '/.env')
-      contains(lowered-path, '/.git')
-      contains(lowered-path, '/.htaccess')
-      contains(lowered-path, '/.htpasswd')
-      contains(lowered-path, '/wp-login.php')
-      contains(lowered-path, '/wp-admin')
-      contains(lowered-path, '/phpinfo.php')
-      contains(lowered-path, '/.')
+      contains(normalized, '/.env')
+      contains(normalized, '/.git')
+      contains(normalized, '/.htaccess')
+      contains(normalized, '/.htpasswd')
+      contains(normalized, '/wp-login.php')
+      contains(normalized, '/wp-admin')
+      contains(normalized, '/phpinfo.php')
+      contains(normalized, '/.')
 
     back true
 
@@ -278,6 +544,43 @@ task inspect-http-request
   like waf-action
 
   firm idx, ensure-waf-policy-index(policy)
+
+  # Run CRLF header injection and path traversal checks
+  # unconditionally before IP allowlist short-circuiting so
+  # trusted proxy or corporate IPs can never smuggle headers or
+  # traverse paths.
+  case policy.block-crlf-headers
+    firm header-pairs, entries(request.headers)
+
+    walk header-pairs
+      take pair
+
+      case
+        or
+          has-crlf-or-null(pair.first)
+          has-crlf-or-null(pair.second)
+
+        back
+          apply-waf-verdict
+            bind dry-run, policy.dry-run
+            bind rule-identifier, 'crlf-header-injection'
+            bind reason
+              'Header contains forbidden carriage return, newline, or null byte'
+            bind status-code, 400
+
+  case policy.block-traversal
+    case
+      or
+        has-traversal-pattern(request.path, true)
+        has-traversal-pattern(request.query-string, false)
+
+      back
+        apply-waf-verdict
+          bind dry-run, policy.dry-run
+          bind rule-identifier, 'path-traversal'
+          bind reason
+            'Request contains path traversal or null-byte smuggling sequence'
+          bind status-code, 400
 
   case and(is-above(idx.allowed-ip-count, 0), idx.allowed-ip-set.has(request.client-ip))
     back make allow
@@ -317,44 +620,8 @@ task inspect-http-request
         bind reason, 'Request body exceeds maximum allowed byte length'
         bind status-code, 413
 
-  case policy.block-crlf-headers
-    firm header-pairs, entries(request.headers)
-
-    walk header-pairs
-      take pair
-
-      case
-        or
-          has-crlf-or-null(pair.first)
-          has-crlf-or-null(pair.second)
-
-        back
-          apply-waf-verdict
-            bind dry-run, policy.dry-run
-            bind rule-identifier, 'crlf-header-injection'
-            bind reason
-              'Header contains forbidden carriage return, newline, or null byte'
-            bind status-code, 400
-
-  firm lowered-path, to-lower-case(request.path)
-  firm lowered-query, to-lower-case(request.query-string)
-
-  case policy.block-traversal
-    case
-      or
-        has-traversal-pattern(lowered-path)
-        has-traversal-pattern(lowered-query)
-
-      back
-        apply-waf-verdict
-          bind dry-run, policy.dry-run
-          bind rule-identifier, 'path-traversal'
-          bind reason
-            'Request contains path traversal or null-byte smuggling sequence'
-          bind status-code, 400
-
   case policy.block-dotfiles
-    case has-sensitive-dotfile(lowered-path)
+    case has-sensitive-dotfile(request.path)
       back
         apply-waf-verdict
           bind dry-run, policy.dry-run

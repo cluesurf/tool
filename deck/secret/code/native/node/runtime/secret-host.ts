@@ -7,7 +7,41 @@
 const secretHost = (() => {
   const builtin = (name: string): any => (process as any).getBuiltinModule(name)
 
+  const isValidZipEntryName = (entryName: string): boolean => {
+    if (
+      !entryName ||
+      entryName.startsWith('-') ||
+      entryName.includes('/') ||
+      entryName.includes('\\') ||
+      entryName.includes('..') ||
+      entryName.includes('\0') ||
+      entryName.includes('*') ||
+      entryName.includes('?') ||
+      entryName.includes('[') ||
+      entryName.includes(']')
+    ) {
+      return false
+    }
+    for (let i = 0; i < entryName.length; i += 1) {
+      const code = entryName.charCodeAt(i)
+      if (code < 0x20 || code === 0x7f) return false
+    }
+    return true
+  }
+
+  const isHttpsUrl = (url: string): boolean => {
+    if (!url || !url.startsWith('https://')) return false
+    for (let i = 0; i < url.length; i += 1) {
+      const code = url.charCodeAt(i)
+      if (code <= 0x20 || code === 0x7f) return false
+    }
+    return url.length > 8
+  }
+
   const unzipEntryBytes = (zip: Uint8Array, entryName: string, maxBytes: number): Uint8Array => {
+    if (!isValidZipEntryName(entryName)) {
+      throw new Error(`invalid entry name ${JSON.stringify(entryName)}`)
+    }
     const buf = Buffer.from(zip.buffer, zip.byteOffset, zip.byteLength)
     const zlib = builtin('node:zlib')
 
@@ -110,6 +144,10 @@ const secretHost = (() => {
 const [url, out, wait, most, agent] = process.argv.slice(1)
 const fs = require('node:fs')
 ;(async () => {
+  if (!url || !url.startsWith('https://')) {
+    process.stderr.write('download URL must use https://')
+    process.exit(2)
+  }
   let res
   try {
     res = await fetch(url, { redirect: 'follow', headers: { 'user-agent': agent }, signal: AbortSignal.timeout(Number(wait)) })
@@ -117,11 +155,20 @@ const fs = require('node:fs')
     process.stderr.write(String((e && e.cause && e.cause.message) || (e && e.message) || e))
     process.exit(2)
   }
+  if (res.url && !res.url.startsWith('https://')) {
+    process.stderr.write('redirect downgraded away from https://')
+    process.exit(2)
+  }
   if (!res.ok || !res.body) {
     process.stderr.write(String(res.status))
     process.exit(3)
   }
-  const fd = fs.openSync(out, 'wx', 0o600)
+  const openFlags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW || 0)
+  const fd = fs.openSync(out, openFlags, 0o600)
   let got = 0
   try {
     for await (const chunk of res.body) {
@@ -141,10 +188,59 @@ const fs = require('node:fs')
 
   return {
     savePrivate: (filePath: string, value: string): void => {
+      if (!filePath || filePath.includes('\0')) {
+        throw new Error('invalid private file path')
+      }
       const fsMod = builtin('node:fs') as typeof import('node:fs')
       const pathMod = builtin('node:path') as typeof import('node:path')
-      fsMod.mkdirSync(pathMod.dirname(filePath), { recursive: true, mode: 0o700 })
-      fsMod.writeFileSync(filePath, value, { mode: 0o600 })
+      const cryptoMod = builtin('node:crypto') as typeof import('node:crypto')
+      const dir = pathMod.dirname(filePath)
+      fsMod.mkdirSync(dir, { recursive: true, mode: 0o700 })
+      try {
+        const stat = fsMod.lstatSync(filePath)
+        if (stat.isSymbolicLink()) {
+          throw new Error(`refusing to write private secret through symlink: ${filePath}`)
+        }
+      } catch (error: any) {
+        if (!error || error.code !== 'ENOENT') throw error
+      }
+      const suffix = cryptoMod.randomBytes(8).toString('hex')
+      const tempPath = pathMod.join(dir, `.${pathMod.basename(filePath)}.tmp.${process.pid}.${suffix}`)
+      const openFlags =
+        fsMod.constants.O_WRONLY |
+        fsMod.constants.O_CREAT |
+        fsMod.constants.O_EXCL |
+        (fsMod.constants.O_NOFOLLOW ?? 0)
+      const fd = fsMod.openSync(tempPath, openFlags, 0o600)
+      let renamed = false
+      try {
+        const data = Buffer.from(value, 'utf8')
+        fsMod.writeSync(fd, data, 0, data.length, 0)
+        if (typeof fsMod.fchmodSync === 'function') {
+          fsMod.fchmodSync(fd, 0o600)
+        }
+        fsMod.fsyncSync(fd)
+      } finally {
+        fsMod.closeSync(fd)
+      }
+      try {
+        try {
+          const stat = fsMod.lstatSync(filePath)
+          if (stat.isSymbolicLink()) {
+            throw new Error(`refusing to replace symlink with private secret: ${filePath}`)
+          }
+        } catch (error: any) {
+          if (!error || error.code !== 'ENOENT') throw error
+        }
+        fsMod.renameSync(tempPath, filePath)
+        renamed = true
+      } finally {
+        if (!renamed) {
+          try {
+            fsMod.unlinkSync(tempPath)
+          } catch {}
+        }
+      }
     },
 
     makePrivateDirectory: (directoryPath: string): void => {
@@ -320,6 +416,9 @@ const fs = require('node:fs')
       timeoutMs: number,
       maxBytes: number,
     ): Promise<string> => {
+      if (!isHttpsUrl(url)) {
+        return `bws could not be fetched from ${url}: download URL must use https://.`
+      }
       const fsMod = builtin('node:fs') as typeof import('node:fs')
       let response: any
       try {
@@ -336,13 +435,24 @@ const fs = require('node:fs')
           'again: bws is fetched once and kept.'
         )
       }
+      if (response.url && !String(response.url).startsWith('https://')) {
+        return (
+          `bws could not be fetched from ${url}: redirect downgraded away from https://.\n` +
+          'Nothing was asked of the provider.'
+        )
+      }
       if (!response.ok || !response.body) {
         return (
           `bws could not be fetched from ${url}: HTTP ${response.status}.\n` +
           'Nothing was asked of the provider.'
         )
       }
-      const fd = fsMod.openSync(destination, 'wx', 0o600)
+      const openFlags =
+        fsMod.constants.O_WRONLY |
+        fsMod.constants.O_CREAT |
+        fsMod.constants.O_EXCL |
+        (fsMod.constants.O_NOFOLLOW ?? 0)
+      const fd = fsMod.openSync(destination, openFlags, 0o600)
       let got = 0
       try {
         for await (const chunk of response.body) {
@@ -370,6 +480,9 @@ const fs = require('node:fs')
       timeoutMs: number,
       maxBytes: number,
     ): string => {
+      if (!isHttpsUrl(url)) {
+        return `bws could not be fetched from ${url}: download URL must use https://.`
+      }
       const cp = builtin('node:child_process') as typeof import('node:child_process')
       const ran = cp.spawnSync(
         process.execPath,
@@ -419,9 +532,27 @@ const fs = require('node:fs')
     ): string => {
       const fsMod = builtin('node:fs') as typeof import('node:fs')
       try {
+        const stat = fsMod.lstatSync(zipPath)
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          return `refusing to unpack non-regular or symlink zip ${zipPath}`
+        }
+        if (stat.size > maxBytes) {
+          return `zip archive ${zipPath} is over ${maxBytes} bytes`
+        }
         const zipBytes = fsMod.readFileSync(zipPath)
         const extracted = unzipEntryBytes(zipBytes, entryName, maxBytes)
-        fsMod.writeFileSync(destination, extracted, { flag: 'wx', mode: 0o600 })
+        const openFlags =
+          fsMod.constants.O_WRONLY |
+          fsMod.constants.O_CREAT |
+          fsMod.constants.O_EXCL |
+          (fsMod.constants.O_NOFOLLOW ?? 0)
+        const fd = fsMod.openSync(destination, openFlags, 0o600)
+        try {
+          fsMod.writeSync(fd, extracted, 0, extracted.length, 0)
+          fsMod.fsyncSync(fd)
+        } finally {
+          fsMod.closeSync(fd)
+        }
         return ''
       } catch (error: any) {
         return String(error?.message ?? error)

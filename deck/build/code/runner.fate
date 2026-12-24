@@ -1,27 +1,40 @@
 # Incremental DAG build runner combining topological planning,
 # wave-grouped parallel planning, content-addressed fingerprinting,
-# cache lookup, live subprocess execution, and fail-fast error
-# propagation.
+# cache lookup, structured non-shell subprocess execution,
+# confined output hashing, and fail-fast error propagation.
 mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
 
 load @fate/base/clock
   find now-monotonic
+
+load @fate/base/confined-directory
+  find normalize-confined-path
+  find open-confined-directory
+  find resolve-confined-path
 
 load @fate/base/hash
   find hash
 
 load @fate/base/list
+  find get
   find list
-
-load @fate/base/path
-  find is-absolute
-  find join, name path-join
 
 load @fate/base/process/run
   find run, name run-subprocess
 
+load @fate/base/result
+  find result
+
 load @fate/base/text
   find is-empty
+  find rune-count
+  find substring
+  find trim
 
 load ./cache
   find build-cache
@@ -234,10 +247,222 @@ task plan-parallel-waves
       bind cycle-path, plan.cycle-path
       bind error-message, ''
 
-# Create a live subprocess executor callback that runs each
-# target's `command-signature` via `/bin/sh -c` in
-# `working-directory` and hashes any declared outputs found on
-# disk.
+# Structured non-shell command resolved from a `build-target`.
+form resolved-command
+  link program, like text
+  link arguments, like list, like text
+
+# True when `value` contains any ASCII control byte (`< 32` or `127`).
+task has-control-character, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case or(is-below(code-point, 32), is-equal(code-point, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# True when `value` contains a NUL byte (`0x00`).
+task has-null-byte, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    case is-equal(byte-at-or(raw, index, 0), 0)
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# True when `byte` is a shell metacharacter forbidden in
+# whitespace-split fallback `command-signature` strings.
+task is-shell-metacharacter, mark private
+  take code-point, like number
+  like boolean
+
+  back
+    or
+      is-equal(code-point, 34)
+      is-equal(code-point, 36)
+      is-equal(code-point, 38)
+      is-equal(code-point, 39)
+      is-equal(code-point, 40)
+      is-equal(code-point, 41)
+      is-equal(code-point, 42)
+      is-equal(code-point, 59)
+      is-equal(code-point, 60)
+      is-equal(code-point, 62)
+      is-equal(code-point, 63)
+      is-equal(code-point, 92)
+      is-equal(code-point, 96)
+      is-equal(code-point, 124)
+      is-equal(code-point, 126)
+
+# Resolve a `build-target` into a direct `(program, arguments)`
+# invocation without ever routing through `/bin/sh -c`.
+#
+# When `target.command-program` is set, uses it directly with
+# `target.command-arguments` (rejecting control bytes in the
+# program name and NUL bytes in arguments). Otherwise splits
+# `target.command-signature` on ASCII spaces/tabs while strictly
+# rejecting all shell metacharacters (`;`, `|`, `&`, `$`, backticks,
+# redirections, subshells, quotes, globs, newlines, NUL).
+task resolve-target-command
+  take target, like build-target
+  like result
+    like resolved-command
+    like text
+
+  firm explicit-program, trim(target.command-program)
+
+  case is-present(explicit-program)
+    case has-control-character(explicit-program)
+      back make error, bind value, 'command-program must not contain control characters'
+
+    flex safe-arguments, like list, like text
+      make list
+
+    walk target.command-arguments
+      take arg
+
+      case has-null-byte(arg)
+        back make error, bind value, 'command-arguments must not contain NUL bytes'
+
+      safe-arguments.push(arg)
+
+    back
+      make okay
+        bind value
+          make resolved-command
+            bind program, explicit-program
+            bind arguments, safe-arguments
+
+  firm signature, trim(target.command-signature)
+
+  case is-empty(signature)
+    back make error, bind value, 'build target requires command-program or non-empty command-signature'
+
+  firm raw, bytes-from-text(signature)
+  firm total, bytes-length(raw)
+  flex tokens, like list, like text
+    make list
+  flex token-start, -1
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code-point, byte-at-or(raw, index, 0)
+
+    case
+      or
+        is-equal(code-point, 0)
+        is-equal(code-point, 10)
+        is-equal(code-point, 13)
+        and(is-below(code-point, 32), is-unequal(code-point, 9))
+        is-equal(code-point, 127)
+
+      back make error, bind value, 'command-signature contains forbidden control characters'
+
+    case is-shell-metacharacter(code-point)
+      back
+        make error
+          bind value
+            'command-signature contains forbidden shell metacharacters; pass structured command-program and command-arguments instead'
+
+    fork
+      case or(is-equal(code-point, 32), is-equal(code-point, 9))
+        case is-minimum(token-start, 0)
+          tokens.push(substring(signature, token-start, index))
+          save token-start, -1
+      miss
+        case is-below(token-start, 0)
+          save token-start, index
+
+    save index, add(index, 1)
+
+  case is-minimum(token-start, 0)
+    tokens.push(substring(signature, token-start, total))
+
+  case is-equal(tokens.length, 0)
+    back make error, bind value, 'command-signature resolved to zero tokens'
+
+  firm program, get(tokens, 0)
+  flex arguments, like list, like text
+    make list
+  flex arg-index, 1
+
+  walk case, is-below(arg-index, tokens.length)
+    arguments.push(get(tokens, arg-index))
+    save arg-index, add(arg-index, 1)
+
+  back
+    make okay
+      bind value
+        make resolved-command
+          bind program, program
+          bind arguments, arguments
+
+# Confine a declared build output path strictly inside
+# `working-directory` using `@fate/base/confined-directory`,
+# refusing empty working directories, absolute paths, drive
+# prefixes, backslashes, NUL/control bytes, `..` traversal, and
+# escaping symlinks.
+task resolve-confined-output-path
+  take working-directory, like text
+  take output-path, like text
+  like result
+    like text
+    like text
+
+  firm clean-root, trim(working-directory)
+
+  case or(is-empty(clean-root), has-control-character(clean-root))
+    back make error, bind value, 'working-directory must be a valid non-empty directory to confine outputs'
+
+  case or(is-empty(trim(output-path)), has-control-character(output-path))
+    back make error, bind value, 'declared output path is empty or contains control characters'
+
+  firm lexical, normalize-confined-path(clean-root, output-path)
+
+  case or(not(lexical.ok), lexical.escapes-root)
+    back make error, bind value, 'declared output path escapes working-directory: {lexical.reason}'
+
+  fork
+    mark unsafe
+    firm opened, open-confined-directory(clean-root)
+
+    case not(opened.ok)
+      back make error, bind value, 'failed to open confined working-directory: {opened.code}'
+
+    firm resolved, resolve-confined-path(opened.directory, output-path)
+
+    case not(resolved.ok)
+      back make error, bind value, 'declared output path failed confined directory resolution: {resolved.code}'
+
+    back make okay, bind value, resolved.path
+
+  halt take
+    take confinement-error
+    back make error, bind value, 'declared output path failed confined directory resolution: {confinement-error}'
+
+# Create a live subprocess executor callback that executes each
+# target's structured `(program, arguments)` directly via
+# `run-subprocess` (never `/bin/sh -c`) in `working-directory` and
+# hashes only declared outputs strictly confined inside
+# `working-directory`.
 task make-command-executor
   take working-directory, like text, fall ''
   take timeout-milliseconds, like number, fall 0
@@ -252,17 +477,52 @@ task make-command-executor
       like target-execution-output
 
       firm started-at, now-monotonic().to-milliseconds()
-      flex arguments, like list, like text
-        make list
-
-      arguments.push('-c')
-      arguments.push(target.command-signature)
-
       flex output-hashes
         like hash
           like text
           like text
         make hash
+
+      firm command-outcome, resolve-target-command(target)
+      firm resolved
+        sift command-outcome
+          case okay
+            take value
+            value
+          case error
+            take reason
+            firm elapsed, subtract(now-monotonic().to-milliseconds(), started-at)
+
+            back
+              make target-execution-output
+                bind succeeded, false
+                bind output-hashes, output-hashes
+                bind stdout-log, ''
+                bind duration-milliseconds, elapsed
+                bind error-message, reason
+
+      # Pre-validate that every declared output stays confined inside
+      # `working-directory` before spawning the subprocess.
+      walk target.outputs
+        take declared-output
+        firm pre-check, resolve-confined-output-path(working-directory, declared-output)
+
+        sift pre-check
+          case okay
+            take ignored-path
+            read ignored-path
+          case error
+            take reason
+            firm elapsed, subtract(now-monotonic().to-milliseconds(), started-at)
+
+            back
+              make target-execution-output
+                bind succeeded, false
+                bind output-hashes, output-hashes
+                bind stdout-log, ''
+                bind duration-milliseconds, elapsed
+                bind error-message, reason
+
       flex empty-environment
         like hash
           like text
@@ -273,8 +533,8 @@ task make-command-executor
         mark unsafe
         firm process-result
           run-subprocess
-            bind command, '/bin/sh'
-            bind argument-list, arguments
+            bind command, resolved.program
+            bind argument-list, resolved.arguments
             bind directory, working-directory
             bind environment, empty-environment
             bind limit, timeout-milliseconds
@@ -286,19 +546,27 @@ task make-command-executor
           case is-equal(process-result.code, 0)
             walk target.outputs
               take output-path
-              firm resolved-path
-                fork
-                  case or(is-empty(working-directory), is-absolute(output-path))
-                    output-path
-                  miss
-                    path-join(working-directory, output-path)
-              firm hash-outcome, hash-file-on-disk(resolved-path, wait true)
+              firm confined-outcome, resolve-confined-output-path(working-directory, output-path)
 
-              sift hash-outcome
-                case okay
-                  output-hashes.set(output-path, value)
+              sift confined-outcome
                 case error
-                  void
+                  take reason
+                  back
+                    make target-execution-output
+                      bind succeeded, false
+                      bind output-hashes, output-hashes
+                      bind stdout-log, process-result.output
+                      bind duration-milliseconds, elapsed
+                      bind error-message, reason
+                case okay
+                  take resolved-path
+                  firm hash-outcome, hash-file-on-disk(resolved-path, wait true)
+
+                  sift hash-outcome
+                    case okay
+                      output-hashes.set(output-path, value)
+                    case error
+                      void
 
             back
               make target-execution-output

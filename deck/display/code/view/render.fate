@@ -1792,24 +1792,71 @@ task is-uri-attribute-name, mark private
       is-equal(lower, 'cite')
       is-equal(lower, 'data')
       is-equal(lower, 'ping')
+      is-equal(lower, 'background')
 
-# Strip ASCII whitespace and control characters from a URI
-# prefix before inspecting its scheme so obfuscated payloads
-# like `  java\tscript:alert(1)` cannot bypass scheme checks.
+task is-svg-animation-tag-name, mark private
+  take tag, like text
+  like boolean
+
+  firm low, to-lower-case(tag)
+
+  back
+    or
+      is-equal(low, 'animate')
+      is-equal(low, 'set')
+      is-equal(low, 'animatetransform')
+      is-equal(low, 'animatemotion')
+
+task is-dangerous-animation-target-name, mark private
+  take value, like text
+  like boolean
+
+  firm normalized, strip-uri-control-chars(value)
+
+  case is-absent(normalized)
+    back true
+
+  back
+    or
+      is-uri-attribute-name(normalized)
+      is-equal(normalized, 'srcdoc')
+      is-equal(normalized, 'style')
+      is-equal(normalized, 'srcset')
+      starts-with(normalized, 'on')
+
+# Strip ASCII whitespace and control characters (`0x00..0x20`,
+# `0x7F`) from a URI prefix before inspecting its scheme so
+# obfuscated payloads like `  java\tscript:alert(1)` or embedded
+# NUL bytes cannot bypass scheme allowlists.
 task strip-uri-control-chars, mark private
   take raw, like text
   like text
 
-  flex cleaned, replace-all(raw, ' ', '')
-  save cleaned, replace-all(cleaned, '\t', '')
-  save cleaned, replace-all(cleaned, '\n', '')
-  save cleaned, replace-all(cleaned, '\r', '')
+  firm raw-bytes, bytes-from-text(raw)
+  firm total, bytes-length(raw-bytes)
+  flex kept-parts, like list, like text
+    make list
 
-  back to-lower-case(cleaned)
+  flex index, 0
+  flex kept, 0
+
+  walk case, and(is-below(index, total), is-below(kept, 128))
+    firm code, byte-at-or(raw-bytes, index, 0)
+
+    case and(is-above(code, 32), is-below(code, 127))
+      kept-parts.push(bytes-to-text(bytes-slice(raw-bytes, index, add(index, 1))))
+      save kept, add(kept, 1)
+
+    save index, add(index, 1)
+
+  back to-lower-case(kept-parts.join(''))
 
 # Runtime XSS guard for dynamic URI attributes (`href`, `src`,
-# `action`, `formaction`, `xlink:href`, etc.): neutralizes
-# `javascript:`, `vbscript:`, and active `data:` HTML/SVG URIs.
+# `action`, `formaction`, `xlink:href`, etc.): enforces a strict
+# allowlist of `http://`, `https://`, `mailto:`, `tel:`, or safe
+# relative URLs (without protocol-relative `//`, `/\`, or `\`),
+# neutralizing all other schemes (`javascript:`, `vbscript:`,
+# `data:`, `blob:`, `file:`) to `'about:blank'`.
 task sanitize-attribute-value
   take name, like text
   take value, like text
@@ -1822,15 +1869,42 @@ task sanitize-attribute-value
 
   firm normalized, strip-uri-control-chars(value)
 
+  case is-absent(normalized)
+    back value
+
   case
     or
-      starts-with(normalized, 'javascript:')
-      starts-with(normalized, 'vbscript:')
-      starts-with(normalized, 'data:text/html')
-      starts-with(normalized, 'data:application/xhtml')
-      starts-with(normalized, 'data:image/svg+xml')
+      starts-with(normalized, '//')
+      starts-with(normalized, '/\\')
+      starts-with(normalized, '\\')
 
     back 'about:blank'
+
+  firm colon-at, index-of(normalized, ':')
+
+  case is-minimum(colon-at, 0)
+    firm slash-at, index-of(normalized, '/')
+    firm query-at, index-of(normalized, '?')
+    firm hash-at, index-of(normalized, '#')
+    flex first-delim, rune-count(normalized)
+
+    case and(is-minimum(slash-at, 0), is-below(slash-at, first-delim))
+      save first-delim, slash-at
+    case and(is-minimum(query-at, 0), is-below(query-at, first-delim))
+      save first-delim, query-at
+    case and(is-minimum(hash-at, 0), is-below(hash-at, first-delim))
+      save first-delim, hash-at
+
+    case is-below(colon-at, first-delim)
+      firm is-allowed
+        or
+          starts-with(normalized, 'http://')
+          starts-with(normalized, 'https://')
+          starts-with(normalized, 'mailto:')
+          starts-with(normalized, 'tel:')
+
+      case not(is-allowed)
+        back 'about:blank'
 
   back value
 
@@ -1841,6 +1915,12 @@ task write-attribute
 
   case is-blocked-attribute-name(read name)
     back
+
+  firm lower-name, to-lower-case(trim(read name))
+
+  case is-svg-animation-tag-name(host-tag-name(node))
+    case and(is-equal(lower-name, 'attributename'), is-dangerous-animation-target-name(value))
+      back
 
   firm safe-value, sanitize-attribute-value(read(name), value)
 
@@ -1908,6 +1988,12 @@ task bind-attribute
           take problem
 
           report-raise('bind-attribute/source', problem)
+
+        firm lower-name, to-lower-case(trim(read name))
+
+        case is-svg-animation-tag-name(host-tag-name(node))
+          case and(is-equal(lower-name, 'attributename'), is-dangerous-animation-target-name(shown))
+            back
 
         firm safe-shown, sanitize-attribute-value(read(name), shown)
 

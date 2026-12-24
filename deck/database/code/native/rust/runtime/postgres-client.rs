@@ -216,46 +216,112 @@ mod postgres_client {
             .collect()
     }
 
-    async fn connect_once(
-        driver_rt: Arc<tokio::runtime::Runtime>,
-        url_str: String,
-    ) -> Result<Arc<tokio_postgres::Client>, String> {
-        let lower = url_str.to_ascii_lowercase();
-        let disable_tls = lower.contains("sslmode=disable");
-        let require_tls = lower.contains("sslmode=require")
-            || lower.contains("sslmode=verify-ca")
-            || lower.contains("sslmode=verify-full");
-        if !disable_tls {
-            let mut root_store = rustls::RootCertStore::empty();
-            for cert in rustls_native_certs::load_native_certs().certs {
-                let _ = root_store.add(cert);
-            }
-            let tls_config = rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-            let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
-            match tokio_postgres::connect(url_str.as_str(), tls).await {
-                Ok((client, connection)) => {
-                    driver_rt.spawn(async move {
-                        let _ = connection.await;
-                    });
-                    return Ok(Arc::new(client));
+    fn parse_pg_sslmode_param(url_str: &str) -> Option<String> {
+        let trimmed = url_str.trim();
+        if let Some(q_idx) = trimmed.find('?') {
+            let query = &trimmed[q_idx + 1..];
+            let query_no_frag = query.split('#').next().unwrap_or(query);
+            for pair in query_no_frag.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("sslmode") {
+                        return Some(v.trim().to_ascii_lowercase());
+                    }
                 }
-                Err(err) => {
-                    if require_tls {
-                        return Err(err.to_string());
+            }
+            return None;
+        }
+        if !trimmed.contains("://") {
+            for token in trimmed.split_whitespace() {
+                if let Some((k, v)) = token.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("sslmode") {
+                        let cleaned = v.trim().trim_matches('\'').trim_matches('"');
+                        return Some(cleaned.to_ascii_lowercase());
                     }
                 }
             }
         }
-        match tokio_postgres::connect(url_str.as_str(), tokio_postgres::NoTls).await {
+        None
+    }
+
+    fn is_pg_loopback_config(pg_cfg: &tokio_postgres::Config) -> bool {
+        let hosts = pg_cfg.get_hosts();
+        if hosts.is_empty() {
+            return false;
+        }
+        hosts.iter().all(|h| match h {
+            tokio_postgres::config::Host::Unix(_) => true,
+            tokio_postgres::config::Host::Tcp(name) => {
+                let lower = name.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+                lower == "localhost"
+                    || lower == "::1"
+                    || lower == "127.0.0.1"
+                    || lower.starts_with("127.")
+            }
+        })
+    }
+
+    async fn connect_once(
+        driver_rt: Arc<tokio::runtime::Runtime>,
+        url_str: String,
+    ) -> Result<Arc<tokio_postgres::Client>, String> {
+        let pg_cfg: tokio_postgres::Config = url_str
+            .parse()
+            .map_err(|err| format!("invalid postgres connection url: {}", err))?;
+        let sslmode = parse_pg_sslmode_param(&url_str);
+        let disable_tls = sslmode.as_deref() == Some("disable")
+            || pg_cfg.get_ssl_mode() == tokio_postgres::config::SslMode::Disable;
+        let require_tls = matches!(
+            sslmode.as_deref(),
+            Some("require") | Some("verify-ca") | Some("verify-full")
+        ) || pg_cfg.get_ssl_mode() == tokio_postgres::config::SslMode::Require;
+        let is_loopback = is_pg_loopback_config(&pg_cfg);
+
+        if disable_tls {
+            let (client, connection) = pg_cfg
+                .connect(tokio_postgres::NoTls)
+                .await
+                .map_err(|err| err.to_string())?;
+            driver_rt.spawn(async move {
+                let _ = connection.await;
+            });
+            return Ok(Arc::new(client));
+        }
+
+        let mut root_store = rustls::RootCertStore::empty();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = root_store.add(cert);
+        }
+        let tls_config = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        let tls = tokio_postgres_rustls::MakeRustlsConnect::new(tls_config);
+        match pg_cfg.connect(tls).await {
             Ok((client, connection)) => {
                 driver_rt.spawn(async move {
                     let _ = connection.await;
                 });
                 Ok(Arc::new(client))
             }
-            Err(err) => Err(err.to_string()),
+            Err(tls_err) => {
+                if require_tls || !is_loopback {
+                    return Err(format!(
+                        "postgres TLS connection failed (cleartext fallback refused for remote host): {}",
+                        tls_err
+                    ));
+                }
+                match pg_cfg.connect(tokio_postgres::NoTls).await {
+                    Ok((client, connection)) => {
+                        driver_rt.spawn(async move {
+                            let _ = connection.await;
+                        });
+                        Ok(Arc::new(client))
+                    }
+                    Err(plain_err) => Err(format!(
+                        "postgres connect failed (tls: {}, plain: {})",
+                        tls_err, plain_err
+                    )),
+                }
+            }
         }
     }
 
