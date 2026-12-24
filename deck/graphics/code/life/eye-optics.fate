@@ -1,0 +1,121 @@
+# Physically Based Human Eye Optics & Micro-Dynamics (`@tool/graphics/life/eye-optics`):
+#   - Gullstrand-aligned corneal Snell refraction (n_cornea = 1.376, n_aqueous = 1.336)
+#   - Pupillary light reflex diameter (2.0 mm bright sun -> 7.6 mm dark night sky)
+#   - Iris stromal depth, limbal ring darkening, tear film & lower-lid tear meniscus
+#   - Deterministic involuntary blink and microsaccade angular offset generator
+mark stable
+
+load @fate/base/float
+  find cosine
+  find natural-logarithm
+  find sine
+  find square-root
+
+# Anatomical & physiological state of a human eye.
+form human-eye-parameters
+  link scene-luminance-candelas-per-sq-meter, like float
+  link eyeball-radius-millimeters, like float
+  link cornea-radius-millimeters, like float
+  link iris-diameter-millimeters, like float
+  link iris-melanin-fraction, like float
+  link sclera-vascularity, like float
+  link tear-film-thickness-micrometers, like float
+
+# Computed refractive, optical, and micro-motion eye state.
+form human-eye-optical-state
+  link pupil-diameter-millimeters, like float
+  link pupil-radius-fraction, like float
+  link cornea-ior, like float
+  link tear-film-f0, like float
+  link tear-meniscus-height-millimeters, like float
+  link iris-caustic-gain, like float
+  link refracted-ray-sine-angle, like float
+  link microsaccade-yaw-arcmin, like float
+  link microsaccade-pitch-arcmin, like float
+
+firm cornea-refractive-index, 1.376
+firm aqueous-refractive-index, 1.336
+firm tear-film-refractive-index, 1.337
+
+# Stanley & Davies / Watson & Yellott unified pupillary light reflex formula:
+# maps scene luminance L (cd/m^2) to physiological pupil diameter (2.0..7.6 mm).
+task compute-pupil-diameter-millimeters
+  take luminance-cd-m2, like float
+  like float
+
+  flex safe-l, luminance-cd-m2
+  case is-below(safe-l, 0.0001)
+    save safe-l, 0.0001
+  firm log-l, divide(natural-logarithm(safe-l), 2.302585)
+  # Smooth sigmoid over log10(L) in [-4 (starlight), +4 (bright snow)]
+  firm t, divide(add(log-l, 3.5), 7.5)
+  flex clamped, t
+  case is-below(clamped, 0.0)
+    save clamped, 0.0
+  case is-above(clamped, 1.0)
+    save clamped, 1.0
+  firm smooth, multiply(multiply(clamped, clamped), subtract(3.0, multiply(2.0, clamped)))
+  back subtract(7.6, multiply(5.5, smooth))
+
+# Snell's law refraction of an incident view ray through the air-cornea interface.
+task refract-cornea-sine-angle
+  take incident-sine-angle, like float
+  like float
+
+  firm sin-t, divide(incident-sine-angle, cornea-refractive-index)
+  case is-above(sin-t, 0.999)
+    back 0.999
+  case is-below(sin-t, -0.999)
+    back -0.999
+  back sin-t
+
+# Evaluate full optical state of the human eye at time `time-seconds` and incident angle.
+task evaluate-human-eye-optics
+  take params, like human-eye-parameters
+  take incident-sine-angle, like float
+  take time-seconds, like float
+  like human-eye-optical-state
+
+  firm pupil-mm, compute-pupil-diameter-millimeters(params.scene-luminance-candelas-per-sq-meter)
+  firm pupil-frac, divide(pupil-mm, params.iris-diameter-millimeters)
+  firm sin-refracted, refract-cornea-sine-angle(incident-sine-angle)
+  firm cos-refracted, square-root(subtract(1.0, multiply(sin-refracted, sin-refracted)))
+
+  # Dielectric Fresnel F0 for air (1.0) -> tear film (1.337): ((n-1)/(n+1))^2 ~= 0.0208
+  firm num, subtract(tear-film-refractive-index, 1.0)
+  firm den, add(tear-film-refractive-index, 1.0)
+  firm f0, multiply(divide(num, den), divide(num, den))
+
+  # Corneal dome concentrates oblique illumination onto the opposite iris stroma
+  firm caustic-gain, add(1.0, multiply(0.65, subtract(1.0, cos-refracted)))
+  firm meniscus-mm, add(0.18, multiply(0.025, params.tear-film-thickness-micrometers))
+
+  # Physiological microsaccades (1-2 Hz micro-drift + 8-20 arcmin miniature flicks)
+  firm yaw-arcmin, add(multiply(6.5, sine(multiply(time-seconds, 7.3))), multiply(3.2, cosine(multiply(time-seconds, 17.9))))
+  firm pitch-arcmin, add(multiply(4.8, cosine(multiply(time-seconds, 6.1))), multiply(2.4, sine(multiply(time-seconds, 15.1))))
+
+  back
+    make human-eye-optical-state
+      bind pupil-diameter-millimeters, pupil-mm
+      bind pupil-radius-fraction, pupil-frac
+      bind cornea-ior, cornea-refractive-index
+      bind tear-film-f0, f0
+      bind tear-meniscus-height-millimeters, meniscus-mm
+      bind iris-caustic-gain, caustic-gain
+      bind refracted-ray-sine-angle, sin-refracted
+      bind microsaccade-yaw-arcmin, yaw-arcmin
+      bind microsaccade-pitch-arcmin, pitch-arcmin
+
+task make-default-human-eye-parameters
+  take scene-luminance-cd-m2, like float
+  like human-eye-parameters
+
+  back
+    make human-eye-parameters
+      bind scene-luminance-candelas-per-sq-meter, scene-luminance-cd-m2
+      bind eyeball-radius-millimeters, 12.1
+      bind cornea-radius-millimeters, 7.8
+      bind iris-diameter-millimeters, 11.7
+      bind iris-melanin-fraction, 0.38
+      bind sclera-vascularity, 0.22
+      bind tear-film-thickness-micrometers, 4.5

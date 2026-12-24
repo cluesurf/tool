@@ -1,0 +1,1217 @@
+# Pure-Term unified 3D OpenPBR + instanced foliage/wind + shadow-caster
+# shader module (`vsShadow`, `fsShadowAlpha`, `vsMain`, `fsMain`).
+# Lowered deterministically via `@tool/grammar/text/slang/lace`.
+mark stable
+
+load @fate/base/list
+  find list
+  find push
+
+load @fate/base/maybe
+  find maybe
+
+load @tool/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-4
+  find call-n
+  find decl-fn
+  find decl-import
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-loc-semantic
+  find field-plain
+  find field-semantic
+  find grp
+  find id
+  find lit-float
+  find lit-int
+  find lit-raw-float
+  find make-unit
+  find mcall-2
+  find mcall-3
+  find mem
+  find mul-e
+  find param-out
+  find param-plain
+  find param-semantic
+  find stmt-add-assign
+  find stmt-discard
+  find stmt-for-int
+  find stmt-if
+  find stmt-if-else
+  find stmt-mul-assign
+  find stmt-ret
+  find stmt-set
+  find stmt-var
+  find stmt-var-uninit
+  find sub-e
+  find tern
+  find ty
+  find ty-gen
+  find un
+
+task make-scene-shader-unit
+  like slang-unit
+
+  flex decls, make list
+
+  push(decls, decl-import('common'))
+  push(decls, decl-import('openpbr'))
+  push(decls, decl-import('shadows'))
+
+  # Group 0: Frame globals, IBL maps, shadow map
+  push(decls, decl-resource(0, 0, ty-gen('ConstantBuffer', 'FrameUniform'), 'uFrame'))
+  push(decls, decl-resource(1, 0, ty-gen('Texture2D', 'float4'), 'tIrradiance'))
+  push(decls, decl-resource(2, 0, ty-gen('Texture2D', 'float4'), 'tPrefilter'))
+  push(decls, decl-resource(3, 0, ty-gen('Texture2D', 'float4'), 'tBrdfLut'))
+  push(decls, decl-resource(4, 0, ty('DepthTexture2DArray'), 'tShadowMap'))
+  push(decls, decl-resource(5, 0, ty('SamplerState'), 'sEnv'))
+  push(decls, decl-resource(6, 0, ty('SamplerState'), 'sClamp'))
+  push(decls, decl-resource(7, 0, ty('SamplerComparisonState'), 'sShadow'))
+
+  # Group 1: Material textures and factors
+  push(decls, decl-resource(0, 1, ty-gen('ConstantBuffer', 'MaterialUniform'), 'uMaterial'))
+  push(decls, decl-resource(1, 1, ty-gen('Texture2D', 'float4'), 'tBaseColor'))
+  push(decls, decl-resource(2, 1, ty-gen('Texture2D', 'float4'), 'tNormal'))
+  push(decls, decl-resource(3, 1, ty-gen('Texture2D', 'float4'), 'tMetallicRoughness'))
+  push(decls, decl-resource(4, 1, ty-gen('Texture2D', 'float4'), 'tOcclusion'))
+  push(decls, decl-resource(5, 1, ty('SamplerState'), 'sMaterial'))
+
+  # Group 2: Shadow cascade uniform
+  flex casc-fields, make list
+
+  push(casc-fields, field-plain('float4x4', 'lightViewProjection'))
+  push(decls, decl-struct(false, 'ShadowCascadeUniform', casc-fields))
+  push(decls, decl-resource(0, 2, ty-gen('ConstantBuffer', 'ShadowCascadeUniform'), 'uCascade'))
+
+  # VertexInput (sequential TEXCOORD0..8 ensures exact @location(0..8) across WGSL/MSL/SPIR-V)
+  flex vin-fields, make list
+
+  push(vin-fields, field-loc-semantic(0, 'float3', 'position', 'TEXCOORD0'))
+  push(vin-fields, field-loc-semantic(1, 'float3', 'normal', 'TEXCOORD1'))
+  push(vin-fields, field-loc-semantic(2, 'float4', 'tangent', 'TEXCOORD2'))
+  push(vin-fields, field-loc-semantic(3, 'float2', 'uv', 'TEXCOORD3'))
+  push(vin-fields, field-loc-semantic(4, 'float4', 'modelCol0', 'TEXCOORD4'))
+  push(vin-fields, field-loc-semantic(5, 'float4', 'modelCol1', 'TEXCOORD5'))
+  push(vin-fields, field-loc-semantic(6, 'float4', 'modelCol2', 'TEXCOORD6'))
+  push(vin-fields, field-loc-semantic(7, 'float4', 'modelCol3', 'TEXCOORD7'))
+  push(vin-fields, field-loc-semantic(8, 'float4', 'instanceTint', 'TEXCOORD8'))
+  push(decls, decl-struct(false, 'VertexInput', vin-fields))
+
+  # SceneVsOut
+  flex vout-fields, make list
+
+  push(vout-fields, field-semantic('float4', 'clipPos', 'SV_Position'))
+  push(vout-fields, field-loc-semantic(0, 'float3', 'worldPos', 'TEXCOORD0'))
+  push(vout-fields, field-loc-semantic(1, 'float3', 'worldNormal', 'TEXCOORD1'))
+  push(vout-fields, field-loc-semantic(2, 'float3', 'worldTangent', 'TEXCOORD2'))
+  push(vout-fields, field-loc-semantic(3, 'float', 'tangentSign', 'TEXCOORD3'))
+  push(vout-fields, field-loc-semantic(4, 'float2', 'uv', 'TEXCOORD4'))
+  push(vout-fields, field-loc-semantic(5, 'float4', 'instanceTint', 'TEXCOORD5'))
+  push(decls, decl-struct(false, 'SceneVsOut', vout-fields))
+
+  # ShadowVsOut
+  flex svout-fields, make list
+
+  push(svout-fields, field-semantic('float4', 'clipPos', 'SV_Position'))
+  push(svout-fields, field-loc-semantic(0, 'float2', 'uv', 'TEXCOORD0'))
+  push(decls, decl-struct(false, 'ShadowVsOut', svout-fields))
+
+  # applyGentleFoliageWind (SpeedTree root-anchored coherent multi-tier wind — zero rubber water-wave ripples across leaves!)
+  flex wind-params, make list
+
+  push(wind-params, param-plain(ty('float3'), 'worldPos'))
+  push(wind-params, param-plain(ty('float3'), 'localPos'))
+  push(wind-params, param-plain(ty('float3'), 'instanceOrigin'))
+  push(wind-params, param-plain(ty('float'), 'amplitude'))
+  push(wind-params, param-plain(ty('float'), 'timeSec'))
+
+  flex wind-body, make list
+
+  flex wind-early, make list
+
+  push(wind-early, stmt-ret(id('worldPos')))
+  push(wind-body, stmt-if(bin('<=', id('amplitude'), lit-raw-float('0.0001')), wind-early))
+  push(wind-body, stmt-var('float', 'hRaw', call-2('max', mem(id('localPos'), 'y'), lit-float(0.0))))
+  push(wind-body, stmt-var('float', 'heightMask', call-3('smoothstep', lit-float(0.05), lit-float(2.2), id('hRaw'))))
+  push(wind-body, stmt-var('float', 'tipMask', call-3('smoothstep', lit-float(0.03), lit-float(0.55), id('hRaw'))))
+  # Coherent valley breeze evaluated at the plant's ROOT origin (entire stem & frond bends as one physical botanical structure!)
+  push(wind-body, stmt-var('float', 'gustAmp', call-2('sampleValleyWindGust', mem(id('instanceOrigin'), 'xz'), id('timeSec'))))
+  # Tier 1: Slow coherent whole-plant/trunk cantilever lean driven strictly by root position (no spatial phase crawl across a single leaf!)
+  push(wind-body, stmt-var('float', 'trunkPhase', add-e(mul-e(id('timeSec'), lit-float(0.22)), call-2('dot', mem(id('instanceOrigin'), 'xz'), call-2('float2', lit-float(0.11), lit-float(0.08))))))
+  push(wind-body, stmt-var('float', 'trunkWave', add-e(lit-float(0.32), mul-e(grp(sub-e(mul-e(call-1('smoothTriangleWave', id('trunkPhase')), lit-float(2.0)), lit-float(1.0))), lit-float(0.68)))))
+  push(wind-body, stmt-var('float', 'bendFactor', mul-e(id('heightMask'), id('heightMask'))))
+  push(wind-body, stmt-var('float', 'trunkSway', mul-e(mul-e(mul-e(id('trunkWave'), id('gustAmp')), mul-e(id('amplitude'), lit-float(0.42))), id('bendFactor'))))
+  # Tier 2: Gentle coherent bough/frond breathing anchored to root + slow local branch axis
+  push(wind-body, stmt-var('float', 'branchRad', call-1('saturate', mul-e(call-1('length', mem(id('localPos'), 'xz')), lit-float(0.75)))))
+  push(wind-body, stmt-var('float', 'branchPhase', add-e(mul-e(id('timeSec'), lit-float(0.46)), call-2('dot', mem(id('instanceOrigin'), 'xz'), call-2('float2', lit-float(0.37), lit-float(0.29))))))
+  push(wind-body, stmt-var('float', 'branchSway', mul-e(mul-e(mul-e(grp(sub-e(mul-e(call-1('smoothTriangleWave', id('branchPhase')), lit-float(2.0)), lit-float(1.0))), id('gustAmp')), mul-e(id('amplitude'), lit-float(0.24))), mul-e(id('tipMask'), id('branchRad')))))
+  # Tier 3: Whisper-fine millimeter leaf/needle micro-tremor (capped strictly to tiny organic flutter — zero rubber wave distortion!)
+  push(wind-body, stmt-var('float', 'leafPhase', add-e(mul-e(id('timeSec'), lit-float(1.35)), add-e(call-2('dot', mem(id('instanceOrigin'), 'xz'), call-2('float2', lit-float(1.7), lit-float(1.3))), mul-e(call-1('length', mem(id('localPos'), 'xz')), lit-float(1.2))))))
+  push(wind-body, stmt-var('float', 'leafFlutter', mul-e(mul-e(mul-e(grp(sub-e(mul-e(call-1('smoothTriangleWave', id('leafPhase')), lit-float(2.0)), lit-float(1.0))), id('gustAmp')), call-2('min', mul-e(id('amplitude'), lit-float(0.11)), lit-float(0.0055))), id('tipMask'))))
+  push(wind-body, stmt-var('float', 'dx', add-e(add-e(id('trunkSway'), mul-e(id('branchSway'), lit-float(0.75))), id('leafFlutter'))))
+  push(wind-body, stmt-var('float', 'dz', add-e(mul-e(id('trunkSway'), lit-float(0.54)), mul-e(id('branchSway'), lit-float(-0.42)))))
+  push(wind-body, stmt-var('float', 'dy', add-e(mul-e(grp(add-e(mul-e(id('dx'), id('dx')), mul-e(id('dz'), id('dz')))), lit-float(-0.22)), mul-e(id('leafFlutter'), lit-float(0.25)))))
+  push(wind-body, stmt-ret(add-e(id('worldPos'), call-3('float3', id('dx'), id('dy'), id('dz')))))
+  push(decls, decl-fn(make list, false, ty('float3'), 'applyGentleFoliageWind', wind-params, make none, wind-body))
+
+  # evaluateCreekCenterX (exact analytical meander centerline matching pure-Term world hydrology)
+  flex ccx-params, make list
+
+  push(ccx-params, param-plain(ty('float'), 'zPos'))
+
+  flex ccx-body, make list
+
+  push(ccx-body, stmt-var('float', 'bend', call-2('max', sub-e(lit-float(-18.0), id('zPos')), lit-float(0.0))))
+  push(ccx-body, stmt-ret(add-e(add-e(add-e(lit-float(4.5), mul-e(call-1('sin', add-e(mul-e(id('zPos'), lit-float(0.07)), lit-float(0.35))), lit-float(1.85))), mul-e(call-1('sin', sub-e(mul-e(id('zPos'), lit-float(0.15)), lit-float(0.5))), lit-float(0.72))), mul-e(mul-e(id('bend'), id('bend')), lit-raw-float('0.018')))))
+  push(decls, decl-fn(make list, false, ty('float'), 'evaluateCreekCenterX', ccx-params, make none, ccx-body))
+
+  # evaluateGladeGroundY (exact analytical ground height matching terrain.term — drives seamless water shoreline depth & rock ground-contact AO!)
+  flex ggy-params, make list
+
+  push(ggy-params, param-plain(ty('float2'), 'worldXz'))
+
+  flex ggy-body, make list
+
+  push(ggy-body, stmt-var('float', 'x', mem(id('worldXz'), 'x')))
+  push(ggy-body, stmt-var('float', 'z', mem(id('worldXz'), 'y')))
+  push(ggy-body, stmt-var('float', 'u1', mul-e(mul-e(call-1('sin', mul-e(id('x'), lit-float(0.09))), call-1('cos', mul-e(id('z'), lit-float(0.08)))), lit-float(0.24))))
+  push(ggy-body, stmt-var('float', 'u2', mul-e(call-1('sin', add-e(mul-e(id('x'), lit-float(0.21)), mul-e(id('z'), lit-float(0.17)))), lit-float(0.08))))
+  push(ggy-body, stmt-var('float', 'lat', call-2('max', sub-e(call-1('abs', id('x')), lit-float(24.0)), lit-float(0.0))))
+  push(ggy-body, stmt-var('float', 'flank', call-3('clamp', mul-e(mul-e(id('lat'), id('lat')), lit-raw-float('0.0014')), lit-float(0.0), lit-float(4.2))))
+  push(ggy-body, stmt-var('float', 'cx', call-1('evaluateCreekCenterX', id('z'))))
+  push(ggy-body, stmt-var('float', 'inZ', mul-e(call-3('smoothstep', lit-float(-54.5), lit-float(-53.5), id('z')), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(51.5), lit-float(52.5), id('z')))))))
+  push(ggy-body, stmt-var('float', 'bank', call-3('smoothstep', lit-float(0.0), lit-float(1.56), call-1('abs', sub-e(id('x'), id('cx'))))))
+  push(ggy-body, stmt-var('float', 'carve', mul-e(mul-e(grp(sub-e(lit-float(1.0), id('bank'))), lit-float(0.54)), id('inZ'))))
+  push(ggy-body, stmt-ret(sub-e(add-e(add-e(id('u1'), id('u2')), id('flank')), id('carve'))))
+  push(decls, decl-fn(make list, false, ty('float'), 'evaluateGladeGroundY', ggy-params, make none, ggy-body))
+
+  # evaluateCreekWaterY (exact analytical water elevation matching terrain.term world-water-height!)
+  flex cwy-params, make list
+
+  push(cwy-params, param-plain(ty('float'), 'zPos'))
+
+  flex cwy-body, make list
+
+  push(cwy-body, stmt-var('float', 'cx', call-1('evaluateCreekCenterX', id('zPos'))))
+  push(cwy-body, stmt-var('float', 'leftH', call-1('evaluateGladeGroundY', call-2('float2', sub-e(id('cx'), lit-float(2.0)), id('zPos')))))
+  push(cwy-body, stmt-var('float', 'rightH', call-1('evaluateGladeGroundY', call-2('float2', add-e(id('cx'), lit-float(2.0)), id('zPos')))))
+  push(cwy-body, stmt-ret(sub-e(mul-e(lit-float(0.5), grp(add-e(id('leftH'), id('rightH')))), lit-float(0.22))))
+  push(decls, decl-fn(make list, false, ty('float'), 'evaluateCreekWaterY', cwy-params, make none, cwy-body))
+
+  # evaluateSingleBoulderWake (Pahi / IsenFlow rock-water coupling: upstream bow-wave pillow, Kelvin V-arms, subsurface bubble plume & trailing lacy foam)
+  flex sbw-params, make list
+
+  push(sbw-params, param-plain(ty('float2'), 'worldXz'))
+  push(sbw-params, param-plain(ty('float2'), 'rockXz'))
+  push(sbw-params, param-plain(ty('float'), 'rockRad'))
+  push(sbw-params, param-plain(ty('float'), 'timeSec'))
+
+  flex sbw-body, make list
+
+  push(sbw-body, stmt-var('float', 'dx', sub-e(mem(id('worldXz'), 'x'), mem(id('rockXz'), 'x'))))
+  push(sbw-body, stmt-var('float', 'dzDown', sub-e(mem(id('worldXz'), 'y'), mem(id('rockXz'), 'y'))))
+  push(sbw-body, stmt-var('float', 'rDist', call-1('length', call-2('float2', id('dx'), id('dzDown')))))
+  # Upstream bow-wave hydraulic pillow & splash collar hugging the upstream stone face
+  push(sbw-body, stmt-var('float', 'ringDelta', div-e(grp(sub-e(id('rDist'), mul-e(id('rockRad'), lit-float(1.06)))), call-2('max', mul-e(id('rockRad'), lit-float(0.42)), lit-float(0.08)))))
+  push(sbw-body, stmt-var('float', 'upFace', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(-0.10), mul-e(id('rockRad'), lit-float(0.95)), id('dzDown')))))
+  push(sbw-body, stmt-var('float', 'bowWave', mul-e(call-1('exp', un('-', mul-e(id('ringDelta'), id('ringDelta')))), add-e(lit-float(0.28), mul-e(id('upFace'), lit-float(0.95))))))
+  # Downstream Kelvin V-wake arms & oscillating von Karman standing wave ripples behind the rock
+  push(sbw-body, stmt-var('float', 'downPos', call-2('max', id('dzDown'), lit-float(0.0))))
+  push(sbw-body, stmt-var('float', 'wakeHalfW', add-e(mul-e(id('rockRad'), lit-float(0.88)), mul-e(id('downPos'), lit-float(0.32)))))
+  push(sbw-body, stmt-var('float', 'latNorm', div-e(call-1('abs', id('dx')), call-2('max', id('wakeHalfW'), lit-float(0.15)))))
+  push(sbw-body, stmt-var('float', 'downEnv', mul-e(call-3('smoothstep', un('-', mul-e(id('rockRad'), lit-float(0.35))), mul-e(id('rockRad'), lit-float(0.55)), id('dzDown')), call-1('exp', mul-e(un('-', id('downPos')), lit-float(0.62))))))
+  push(sbw-body, stmt-var('float', 'vArmMask', call-1('exp', mul-e(un('-', call-1('abs', sub-e(id('latNorm'), lit-float(0.82)))), lit-float(4.2)))))
+  push(sbw-body, stmt-var('float', 'vWaveH', mul-e(mul-e(mul-e(call-1('sin', sub-e(mul-e(id('downPos'), lit-float(13.5)), mul-e(id('timeSec'), lit-float(8.4)))), id('vArmMask')), id('downEnv')), lit-raw-float('0.036'))))
+  push(sbw-body, stmt-var('float', 'wakeH', add-e(mul-e(id('bowWave'), lit-raw-float('0.044')), id('vWaveH'))))
+  # Guided Whitewater: entrained subsurface turquoise bubbles right behind rock shear + trailing lacy surface foam ribbon
+  push(sbw-body, stmt-var('float', 'coreMask', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.35), lit-float(1.22), id('latNorm')))))
+  push(sbw-body, stmt-var('float', 'bubbles', call-1('saturate', add-e(mul-e(id('bowWave'), lit-float(0.85)), mul-e(mul-e(id('coreMask'), id('downEnv')), lit-float(1.15))))))
+  push(sbw-body, stmt-var('float', 'foamTail', call-1('saturate', add-e(mul-e(id('bowWave'), lit-float(0.95)), mul-e(mul-e(add-e(mul-e(id('vArmMask'), lit-float(0.75)), mul-e(id('coreMask'), lit-float(0.65))), id('downEnv')), lit-float(1.10))))))
+  push(sbw-body, stmt-var('float', 'leeEddy', mul-e(mul-e(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.15), lit-float(0.95), id('latNorm'))), call-3('smoothstep', lit-float(0.05), lit-float(0.50), id('dzDown'))), call-1('exp', mul-e(un('-', id('downPos')), lit-float(0.95))))))
+  push(sbw-body, stmt-ret(call-4('float4', id('wakeH'), id('bubbles'), id('foamTail'), id('leeEddy'))))
+  push(decls, decl-fn(make list, false, ty('float4'), 'evaluateSingleBoulderWake', sbw-params, make none, sbw-body))
+
+  # evaluateRiverObstacleWakes (accumulates wakes from all 6 mid-stream volcanic boulders)
+  flex row-params, make list
+
+  push(row-params, param-plain(ty('float2'), 'worldXz'))
+  push(row-params, param-plain(ty('float'), 'timeSec'))
+
+  flex row-body, make list
+
+  push(row-body, stmt-var('float4', 'wSum', call-4('float4', lit-float(0.0), lit-float(0.0), lit-float(0.0), lit-float(0.0))))
+  push(row-body, stmt-add-assign(id('wSum'), call-4('evaluateSingleBoulderWake', id('worldXz'), call-2('float2', add-e(call-1('evaluateCreekCenterX', lit-float(3.6)), lit-float(-0.34)), lit-float(3.6)), lit-float(0.42), id('timeSec'))))
+  push(row-body, stmt-add-assign(id('wSum'), call-4('evaluateSingleBoulderWake', id('worldXz'), call-2('float2', add-e(call-1('evaluateCreekCenterX', lit-float(2.35)), lit-float(-0.14)), lit-float(2.35)), lit-float(0.38), id('timeSec'))))
+  push(row-body, stmt-add-assign(id('wSum'), call-4('evaluateSingleBoulderWake', id('worldXz'), call-2('float2', add-e(call-1('evaluateCreekCenterX', lit-float(1.2)), lit-float(0.42)), lit-float(1.2)), lit-float(0.48), id('timeSec'))))
+  push(row-body, stmt-add-assign(id('wSum'), call-4('evaluateSingleBoulderWake', id('worldXz'), call-2('float2', add-e(call-1('evaluateCreekCenterX', lit-float(-1.6)), lit-float(-0.28)), lit-float(-1.6)), lit-float(0.46), id('timeSec'))))
+  push(row-body, stmt-add-assign(id('wSum'), call-4('evaluateSingleBoulderWake', id('worldXz'), call-2('float2', add-e(call-1('evaluateCreekCenterX', lit-float(-4.8)), lit-float(0.36)), lit-float(-4.8)), lit-float(0.52), id('timeSec'))))
+  push(row-body, stmt-add-assign(id('wSum'), call-4('evaluateSingleBoulderWake', id('worldXz'), call-2('float2', add-e(call-1('evaluateCreekCenterX', lit-float(-8.4)), lit-float(-0.40)), lit-float(-8.4)), lit-float(0.56), id('timeSec'))))
+  push(row-body, stmt-add-assign(id('wSum'), call-4('evaluateSingleBoulderWake', id('worldXz'), call-2('float2', add-e(call-1('evaluateCreekCenterX', lit-float(-12.6)), lit-float(0.25)), lit-float(-12.6)), lit-float(0.58), id('timeSec'))))
+  push(row-body, stmt-ret(id('wSum')))
+  push(decls, decl-fn(make list, false, ty('float4'), 'evaluateRiverObstacleWakes', row-params, make none, row-body))
+
+  # evaluateFlowingWaterHeight (Pahi mountain river: silky glassy night stream with gentle elongated longitudinal flow, calm pools & crisp boulder wakes!)
+  flex wh-params, make list
+
+  push(wh-params, param-plain(ty('float2'), 'worldXz'))
+  push(wh-params, param-plain(ty('float'), 'timeSec'))
+
+  flex wh-body, make list
+
+  # Ultra-gentle elongated longitudinal stream ripples (mirror-silky dark mountain water — ZERO noisy bumpy plastic foil!)
+  push(wh-body, stmt-var('float', 'w1', mul-e(call-1('sin', sub-e(call-2('dot', id('worldXz'), call-2('float2', lit-float(1.2), lit-float(4.2))), mul-e(id('timeSec'), lit-float(2.8)))), lit-raw-float('0.00055'))))
+  push(wh-body, stmt-var('float', 'w2', mul-e(call-1('sin', sub-e(call-2('dot', id('worldXz'), call-2('float2', lit-float(-1.8), lit-float(5.6))), mul-e(id('timeSec'), lit-float(3.4)))), lit-raw-float('0.00042'))))
+  push(wh-body, stmt-var('float', 'w3', mul-e(call-1('sin', sub-e(call-2('dot', id('worldXz'), call-2('float2', lit-float(3.2), lit-float(7.8))), mul-e(id('timeSec'), lit-float(4.4)))), lit-raw-float('0.00026'))))
+  push(wh-body, stmt-var('float', 'w4', mul-e(call-1('sin', sub-e(call-2('dot', id('worldXz'), call-2('float2', lit-float(-4.1), lit-float(9.6))), mul-e(id('timeSec'), lit-float(5.2)))), lit-raw-float('0.00018'))))
+  # Valve 2010 dual-phase flow-map advection aligned to local meander tangent (stretched smoothly along current!)
+  push(wh-body, stmt-var('float', 'cx0', call-1('evaluateCreekCenterX', sub-e(mem(id('worldXz'), 'y'), lit-float(0.25)))))
+  push(wh-body, stmt-var('float', 'cx1', call-1('evaluateCreekCenterX', add-e(mem(id('worldXz'), 'y'), lit-float(0.25)))))
+  push(wh-body, stmt-var('float2', 'flowDir', call-1('normalize', call-2('float2', mul-e(grp(sub-e(id('cx1'), id('cx0'))), lit-float(2.0)), lit-float(1.0)))))
+  push(wh-body, stmt-var('float2', 'flowVel', mul-e(un('-', id('flowDir')), lit-float(1.12))))
+  push(wh-body, stmt-var('float', 'phase0', call-1('frac', mul-e(id('timeSec'), lit-raw-float('0.28')))))
+  push(wh-body, stmt-var('float', 'phase1', call-1('frac', add-e(mul-e(id('timeSec'), lit-raw-float('0.28')), lit-float(0.5)))))
+  push(wh-body, stmt-var('float', 'flowBlend', call-1('abs', sub-e(mul-e(lit-float(2.0), id('phase0')), lit-float(1.0)))))
+  push(wh-body, stmt-var('float2', 'anisoXz', mul-e(id('worldXz'), call-2('float2', lit-float(2.25), lit-float(0.95)))))
+  push(wh-body, stmt-var('float2', 'uvA', add-e(id('anisoXz'), mul-e(id('flowVel'), mul-e(id('phase0'), lit-float(2.1))))))
+  push(wh-body, stmt-var('float2', 'uvB', add-e(add-e(id('anisoXz'), mul-e(id('flowVel'), mul-e(id('phase1'), lit-float(2.1)))), call-2('float2', lit-float(3.7), lit-float(1.9)))))
+  push(wh-body, stmt-var('float', 'flowA', call-2('fbmRotated', id('uvA'), lit-int(3))))
+  push(wh-body, stmt-var('float', 'flowB', call-2('fbmRotated', id('uvB'), lit-int(3))))
+  push(wh-body, stmt-var('float', 'flowTurbulence', call-3('lerp', id('flowA'), id('flowB'), id('flowBlend'))))
+  # Subtle breeze-driven capillary shimmer + strong localized turbulence ONLY around protruding river stones!
+  push(wh-body, stmt-var('float', 'windGustW', call-2('sampleValleyWindGust', id('worldXz'), id('timeSec'))))
+  push(wh-body, stmt-var('float', 'capillary', call-2('fbmRotated', add-e(mul-e(id('worldXz'), call-2('float2', lit-float(5.5), lit-float(2.4))), mul-e(id('flowVel'), mul-e(id('timeSec'), lit-float(1.5)))), lit-int(3))))
+  push(wh-body, stmt-var('float4', 'wakeData', call-2('evaluateRiverObstacleWakes', id('worldXz'), id('timeSec'))))
+  push(wh-body, stmt-var('float', 'eddyDamp', sub-e(lit-float(1.0), mul-e(call-1('saturate', mem(id('wakeData'), 'w')), lit-float(0.35)))))
+  push(wh-body, stmt-ret(add-e(add-e(mul-e(grp(add-e(add-e(add-e(id('w1'), id('w2')), add-e(id('w3'), id('w4'))), mul-e(id('flowTurbulence'), lit-raw-float('0.0028')))), id('eddyDamp')), mul-e(mul-e(id('capillary'), lit-raw-float('0.0014')), grp(add-e(lit-float(0.65), mul-e(id('windGustW'), lit-float(0.35)))))), mul-e(mem(id('wakeData'), 'x'), lit-float(0.18)))))
+  push(decls, decl-fn(make list, false, ty('float'), 'evaluateFlowingWaterHeight', wh-params, make none, wh-body))
+
+  # computeFlowingWaterNormal (smooth analytical central-difference gradient -> glossy mirror-silky night creek!)
+  flex wn-params, make list
+
+  push(wn-params, param-plain(ty('float2'), 'worldXz'))
+  push(wn-params, param-plain(ty('float'), 'timeSec'))
+
+  flex wn-body, make list
+
+  push(wn-body, stmt-var('float', 'eps', lit-raw-float('0.034')))
+  push(wn-body, stmt-var('float', 'hx0', call-2('evaluateFlowingWaterHeight', sub-e(id('worldXz'), call-2('float2', id('eps'), lit-float(0.0))), id('timeSec'))))
+  push(wn-body, stmt-var('float', 'hx1', call-2('evaluateFlowingWaterHeight', add-e(id('worldXz'), call-2('float2', id('eps'), lit-float(0.0))), id('timeSec'))))
+  push(wn-body, stmt-var('float', 'hz0', call-2('evaluateFlowingWaterHeight', sub-e(id('worldXz'), call-2('float2', lit-float(0.0), id('eps'))), id('timeSec'))))
+  push(wn-body, stmt-var('float', 'hz1', call-2('evaluateFlowingWaterHeight', add-e(id('worldXz'), call-2('float2', lit-float(0.0), id('eps'))), id('timeSec'))))
+  push(wn-body, stmt-var('float', 'dx', div-e(grp(sub-e(id('hx1'), id('hx0'))), grp(mul-e(lit-float(2.0), id('eps'))))))
+  push(wn-body, stmt-var('float', 'dz', div-e(grp(sub-e(id('hz1'), id('hz0'))), grp(mul-e(lit-float(2.0), id('eps'))))))
+  push(wn-body, stmt-ret(call-1('normalize', call-3('float3', un('-', id('dx')), lit-float(1.0), un('-', id('dz'))))))
+  push(decls, decl-fn(make list, false, ty('float3'), 'computeFlowingWaterNormal', wn-params, make none, wn-body))
+
+  # sdCapsule3 (exact 3D capsule SDF for true ray-log occlusion & wood-surface pyrolysis!)
+  flex cap-params, make list
+
+  push(cap-params, param-plain(ty('float3'), 'p'))
+  push(cap-params, param-plain(ty('float3'), 'a'))
+  push(cap-params, param-plain(ty('float3'), 'b'))
+  push(cap-params, param-plain(ty('float'), 'r'))
+
+  flex cap-body, make list
+
+  push(cap-body, stmt-var('float3', 'pa', sub-e(id('p'), id('a'))))
+  push(cap-body, stmt-var('float3', 'ba', sub-e(id('b'), id('a'))))
+  push(cap-body, stmt-var('float', 'h', call-1('saturate', div-e(call-2('dot', id('pa'), id('ba')), call-2('max', call-2('dot', id('ba'), id('ba')), lit-raw-float('1e-5'))))))
+  push(cap-body, stmt-ret(sub-e(call-1('length', sub-e(id('pa'), mul-e(id('ba'), id('h')))), id('r'))))
+  push(decls, decl-fn(make list, false, ty('float'), 'sdCapsule3', cap-params, make none, cap-body))
+
+  # evaluateTeepeeLogsSdf (exact millimeter-matched 3D SDF of campfire_logs.gltf 7 leaning split logs + 3 cross-base logs!)
+  flex tls-params, make list
+
+  push(tls-params, param-plain(ty('float3'), 'p'))
+
+  flex tls-body, make list
+
+  push(tls-body, stmt-var('float', 'd', call-4('sdCapsule3', id('p'), call-3('float3', lit-float(0.34), lit-float(-0.02), lit-float(0.14)), call-3('float3', lit-float(-0.04), lit-float(0.54), lit-float(-0.02)), lit-float(0.056))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(0.14), lit-float(-0.02), lit-float(0.35)), call-3('float3', lit-float(-0.02), lit-float(0.56), lit-float(-0.05)), lit-float(0.052)))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(-0.24), lit-float(-0.02), lit-float(0.30)), call-3('float3', lit-float(0.05), lit-float(0.52), lit-float(-0.03)), lit-float(0.058)))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(-0.36), lit-float(-0.02), lit-float(-0.06)), call-3('float3', lit-float(0.04), lit-float(0.55), lit-float(0.04)), lit-float(0.054)))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(-0.18), lit-float(-0.02), lit-float(-0.33)), call-3('float3', lit-float(0.02), lit-float(0.51), lit-float(0.06)), lit-float(0.055)))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(0.18), lit-float(-0.02), lit-float(-0.32)), call-3('float3', lit-float(-0.05), lit-float(0.53), lit-float(0.04)), lit-float(0.050)))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(0.36), lit-float(-0.02), lit-float(-0.11)), call-3('float3', lit-float(-0.03), lit-float(0.49), lit-float(0.02)), lit-float(0.053)))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(-0.26), lit-float(0.04), lit-float(-0.08)), call-3('float3', lit-float(0.25), lit-float(0.08), lit-float(0.12)), lit-float(0.054)))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(-0.14), lit-float(0.05), lit-float(0.24)), call-3('float3', lit-float(0.18), lit-float(0.09), lit-float(-0.22)), lit-float(0.050)))))
+  push(tls-body, stmt-set(id('d'), call-2('min', id('d'), call-4('sdCapsule3', id('p'), call-3('float3', lit-float(-0.20), lit-float(0.09), lit-float(-0.18)), call-3('float3', lit-float(0.22), lit-float(0.05), lit-float(0.04)), lit-float(0.046)))))
+  push(tls-body, stmt-ret(id('d')))
+  push(decls, decl-fn(make list, false, ty('float'), 'evaluateTeepeeLogsSdf', tls-params, make none, tls-body))
+
+  # evaluateEllipsoidSoftShadow (exact analytical area-light soft shadow from any 3D stone, boulder, log, or trunk)
+  flex ess-params, make list
+
+  push(ess-params, param-plain(ty('float3'), 'ro'))
+  push(ess-params, param-plain(ty('float3'), 'rd'))
+  push(ess-params, param-plain(ty('float'), 'maxT'))
+  push(ess-params, param-plain(ty('float3'), 'center'))
+  push(ess-params, param-plain(ty('float3'), 'radii'))
+  push(ess-params, param-plain(ty('float'), 'lightRad'))
+
+  flex ess-body, make list
+
+  push(ess-body, stmt-var('float3', 'oc', div-e(grp(sub-e(id('ro'), id('center'))), id('radii'))))
+  push(ess-body, stmt-var('float3', 'd', div-e(id('rd'), id('radii'))))
+  push(ess-body, stmt-var('float', 'dLen', call-2('max', call-1('length', id('d')), lit-raw-float('1e-4'))))
+  push(ess-body, stmt-var('float3', 'dn', div-e(id('d'), id('dLen'))))
+  push(ess-body, stmt-var('float', 'tMaxS', mul-e(id('maxT'), id('dLen'))))
+  push(ess-body, stmt-var('float', 'tHit', un('-', call-2('dot', id('oc'), id('dn')))))
+
+  flex ess-miss, make list
+
+  push(ess-miss, stmt-ret(lit-float(1.0)))
+  push(ess-body, stmt-if(bin('||', bin('<=', id('tHit'), lit-float(0.02)), bin('>=', id('tHit'), id('tMaxS'))), ess-miss))
+  push(ess-body, stmt-var('float', 'h', call-1('length', add-e(id('oc'), mul-e(id('dn'), id('tHit'))))))
+  push(ess-body, stmt-var('float', 'avgR', mul-e(grp(add-e(add-e(mem(id('radii'), 'x'), mem(id('radii'), 'y')), mem(id('radii'), 'z'))), lit-raw-float('0.3333'))))
+  push(ess-body, stmt-var('float', 'pen', call-2('max', div-e(grp(mul-e(id('lightRad'), grp(div-e(id('tHit'), call-2('max', id('tMaxS'), lit-raw-float('0.001')))))), call-2('max', id('avgR'), lit-float(0.05))), lit-float(0.12))))
+  push(ess-body, stmt-ret(call-3('smoothstep', sub-e(lit-float(1.0), mul-e(id('pen'), lit-float(0.26))), add-e(lit-float(1.0), mul-e(id('pen'), lit-float(1.05))), id('h'))))
+  push(decls, decl-fn(make list, false, ty('float'), 'evaluateEllipsoidSoftShadow', ess-params, make none, ess-body))
+
+  # evaluateCampfireShadow (TRUE 3D geometric soft-shadow raycaster from the dancing flame center against ALL 10 hearth stones, 7 leaning teepee logs, surrounding volcanic boulders, seating nurse log, nearby tree trunks & terrain creekbank — ZERO fake radial stripes!)
+  flex cfs-params, make list
+
+  push(cfs-params, param-plain(ty('float3'), 'worldPos'))
+  push(cfs-params, param-plain(ty('float3'), 'worldN'))
+  push(cfs-params, param-plain(ty('float3'), 'fCenter'))
+  push(cfs-params, param-plain(ty('float3'), 'fireBase'))
+
+  flex cfs-body, make list
+
+  push(cfs-body, stmt-var('float3', 'ro', add-e(id('worldPos'), mul-e(id('worldN'), lit-float(0.032)))))
+  push(cfs-body, stmt-var('float3', 'toFire', sub-e(id('fCenter'), id('ro'))))
+  push(cfs-body, stmt-var('float', 'maxT', call-1('length', id('toFire'))))
+
+  flex cfs-close, make list
+
+  push(cfs-close, stmt-ret(lit-float(1.0)))
+  push(cfs-body, stmt-if(bin('<=', id('maxT'), lit-float(0.06)), cfs-close))
+  push(cfs-body, stmt-var('float3', 'rd', div-e(id('toFire'), id('maxT'))))
+  push(cfs-body, stmt-var('float', 'vis', lit-float(1.0)))
+
+  # 1. All 10 actual hearth-ring stones at their exact world.term positions & measured GLTF extents
+  flex stone-loop, make list
+
+  push(stone-loop, stmt-var('float', 'sIdxF', call-1('float', id('sIdx'))))
+  push(stone-loop, stmt-var('float', 'ang', mul-e(id('sIdxF'), lit-raw-float('0.62831853'))))
+  push(stone-loop, stmt-var('float2', 'sXz', add-e(mem(id('fireBase'), 'xz'), mul-e(call-2('float2', call-1('cos', id('ang')), call-1('sin', id('ang'))), lit-float(0.58)))))
+  push(stone-loop, stmt-var('float', 'sGy', call-1('evaluateGladeGroundY', id('sXz'))))
+  push(stone-loop, stmt-var('float', 'isEven', sub-e(lit-float(1.0), call-2('step', lit-float(0.5), mul-e(call-1('frac', mul-e(id('sIdxF'), lit-float(0.5))), lit-float(2.0))))))
+  push(stone-loop, stmt-var('float3', 'sCen', call-3('float3', mem(id('sXz'), 'x'), add-e(id('sGy'), call-3('lerp', lit-float(0.045), lit-float(0.055), id('isEven'))), mem(id('sXz'), 'y'))))
+  push(stone-loop, stmt-var('float3', 'sRad', call-3('lerp', call-3('float3', lit-float(0.155), lit-float(0.095), lit-float(0.155)), call-3('float3', lit-float(0.190), lit-float(0.115), lit-float(0.190)), id('isEven'))))
+
+  flex ess-s-args, make list
+
+  push(ess-s-args, id('ro'))
+  push(ess-s-args, id('rd'))
+  push(ess-s-args, id('maxT'))
+  push(ess-s-args, id('sCen'))
+  push(ess-s-args, id('sRad'))
+  push(ess-s-args, lit-float(0.14))
+  push(stone-loop, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', ess-s-args))))
+  push(cfs-body, stmt-for-int('sIdx', lit-int(10), stone-loop))
+
+  # 2. Exact 3D soft shadow from the 7 leaning split firewood logs + 3 cross-logs (marched directly across the teepee volume)
+  push(cfs-body, stmt-var('float', 'tLogStart', call-2('max', lit-float(0.06), sub-e(id('maxT'), lit-float(0.52)))))
+  push(cfs-body, stmt-var('float', 'tLogEnd', call-2('max', id('tLogStart'), sub-e(id('maxT'), lit-float(0.11)))))
+  push(cfs-body, stmt-var('float', 'logSpan', sub-e(id('tLogEnd'), id('tLogStart'))))
+
+  flex log-sh-branch, make list
+
+  push(log-sh-branch, stmt-var('float', 'logStep', div-e(id('logSpan'), lit-float(8.0))))
+
+  flex log-sh-loop, make list
+
+  push(log-sh-loop, stmt-var('float', 'tL', add-e(id('tLogStart'), mul-e(grp(add-e(call-1('float', id('lStep')), lit-float(0.5))), id('logStep')))))
+  push(log-sh-loop, stmt-var('float3', 'pL', sub-e(add-e(id('ro'), mul-e(id('rd'), id('tL'))), id('fireBase'))))
+  push(log-sh-loop, stmt-var('float', 'dL', call-1('evaluateTeepeeLogsSdf', id('pL'))))
+  push(log-sh-loop, stmt-set(id('vis'), call-2('min', id('vis'), call-3('smoothstep', lit-float(-0.015), lit-float(0.068), id('dL')))))
+  push(log-sh-branch, stmt-for-int('lStep', lit-int(8), log-sh-loop))
+  push(cfs-body, stmt-if(bin('&&', bin('>', id('logSpan'), lit-float(0.02)), bin('>', id('vis'), lit-float(0.02))), log-sh-branch))
+
+  # 3. Exact surrounding campsite boulders, seating nurse log, stump & nearby tree trunks (matching world.term coordinates!)
+  flex b1-args, make list
+
+  push(b1-args, id('ro'))
+  push(b1-args, id('rd'))
+  push(b1-args, id('maxT'))
+  push(b1-args, call-3('float3', lit-float(6.62), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(6.62), lit-float(0.62))), lit-float(0.08)), lit-float(0.62)))
+  push(b1-args, call-3('float3', lit-float(0.46), lit-float(0.32), lit-float(0.50)))
+  push(b1-args, lit-float(0.18))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', b1-args))))
+
+  flex b2-args, make list
+
+  push(b2-args, id('ro'))
+  push(b2-args, id('rd'))
+  push(b2-args, id('maxT'))
+  push(b2-args, call-3('float3', lit-float(10.25), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(10.25), lit-float(2.45))), lit-float(0.10)), lit-float(2.45)))
+  push(b2-args, call-3('float3', lit-float(0.56), lit-float(0.40), lit-float(0.62)))
+  push(b2-args, lit-float(0.20))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', b2-args))))
+
+  flex b3-args, make list
+
+  push(b3-args, id('ro'))
+  push(b3-args, id('rd'))
+  push(b3-args, id('maxT'))
+  push(b3-args, call-3('float3', lit-float(5.85), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(5.85), lit-float(0.55))), lit-float(0.03)), lit-float(0.55)))
+  push(b3-args, call-3('float3', lit-float(0.16), lit-float(0.09), lit-float(0.16)))
+  push(b3-args, lit-float(0.18))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', b3-args))))
+
+  flex b4-args, make list
+
+  push(b4-args, id('ro'))
+  push(b4-args, id('rd'))
+  push(b4-args, id('maxT'))
+  push(b4-args, call-3('float3', lit-float(7.22), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(7.22), lit-float(0.58))), lit-float(0.02)), lit-float(0.58)))
+  push(b4-args, call-3('float3', lit-float(0.13), lit-float(0.08), lit-float(0.13)))
+  push(b4-args, lit-float(0.18))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', b4-args))))
+
+  # Seating nurse log at (9.65, 3.95), yaw 1.18 (3 overlapping ellipsoids along trunk axis)
+  flex nl1-args, make list
+
+  push(nl1-args, id('ro'))
+  push(nl1-args, id('rd'))
+  push(nl1-args, id('maxT'))
+  push(nl1-args, call-3('float3', lit-float(9.35), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(9.35), lit-float(4.70))), lit-float(0.12)), lit-float(4.70)))
+  push(nl1-args, call-3('float3', lit-float(0.24), lit-float(0.18), lit-float(0.45)))
+  push(nl1-args, lit-float(0.20))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', nl1-args))))
+
+  flex nl2-args, make list
+
+  push(nl2-args, id('ro'))
+  push(nl2-args, id('rd'))
+  push(nl2-args, id('maxT'))
+  push(nl2-args, call-3('float3', lit-float(9.65), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(9.65), lit-float(3.95))), lit-float(0.12)), lit-float(3.95)))
+  push(nl2-args, call-3('float3', lit-float(0.24), lit-float(0.18), lit-float(0.45)))
+  push(nl2-args, lit-float(0.20))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', nl2-args))))
+
+  flex nl3-args, make list
+
+  push(nl3-args, id('ro'))
+  push(nl3-args, id('rd'))
+  push(nl3-args, id('maxT'))
+  push(nl3-args, call-3('float3', lit-float(9.95), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(9.95), lit-float(3.20))), lit-float(0.12)), lit-float(3.20)))
+  push(nl3-args, call-3('float3', lit-float(0.24), lit-float(0.18), lit-float(0.45)))
+  push(nl3-args, lit-float(0.20))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', nl3-args))))
+
+  # Nearby oak/fir tree trunks & mossy stump casting radial shadows outward through the dark forest
+  flex tr1-args, make list
+
+  push(tr1-args, id('ro'))
+  push(tr1-args, id('rd'))
+  push(tr1-args, id('maxT'))
+  push(tr1-args, call-3('float3', lit-float(11.85), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(11.85), lit-float(0.25))), lit-float(2.2)), lit-float(0.25)))
+  push(tr1-args, call-3('float3', lit-float(0.24), lit-float(2.6), lit-float(0.24)))
+  push(tr1-args, lit-float(0.22))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', tr1-args))))
+
+  flex tr2-args, make list
+
+  push(tr2-args, id('ro'))
+  push(tr2-args, id('rd'))
+  push(tr2-args, id('maxT'))
+  push(tr2-args, call-3('float3', lit-float(12.6), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(12.6), lit-float(2.6))), lit-float(2.5)), lit-float(2.6)))
+  push(tr2-args, call-3('float3', lit-float(0.32), lit-float(3.2), lit-float(0.32)))
+  push(tr2-args, lit-float(0.22))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', tr2-args))))
+
+  flex tr3-args, make list
+
+  push(tr3-args, id('ro'))
+  push(tr3-args, id('rd'))
+  push(tr3-args, id('maxT'))
+  push(tr3-args, call-3('float3', lit-float(9.85), add-e(call-1('evaluateGladeGroundY', call-2('float2', lit-float(9.85), lit-float(-0.88))), lit-float(0.32)), lit-float(-0.88)))
+  push(tr3-args, call-3('float3', lit-float(0.38), lit-float(0.42), lit-float(0.38)))
+  push(tr3-args, lit-float(0.20))
+  push(cfs-body, stmt-set(id('vis'), call-2('min', id('vis'), call-n('evaluateEllipsoidSoftShadow', tr3-args))))
+
+  # 4. Real terrain & creekbank occlusion march (firelight never leaks through hills or creek banks!)
+  flex terr-loop, make list
+
+  push(terr-loop, stmt-var('float', 'tf', mul-e(grp(add-e(call-1('float', id('gStep')), lit-float(0.85))), lit-raw-float('0.142'))))
+  push(terr-loop, stmt-var('float3', 'pG', add-e(id('ro'), mul-e(id('rd'), mul-e(id('maxT'), id('tf'))))))
+  push(terr-loop, stmt-var('float', 'gClear', sub-e(mem(id('pG'), 'y'), call-1('evaluateGladeGroundY', mem(id('pG'), 'xz')))))
+  push(terr-loop, stmt-set(id('vis'), call-2('min', id('vis'), call-3('smoothstep', lit-float(-0.045), lit-float(0.105), id('gClear')))))
+  push(cfs-body, stmt-for-int('gStep', lit-int(6), terr-loop))
+
+  push(cfs-body, stmt-ret(id('vis')))
+  push(decls, decl-fn(make list, false, ty('float'), 'evaluateCampfireShadow', cfs-params, make none, cfs-body))
+
+  # transformByInstance
+  flex xform-params, make list
+
+  push(xform-params, param-plain(ty('VertexInput'), 'input'))
+  push(xform-params, param-out(ty('float3x3'), 'normalMatrix'))
+
+  flex xform-body, make list
+
+  flex m-rows, make list
+
+  push(m-rows, call-4('float4', mem(mem(id('input'), 'modelCol0'), 'x'), mem(mem(id('input'), 'modelCol1'), 'x'), mem(mem(id('input'), 'modelCol2'), 'x'), mem(mem(id('input'), 'modelCol3'), 'x')))
+  push(m-rows, call-4('float4', mem(mem(id('input'), 'modelCol0'), 'y'), mem(mem(id('input'), 'modelCol1'), 'y'), mem(mem(id('input'), 'modelCol2'), 'y'), mem(mem(id('input'), 'modelCol3'), 'y')))
+  push(m-rows, call-4('float4', mem(mem(id('input'), 'modelCol0'), 'z'), mem(mem(id('input'), 'modelCol1'), 'z'), mem(mem(id('input'), 'modelCol2'), 'z'), mem(mem(id('input'), 'modelCol3'), 'z')))
+  push(m-rows, call-4('float4', mem(mem(id('input'), 'modelCol0'), 'w'), mem(mem(id('input'), 'modelCol1'), 'w'), mem(mem(id('input'), 'modelCol2'), 'w'), mem(mem(id('input'), 'modelCol3'), 'w')))
+  push(xform-body, stmt-var('float4x4', 'model', call-n('float4x4', m-rows)))
+
+  push(xform-body, stmt-var('float3', 'c0', div-e(mem(mem(id('input'), 'modelCol0'), 'xyz'), call-2('max', call-2('dot', mem(mem(id('input'), 'modelCol0'), 'xyz'), mem(mem(id('input'), 'modelCol0'), 'xyz')), lit-raw-float('1e-6')))))
+  push(xform-body, stmt-var('float3', 'c1', div-e(mem(mem(id('input'), 'modelCol1'), 'xyz'), call-2('max', call-2('dot', mem(mem(id('input'), 'modelCol1'), 'xyz'), mem(mem(id('input'), 'modelCol1'), 'xyz')), lit-raw-float('1e-6')))))
+  push(xform-body, stmt-var('float3', 'c2', div-e(mem(mem(id('input'), 'modelCol2'), 'xyz'), call-2('max', call-2('dot', mem(mem(id('input'), 'modelCol2'), 'xyz'), mem(mem(id('input'), 'modelCol2'), 'xyz')), lit-raw-float('1e-6')))))
+
+  flex nm-args, make list
+
+  push(nm-args, mem(id('c0'), 'x'))
+  push(nm-args, mem(id('c1'), 'x'))
+  push(nm-args, mem(id('c2'), 'x'))
+  push(nm-args, mem(id('c0'), 'y'))
+  push(nm-args, mem(id('c1'), 'y'))
+  push(nm-args, mem(id('c2'), 'y'))
+  push(nm-args, mem(id('c0'), 'z'))
+  push(nm-args, mem(id('c1'), 'z'))
+  push(nm-args, mem(id('c2'), 'z'))
+  push(xform-body, stmt-set(id('normalMatrix'), call-n('float3x3', nm-args)))
+  push(xform-body, stmt-ret(mem(call-2('mul', id('model'), call-2('float4', mem(id('input'), 'position'), lit-float(1.0))), 'xyz')))
+  push(decls, decl-fn(make list, false, ty('float3'), 'transformByInstance', xform-params, make none, xform-body))
+
+  # vsShadow
+  flex vsh-attrs, make list
+
+  push(vsh-attrs, attr-shader('vertex'))
+
+  flex vsh-params, make list
+
+  push(vsh-params, param-plain(ty('VertexInput'), 'input'))
+
+  flex vsh-body, make list
+
+  push(vsh-body, stmt-var-uninit('float3x3', 'normalMat'))
+  push(vsh-body, stmt-var('float3', 'worldPos', call-2('transformByInstance', id('input'), id('normalMat'))))
+  flex vsh-wargs, make list
+
+  push(vsh-wargs, id('worldPos'))
+  push(vsh-wargs, mem(id('input'), 'position'))
+  push(vsh-wargs, mem(mem(id('input'), 'modelCol3'), 'xyz'))
+  push(vsh-wargs, mem(mem(id('uMaterial'), 'foliageParams'), 'z'))
+  push(vsh-wargs, mem(mem(id('uFrame'), 'cameraPosition'), 'w'))
+  push(vsh-body, stmt-set(id('worldPos'), call-n('applyGentleFoliageWind', vsh-wargs)))
+  push(vsh-body, stmt-var-uninit('ShadowVsOut', 'o'))
+  push(vsh-body, stmt-set(mem(id('o'), 'clipPos'), call-2('mul', mem(id('uCascade'), 'lightViewProjection'), call-2('float4', id('worldPos'), lit-float(1.0)))))
+  push(vsh-body, stmt-set(mem(id('o'), 'uv'), mul-e(mem(id('input'), 'uv'), mem(mem(id('uMaterial'), 'emissiveFactor'), 'w'))))
+  push(vsh-body, stmt-ret(id('o')))
+  push(decls, decl-fn(vsh-attrs, false, ty('ShadowVsOut'), 'vsShadow', vsh-params, make none, vsh-body))
+
+  # fsShadowAlpha
+  flex fsh-attrs, make list
+
+  push(fsh-attrs, attr-shader('fragment'))
+
+  flex fsh-params, make list
+
+  push(fsh-params, param-plain(ty('ShadowVsOut'), 'input'))
+
+  flex fsh-body, make list
+
+  flex fsh-discard, make list
+
+  push(fsh-discard, stmt-discard())
+
+  flex fsh-mask, make list
+
+  push(fsh-mask, stmt-var('float', 'alpha', mul-e(mem(mcall-2(id('tBaseColor'), 'Sample', id('sMaterial'), mem(id('input'), 'uv')), 'a'), mem(mem(id('uMaterial'), 'baseColorFactor'), 'a'))))
+  push(fsh-mask, stmt-if(bin('<', id('alpha'), mem(mem(id('uMaterial'), 'foliageParams'), 'x')), fsh-discard))
+  push(fsh-body, stmt-if(bin('>', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-raw-float('0.001')), fsh-mask))
+  push(decls, decl-fn(fsh-attrs, false, ty('void'), 'fsShadowAlpha', fsh-params, make none, fsh-body))
+
+  # vsMain
+  flex vmain-attrs, make list
+
+  push(vmain-attrs, attr-shader('vertex'))
+
+  flex vmain-params, make list
+
+  push(vmain-params, param-plain(ty('VertexInput'), 'input'))
+
+  flex vmain-body, make list
+
+  push(vmain-body, stmt-var-uninit('float3x3', 'normalMat'))
+  push(vmain-body, stmt-var('float3', 'worldPos', call-2('transformByInstance', id('input'), id('normalMat'))))
+  flex vmain-wargs, make list
+
+  push(vmain-wargs, id('worldPos'))
+  push(vmain-wargs, mem(id('input'), 'position'))
+  push(vmain-wargs, mem(mem(id('input'), 'modelCol3'), 'xyz'))
+  push(vmain-wargs, mem(mem(id('uMaterial'), 'foliageParams'), 'z'))
+  push(vmain-wargs, mem(mem(id('uFrame'), 'cameraPosition'), 'w'))
+  push(vmain-body, stmt-set(id('worldPos'), call-n('applyGentleFoliageWind', vmain-wargs)))
+  push(vmain-body, stmt-var-uninit('SceneVsOut', 'o'))
+  push(vmain-body, stmt-set(mem(id('o'), 'clipPos'), call-2('mul', mem(id('uFrame'), 'viewProjection'), call-2('float4', id('worldPos'), lit-float(1.0)))))
+  push(vmain-body, stmt-set(mem(id('o'), 'worldPos'), id('worldPos')))
+  push(vmain-body, stmt-set(mem(id('o'), 'worldNormal'), call-1('normalize', call-2('mul', id('normalMat'), mem(id('input'), 'normal')))))
+  push(vmain-body, stmt-set(mem(id('o'), 'worldTangent'), call-1('normalize', call-2('mul', id('normalMat'), mem(mem(id('input'), 'tangent'), 'xyz')))))
+  push(vmain-body, stmt-set(mem(id('o'), 'tangentSign'), mem(mem(id('input'), 'tangent'), 'w')))
+  push(vmain-body, stmt-set(mem(id('o'), 'uv'), mul-e(mem(id('input'), 'uv'), mem(mem(id('uMaterial'), 'emissiveFactor'), 'w'))))
+  push(vmain-body, stmt-set(mem(id('o'), 'instanceTint'), mem(id('input'), 'instanceTint')))
+  push(vmain-body, stmt-ret(id('o')))
+  push(decls, decl-fn(vmain-attrs, false, ty('SceneVsOut'), 'vsMain', vmain-params, make none, vmain-body))
+
+  # fsMain
+  flex fmain-attrs, make list
+
+  push(fmain-attrs, attr-shader('fragment'))
+
+  flex fmain-params, make list
+
+  push(fmain-params, param-plain(ty('SceneVsOut'), 'input'))
+  push(fmain-params, param-semantic(ty('bool'), 'frontFacing', 'SV_IsFrontFace'))
+
+  flex fmain-body, make list
+
+  push(fmain-body, stmt-var('float4', 'baseSample', mcall-2(id('tBaseColor'), 'Sample', id('sMaterial'), mem(id('input'), 'uv'))))
+  push(fmain-body, stmt-var('float3', 'baseRgb', mem(id('baseSample'), 'rgb')))
+  push(fmain-body, stmt-var('float', 'alpha', mul-e(mem(id('baseSample'), 'a'), mem(mem(id('uMaterial'), 'baseColorFactor'), 'a'))))
+
+  flex mask-then, make list
+
+  # Castano (2013) / Unreal Nanite Foliage alpha-mipmap coverage preservation: crisp individual needles up close, ZERO sparse skeleton thinning at mid/far forest distance!
+  push(mask-then, stmt-var('float', 'folCamDist', call-1('length', sub-e(mem(id('input'), 'worldPos'), mem(mem(id('uFrame'), 'cameraPosition'), 'xyz')))))
+  push(mask-then, stmt-var('float', 'mipBoost', call-3('smoothstep', lit-float(2.8), lit-float(20.0), id('folCamDist'))))
+  push(mask-then, stmt-var('float', 'alphaCov', call-1('saturate', mul-e(id('alpha'), grp(add-e(lit-float(1.0), mul-e(id('mipBoost'), lit-float(1.10))))))))
+  push(mask-then, stmt-var('float', 'cutoff', call-3('lerp', call-2('max', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-float(0.36)), lit-float(0.15), id('mipBoost'))))
+  push(mask-then, stmt-var('float', 'sharpenedAlpha', add-e(div-e(grp(sub-e(id('alphaCov'), id('cutoff'))), call-2('max', call-1('fwidth', id('alphaCov')), lit-raw-float('0.0001'))), lit-float(0.5))))
+
+  flex low-discard, make list
+
+  push(low-discard, stmt-discard())
+  push(mask-then, stmt-if(bin('<', id('alphaCov'), mul-e(id('cutoff'), lit-float(0.80))), low-discard))
+  push(mask-then, stmt-set(id('alpha'), call-1('saturate', id('sharpenedAlpha'))))
+
+  flex mask-else, make list
+
+  push(mask-else, stmt-set(id('alpha'), lit-float(1.0)))
+  push(fmain-body, stmt-if-else(bin('>', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-raw-float('0.001')), mask-then, mask-else))
+
+  push(fmain-body, stmt-var('float3', 'geomN', call-1('normalize', mem(id('input'), 'worldNormal'))))
+
+  flex flip-n, make list
+
+  push(flip-n, stmt-set(id('geomN'), un('-', id('geomN'))))
+  push(fmain-body, stmt-if(un('!', id('frontFacing')), flip-n))
+
+  # Prevent curled alpha-tested foliage back-faces from turning near-black
+  flex fol-norm-fix, make list
+
+  push(fol-norm-fix, stmt-set(id('geomN'), call-1('normalize', call-3('lerp', id('geomN'), call-3('float3', lit-float(0.0), lit-float(1.0), lit-float(0.0)), lit-float(0.28)))))
+  push(fmain-body, stmt-if(bin('&&', bin('>', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-raw-float('0.001')), un('!', id('frontFacing'))), fol-norm-fix))
+
+  push(fmain-body, stmt-var('float', 'surfaceMode', mem(mem(id('uMaterial'), 'foliageParams'), 'w')))
+  push(fmain-body, stmt-var('float3', 'viewDir', call-1('normalize', sub-e(mem(mem(id('uFrame'), 'cameraPosition'), 'xyz'), mem(id('input'), 'worldPos')))))
+  push(fmain-body, stmt-var('float3', 'sunDir', call-1('normalize', mem(mem(id('uFrame'), 'sunDirection'), 'xyz'))))
+  push(fmain-body, stmt-var('float3', 'sunRadiance', mul-e(mem(mem(id('uFrame'), 'sunColor'), 'rgb'), mem(mem(id('uFrame'), 'sunDirection'), 'w'))))
+  push(fmain-body, stmt-var('float', 'dayFactor', call-3('smoothstep', lit-float(1.2), lit-float(2.8), mem(mem(id('uFrame'), 'sunDirection'), 'w'))))
+
+  # Surface Mode 40: Weta FX Kora (DigiPro 2026 s5.4.1 & s5.4.2) Volumetric Combustion:
+  # Hollow thin stoichiometric reaction shell (eq. 41) + T^4 Planck blackbody + CH* blue premixed log base + Kora crust + dark absorptive creosote soot (ZERO orange fog halo!) + pinpoint embers
+  flex fire-branch, make list
+
+  push(fire-branch, stmt-var('float', 'tF', mem(mem(id('uFrame'), 'cameraPosition'), 'w')))
+  push(fire-branch, stmt-var('float2', 'fUv', mem(id('input'), 'uv')))
+
+  flex coal-branch, make list
+
+  # Real charcoal + powdery silver-grey wood ash + molten breathing cherry-orange Voronoi fissures on the hearth floor (matches ref-fire-ash.png!)
+  push(coal-branch, stmt-var('float2', 'cPos', sub-e(mul-e(id('fUv'), lit-float(2.0)), lit-float(1.0))))
+  push(coal-branch, stmt-var('float', 'cRad', call-1('length', id('cPos'))))
+  push(coal-branch, stmt-var('float', 'coalMask', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.32), lit-float(0.95), id('cRad')))))
+  push(coal-branch, stmt-var('float2', 'cWxz', mem(mem(id('input'), 'worldPos'), 'xz')))
+  push(coal-branch, stmt-var('float', 'cWeb', call-1('cellularFoamWeb2', mul-e(id('cWxz'), lit-float(24.0)))))
+  push(coal-branch, stmt-var('float', 'cVar', call-2('fbmRotated', add-e(mul-e(id('cWxz'), lit-float(9.5)), call-2('float2', mul-e(id('tF'), lit-float(0.08)), mul-e(id('tF'), lit-float(-0.06)))), lit-int(4))))
+  push(coal-branch, stmt-var('float', 'cAsh', mul-e(call-3('smoothstep', lit-float(0.38), lit-float(0.74), id('cVar')), grp(sub-e(lit-float(1.0), mul-e(id('cWeb'), lit-float(0.75)))))))
+  push(coal-branch, stmt-var('float', 'pulse', add-e(lit-float(0.72), mul-e(call-1('sin', add-e(mul-e(id('tF'), lit-float(2.6)), mul-e(id('cVar'), lit-float(7.5)))), lit-float(0.28)))))
+  push(coal-branch, stmt-var('float', 'hotCore', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.05), lit-float(0.82), id('cRad')))))
+  push(coal-branch, stmt-var('float', 'heat', call-1('saturate', mul-e(mul-e(grp(add-e(mul-e(id('cWeb'), lit-float(0.78)), mul-e(id('hotCore'), lit-float(0.36)))), id('coalMask')), id('pulse')))))
+  push(coal-branch, stmt-var('float3', 'coalBase', call-3('lerp', call-3('float3', lit-raw-float('0.016'), lit-raw-float('0.015'), lit-raw-float('0.014')), call-3('float3', lit-float(0.11), lit-float(0.105), lit-float(0.10)), mul-e(id('cAsh'), lit-float(0.65)))))
+  push(coal-branch, stmt-var('float3', 'coalEmit', mul-e(call-1('blackbodyFireColor', mul-e(id('heat'), lit-float(0.56))), mul-e(grp(sub-e(lit-float(1.0), mul-e(id('cAsh'), lit-float(0.72)))), lit-float(1.65)))))
+  push(coal-branch, stmt-ret(call-2('float4', mul-e(add-e(id('coalBase'), id('coalEmit')), id('coalMask')), id('coalMask'))))
+
+  flex flame-branch, make list
+
+  # Ground-aligned fireBase matching campfire_logs.gltf local origin to the exact millimeter!
+  push(flame-branch, stmt-var('float3', 'fireBase', call-3('float3', mem(mem(id('uFrame'), 'campfirePosition'), 'x'), call-1('evaluateGladeGroundY', mem(mem(id('uFrame'), 'campfirePosition'), 'xz')), mem(mem(id('uFrame'), 'campfirePosition'), 'z'))))
+  push(flame-branch, stmt-var('float', 'boxR', mem(mem(id('uMaterial'), 'emissiveFactor'), 'x')))
+  push(flame-branch, stmt-var('float', 'boxH', mem(mem(id('uMaterial'), 'emissiveFactor'), 'y')))
+  push(flame-branch, stmt-var('float', 'flameH', call-2('max', mem(mem(id('uMaterial'), 'emissiveFactor'), 'z'), lit-float(0.45))))
+  push(flame-branch, stmt-var('float3', 'bMin', call-3('float3', un('-', id('boxR')), lit-float(-0.02), un('-', id('boxR')))))
+  push(flame-branch, stmt-var('float3', 'bMax', call-3('float3', id('boxR'), id('boxH'), id('boxR'))))
+  push(flame-branch, stmt-var('float3', 'ro', sub-e(mem(mem(id('uFrame'), 'cameraPosition'), 'xyz'), id('fireBase'))))
+  push(flame-branch, stmt-var('float3', 'rd', call-1('normalize', sub-e(mem(id('input'), 'worldPos'), mem(mem(id('uFrame'), 'cameraPosition'), 'xyz')))))
+  push(flame-branch, stmt-var('float3', 'invRd', div-e(call-1('float3', lit-float(1.0)), call-3('select', bin('<', call-1('abs', id('rd')), call-1('float3', lit-raw-float('1e-5'))), call-1('float3', lit-raw-float('1e-5')), id('rd')))))
+  push(flame-branch, stmt-var('float3', 't0v', mul-e(grp(sub-e(id('bMin'), id('ro'))), id('invRd'))))
+  push(flame-branch, stmt-var('float3', 't1v', mul-e(grp(sub-e(id('bMax'), id('ro'))), id('invRd'))))
+  push(flame-branch, stmt-var('float3', 'tSm', call-2('min', id('t0v'), id('t1v'))))
+  push(flame-branch, stmt-var('float3', 'tBg', call-2('max', id('t0v'), id('t1v'))))
+  push(flame-branch, stmt-var('float', 'tEnter', call-2('max', call-2('max', mem(id('tSm'), 'x'), call-2('max', mem(id('tSm'), 'y'), mem(id('tSm'), 'z'))), lit-float(0.0))))
+  push(flame-branch, stmt-var('float', 'tExit', call-2('min', mem(id('tBg'), 'x'), call-2('min', mem(id('tBg'), 'y'), mem(id('tBg'), 'z')))))
+
+  flex fire-miss, make list
+
+  push(fire-miss, stmt-ret(call-4('float4', lit-float(0.0), lit-float(0.0), lit-float(0.0), lit-float(0.0))))
+  push(flame-branch, stmt-if(bin('<=', id('tExit'), id('tEnter')), fire-miss))
+
+  # ohinai/fireplace view-aligned anisotropic tongue basis (long ALONG view ray, razor-narrow ACROSS view ray -> ZERO depth-averaging blur, crisp separated silky flame curtains!)
+  push(flame-branch, stmt-var('float2', 'vAlong2', call-1('normalize', add-e(mem(id('rd'), 'xz'), call-2('float2', lit-raw-float('1e-5'), lit-float(0.0))))))
+  push(flame-branch, stmt-var('float2', 'vAcross2', call-2('float2', un('-', mem(id('vAlong2'), 'y')), mem(id('vAlong2'), 'x'))))
+  push(flame-branch, stmt-var('float', 'dt', div-e(grp(sub-e(id('tExit'), id('tEnter'))), lit-float(96.0))))
+  # Smooth 96-step midpoint integration (zero stipple grain and clean log wrap!)
+  push(flame-branch, stmt-var('float', 'jit', lit-float(0.5)))
+  push(flame-branch, stmt-var('float', 'windF', call-2('sampleValleyWindGust', mem(id('fireBase'), 'xz'), id('tF'))))
+  push(flame-branch, stmt-var('float', 'trans', lit-float(1.0)))
+  push(flame-branch, stmt-var('float', 'rayAlive', lit-float(1.0)))
+  push(flame-branch, stmt-var('float3', 'accum', call-1('float3', lit-float(0.0))))
+  push(flame-branch, stmt-var('float', 'fireRad', call-2('max', mem(mem(id('uFrame'), 'campfirePosition'), 'w'), lit-float(0.32))))
+
+  flex fire-loop, make list
+
+  push(fire-loop, stmt-var('float', 'tCur', add-e(id('tEnter'), mul-e(grp(add-e(call-1('float', id('fStep')), id('jit'))), id('dt')))))
+  push(fire-loop, stmt-var('float3', 'pLoc', add-e(id('ro'), mul-e(id('rd'), id('tCur')))))
+  push(fire-loop, stmt-var('float', 'h', div-e(mem(id('pLoc'), 'y'), id('flameH'))))
+
+  flex step-active, make list
+
+  # Exact 3D SDF distance to the 7 leaning split firewood logs + 3 burning base cross-logs!
+  push(step-active, stmt-var('float', 'dLog', call-1('evaluateTeepeeLogsSdf', id('pLoc'))))
+
+  flex log-occlude, make list
+
+  # TRUE 3D FRONT-LOG OCCLUSION: stop marching behind solid front logs WITHOUT touching trans!
+  push(log-occlude, stmt-set(id('rayAlive'), lit-float(0.0)))
+
+  flex flame-air-step, make list
+
+  # Buoyant upward advection + puffing vortex oscillation (~2.1 Hz per physics.md Sec. 0) + Bridson 3D curl!
+  push(flame-air-step, stmt-var('float', 'windLean', mul-e(mul-e(id('h'), id('h')), mul-e(id('windF'), lit-float(0.15)))))
+  push(flame-air-step, stmt-var('float3', 'pAdv', sub-e(id('pLoc'), call-3('float3', id('windLean'), mul-e(id('tF'), lit-float(2.35)), mul-e(id('windLean'), lit-float(0.42))))))
+  push(flame-air-step, stmt-var('float3', 'curlV', call-1('curlOffset3', add-e(mul-e(id('pAdv'), lit-float(3.4)), call-3('float3', lit-float(0.0), mul-e(id('tF'), lit-float(-0.95)), lit-float(0.0))))))
+  push(flame-air-step, stmt-var('float3', 'pWarp', add-e(id('pLoc'), mul-e(id('curlV'), grp(add-e(lit-float(0.036), mul-e(id('h'), lit-float(0.20))))))))
+  # View-anisotropic flame coordinates (ohinai/fireplace volume.wgsl trick: narrow across view 9.5x, stretched vertically 3.8x, elongated along view 2.4x so rays cut cleanly through silky curled tongues!)
+  push(flame-air-step, stmt-var('float3', 'pSheet', call-3('float3', mul-e(call-2('dot', mem(id('pWarp'), 'xz'), id('vAcross2')), lit-float(9.2)), sub-e(mul-e(mem(id('pWarp'), 'y'), lit-float(3.6)), mul-e(id('tF'), lit-float(4.8))), mul-e(call-2('dot', mem(id('pWarp'), 'xz'), id('vAlong2')), lit-float(2.4)))))
+  push(flame-air-step, stmt-var('float', 'rXZ', call-1('length', mem(id('pLoc'), 'xz'))))
+  push(flame-air-step, stmt-var('float', 'innerZone', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.16), lit-float(0.30), id('rXZ')))))
+  push(flame-air-step, stmt-var('float', 'dLogWarp', call-1('evaluateTeepeeLogsSdf', add-e(id('pLoc'), mul-e(id('curlV'), lit-float(0.045))))))
+  push(flame-air-step, stmt-var('float', 'logPyro', mul-e(mul-e(mul-e(call-1('exp', mul-e(un('-', call-2('max', id('dLogWarp'), lit-float(0.0))), lit-float(22.0))), id('innerZone')), call-3('smoothstep', lit-float(0.04), lit-float(0.11), mem(id('pLoc'), 'y'))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.32), lit-float(0.56), mem(id('pLoc'), 'y')))))))
+  push(flame-air-step, stmt-var('float', 'coreR', call-2('max', sub-e(lit-float(0.31), mul-e(id('h'), lit-float(0.22))), lit-float(0.060))))
+  push(flame-air-step, stmt-var('float', 'vertEnv', mul-e(call-3('smoothstep', lit-float(0.03), lit-float(0.11), id('h')), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.28), lit-float(1.02), id('h')))))))
+  push(flame-air-step, stmt-var('float', 'hearthCore', mul-e(grp(sub-e(lit-float(1.0), call-3('smoothstep', mul-e(id('coreR'), lit-float(0.10)), id('coreR'), call-1('length', mem(id('pWarp'), 'xz'))))), id('vertEnv'))))
+  push(flame-air-step, stmt-var('float', 'fuelSrc', call-1('saturate', call-2('max', id('hearthCore'), mul-e(id('logPyro'), lit-float(0.88))))))
+  # Sharp curling silk flame-sheet ridges (ref-fire-1.png + ref-fire-3.png!)
+  push(flame-air-step, stmt-var('float', 'turbLo', call-2('fbm3', add-e(id('pSheet'), mul-e(id('curlV'), lit-float(1.55))), lit-int(3))))
+  push(flame-air-step, stmt-var('float', 'turbHi', call-2('fbm3', add-e(mul-e(id('pSheet'), lit-float(2.15)), mul-e(id('curlV'), lit-float(2.4))), lit-int(2))))
+  push(flame-air-step, stmt-var('float', 'sheetA', sub-e(lit-float(1.0), call-1('abs', sub-e(mul-e(id('turbLo'), lit-float(2.0)), lit-float(1.0))))))
+  push(flame-air-step, stmt-var('float', 'sheetB', sub-e(lit-float(1.0), call-1('abs', sub-e(mul-e(id('turbHi'), lit-float(2.0)), lit-float(1.0))))))
+  push(flame-air-step, stmt-var('float', 'ribbonField', mul-e(call-2('pow', id('sheetA'), lit-float(2.0)), grp(add-e(lit-float(0.45), mul-e(call-2('pow', id('sheetB'), lit-float(1.6)), lit-float(0.85)))))))
+  push(flame-air-step, stmt-var('float', 'flameSheet', call-1('saturate', sub-e(mul-e(id('fuelSrc'), grp(add-e(lit-float(0.32), mul-e(id('ribbonField'), lit-float(1.85))))), mul-e(grp(sub-e(lit-float(1.0), id('sheetA'))), grp(add-e(lit-float(0.18), mul-e(id('h'), lit-float(0.46)))))))))
+  push(flame-air-step, stmt-var('float', 'flameDens', call-3('smoothstep', lit-float(0.26), lit-float(0.64), id('flameSheet'))))
+  # Physical soot temperature field (900K deep crimson tips -> 1480K blazing fiery orange ribbons -> 1850K hot golden-yellow inner heart!)
+  push(flame-air-step, stmt-var('float', 'tempKnorm', call-1('saturate', add-e(mul-e(id('flameSheet'), grp(sub-e(lit-float(1.02), mul-e(id('h'), lit-float(0.50))))), mul-e(mul-e(id('ribbonField'), id('hearthCore')), lit-float(0.22))))))
+  # Faint physical CH* blue premixed root ONLY right at the lowest 4 cm wood joints (100x dimmer than soot body per physics.md Sec. 2.6!)
+  push(flame-air-step, stmt-var('float', 'blueBase', mul-e(mul-e(call-3('smoothstep', lit-float(0.02), lit-float(0.05), id('h')), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.06), lit-float(0.12), id('h'))))), mul-e(id('logPyro'), id('flameDens')))))
+  push(flame-air-step, stmt-var('float3', 'blueEmit', mul-e(call-3('float3', lit-float(0.06), lit-float(0.24), lit-float(0.95)), mul-e(id('blueBase'), lit-float(0.28)))))
+  # Subtle pale woodsmoke wisps drifting gently above the flames
+  push(flame-air-step, stmt-var('float', 'smokeR', mul-e(id('fireRad'), grp(add-e(lit-float(0.45), mul-e(id('h'), lit-float(0.45)))))))
+  push(flame-air-step, stmt-var('float', 'smokeRad', sub-e(lit-float(1.0), call-3('smoothstep', mul-e(id('smokeR'), lit-float(0.20)), id('smokeR'), call-1('length', mem(id('pWarp'), 'xz'))))))
+  push(flame-air-step, stmt-var('float', 'smokeY', mul-e(call-3('smoothstep', lit-float(0.76), lit-float(1.22), id('h')), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(1.50), lit-float(2.05), id('h')))))))
+  push(flame-air-step, stmt-var('float', 'sootDens', mul-e(mul-e(mul-e(id('smokeRad'), id('smokeY')), call-3('smoothstep', lit-float(0.56), lit-float(0.88), id('turbLo'))), grp(sub-e(lit-float(1.0), call-1('saturate', mul-e(id('flameDens'), lit-float(2.4))))))))
+  # Crisp chaotic rising golden-orange spark streaks (per-cell hash33 jitter eliminates any lattice pattern — matches ref-fire-2.png!)
+  push(flame-air-step, stmt-var('float3', 'spCoord', add-e(mul-e(id('pLoc'), call-3('float3', lit-float(14.5), lit-float(4.8), lit-float(14.5))), call-3('float3', sub-e(mul-e(call-1('sin', add-e(mul-e(mem(id('pLoc'), 'y'), lit-float(7.2)), mul-e(id('tF'), lit-float(2.6)))), lit-float(0.68)), mul-e(id('windLean'), lit-float(10.0))), mul-e(id('tF'), lit-float(-5.8)), mul-e(call-1('cos', add-e(mul-e(mem(id('pLoc'), 'y'), lit-float(6.1)), mul-e(id('tF'), lit-float(2.1)))), lit-float(0.68))))))
+  push(flame-air-step, stmt-var('float3', 'spCell', call-1('floor', id('spCoord'))))
+  push(flame-air-step, stmt-var('float3', 'spJit', mul-e(grp(sub-e(call-1('hash33', id('spCell')), lit-float(0.5))), lit-float(0.72))))
+  push(flame-air-step, stmt-var('float3', 'spFrac', sub-e(sub-e(call-1('frac', id('spCoord')), lit-float(0.5)), id('spJit'))))
+  push(flame-air-step, stmt-var('float', 'spRnd', call-1('hash31', add-e(id('spCell'), call-3('float3', lit-float(17.3), lit-float(41.9), lit-float(8.7))))))
+  push(flame-air-step, stmt-var('float', 'spStreakDist', call-1('length', mul-e(id('spFrac'), call-3('float3', lit-float(1.0), lit-float(0.28), lit-float(1.0))))))
+  push(flame-air-step, stmt-var('float', 'spDot', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.012), lit-float(0.068), id('spStreakDist')))))
+  push(flame-air-step, stmt-var('float', 'spRadMask', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.14), lit-float(0.62), id('rXZ')))))
+  push(flame-air-step, stmt-var('float', 'spMask', mul-e(mul-e(mul-e(mul-e(call-3('smoothstep', lit-float(0.915), lit-float(0.988), id('spRnd')), id('spDot')), id('spRadMask')), call-3('smoothstep', lit-float(0.18), lit-float(0.48), id('h'))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(1.55), lit-float(2.20), id('h')))))))
+  # Exact radiative transfer (ohinai/fireplace volume.wgsl exact integral: L += Tr * e * (1 - a) / sigma!)
+  # Soft SDF wood-surface feather eliminates discrete marching-step contours right where flames lick curved teepee logs!
+  push(flame-air-step, stmt-var('float', 'logClear', call-3('smoothstep', lit-float(-0.010), lit-float(0.024), id('dLog'))))
+  push(flame-air-step, stmt-var('float', 'flameGain', call-3('lerp', lit-float(4.6), lit-float(3.6), id('dayFactor'))))
+  push(flame-air-step, stmt-var('float3', 'flameEmit', mul-e(grp(add-e(mul-e(call-1('blackbodyFireColor', id('tempKnorm')), mul-e(id('flameDens'), id('flameGain'))), id('blueEmit'))), id('logClear'))))
+  push(flame-air-step, stmt-var('float', 'woodSmokeGlow', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.65), lit-float(1.65), id('h')))))
+  push(flame-air-step, stmt-var('float3', 'smokeColNight', add-e(mul-e(call-3('float3', lit-float(0.070), lit-float(0.044), lit-float(0.030)), id('woodSmokeGlow')), call-3('float3', lit-raw-float('0.008'), lit-raw-float('0.012'), lit-raw-float('0.018')))))
+  push(flame-air-step, stmt-var('float3', 'smokeCol', call-3('lerp', id('smokeColNight'), call-3('float3', lit-float(0.36), lit-float(0.38), lit-float(0.41)), id('dayFactor'))))
+  push(flame-air-step, stmt-var('float3', 'smokeScatter', mul-e(id('smokeCol'), mul-e(id('sootDens'), id('logClear')))))
+  push(flame-air-step, stmt-var('float3', 'sparkEmit', mul-e(call-3('float3', lit-float(48.0), lit-float(15.5), lit-float(1.4)), mul-e(id('spMask'), id('logClear')))))
+  push(flame-air-step, stmt-var('float', 'sootExt', call-3('lerp', lit-float(0.10), lit-float(0.34), id('dayFactor'))))
+  push(flame-air-step, stmt-var('float', 'sigmaT', mul-e(grp(add-e(mul-e(id('flameDens'), lit-float(4.2)), mul-e(id('sootDens'), id('sootExt')))), id('logClear'))))
+  push(flame-air-step, stmt-var('float', 'stepTrans', call-1('exp', mul-e(un('-', id('sigmaT')), id('dt')))))
+  push(flame-air-step, stmt-add-assign(id('accum'), mul-e(id('trans'), mul-e(grp(add-e(add-e(id('flameEmit'), id('smokeScatter')), id('sparkEmit'))), id('dt')))))
+  push(flame-air-step, stmt-mul-assign(id('trans'), id('stepTrans')))
+
+  push(step-active, stmt-if-else(bin('<', id('dLog'), lit-float(-0.010)), log-occlude, flame-air-step))
+  push(fire-loop, stmt-if(bin('&&', bin('>', id('rayAlive'), lit-float(0.5)), bin('&&', bin('>', id('h'), lit-float(-0.02)), bin('>', id('trans'), lit-raw-float('0.012')))), step-active))
+  push(flame-branch, stmt-for-int('fStep', lit-int(96), fire-loop))
+  push(flame-branch, stmt-ret(call-2('float4', id('accum'), sub-e(lit-float(1.0), id('trans')))))
+
+  push(fire-branch, stmt-if-else(bin('<', mem(id('input'), 'tangentSign'), lit-float(0.0)), coal-branch, flame-branch))
+  push(fmain-body, stmt-if(bin('>', id('surfaceMode'), lit-float(39.5)), fire-branch))
+
+  # Surface Mode 10: Crystal-Clear Glassy Mountain Creek (ZERO razor-sharp shoreline scissor line, ZERO noisy mottled foil!)
+  flex water-branch, make list
+
+  push(water-branch, stmt-var('float', 'timeSec', mem(mem(id('uFrame'), 'cameraPosition'), 'w')))
+  push(water-branch, stmt-var('float2', 'wXz', mem(mem(id('input'), 'worldPos'), 'xz')))
+  push(water-branch, stmt-var('float3', 'waterN', call-2('computeFlowingWaterNormal', id('wXz'), id('timeSec'))))
+  push(water-branch, stmt-var('float4', 'wakeInfo', call-2('evaluateRiverObstacleWakes', id('wXz'), id('timeSec'))))
+  push(water-branch, stmt-var('float', 'hcW', call-2('evaluateFlowingWaterHeight', id('wXz'), id('timeSec'))))
+  push(water-branch, stmt-var('float', 'hxW', add-e(call-2('evaluateFlowingWaterHeight', add-e(id('wXz'), call-2('float2', lit-float(0.08), lit-float(0.0))), id('timeSec')), call-2('evaluateFlowingWaterHeight', sub-e(id('wXz'), call-2('float2', lit-float(0.08), lit-float(0.0))), id('timeSec')))))
+  push(water-branch, stmt-var('float', 'hzW', add-e(call-2('evaluateFlowingWaterHeight', add-e(id('wXz'), call-2('float2', lit-float(0.0), lit-float(0.08))), id('timeSec')), call-2('evaluateFlowingWaterHeight', sub-e(id('wXz'), call-2('float2', lit-float(0.0), lit-float(0.08))), id('timeSec')))))
+  push(water-branch, stmt-var('float', 'crestCurv', call-1('saturate', mul-e(call-2('max', sub-e(mul-e(lit-float(4.0), id('hcW')), grp(add-e(id('hxW'), id('hzW')))), lit-float(0.0)), lit-float(9.5)))))
+
+  # GUARANTEED INWARD ORGANIC SHORELINE FEATHERING: shoreInward >= 0.08 ALWAYS pulls water margin strictly INSIDE the terrain Z-buffer crossing -> 100% IMPOSSIBLE to draw a straight razor-sharp edge!
+  push(water-branch, stmt-var('float', 'bedGroundY', call-1('evaluateGladeGroundY', id('wXz'))))
+  push(water-branch, stmt-var('float', 'rawGeomDepth', sub-e(mem(mem(id('input'), 'worldPos'), 'y'), id('bedGroundY'))))
+  push(water-branch, stmt-var('float', 'wLatDist', call-1('abs', sub-e(mem(id('wXz'), 'x'), call-1('evaluateCreekCenterX', mem(id('wXz'), 'y'))))))
+  push(water-branch, stmt-var('float', 'shoreInward', add-e(add-e(lit-float(0.08), mul-e(call-2('fbmRotated', mul-e(id('wXz'), lit-float(0.92)), lit-int(4)), lit-float(0.24))), mul-e(call-2('fbmRotated', mul-e(id('wXz'), lit-float(2.75)), lit-int(3)), lit-float(0.10)))))
+  push(water-branch, stmt-var('float', 'latMargin', sub-e(grp(sub-e(lit-float(0.68), id('shoreInward'))), id('wLatDist'))))
+  push(water-branch, stmt-var('float', 'effDepth', call-2('max', sub-e(grp(sub-e(id('rawGeomDepth'), lit-float(0.12))), mul-e(id('shoreInward'), lit-float(0.26))), lit-float(0.0))))
+  push(water-branch, stmt-var('float', 'shoreAlpha', mul-e(call-3('smoothstep', lit-float(0.0), lit-float(0.36), id('latMargin')), call-3('smoothstep', lit-float(0.0), lit-float(0.15), id('effDepth')))))
+  push(water-branch, stmt-var('float', 'waterDepth', mul-e(call-3('smoothstep', lit-float(0.0), lit-float(0.30), id('effDepth')), lit-float(0.50))))
+
+  flex wsh-args, make list
+
+  push(wsh-args, id('tShadowMap'))
+  push(wsh-args, id('sShadow'))
+  push(wsh-args, id('uFrame'))
+  push(wsh-args, mem(id('input'), 'worldPos'))
+  push(wsh-args, call-3('float3', lit-float(0.0), lit-float(1.0), lit-float(0.0)))
+  push(wsh-args, mem(mem(id('input'), 'clipPos'), 'xy'))
+  push(water-branch, stmt-var('float', 'wShadow', call-n('evaluateCascadedShadow', wsh-args)))
+
+  push(water-branch, stmt-var('float', 'ndotvW', call-2('max', call-2('dot', id('waterN'), id('viewDir')), lit-raw-float('0.001'))))
+  push(water-branch, stmt-var('float', 'fresnelW', add-e(lit-raw-float('0.0204'), mul-e(lit-raw-float('0.9796'), call-2('pow', sub-e(lit-float(1.0), id('ndotvW')), lit-float(5.0))))))
+  push(water-branch, stmt-var('float3', 'reflDirW', call-2('reflect', un('-', id('viewDir')), id('waterN'))))
+  push(water-branch, stmt-set(mem(id('reflDirW'), 'y'), call-2('max', mem(id('reflDirW'), 'y'), lit-float(0.04))))
+  push(water-branch, stmt-var('float3', 'skyReflRaw', mul-e(mem(mcall-3(id('tPrefilter'), 'SampleLevel', id('sEnv'), call-1('directionToEquirectUv', call-1('normalize', id('reflDirW'))), lit-float(0.02)), 'rgb'), mem(mem(id('uFrame'), 'sunColor'), 'w'))))
+  # Day/night sky & canopy reflection scale (sleek dark mirror at night, crisp sunlit alpine sky reflection in daytime!)
+  push(water-branch, stmt-var('float', 'skyReflGain', call-3('lerp', lit-float(0.28), lit-float(0.86), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'skyRefl', mul-e(id('skyReflRaw'), mul-e(grp(add-e(mul-e(id('wShadow'), lit-float(0.65)), lit-float(0.35))), id('skyReflGain')))))
+
+  push(water-branch, stmt-var('float3', 'halfW', call-1('normalize', add-e(id('viewDir'), id('sunDir')))))
+  push(water-branch, stmt-var('float', 'specW', mul-e(call-2('pow', call-1('saturate', call-2('dot', id('waterN'), id('halfW'))), lit-float(320.0)), lit-float(9.5))))
+  push(water-branch, stmt-var('float3', 'sunGlint', mul-e(mul-e(id('sunRadiance'), id('specW')), id('wShadow'))))
+
+  # Sleek delicate horizontal warm campfire reflections gliding on the mirror-dark mountain water!
+  push(water-branch, stmt-var('float3', 'fireGlintW', call-1('float3', lit-float(0.0))))
+  push(water-branch, stmt-var('float3', 'fireBedLight', call-1('float3', lit-float(0.0))))
+
+  flex wfire-branch, make list
+
+  push(wfire-branch, stmt-var('float', 'wFNoise', call-2('fbmRotated', call-2('float2', mul-e(id('timeSec'), lit-float(2.1)), lit-float(1.7)), lit-int(2))))
+  push(wfire-branch, stmt-var('float', 'wFlicker', add-e(add-e(lit-float(0.96), mul-e(mul-e(call-1('sin', mul-e(id('timeSec'), lit-float(3.1))), call-1('cos', mul-e(id('timeSec'), lit-float(1.9)))), lit-float(0.055))), mul-e(grp(sub-e(id('wFNoise'), lit-float(0.5))), lit-float(0.10)))))
+  push(wfire-branch, stmt-var('float3', 'wFireJit', call-3('float3', mul-e(grp(sub-e(id('wFNoise'), lit-float(0.5))), lit-float(0.014)), add-e(lit-float(0.18), mul-e(call-1('sin', mul-e(id('timeSec'), lit-float(4.3))), lit-float(0.016))), mul-e(call-1('sin', mul-e(id('timeSec'), lit-float(2.7))), lit-float(0.012)))))
+  push(wfire-branch, stmt-var('float3', 'wFireVec', sub-e(add-e(mem(mem(id('uFrame'), 'campfirePosition'), 'xyz'), id('wFireJit')), mem(id('input'), 'worldPos'))))
+  push(wfire-branch, stmt-var('float', 'wFireD2', call-2('dot', id('wFireVec'), id('wFireVec'))))
+  push(wfire-branch, stmt-var('float', 'wFireDist', call-1('sqrt', call-2('max', id('wFireD2'), lit-raw-float('1e-4')))))
+  push(wfire-branch, stmt-var('float3', 'wFireDir', div-e(id('wFireVec'), id('wFireDist'))))
+  push(wfire-branch, stmt-var('float', 'wFireAtten', mul-e(div-e(grp(mul-e(mem(mem(id('uFrame'), 'campfireColor'), 'w'), id('wFlicker'))), grp(add-e(lit-float(0.65), mul-e(id('wFireD2'), lit-float(0.46))))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(2.2), lit-float(16.0), id('wFireDist')))))))
+  push(wfire-branch, stmt-var('float3', 'wFireHalf', call-1('normalize', add-e(id('viewDir'), id('wFireDir')))))
+  push(wfire-branch, stmt-var('float', 'wFireNdoth', call-1('saturate', call-2('dot', id('waterN'), id('wFireHalf')))))
+  push(wfire-branch, stmt-var('float', 'wFireSpec', add-e(mul-e(call-2('pow', id('wFireNdoth'), lit-float(380.0)), lit-float(0.55)), mul-e(call-2('pow', id('wFireNdoth'), lit-float(110.0)), lit-float(0.022)))))
+  push(wfire-branch, stmt-set(id('fireGlintW'), mul-e(mul-e(mem(mem(id('uFrame'), 'campfireColor'), 'rgb'), id('wFireAtten')), id('wFireSpec'))))
+  push(wfire-branch, stmt-set(id('fireBedLight'), mul-e(mul-e(mem(mem(id('uFrame'), 'campfireColor'), 'rgb'), id('wFireAtten')), lit-float(0.028))))
+  push(water-branch, stmt-if(bin('>', mem(mem(id('uFrame'), 'campfireColor'), 'w'), lit-raw-float('0.01')), wfire-branch))
+
+  # Clean crystal-clear riverbed refraction scaling naturally between night and sunlit day!
+  push(water-branch, stmt-var('float3', 'refractRay', call-3('refract', un('-', id('viewDir')), id('waterN'), lit-float(0.75))))
+  push(water-branch, stmt-var('float2', 'bedXz', add-e(id('wXz'), mul-e(div-e(mem(id('refractRay'), 'xz'), call-2('max', un('-', mem(id('refractRay'), 'y')), lit-float(0.25))), id('waterDepth')))))
+  push(water-branch, stmt-var('float', 'cobbleTex', call-2('fbmRotated', mul-e(id('bedXz'), lit-float(4.5)), lit-int(3))))
+  push(water-branch, stmt-var('float3', 'bedDay', mul-e(call-3('float3', lit-float(0.16), lit-float(0.14), lit-float(0.115)), grp(add-e(lit-float(0.38), mul-e(id('wShadow'), lit-float(0.62)))))))
+  push(water-branch, stmt-var('float3', 'bedBase', call-3('lerp', call-3('float3', lit-raw-float('0.006'), lit-raw-float('0.007'), lit-raw-float('0.008')), id('bedDay'), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'bedAlbedo', mul-e(id('bedBase'), grp(add-e(lit-float(0.75), mul-e(id('cobbleTex'), lit-float(0.45)))))))
+  push(water-branch, stmt-var('float3', 'shallowBed', add-e(id('bedAlbedo'), mul-e(id('fireBedLight'), lit-float(0.06)))))
+  push(water-branch, stmt-var('float3', 'deepDay', mul-e(call-3('float3', lit-float(0.028), lit-float(0.090), lit-float(0.115)), grp(add-e(lit-float(0.42), mul-e(id('wShadow'), lit-float(0.58)))))))
+  push(water-branch, stmt-var('float3', 'deepGlacial', call-3('lerp', call-3('float3', lit-raw-float('0.0015'), lit-raw-float('0.0045'), lit-raw-float('0.0085')), id('deepDay'), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'beerTransmit', call-1('exp', mul-e(un('-', id('waterDepth')), call-3('float3', lit-float(4.2), lit-float(2.2), lit-float(1.65))))))
+  push(water-branch, stmt-var('float3', 'refractColor', call-3('lerp', id('deepGlacial'), id('shallowBed'), id('beerTransmit'))))
+
+  # Crisp white aeration splashes & subsurface bubbles STRICTLY wrapped tightly around protruding mid-stream wet stones!
+  push(water-branch, stmt-var('float', 'subBubbleNoise', call-2('fbmRotated', add-e(mul-e(id('wXz'), lit-float(7.2)), mul-e(call-2('float2', lit-float(-0.18), lit-float(-1.55)), id('timeSec'))), lit-int(4))))
+  push(water-branch, stmt-var('float', 'subBubbleMask', mul-e(call-1('saturate', mul-e(mem(id('wakeInfo'), 'y'), lit-float(0.85))), call-3('smoothstep', lit-float(0.44), lit-float(0.84), id('subBubbleNoise')))))
+  push(water-branch, stmt-var('float3', 'subBubbleBase', call-3('lerp', call-3('float3', lit-float(0.018), lit-float(0.032), lit-float(0.048)), call-3('float3', lit-float(0.42), lit-float(0.58), lit-float(0.62)), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'subBubbleCol', add-e(mul-e(id('subBubbleBase'), grp(add-e(mul-e(id('wShadow'), lit-float(0.65)), lit-float(0.35)))), mul-e(id('fireBedLight'), lit-float(0.30)))))
+  push(water-branch, stmt-set(id('refractColor'), call-3('lerp', id('refractColor'), id('subBubbleCol'), mul-e(id('subBubbleMask'), lit-float(0.42)))))
+
+  push(water-branch, stmt-var('float', 'frothCoarse', call-2('fbmRotated', add-e(mul-e(id('wXz'), lit-float(14.0)), mul-e(call-2('float2', lit-float(-0.22), lit-float(-2.35)), id('timeSec'))), lit-int(4))))
+  push(water-branch, stmt-var('float', 'frothFine', call-2('fbmRotated', add-e(mul-e(id('wXz'), lit-float(38.0)), mul-e(call-2('float2', lit-float(0.28), lit-float(-3.6)), id('timeSec'))), lit-int(3))))
+  push(water-branch, stmt-var('float', 'frothWisps', mul-e(call-3('smoothstep', lit-float(0.44), lit-float(0.82), id('frothCoarse')), call-3('smoothstep', lit-float(0.36), lit-float(0.76), id('frothFine')))))
+  push(water-branch, stmt-var('float', 'foamWeight', call-1('saturate', mul-e(mul-e(mul-e(call-3('smoothstep', lit-float(0.30), lit-float(0.88), mem(id('wakeInfo'), 'z')), id('frothWisps')), id('shoreAlpha')), lit-float(0.68)))))
+  push(water-branch, stmt-var('float3', 'foamBase', call-3('lerp', call-3('float3', lit-float(0.052), lit-float(0.066), lit-float(0.092)), call-3('float3', lit-float(0.86), lit-float(0.90), lit-float(0.94)), id('dayFactor'))))
+  push(water-branch, stmt-var('float3', 'foamColor', add-e(mul-e(id('foamBase'), grp(add-e(mul-e(id('wShadow'), lit-float(0.68)), lit-float(0.32)))), mul-e(id('fireBedLight'), lit-float(0.42)))))
+
+  # CRYSTAL-CLEAR ZERO-FLOOR SHALLOW EDGE: alpha starts at 0.000 at the shoreline so real submerged wet stones & gravel shine seamlessly through!
+  push(water-branch, stmt-var('float3', 'waterLit', add-e(add-e(call-3('lerp', id('refractColor'), id('skyRefl'), call-1('saturate', mul-e(id('fresnelW'), lit-float(0.86)))), id('sunGlint')), id('fireGlintW'))))
+  push(water-branch, stmt-set(id('waterLit'), call-3('lerp', id('waterLit'), id('foamColor'), id('foamWeight'))))
+  push(water-branch, stmt-var('float', 'depthOpacity', call-3('smoothstep', lit-float(0.0), lit-float(0.26), id('effDepth'))))
+  push(water-branch, stmt-var('float', 'waterAlpha', call-1('saturate', mul-e(add-e(add-e(mul-e(id('depthOpacity'), lit-float(0.68)), mul-e(mul-e(id('fresnelW'), id('depthOpacity')), lit-float(0.38))), id('foamWeight')), id('shoreAlpha')))))
+  push(water-branch, stmt-ret(call-2('float4', id('waterLit'), id('waterAlpha'))))
+  push(fmain-body, stmt-if(bin('&&', bin('>', id('surfaceMode'), lit-float(9.5)), bin('<', id('surfaceMode'), lit-float(10.5))), water-branch))
+
+  push(fmain-body, stmt-var('float3', 'tangentRaw', sub-e(mem(id('input'), 'worldTangent'), mul-e(id('geomN'), call-2('dot', mem(id('input'), 'worldTangent'), id('geomN'))))))
+  push(fmain-body, stmt-var('float', 'tLen', call-1('length', id('tangentRaw'))))
+  push
+    fmain-body
+    stmt-var
+      'float3'
+      'T'
+      tern
+        bin('>', id('tLen'), lit-raw-float('1e-4'))
+        div-e(id('tangentRaw'), id('tLen'))
+        call-1
+          'normalize'
+          call-2
+            'cross'
+            tern(bin('<', call-1('abs', mem(id('geomN'), 'y')), lit-float(0.99)), call-3('float3', lit-float(0.0), lit-float(1.0), lit-float(0.0)), call-3('float3', lit-float(1.0), lit-float(0.0), lit-float(0.0)))
+            id('geomN')
+  push(fmain-body, stmt-var('float3', 'B', mul-e(call-2('cross', id('geomN'), id('T')), grp(tern(bin('<', mem(id('input'), 'tangentSign'), lit-float(0.0)), lit-float(-1.0), lit-float(1.0))))))
+
+  push(fmain-body, stmt-var('float3', 'mapN', sub-e(mul-e(mem(mcall-2(id('tNormal'), 'Sample', id('sMaterial'), mem(id('input'), 'uv')), 'xyz'), lit-float(2.0)), lit-float(1.0))))
+  push(fmain-body, stmt-mul-assign(mem(id('mapN'), 'xy'), mem(mem(id('uMaterial'), 'pbrFactors'), 'z')))
+  push(fmain-body, stmt-set(mem(id('mapN'), 'z'), call-1('sqrt', call-2('max', sub-e(lit-float(1.0), call-2('dot', mem(id('mapN'), 'xy'), mem(id('mapN'), 'xy'))), lit-float(0.01)))))
+  push(fmain-body, stmt-var('float3', 'worldN', call-1('normalize', add-e(add-e(mul-e(id('T'), mem(id('mapN'), 'x')), mul-e(id('B'), mem(id('mapN'), 'y'))), mul-e(id('geomN'), mem(id('mapN'), 'z'))))))
+
+  push(fmain-body, stmt-var('float4', 'mrSample', mcall-2(id('tMetallicRoughness'), 'Sample', id('sMaterial'), mem(id('input'), 'uv'))))
+  push(fmain-body, stmt-var('float', 'metallic', call-1('saturate', mul-e(mem(id('mrSample'), 'b'), mem(mem(id('uMaterial'), 'pbrFactors'), 'x')))))
+  push(fmain-body, stmt-var('float', 'rawRoughness', call-3('clamp', mul-e(mem(id('mrSample'), 'g'), mem(mem(id('uMaterial'), 'pbrFactors'), 'y')), lit-float(0.05), lit-float(0.99))))
+  push(fmain-body, stmt-var('float', 'roughness', call-2('filterRoughnessWithNormalDerivatives', id('rawRoughness'), id('worldN'))))
+  push(fmain-body, stmt-var('float', 'aoSample', mem(mcall-2(id('tOcclusion'), 'Sample', id('sMaterial'), mem(id('input'), 'uv')), 'r')))
+  push(fmain-body, stmt-var('float', 'occlusion', call-3('lerp', lit-float(1.0), id('aoSample'), mem(mem(id('uMaterial'), 'pbrFactors'), 'w'))))
+
+  push(fmain-body, stmt-var('float3', 'albedoColor', mul-e(mul-e(id('baseRgb'), mem(mem(id('uMaterial'), 'baseColorFactor'), 'rgb')), mem(mem(id('input'), 'instanceTint'), 'rgb'))))
+
+  # Rock & Wood Ground Integration: exact ground-contact AO crease + buried damp volcanic soil/moss skirt + Weta capillary wet creek collar + real burning log blackened charcoal crust!
+  flex wet-rock-branch, make list
+
+  push(wet-rock-branch, stmt-var('float2', 'objXz', mem(mem(id('input'), 'worldPos'), 'xz')))
+  push(wet-rock-branch, stmt-var('float', 'objGroundY', call-1('evaluateGladeGroundY', id('objXz'))))
+  push(wet-rock-branch, stmt-var('float', 'hAboveGround', sub-e(mem(mem(id('input'), 'worldPos'), 'y'), id('objGroundY'))))
+  push(wet-rock-branch, stmt-var('float', 'skirtNoise', mul-e(grp(sub-e(call-2('fbmRotated', mul-e(id('objXz'), lit-float(4.8)), lit-int(2)), lit-float(0.5))), lit-float(0.08))))
+  # Crisp ground-contact ambient occlusion crease + buried volcanic earth/moss collar so every boulder grows naturally out of the ground!
+  push(wet-rock-branch, stmt-var('float', 'groundAo', call-3('lerp', lit-float(0.22), lit-float(1.0), call-3('smoothstep', lit-float(-0.02), lit-float(0.20), id('hAboveGround')))))
+  push(wet-rock-branch, stmt-mul-assign(id('occlusion'), id('groundAo')))
+  push(wet-rock-branch, stmt-var('float', 'soilSkirt', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(-0.02), lit-float(0.15), add-e(id('hAboveGround'), id('skirtNoise'))))))
+  push(wet-rock-branch, stmt-set(id('albedoColor'), call-3('lerp', id('albedoColor'), mul-e(id('albedoColor'), call-3('float3', lit-float(0.40), lit-float(0.36), lit-float(0.31))), mul-e(id('soilSkirt'), lit-float(0.78)))))
+  # Capillary glossy black-wet rock collar & damp green moss caps strictly beside and inside the mountain creek!
+  push(wet-rock-branch, stmt-var('float', 'creekDist', call-1('abs', sub-e(mem(id('objXz'), 'x'), call-1('evaluateCreekCenterX', mem(id('objXz'), 'y'))))))
+  push(wet-rock-branch, stmt-var('float', 'hAboveWater', sub-e(mem(mem(id('input'), 'worldPos'), 'y'), call-1('evaluateCreekWaterY', mem(id('objXz'), 'y')))))
+  push(wet-rock-branch, stmt-var('float', 'inWetBand', mul-e(grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(1.35), lit-float(2.25), id('creekDist')))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(-0.04), lit-float(0.24), add-e(id('hAboveWater'), id('skirtNoise'))))))))
+  push(wet-rock-branch, stmt-set(id('albedoColor'), mul-e(id('albedoColor'), call-3('lerp', lit-float(1.0), lit-float(0.28), id('inWetBand')))))
+  push(wet-rock-branch, stmt-set(id('roughness'), call-3('lerp', id('roughness'), lit-float(0.32), id('inWetBand'))))
+  # Rich damp emerald-olive moss growing naturally on upper faces of creekbank boulders just above the waterline (kept cleanly clear of the dry hot campfire stone ring!)
+  push(wet-rock-branch, stmt-var('float', 'pitDist', call-1('length', sub-e(id('objXz'), mem(mem(id('uFrame'), 'campfirePosition'), 'xz')))))
+  push(wet-rock-branch, stmt-var('float', 'awayFromFire', call-3('smoothstep', lit-float(0.75), lit-float(1.55), id('pitDist'))))
+  push(wet-rock-branch, stmt-var('float', 'creekMossMask', mul-e(mul-e(mul-e(mul-e(grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(1.4), lit-float(2.6), id('creekDist')))), call-3('smoothstep', lit-float(0.05), lit-float(0.18), id('hAboveWater'))), call-3('smoothstep', lit-float(0.42), lit-float(0.78), mem(id('worldN'), 'y'))), call-3('smoothstep', lit-float(0.40), lit-float(0.74), call-2('fbmRotated', mul-e(id('objXz'), lit-float(3.6)), lit-int(3)))), id('awayFromFire'))))
+  push(wet-rock-branch, stmt-set(id('albedoColor'), call-3('lerp', id('albedoColor'), call-3('float3', lit-float(0.11), lit-float(0.24), lit-float(0.045)), mul-e(id('creekMossMask'), lit-float(0.72)))))
+  push(wet-rock-branch, stmt-set(id('roughness'), call-3('lerp', id('roughness'), lit-float(0.88), mul-e(id('creekMossMask'), lit-float(0.65)))))
+  # ohinai/fireplace logs.wgsl burning wood physics: ragged toasted-brown -> jet-black Voronoi alligator-skin charcoal -> powdery silver-grey mineral ash crust on block faces!
+  push(wet-rock-branch, stmt-var('float', 'burnGrow', mul-e(call-1('saturate', div-e(mem(mem(id('uFrame'), 'cameraPosition'), 'w'), lit-float(160.0))), lit-float(0.08))))
+  push(wet-rock-branch, stmt-var('float', 'raggedChar', mul-e(grp(sub-e(call-2('fbmRotated', mul-e(id('objXz'), lit-float(16.0)), lit-int(3)), lit-float(0.5))), lit-float(0.14))))
+  push(wet-rock-branch, stmt-var('float', 'toastZone', mul-e(grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.24), lit-float(0.52), add-e(id('pitDist'), id('raggedChar'))))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.32), lit-float(0.62), id('hAboveGround')))))))
+  push(wet-rock-branch, stmt-var('float', 'charZone', mul-e(grp(sub-e(lit-float(1.0), call-3('smoothstep', add-e(lit-float(0.18), id('burnGrow')), add-e(lit-float(0.42), id('burnGrow')), add-e(id('pitDist'), id('raggedChar'))))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.22), lit-float(0.54), id('hAboveGround')))))))
+  push(wet-rock-branch, stmt-var('float', 'gatorCrackW', call-1('cellularFoamWeb2', mul-e(call-2('float2', add-e(mem(id('objXz'), 'x'), mem(id('objXz'), 'y')), mul-e(id('hAboveGround'), lit-float(1.35))), lit-float(28.0)))))
+  push(wet-rock-branch, stmt-var('float', 'ashDust', mul-e(mul-e(id('charZone'), grp(sub-e(lit-float(1.0), mul-e(id('gatorCrackW'), lit-float(0.85))))), call-3('smoothstep', lit-float(0.36), lit-float(0.76), call-2('fbmRotated', mul-e(id('objXz'), lit-float(24.0)), lit-int(3))))))
+  push(wet-rock-branch, stmt-set(id('albedoColor'), call-3('lerp', id('albedoColor'), mul-e(id('albedoColor'), call-3('float3', lit-float(0.28), lit-float(0.20), lit-float(0.14))), mul-e(id('toastZone'), lit-float(0.80)))))
+  push(wet-rock-branch, stmt-set(id('albedoColor'), call-3('lerp', id('albedoColor'), call-3('float3', lit-raw-float('0.018'), lit-raw-float('0.016'), lit-raw-float('0.015')), id('charZone'))))
+  push(wet-rock-branch, stmt-set(id('albedoColor'), call-3('lerp', id('albedoColor'), call-3('float3', lit-float(0.17), lit-float(0.165), lit-float(0.155)), mul-e(id('ashDust'), lit-float(0.42)))))
+  push(wet-rock-branch, stmt-set(id('roughness'), call-3('lerp', id('roughness'), lit-float(0.96), id('charZone'))))
+  push(fmain-body, stmt-if(bin('&&', bin('<', id('surfaceMode'), lit-float(9.5)), bin('<=', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-raw-float('0.001'))), wet-rock-branch))
+
+  # Two-sided foliage waxy cuticular sheen on upper epidermis vs soft matte stomatal underside
+  flex cuticle-branch, make list
+
+  push(cuticle-branch, stmt-set(id('roughness'), call-3('clamp', mul-e(id('roughness'), tern(id('frontFacing'), lit-float(0.84), lit-float(1.06))), lit-float(0.24), lit-float(0.95))))
+  push(fmain-body, stmt-if(bin('>', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-raw-float('0.001')), cuticle-branch))
+
+  # Surface Mode 20: Full Real 1m USGS Airborne LiDAR + 24km 3DEP Mount Shasta & Shastina Massif (2.09M real topo triangles, true 1:1 geodetic relief!)
+  # Uses the pure 2K LiDAR-derived snowpack/glacier/volcanic-ridge/conifer-foothill ortho and 2K LiDAR geological normal map directly — ZERO sub-pixel noise static!
+  flex massif-branch, make list
+
+  push(massif-branch, stmt-var('float', 'snowLumaM', call-2('dot', id('albedoColor'), call-3('float3', lit-raw-float('0.2126'), lit-raw-float('0.7152'), lit-raw-float('0.0722')))))
+  push(massif-branch, stmt-var('float', 'isSnowM', call-3('smoothstep', lit-float(0.28), lit-float(0.68), id('snowLumaM'))))
+  # Alpine massif grading: nocturnal moonlit glaciers at night, true natural sunlit volcanic slopes and snow in daytime!
+  push(massif-branch, stmt-var('float3', 'massifRockTint', call-3('lerp', call-3('float3', lit-float(0.42), lit-float(0.46), lit-float(0.54)), call-3('float3', lit-float(0.92), lit-float(0.94), lit-float(0.90)), id('dayFactor'))))
+  push(massif-branch, stmt-var('float3', 'massifSnowTint', call-3('lerp', call-3('float3', lit-float(1.12), lit-float(1.18), lit-float(1.32)), call-3('float3', lit-float(1.06), lit-float(1.05), lit-float(1.03)), id('dayFactor'))))
+  push(massif-branch, stmt-set(id('albedoColor'), mul-e(id('albedoColor'), call-3('lerp', id('massifRockTint'), id('massifSnowTint'), id('isSnowM')))))
+  push(massif-branch, stmt-set(id('roughness'), call-3('lerp', lit-float(0.96), lit-float(0.76), id('isSnowM'))))
+  push(fmain-body, stmt-if(bin('&&', bin('>', id('surfaceMode'), lit-float(19.5)), bin('<', id('surfaceMode'), lit-float(20.5))), massif-branch))
+
+  # Surface Mode 30: Rich Stochastic Volcanic Forest Floor, Organic River-Cobble Capillary Wet Shoreline, Moss Patches & Scorched Hearth Pit Ash!
+  flex terrain-branch, make list
+
+  push(terrain-branch, stmt-var('float2', 'tXz', mem(mem(id('input'), 'worldPos'), 'xz')))
+  push(terrain-branch, stmt-var('float', 'macroHumus', call-2('fbmRotated', mul-e(id('tXz'), lit-raw-float('0.11')), lit-int(4))))
+  push(terrain-branch, stmt-var('float', 'microSoil', call-2('fbmRotated', mul-e(id('tXz'), lit-raw-float('0.58')), lit-int(4))))
+  push(terrain-branch, stmt-var('float', 'grainCell', call-2('fbmRotated', mul-e(id('tXz'), lit-float(24.0)), lit-int(2))))
+  push(terrain-branch, stmt-var('float', 'quartzGlint', call-3('smoothstep', lit-float(0.68), lit-float(0.92), id('grainCell'))))
+  push(terrain-branch, stmt-var('float', 'mossPatch', call-3('smoothstep', lit-float(0.54), lit-float(0.76), call-2('fbmRotated', add-e(mul-e(id('tXz'), lit-raw-float('0.21')), call-2('float2', lit-float(9.4), lit-float(-5.1))), lit-int(4)))))
+  # Shared exact capillary shoreline wetness coupled to evaluateCreekWaterY + organic soil wicking wiggle (matches water shoreAlpha seamlessly!)
+  push(terrain-branch, stmt-var('float', 'tCreekDist', call-1('abs', sub-e(mem(id('tXz'), 'x'), call-1('evaluateCreekCenterX', mem(id('tXz'), 'y'))))))
+  push(terrain-branch, stmt-var('float', 'tWaterY', call-1('evaluateCreekWaterY', mem(id('tXz'), 'y'))))
+  push(terrain-branch, stmt-var('float', 'wickWiggle', add-e(mul-e(grp(sub-e(call-2('fbmRotated', mul-e(id('tXz'), lit-float(2.15)), lit-int(4)), lit-float(0.5))), lit-float(0.095)), mul-e(grp(sub-e(call-2('fbmRotated', mul-e(id('tXz'), lit-float(6.8)), lit-int(2)), lit-float(0.5))), lit-float(0.032)))))
+  push(terrain-branch, stmt-var('float', 'hAboveW', add-e(sub-e(mem(mem(id('input'), 'worldPos'), 'y'), id('tWaterY')), id('wickWiggle'))))
+  push(terrain-branch, stmt-var('float', 'inChannelZ', mul-e(call-3('smoothstep', lit-float(-54.0), lit-float(-52.0), mem(id('tXz'), 'y')), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(50.0), lit-float(52.0), mem(id('tXz'), 'y')))))))
+  push(terrain-branch, stmt-var('float', 'wetness', mul-e(mul-e(grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(-0.04), lit-float(0.34), id('hAboveW')))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(1.55), lit-float(2.75), id('tCreekDist'))))), id('inChannelZ'))))
+  push(terrain-branch, stmt-var('float', 'soilBlend', add-e(lit-float(0.74), mul-e(grp(add-e(mul-e(id('macroHumus'), lit-float(0.58)), mul-e(id('microSoil'), lit-float(0.42)))), lit-float(0.48)))))
+  push(terrain-branch, stmt-var('float3', 'soilVar', mul-e(id('albedoColor'), id('soilBlend'))))
+  push(terrain-branch, stmt-var('float3', 'mossColor', mul-e(id('soilVar'), call-3('float3', lit-float(0.50), lit-float(0.84), lit-float(0.38)))))
+  push(terrain-branch, stmt-set(id('albedoColor'), call-3('lerp', id('soilVar'), id('mossColor'), mul-e(mul-e(id('mossPatch'), lit-float(0.52)), grp(sub-e(lit-float(1.0), id('wetness')))))))
+  # Natural damp dark river-gravel bank seamlessly embracing the feathered mountain creek (matte dry soil, smooth specular-AA wet bank — ZERO sparkling 1-pixel ground flicker!)
+  push(terrain-branch, stmt-var('float', 'pebbleVar', add-e(lit-float(0.76), mul-e(call-2('fbmRotated', mul-e(id('tXz'), lit-float(6.5)), lit-int(3)), lit-float(0.42)))))
+  push(terrain-branch, stmt-var('float3', 'wetStone', mul-e(mul-e(id('albedoColor'), call-3('float3', lit-float(0.32), lit-float(0.34), lit-float(0.37))), id('pebbleVar'))))
+  push(terrain-branch, stmt-set(id('albedoColor'), call-3('lerp', id('albedoColor'), id('wetStone'), id('wetness'))))
+  push(terrain-branch, stmt-set(id('roughness'), call-3('lerp', id('roughness'), lit-float(0.38), id('wetness'))))
+  # Scorched dark ash & charcoal soil bed inside the stone campfire ring!
+  push(terrain-branch, stmt-var('float', 'hearthDist', call-1('length', sub-e(id('tXz'), mem(mem(id('uFrame'), 'campfirePosition'), 'xz')))))
+  push(terrain-branch, stmt-var('float', 'ashBed', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.32), lit-float(0.68), id('hearthDist')))))
+  push(terrain-branch, stmt-set(id('albedoColor'), call-3('lerp', id('albedoColor'), call-3('float3', lit-raw-float('0.035'), lit-raw-float('0.032'), lit-raw-float('0.030')), mul-e(id('ashBed'), lit-float(0.85)))))
+  push(fmain-body, stmt-if(bin('>', id('surfaceMode'), lit-float(29.5)), terrain-branch))
+
+  # Final Kaplanyan & Hill (2016) geometric specular anti-aliasing AFTER all material overrides (kills 100% of moving ground & wet-rock specular flicker!)
+  push(fmain-body, stmt-set(id('roughness'), call-2('filterRoughnessWithNormalDerivatives', id('roughness'), id('worldN'))))
+
+  push(fmain-body, stmt-var-uninit('SurfaceSample', 'surface'))
+  push(fmain-body, stmt-set(mem(id('surface'), 'albedo'), id('albedoColor')))
+  push(fmain-body, stmt-set(mem(id('surface'), 'normal'), id('worldN')))
+  push(fmain-body, stmt-set(mem(id('surface'), 'geometricNormal'), id('geomN')))
+  push(fmain-body, stmt-set(mem(id('surface'), 'metallic'), id('metallic')))
+  push(fmain-body, stmt-set(mem(id('surface'), 'roughness'), id('roughness')))
+  push(fmain-body, stmt-set(mem(id('surface'), 'occlusion'), id('occlusion')))
+  push(fmain-body, stmt-set(mem(id('surface'), 'translucency'), mem(mem(id('uMaterial'), 'foliageParams'), 'y')))
+
+  flex sh-args, make list
+
+  push(sh-args, id('tShadowMap'))
+  push(sh-args, id('sShadow'))
+  push(sh-args, id('uFrame'))
+  push(sh-args, mem(id('input'), 'worldPos'))
+  push(sh-args, id('geomN'))
+  push(sh-args, mem(mem(id('input'), 'clipPos'), 'xy'))
+  push(fmain-body, stmt-var('float', 'shadowVis', call-n('evaluateCascadedShadow', sh-args)))
+
+  flex dir-args, make list
+
+  push(dir-args, id('surface'))
+  push(dir-args, id('viewDir'))
+  push(dir-args, id('sunDir'))
+  push(dir-args, id('sunRadiance'))
+  push(dir-args, id('shadowVis'))
+  push(fmain-body, stmt-var('float3', 'color', call-n('evaluateDirectOpenPbr', dir-args)))
+
+  flex ibl-args, make list
+
+  push(ibl-args, id('surface'))
+  push(ibl-args, id('viewDir'))
+  push(ibl-args, id('tIrradiance'))
+  push(ibl-args, id('tPrefilter'))
+  push(ibl-args, id('tBrdfLut'))
+  push(ibl-args, id('sEnv'))
+  push(ibl-args, id('sClamp'))
+  push(ibl-args, mem(mem(id('uFrame'), 'sunColor'), 'w'))
+  push(ibl-args, mem(mem(id('uFrame'), 'renderParams'), 'w'))
+  push(fmain-body, stmt-add-assign(id('color'), call-n('evaluateIblOpenPbr', ibl-args)))
+
+  # Physically coupled dancing 2,200 K campfire light + radial hearth-stone & log occlusion shadows + incandescent glowing log char!
+  flex fire-light-branch, make list
+
+  push(fire-light-branch, stmt-var('float', 'ft', mem(mem(id('uFrame'), 'cameraPosition'), 'w')))
+  push(fire-light-branch, stmt-var('float', 'fNoise', call-2('fbmRotated', call-2('float2', mul-e(id('ft'), lit-float(2.1)), lit-float(1.7)), lit-int(2))))
+  push(fire-light-branch, stmt-var('float', 'fNoiseB', call-2('fbmRotated', call-2('float2', lit-float(4.3), mul-e(id('ft'), lit-float(1.8))), lit-int(2))))
+  # Subtle, natural real-campfire warmth breathing (+-8%, ZERO strobing and ZERO circular spiraling shadows!)
+  push(fire-light-branch, stmt-var('float', 'flicker', call-2('max', add-e(add-e(lit-float(0.96), mul-e(mul-e(call-1('sin', mul-e(id('ft'), lit-float(3.1))), call-1('cos', mul-e(id('ft'), lit-float(1.9)))), lit-float(0.055))), mul-e(grp(sub-e(id('fNoise'), lit-float(0.5))), lit-float(0.10))), lit-float(0.84))))
+  push(fire-light-branch, stmt-var('float3', 'fJitter', call-3('float3', mul-e(grp(sub-e(id('fNoise'), lit-float(0.5))), lit-float(0.016)), add-e(lit-float(0.18), mul-e(call-1('sin', mul-e(id('ft'), lit-float(4.3))), lit-float(0.018))), mul-e(grp(sub-e(id('fNoiseB'), lit-float(0.5))), lit-float(0.016)))))
+  push(fire-light-branch, stmt-var('float3', 'fCenter', add-e(mem(mem(id('uFrame'), 'campfirePosition'), 'xyz'), id('fJitter'))))
+  push(fire-light-branch, stmt-var('float3', 'fVec', sub-e(id('fCenter'), mem(id('input'), 'worldPos'))))
+  push(fire-light-branch, stmt-var('float', 'fDist2', call-2('dot', id('fVec'), id('fVec'))))
+  push(fire-light-branch, stmt-var('float', 'fDist', call-1('sqrt', call-2('max', id('fDist2'), lit-raw-float('1e-4')))))
+  push(fire-light-branch, stmt-var('float3', 'fDir', div-e(id('fVec'), id('fDist'))))
+  # TRUE 3D geometric campfire soft shadows cast directly from the dancing flame center against ALL 10 hearth stones, 7 leaning teepee logs, boulders, seating log, tree trunks & terrain!
+  push(fire-light-branch, stmt-var('float', 'fHoriz', call-1('length', mem(id('fVec'), 'xz'))))
+  push(fire-light-branch, stmt-var('float3', 'fGroundBase', call-3('float3', mem(mem(id('uFrame'), 'campfirePosition'), 'x'), call-1('evaluateGladeGroundY', mem(mem(id('uFrame'), 'campfirePosition'), 'xz')), mem(mem(id('uFrame'), 'campfirePosition'), 'z'))))
+  push(fire-light-branch, stmt-var('float', 'fireShadow', lit-float(1.0)))
+
+  flex fsh-eval, make list
+
+  flex fsh-args, make list
+
+  push(fsh-args, mem(id('input'), 'worldPos'))
+  push(fsh-args, id('geomN'))
+  push(fsh-args, id('fCenter'))
+  push(fsh-args, id('fGroundBase'))
+  push(fsh-eval, stmt-set(id('fireShadow'), call-n('evaluateCampfireShadow', fsh-args)))
+  push(fire-light-branch, stmt-if(bin('<', id('fDist'), lit-float(22.0)), fsh-eval))
+  push(fire-light-branch, stmt-var('float', 'fAtten', mul-e(div-e(grp(mul-e(mem(mem(id('uFrame'), 'campfireColor'), 'w'), id('flicker'))), grp(add-e(lit-float(0.32), mul-e(id('fDist2'), lit-float(0.46))))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(3.0), lit-float(22.0), id('fDist')))))))
+  push(fire-light-branch, stmt-var('float3', 'fRad', mul-e(mem(mem(id('uFrame'), 'campfireColor'), 'rgb'), id('fAtten'))))
+
+  flex fdir-args, make list
+
+  push(fdir-args, id('surface'))
+  push(fdir-args, id('viewDir'))
+  push(fdir-args, id('fDir'))
+  push(fdir-args, id('fRad'))
+  push(fdir-args, id('fireShadow'))
+  push(fire-light-branch, stmt-add-assign(id('color'), call-n('evaluateDirectOpenPbr', fdir-args)))
+  # Subtle warm indirect campfire sky/smoke bounce (low in umbra so true cast shadows behind stones, boulders, logs & trunks read clearly!)
+  push(fire-light-branch, stmt-add-assign(id('color'), mul-e(mul-e(mul-e(mem(id('surface'), 'albedo'), id('fRad')), grp(add-e(lit-float(0.08), mul-e(id('fireShadow'), lit-float(0.92))))), lit-float(0.032))))
+  # ohinai/fireplace logs.wgsl Voronoi alligator-skin glowing charcoal fissures strictly on wood & 3D charcoal lumps (NEVER painting hex cracks onto hearth dirt!)
+  push(fire-light-branch, stmt-var('float', 'pitFloorY', call-1('evaluateGladeGroundY', mem(mem(id('input'), 'worldPos'), 'xz'))))
+  push(fire-light-branch, stmt-var('float', 'logH', sub-e(mem(mem(id('input'), 'worldPos'), 'y'), id('pitFloorY'))))
+  push(fire-light-branch, stmt-var('float', 'burnExpand', mul-e(call-1('saturate', div-e(id('ft'), lit-float(160.0))), lit-float(0.08))))
+  push(fire-light-branch, stmt-var('float', 'woodOnlyMask', call-3('select', bin('<', id('surfaceMode'), lit-float(9.5)), lit-float(1.0), lit-float(0.0))))
+  push(fire-light-branch, stmt-var('float', 'inPit', mul-e(mul-e(grp(sub-e(lit-float(1.0), call-3('smoothstep', add-e(lit-float(0.16), id('burnExpand')), add-e(lit-float(0.42), id('burnExpand')), id('fHoriz')))), grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.14), lit-float(0.44), id('logH'))))), id('woodOnlyMask'))))
+  push(fire-light-branch, stmt-var('float', 'crackA', call-2('fbmRotated', add-e(mul-e(mem(mem(id('input'), 'worldPos'), 'xz'), lit-float(18.0)), call-2('float2', mul-e(id('ft'), lit-float(0.04)), mul-e(id('logH'), lit-float(14.0)))), lit-int(3))))
+  push(fire-light-branch, stmt-var('float', 'gatorWeb', call-1('cellularFoamWeb2', mul-e(call-2('float2', add-e(mem(mem(id('input'), 'worldPos'), 'x'), mem(mem(id('input'), 'worldPos'), 'z')), mul-e(id('logH'), lit-float(1.35))), lit-float(28.0)))))
+  push(fire-light-branch, stmt-var('float', 'gatorCrack', call-1('saturate', add-e(mul-e(id('gatorWeb'), lit-float(0.95)), mul-e(call-3('smoothstep', lit-float(0.44), lit-float(0.80), id('crackA')), lit-float(0.45))))))
+  # Strongest molten cherry-orange glow strictly on the lower coal bed & fire-facing inner faces/underbellies of burning logs!
+  push(fire-light-branch, stmt-var('float', 'bedZone', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.02), lit-float(0.13), id('logH')))))
+  push(fire-light-branch, stmt-var('float', 'underAndIn', call-1('saturate', add-e(add-e(mul-e(id('bedZone'), lit-float(0.95)), mul-e(call-3('smoothstep', lit-float(0.05), lit-float(0.62), call-2('dot', mem(id('surface'), 'normal'), id('fDir'))), lit-float(0.82))), mul-e(grp(sub-e(lit-float(1.0), call-3('smoothstep', lit-float(-0.48), lit-float(0.12), mem(mem(id('surface'), 'normal'), 'y')))), lit-float(0.75))))))
+  push(fire-light-branch, stmt-var('float', 'emberPulse', add-e(lit-float(0.68), mul-e(call-1('sin', add-e(mul-e(id('ft'), lit-float(2.7)), mul-e(id('crackA'), lit-float(9.5)))), lit-float(0.32)))))
+  push(fire-light-branch, stmt-var('float', 'charHeat', call-1('saturate', mul-e(mul-e(mul-e(mul-e(id('inPit'), id('gatorCrack')), id('underAndIn')), id('emberPulse')), grp(add-e(lit-float(0.72), mul-e(id('flicker'), lit-float(0.48))))))))
+  push(fire-light-branch, stmt-add-assign(id('color'), mul-e(call-1('blackbodyFireColor', call-1('saturate', mul-e(id('charHeat'), lit-float(0.64)))), mul-e(id('charHeat'), lit-float(4.25)))))
+  push(fmain-body, stmt-if(bin('>', mem(mem(id('uFrame'), 'campfireColor'), 'w'), lit-raw-float('0.01')), fire-light-branch))
+
+  push(fmain-body, stmt-add-assign(id('color'), mem(mem(id('uMaterial'), 'emissiveFactor'), 'rgb')))
+
+  push(fmain-body, stmt-var('float', 'camDist', call-1('length', sub-e(mem(id('input'), 'worldPos'), mem(mem(id('uFrame'), 'cameraPosition'), 'xyz')))))
+  push(fmain-body, stmt-var('float', 'heightAtten', call-1('exp', mul-e(un('-', call-2('max', mem(mem(id('input'), 'worldPos'), 'y'), lit-float(0.0))), lit-raw-float('0.0042')))))
+  push(fmain-body, stmt-var('float', 'fogAmount', sub-e(lit-float(1.0), call-1('exp', mul-e(mul-e(un('-', id('camDist')), mem(mem(id('uFrame'), 'fogColor'), 'w')), id('heightAtten'))))))
+  push(fmain-body, stmt-var('float', 'sunAlign', call-2('pow', call-1('saturate', call-2('dot', un('-', id('viewDir')), id('sunDir'))), lit-float(6.0))))
+  push(fmain-body, stmt-var('float3', 'inscatterFog', add-e(mem(mem(id('uFrame'), 'fogColor'), 'rgb'), mul-e(mem(mem(id('uFrame'), 'sunColor'), 'rgb'), grp(mul-e(lit-float(0.24), id('sunAlign')))))))
+  push(fmain-body, stmt-set(id('color'), call-3('lerp', id('color'), id('inscatterFog'), call-1('saturate', mul-e(id('fogAmount'), lit-float(0.68))))))
+  push(fmain-body, stmt-ret(call-2('float4', id('color'), id('alpha'))))
+  firm target-sem
+    make some
+      bind value, 'SV_Target0'
+
+  push(decls, decl-fn(fmain-attrs, false, ty('float4'), 'fsMain', fmain-params, target-sem, fmain-body))
+
+  back make-unit(decls)

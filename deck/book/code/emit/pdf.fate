@@ -1,0 +1,1534 @@
+# Direct ISO 32000-2 `%PDF-2.0` binary emitter for `@tool/book`.
+# Zero TeX Live dependency: streams every PDF object, exact UTF-8 byte
+# stream length, PDF/UA-2 `/StructTreeRoot` structure hierarchy,
+# PDF/A-4 XMP metadata packet, optical margin protrusion coordinates,
+# clickable DOI/ORCID `/URI` annotations, `/Outlines` bookmark tree,
+# exact `sink.offset` `xref` table, and `%%EOF` trailer using
+# declarative streaming `lace` and binary `lace ..., mark bytes`.
+
+load @fate/base/bytes
+  find bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+  find starts-with
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load @tool/book/font/contour
+  find contour-first-code-point
+  find contour-font-cache
+  find contour-lookup-glyph
+  find contour-make-cache
+
+load @tool/book/font/sfnt
+  find sfnt-builtin-font
+
+load @tool/book/form
+  find book-color
+  find document-metadata
+  find figure-graphic
+  find table-column-align
+
+load @tool/book/layout
+  find laid-out-document
+  find laid-out-page
+  find measure-text-width
+  find outline-page-entry
+  find placed-span
+  find positioned-item
+
+load @tool/book/style
+  find resolved-style
+
+load ./pdf-draw
+  find pdf-callout-box
+  find pdf-figure-graphic
+  find pdf-fill-color
+  find pdf-rule
+  find pdf-table
+
+load ./pdf-font
+  find format-pdf-number
+  find pdf-font-object-body
+  find pdf-font-resource-key
+  find pdf-font-resources
+  find pdf-literal
+
+load ./pdf-math
+  find pdf-math-box
+
+# ---- XML escaping & PDF/A-4 + PDF/UA-2 XMP packet ----
+
+task xml-escape-runes, mark private
+  take value, like text
+  like list, like number
+
+  firm runes, to-runes(value)
+
+  case is-equal(runes.length, 0)
+    back make list
+
+  back runes
+
+task xml-rune-text, mark private
+  take code-point, like number
+  like text
+
+  case is-below(code-point, 0)
+    back ''
+
+  back rune-to-text(code-point)
+
+lace xml-escaped
+  mark private
+  take value, like text
+
+  firm runes, xml-escape-runes(value)
+
+  walk runes
+    take code-point
+
+    fork
+      case is-equal(code-point, 38)
+        '&amp;'
+      case is-equal(code-point, 60)
+        '&lt;'
+      case is-equal(code-point, 62)
+        '&gt;'
+      case is-equal(code-point, 34)
+        '&quot;'
+      case is-equal(code-point, 39)
+        '&apos;'
+      miss
+        '{xml-rune-text(code-point)}'
+
+# Stream a PDF/A-4 + PDF/UA-2 XMP metadata packet directly into the
+# active streaming sink.
+lace xmp-metadata-packet
+  take metadata, like document-metadata
+
+  '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+  line
+  '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+  line
+  '  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+  line
+  '    <rdf:Description rdf:about=""'
+  line
+  '      xmlns:dc="http://purl.org/dc/elements/1.1/"'
+  line
+  '      xmlns:xmp="http://ns.adobe.com/xap/1.0/"'
+  line
+  '      xmlns:pdf="http://ns.adobe.com/pdf/1.3/"'
+  line
+  '      xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"'
+  line
+  '      xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/">'
+  line
+  '      <pdfaid:part>4</pdfaid:part>'
+  line
+  '      <pdfaid:rev>2020</pdfaid:rev>'
+  line
+  '      <pdfuaid:part>2</pdfuaid:part>'
+  line
+  '      <xmp:CreatorTool>Term Book Typesetter</xmp:CreatorTool>'
+  line
+  '      <pdf:Producer>Term PDF 2.0</pdf:Producer>'
+  line
+  '      <dc:title><rdf:Alt><rdf:li xml:lang="x-default">'
+  lace xml-escaped(metadata.title)
+  '</rdf:li></rdf:Alt></dc:title>'
+  line
+  '      <dc:creator><rdf:Seq><rdf:li>'
+
+  walk metadata.authors
+    take author
+    join ', '
+    lace xml-escaped(author)
+
+  '</rdf:li></rdf:Seq></dc:creator>'
+  line
+  '      <dc:description><rdf:Alt><rdf:li xml:lang="x-default">'
+  lace xml-escaped(metadata.subject)
+  '</rdf:li></rdf:Alt></dc:description>'
+  line
+  '    </rdf:Description>'
+  line
+  '  </rdf:RDF>'
+  line
+  '</x:xmpmeta>'
+  line
+  '<?xpacket end="w"?>'
+
+# ---- Page content stream planning with PDF/UA-2 tags & optical protrusion ----
+
+form page-link-record, mark hide
+  link rectangle-x0, like float
+  link rectangle-y0, like float
+  link rectangle-x1, like float
+  link rectangle-y1, like float
+  link url, like text
+
+form page-struct-record, mark hide
+  link tag, like text
+  link marked-content-id, like number
+  link page-index, like number
+
+form rendered-page-stream, mark hide
+  link stream-text, like text
+  link links
+    like list, like page-link-record
+  link structs
+    like list, like page-struct-record
+
+form pdf-placed-span-entry, mark hide
+  link content, like text
+  link draw-x-text, like text
+  link font-key, like text
+  link color, like book-color
+
+form pdf-caption-line-entry, mark hide
+  link content, like text
+  link pdf-y-text, like text
+
+form pdf-page-entry, mark hide
+  link kind, like text
+  link tag, like text
+  link marked-content-id, like number
+  link x, like float
+  link y, like float
+  link x-text, like text
+  link width, like float
+  link height, like float
+  link thickness, like float
+  link baseline-y, like float
+  link baseline-y-text, like text
+  link font-size, like float
+  link font-size-text, like text
+  link color, like book-color
+  link fill-color, like book-color
+  link stroke-color, like book-color
+  link stroke-width, like float
+  link latex, like text
+  link equation-number, like text
+  link spans
+    like list, like pdf-placed-span-entry
+  link column-widths
+    like list, like float
+  link columns
+    like list, like table-column-align
+  link header-texts
+    like list, like text
+  link row-texts
+    like list
+      like list, like text
+  link caption, like text
+  link graphic, like figure-graphic
+  link caption-lines
+    like list, like pdf-caption-line-entry
+
+form pdf-page-render-plan, mark hide
+  link is-blank-verso, like boolean
+  link page-height, like float
+  link has-running-header, like boolean
+  link header-size-text, like text
+  link header-x-text, like text
+  link header-y-text, like text
+  link running-header-text, like text
+  link entries
+    like list, like pdf-page-entry
+  link has-footer, like boolean
+  link footer-size-text, like text
+  link footer-x-text, like text
+  link footer-y-text, like text
+  link footer-text, like text
+  link links
+    like list, like page-link-record
+  link structs
+    like list, like page-struct-record
+
+task empty-book-color, mark private
+  like book-color
+
+  back
+    make book-color
+      bind name, ''
+      bind red, 0.0
+      bind green, 0.0
+      bind blue, 0.0
+      bind hex, '000000'
+
+task empty-figure-graphic, mark private
+  like figure-graphic
+
+  back
+    make figure-graphic
+      bind width-points, 0.0
+      bind height-points, 0.0
+      bind shapes, make list
+      bind latex-override, ''
+
+task classify-text-line-tag, mark private
+  take style, like resolved-style
+  take font-size, like float
+  take spans
+    like list, like placed-span
+  like text
+
+  case is-minimum(font-size, style.heading-one-size)
+    back '/H1'
+
+  case is-above(spans.length, 0)
+    firm first-span, spans.get(0)
+
+    case and(first-span.bold, is-minimum(font-size, style.heading-two-size))
+      back '/H2'
+
+  back '/P'
+
+task compute-line-left-protrusion, mark private
+  take style, like resolved-style
+  take x, like float
+  take font-size, like float
+  take spans
+    like list, like placed-span
+  take contour-cache, like contour-font-cache
+  like float
+
+  case is-equal(spans.length, 0)
+    back 0.0
+
+  case is-above(absolute(subtract(x, style.margin-left)), 1.0)
+    back 0.0
+
+  firm first-text, trim(spans.get(0).content)
+
+  case is-absent(first-text)
+    back 0.0
+
+  firm first-code-point, contour-first-code-point(first-text)
+  firm glyph-box, contour-lookup-glyph(contour-cache, first-code-point)
+  firm raw-shift, multiply(glyph-box.left-protrusion-em, font-size)
+
+  case is-below(raw-shift, 0.0)
+    back 0.0
+
+  case is-above(raw-shift, 4.0)
+    back 4.0
+
+  back raw-shift
+
+task detect-span-uri, mark private
+  take content, like text
+  like text
+
+  firm cleaned, trim(content)
+
+  case starts-with(cleaned, 'https://')
+    back cleaned
+
+  case starts-with(cleaned, 'http://')
+    back cleaned
+
+  case starts-with(cleaned, 'doi:')
+    back 'https://doi.org/{cleaned}'
+
+  case starts-with(cleaned, '10.')
+    back 'https://doi.org/{cleaned}'
+
+  case contains(cleaned, 'orcid.org/')
+    back 'https://{cleaned}'
+
+  back ''
+
+task prepare-pdf-page-plan, mark private
+  take style, like resolved-style
+  take page, like laid-out-page
+  take page-index, like number
+  take contour-cache, like contour-font-cache
+  like pdf-page-render-plan
+
+  firm page-height, page.height
+  flex links
+    like list, like page-link-record
+    make list
+  flex structs
+    like list, like page-struct-record
+    make list
+  flex entries
+    like list, like pdf-page-entry
+    make list
+
+  # Blank verso pages stay cleanly empty (matching print monograph rules).
+  case page.is-blank-verso
+    back
+      make pdf-page-render-plan
+        bind is-blank-verso, true
+        bind page-height, page-height
+        bind has-running-header, false
+        bind header-size-text, ''
+        bind header-x-text, ''
+        bind header-y-text, ''
+        bind running-header-text, ''
+        bind entries, entries
+        bind has-footer, false
+        bind footer-size-text, ''
+        bind footer-x-text, ''
+        bind footer-y-text, ''
+        bind footer-text, ''
+        bind links, links
+        bind structs, structs
+
+  firm fallback-color, empty-book-color()
+  firm fallback-graphic, empty-figure-graphic()
+  firm empty-spans
+    like list, like pdf-placed-span-entry
+    make list
+  firm empty-widths
+    like list, like float
+    make list
+  firm empty-columns
+    like list, like table-column-align
+    make list
+  firm empty-headers
+    like list, like text
+    make list
+  firm empty-rows
+    like list
+      like list, like text
+    make list
+  firm empty-captions
+    like list, like pdf-caption-line-entry
+    make list
+
+  flex has-running-header, false
+  flex header-size-text, ''
+  flex header-x-text, ''
+  flex header-y-text, ''
+  flex running-header-text, ''
+
+  case
+    and
+      style.show-running-header
+      is-above(page.page-number, 1)
+      is-present(page.running-header)
+
+    firm header-y, subtract(page-height, subtract(style.margin-top, 18.0))
+    save has-running-header, true
+    save header-size-text, format-pdf-number(style.footnote-size)
+    save header-x-text, format-pdf-number(style.margin-left)
+    save header-y-text, format-pdf-number(header-y)
+    save running-header-text, page.running-header
+
+  flex next-marked-content-id, 0
+
+  walk page.items
+    take item
+
+    sift item
+      case box-rect
+        take x
+        take y
+        take width
+        take height
+        take fill-color
+        take stroke-color
+        take stroke-width
+
+        entries.push
+          make pdf-page-entry
+            bind kind, 'box-rect'
+            bind tag, '/Artifact'
+            bind marked-content-id, 0
+            bind x, x
+            bind y, y
+            bind x-text, ''
+            bind width, width
+            bind height, height
+            bind thickness, 0.0
+            bind baseline-y, 0.0
+            bind baseline-y-text, ''
+            bind font-size, 0.0
+            bind font-size-text, ''
+            bind color, fallback-color
+            bind fill-color, fill-color
+            bind stroke-color, stroke-color
+            bind stroke-width, stroke-width
+            bind latex, ''
+            bind equation-number, ''
+            bind spans, empty-spans
+            bind column-widths, empty-widths
+            bind columns, empty-columns
+            bind header-texts, empty-headers
+            bind row-texts, empty-rows
+            bind caption, ''
+            bind graphic, fallback-graphic
+            bind caption-lines, empty-captions
+      case rule-line
+        take x
+        take y
+        take width
+        take thickness
+        take color
+
+        entries.push
+          make pdf-page-entry
+            bind kind, 'rule-line'
+            bind tag, '/Artifact'
+            bind marked-content-id, 0
+            bind x, x
+            bind y, y
+            bind x-text, ''
+            bind width, width
+            bind height, 0.0
+            bind thickness, thickness
+            bind baseline-y, 0.0
+            bind baseline-y-text, ''
+            bind font-size, 0.0
+            bind font-size-text, ''
+            bind color, color
+            bind fill-color, fallback-color
+            bind stroke-color, fallback-color
+            bind stroke-width, 0.0
+            bind latex, ''
+            bind equation-number, ''
+            bind spans, empty-spans
+            bind column-widths, empty-widths
+            bind columns, empty-columns
+            bind header-texts, empty-headers
+            bind row-texts, empty-rows
+            bind caption, ''
+            bind graphic, fallback-graphic
+            bind caption-lines, empty-captions
+      case text-line
+        take x
+        take y
+        take font-size
+        take spans
+
+        firm baseline-y, subtract(page-height, add(y, multiply(font-size, 0.82)))
+        firm tag
+          classify-text-line-tag
+            bind style, style
+            bind font-size, font-size
+            bind spans, spans
+        firm marked-content-id, next-marked-content-id
+        save next-marked-content-id, add(next-marked-content-id, 1)
+
+        structs.push
+          make page-struct-record
+            bind tag, tag
+            bind marked-content-id, marked-content-id
+            bind page-index, page-index
+
+        firm left-protrusion
+          compute-line-left-protrusion
+            bind style, style
+            bind x, x
+            bind font-size, font-size
+            bind spans, spans
+            bind contour-cache, contour-cache
+
+        flex placed-entries
+          like list, like pdf-placed-span-entry
+          make list
+
+        walk spans
+          take span
+
+          firm draw-x, subtract(add(x, span.x-offset), left-protrusion)
+          firm font-key
+            pdf-font-resource-key
+              bind role, span.role
+              bind bold, span.bold
+              bind italic, span.italic
+
+          placed-entries.push
+            make pdf-placed-span-entry
+              bind content, span.content
+              bind draw-x-text, format-pdf-number(draw-x)
+              bind font-key, font-key
+              bind color, span.color
+
+          case is-absent(span.url)
+            firm detected-uri, detect-span-uri(span.content)
+
+            case is-present(detected-uri)
+              firm link-y1, subtract(page-height, y)
+              firm link-y0, subtract(link-y1, multiply(font-size, 1.2))
+
+              links.push
+                make page-link-record
+                  bind rectangle-x0, draw-x
+                  bind rectangle-y0, link-y0
+                  bind rectangle-x1, add(draw-x, span.width)
+                  bind rectangle-y1, link-y1
+                  bind url, detected-uri
+
+        entries.push
+          make pdf-page-entry
+            bind kind, 'text-line'
+            bind tag, tag
+            bind marked-content-id, marked-content-id
+            bind x, x
+            bind y, y
+            bind x-text, format-pdf-number(x)
+            bind width, 0.0
+            bind height, 0.0
+            bind thickness, 0.0
+            bind baseline-y, baseline-y
+            bind baseline-y-text, format-pdf-number(baseline-y)
+            bind font-size, font-size
+            bind font-size-text, format-pdf-number(font-size)
+            bind color, fallback-color
+            bind fill-color, fallback-color
+            bind stroke-color, fallback-color
+            bind stroke-width, 0.0
+            bind latex, ''
+            bind equation-number, ''
+            bind spans, placed-entries
+            bind column-widths, empty-widths
+            bind columns, empty-columns
+            bind header-texts, empty-headers
+            bind row-texts, empty-rows
+            bind caption, ''
+            bind graphic, fallback-graphic
+            bind caption-lines, empty-captions
+      case math-box
+        take x
+        take y
+        take width
+        take height
+        take latex
+        take equation-number
+        take font-size
+        take color
+
+        firm baseline-y, subtract(page-height, add(y, divide(height, 2.0)))
+        firm marked-content-id, next-marked-content-id
+        save next-marked-content-id, add(next-marked-content-id, 1)
+
+        structs.push
+          make page-struct-record
+            bind tag, '/Formula'
+            bind marked-content-id, marked-content-id
+            bind page-index, page-index
+
+        entries.push
+          make pdf-page-entry
+            bind kind, 'math-box'
+            bind tag, '/Formula'
+            bind marked-content-id, marked-content-id
+            bind x, x
+            bind y, y
+            bind x-text, ''
+            bind width, width
+            bind height, height
+            bind thickness, 0.0
+            bind baseline-y, baseline-y
+            bind baseline-y-text, ''
+            bind font-size, font-size
+            bind font-size-text, ''
+            bind color, color
+            bind fill-color, fallback-color
+            bind stroke-color, fallback-color
+            bind stroke-width, 0.0
+            bind latex, latex
+            bind equation-number, equation-number
+            bind spans, empty-spans
+            bind column-widths, empty-widths
+            bind columns, empty-columns
+            bind header-texts, empty-headers
+            bind row-texts, empty-rows
+            bind caption, ''
+            bind graphic, fallback-graphic
+            bind caption-lines, empty-captions
+      case table-box
+        take x
+        take y
+        take width
+        take column-widths
+        take columns
+        take header-texts
+        take row-texts
+        take caption
+        take font-size
+
+        firm marked-content-id, next-marked-content-id
+        save next-marked-content-id, add(next-marked-content-id, 1)
+
+        structs.push
+          make page-struct-record
+            bind tag, '/Table'
+            bind marked-content-id, marked-content-id
+            bind page-index, page-index
+
+        entries.push
+          make pdf-page-entry
+            bind kind, 'table-box'
+            bind tag, '/Table'
+            bind marked-content-id, marked-content-id
+            bind x, x
+            bind y, y
+            bind x-text, ''
+            bind width, width
+            bind height, 0.0
+            bind thickness, 0.0
+            bind baseline-y, 0.0
+            bind baseline-y-text, ''
+            bind font-size, font-size
+            bind font-size-text, ''
+            bind color, fallback-color
+            bind fill-color, fallback-color
+            bind stroke-color, fallback-color
+            bind stroke-width, 0.0
+            bind latex, ''
+            bind equation-number, ''
+            bind spans, empty-spans
+            bind column-widths, column-widths
+            bind columns, columns
+            bind header-texts, header-texts
+            bind row-texts, row-texts
+            bind caption, caption
+            bind graphic, fallback-graphic
+            bind caption-lines, empty-captions
+      case figure-box
+        take x
+        take y
+        take height
+        take graphic
+        take caption-lines
+        take font-size
+
+        firm marked-content-id, next-marked-content-id
+        save next-marked-content-id, add(next-marked-content-id, 1)
+
+        structs.push
+          make page-struct-record
+            bind tag, '/Figure'
+            bind marked-content-id, marked-content-id
+            bind page-index, page-index
+
+        flex caption-entries
+          like list, like pdf-caption-line-entry
+          make list
+
+        flex caption-y, add(y, add(height, 12.0))
+
+        walk caption-lines
+          take caption-line
+
+          firm pdf-caption-y, subtract(page-height, caption-y)
+
+          caption-entries.push
+            make pdf-caption-line-entry
+              bind content, caption-line
+              bind pdf-y-text, format-pdf-number(pdf-caption-y)
+
+          save caption-y, add(caption-y, 13.0)
+
+        entries.push
+          make pdf-page-entry
+            bind kind, 'figure-box'
+            bind tag, '/Figure'
+            bind marked-content-id, marked-content-id
+            bind x, x
+            bind y, y
+            bind x-text, format-pdf-number(x)
+            bind width, 0.0
+            bind height, height
+            bind thickness, 0.0
+            bind baseline-y, 0.0
+            bind baseline-y-text, ''
+            bind font-size, font-size
+            bind font-size-text, format-pdf-number(font-size)
+            bind color, fallback-color
+            bind fill-color, fallback-color
+            bind stroke-color, fallback-color
+            bind stroke-width, 0.0
+            bind latex, ''
+            bind equation-number, ''
+            bind spans, empty-spans
+            bind column-widths, empty-widths
+            bind columns, empty-columns
+            bind header-texts, empty-headers
+            bind row-texts, empty-rows
+            bind caption, ''
+            bind graphic, graphic
+            bind caption-lines, caption-entries
+      case link-annotation
+        take x
+        take y
+        take width
+        take height
+        take url
+
+        firm link-y1, subtract(page-height, y)
+        firm link-y0, subtract(link-y1, height)
+
+        links.push
+          make page-link-record
+            bind rectangle-x0, x
+            bind rectangle-y0, link-y0
+            bind rectangle-x1, add(x, width)
+            bind rectangle-y1, link-y1
+            bind url, url
+
+  flex has-footer, false
+  flex footer-size-text, ''
+  flex footer-x-text, ''
+  flex footer-y-text, ''
+  flex footer-text, ''
+
+  case style.show-page-numbers
+    save has-footer, true
+    save footer-text, '-- {page.page-number} --'
+    firm footer-width
+      measure-text-width
+        bind content, footer-text
+        bind font-family, style.body-font
+        bind font-size, style.footnote-size
+        bind bold, false
+    firm footer-x, divide(subtract(page.width, footer-width), 2.0)
+    firm footer-y, divide(style.margin-bottom, 2.0)
+    save footer-size-text, format-pdf-number(style.footnote-size)
+    save footer-x-text, format-pdf-number(footer-x)
+    save footer-y-text, format-pdf-number(footer-y)
+
+  back
+    make pdf-page-render-plan
+      bind is-blank-verso, false
+      bind page-height, page-height
+      bind has-running-header, has-running-header
+      bind header-size-text, header-size-text
+      bind header-x-text, header-x-text
+      bind header-y-text, header-y-text
+      bind running-header-text, running-header-text
+      bind entries, entries
+      bind has-footer, has-footer
+      bind footer-size-text, footer-size-text
+      bind footer-x-text, footer-x-text
+      bind footer-y-text, footer-y-text
+      bind footer-text, footer-text
+      bind links, links
+      bind structs, structs
+
+# ---- Declarative streaming `lace` page content stream emitters ----
+
+lace pdf-page-entry-stream
+  mark private
+  take style, like resolved-style
+  take page-height, like float
+  take entry, like pdf-page-entry
+
+  fork
+    case is-equal(entry.kind, 'box-rect')
+      '/Artifact BMC'
+      line
+      lace pdf-callout-box(page-height, entry.x, entry.y, entry.width, entry.height, entry.fill-color, entry.stroke-color, entry.stroke-width)
+      'EMC'
+      line
+    case is-equal(entry.kind, 'rule-line')
+      '/Artifact BMC'
+      line
+      lace pdf-rule(page-height, entry.x, entry.y, entry.width, entry.thickness, entry.color)
+      'EMC'
+      line
+    case is-equal(entry.kind, 'text-line')
+      '{entry.tag} << /MCID {entry.marked-content-id} >> BDC'
+      line
+
+      walk entry.spans
+        take span-entry
+
+        lace pdf-fill-color(span-entry.color)
+        'BT {span-entry.font-key} {entry.font-size-text} Tf {span-entry.draw-x-text} {entry.baseline-y-text} Td '
+        lace pdf-literal(span-entry.content)
+        ' Tj ET'
+        line
+
+      'EMC'
+      line
+    case is-equal(entry.kind, 'math-box')
+      '/Formula << /MCID {entry.marked-content-id} >> BDC'
+      line
+      lace pdf-math-box(entry.x, entry.baseline-y, entry.width, entry.latex, entry.equation-number, entry.font-size, entry.color)
+      'EMC'
+      line
+    case is-equal(entry.kind, 'table-box')
+      '/Table << /MCID {entry.marked-content-id} >> BDC'
+      line
+      lace pdf-table(style, page-height, entry.x, entry.y, entry.width, entry.column-widths, entry.columns, entry.header-texts, entry.row-texts, entry.caption, entry.font-size)
+      'EMC'
+      line
+    case is-equal(entry.kind, 'figure-box')
+      '/Figure << /MCID {entry.marked-content-id} >> BDC'
+      line
+      lace pdf-figure-graphic(style, page-height, entry.x, entry.y, entry.graphic)
+
+      walk entry.caption-lines
+        take caption-entry
+
+        lace pdf-fill-color(style.muted)
+        'BT /F1 {entry.font-size-text} Tf {entry.x-text} {caption-entry.pdf-y-text} Td '
+        lace pdf-literal(caption-entry.content)
+        ' Tj ET'
+        line
+
+      'EMC'
+      line
+
+# Stream a complete PDF/UA-2 marked page content stream for `plan`.
+lace pdf-page-stream
+  take style, like resolved-style
+  take plan, like pdf-page-render-plan
+
+  case is-equal(plan.is-blank-verso, false)
+    case plan.has-running-header
+      '/Artifact BMC'
+      line
+      lace pdf-fill-color(style.muted)
+      'BT /F1 {plan.header-size-text} Tf {plan.header-x-text} {plan.header-y-text} Td '
+      lace pdf-literal(plan.running-header-text)
+      ' Tj ET'
+      line
+      'EMC'
+      line
+
+    walk plan.entries
+      take entry
+
+      lace pdf-page-entry-stream(style, plan.page-height, entry)
+
+    case plan.has-footer
+      '/Artifact BMC'
+      line
+      lace pdf-fill-color(style.muted)
+      'BT /F4 {plan.footer-size-text} Tf {plan.footer-x-text} {plan.footer-y-text} Td '
+      lace pdf-literal(plan.footer-text)
+      ' Tj ET'
+      line
+      'EMC'
+      line
+
+task render-page-stream, mark private
+  take style, like resolved-style
+  take page, like laid-out-page
+  take page-index, like number
+  take contour-cache, like contour-font-cache
+  like rendered-page-stream
+
+  firm plan
+    prepare-pdf-page-plan
+      bind style, style
+      bind page, page
+      bind page-index, page-index
+      bind contour-cache, contour-cache
+
+  firm stream-text, lace pdf-page-stream(style, plan)
+
+  back
+    make rendered-page-stream
+      bind stream-text, stream-text
+      bind links, plan.links
+      bind structs, plan.structs
+
+# ---- Declarative streaming `lace` PDF object and binary container emitters ----
+
+lace pdf-catalog-object
+  mark private
+  take pages-id, like number
+  take metadata-id, like number
+  take struct-root-id, like number
+  take has-outlines, like boolean
+  take outlines-id, like number
+
+  '<< /Type /Catalog /Pages {pages-id} 0 R '
+  '/Lang (en-US) /MarkInfo << /Marked true >> '
+  '/Metadata {metadata-id} 0 R '
+  '/StructTreeRoot {struct-root-id} 0 R '
+  '/ViewerPreferences << /DisplayDocTitle true >>'
+
+  case has-outlines
+    ' /Outlines {outlines-id} 0 R /PageMode /UseOutlines'
+
+  ' >>'
+
+lace pdf-pages-object
+  mark private
+  take page-object-ids, like list, like number
+
+  '<< /Type /Pages /Kids [ '
+
+  walk page-object-ids
+    take page-object-id
+
+    '{page-object-id} 0 R '
+
+  '] /Count {page-object-ids.length} >>'
+
+lace pdf-info-object
+  mark private
+  take title, like text
+  take authors-text, like text
+  take subject, like text
+  take keywords-text, like text
+
+  '<< /Title '
+  lace pdf-literal(title)
+  ' /Author '
+  lace pdf-literal(authors-text)
+  ' /Subject '
+  lace pdf-literal(subject)
+  ' /Keywords '
+  lace pdf-literal(keywords-text)
+  ' /Creator (Term Book Typesetter) /Producer (Term PDF 2.0) >>'
+
+lace pdf-link-annotation-object
+  mark private
+  take x0-text, like text
+  take y0-text, like text
+  take x1-text, like text
+  take y1-text, like text
+  take url, like text
+
+  '<< /Type /Annot /Subtype /Link /Border [0 0 0] '
+  '/Rect [{x0-text} {y0-text} {x1-text} {y1-text}] '
+  '/A << /S /URI /URI '
+  lace pdf-literal(url)
+  ' >> >>'
+
+lace pdf-page-object
+  mark private
+  take pages-id, like number
+  take width-text, like text
+  take height-text, like text
+  take has-struct-parents, like boolean
+  take struct-parents-index, like number
+  take first-font-id, like number
+  take stream-id, like number
+  take annotation-ids, like list, like number
+
+  '<< /Type /Page /Parent {pages-id} 0 R '
+  '/MediaBox [0 0 {width-text} {height-text}] '
+
+  case has-struct-parents
+    '/Tabs /S /StructParents {struct-parents-index} '
+
+  '/Resources << '
+  lace pdf-font-resources(first-font-id)
+  ' >> /Contents {stream-id} 0 R'
+
+  case is-above(annotation-ids.length, 0)
+    ' /Annots [ '
+
+    walk annotation-ids
+      take annotation-id
+
+      '{annotation-id} 0 R '
+
+    ']'
+
+  ' >>'
+
+lace pdf-outline-root-object
+  mark private
+  take first-item-id, like number
+  take last-item-id, like number
+  take count, like number
+
+  '<< /Type /Outlines /First {first-item-id} 0 R /Last {last-item-id} 0 R /Count {count} >>'
+
+lace pdf-outline-item-object
+  mark private
+  take title, like text
+  take outlines-id, like number
+  take has-previous, like boolean
+  take previous-id, like number
+  take has-next, like boolean
+  take next-id, like number
+  take target-page-id, like number
+  take destination-y-text, like text
+
+  '<< /Title '
+  lace pdf-literal(title)
+  ' /Parent {outlines-id} 0 R'
+
+  case has-previous
+    ' /Prev {previous-id} 0 R'
+
+  case has-next
+    ' /Next {next-id} 0 R'
+
+  ' /Dest [{target-page-id} 0 R /XYZ 0 {destination-y-text} 0] >>'
+
+lace pdf-struct-root-object
+  mark private
+  take document-struct-id, like number
+
+  '<< /Type /StructTreeRoot /K [ {document-struct-id} 0 R ] >>'
+
+lace pdf-document-struct-object
+  mark private
+  take struct-root-id, like number
+  take child-struct-ids, like list, like number
+
+  '<< /Type /StructElem /S /Document /P {struct-root-id} 0 R /K [ '
+
+  walk child-struct-ids
+    take child-struct-id
+
+    '{child-struct-id} 0 R '
+
+  '] >>'
+
+lace pdf-struct-element-object
+  mark private
+  take tag, like text
+  take document-struct-id, like number
+  take target-page-id, like number
+  take marked-content-id, like number
+
+  '<< /Type /StructElem /S {tag} /P {document-struct-id} 0 R /Pg {target-page-id} 0 R /K {marked-content-id} >>'
+
+lace pdf-indirect-object
+  mark private
+  take object-id, like number
+  take body, like text
+
+  '{object-id} 0 obj'
+  line
+  '{body}'
+  line
+  'endobj'
+  line
+
+lace pdf-stream-object
+  mark private
+  take object-id, like number
+  take byte-length, like number
+  take stream-text, like text
+
+  '{object-id} 0 obj'
+  line
+  '<< /Length {byte-length} >>'
+  line
+  'stream'
+  line
+  '{stream-text}'
+  'endstream'
+  line
+  'endobj'
+  line
+
+lace pdf-metadata-stream-object
+  mark private
+  take object-id, like number
+  take byte-length, like number
+  take xmp-text, like text
+
+  '{object-id} 0 obj'
+  line
+  '<< /Type /Metadata /Subtype /XML /Length {byte-length} >>'
+  line
+  'stream'
+  line
+  '{xmp-text}'
+  line
+  'endstream'
+  line
+  'endobj'
+  line
+
+lace pdf-xref-and-trailer
+  mark private
+  take offsets, like list, like number
+  take xref-offset, like number
+  take catalog-id, like number
+  take info-id, like number
+
+  firm entry-count, add(offsets.length, 1)
+  'xref'
+  line
+  '0 {entry-count}'
+  line
+  '0000000000 65535 f '
+  line
+
+  walk offsets
+    take offset
+
+    pad '0', 10, offset
+    ' 00000 n '
+    line
+
+  'trailer'
+  line
+  '<< /Size {entry-count} /Root {catalog-id} 0 R'
+
+  case is-above(info-id, 0)
+    ' /Info {info-id} 0 R'
+
+  ' >>'
+  line
+  'startxref'
+  line
+  '{xref-offset}'
+  line
+  '%%EOF'
+  line
+
+task encode-pdf-xref-trailer, mark private
+  take offsets, like list, like number
+  take xref-offset, like number
+  take catalog-id, like number
+  take info-id, like number
+  like bytes
+
+  firm trailer-text
+    lace pdf-xref-and-trailer(offsets, xref-offset, catalog-id, info-id)
+
+  back bytes-from-text(trailer-text)
+
+# Assemble a complete ISO 32000-2 `%PDF-2.0` binary container with
+# high-bit binary comment, exact `sink.offset` `xref` table, and
+# `%%EOF` trailer.
+lace pdf-document-bytes, mark bytes
+  take object-chunks, like list, like bytes
+  take catalog-id, like number
+  take info-id, like number
+
+  bytes '%PDF-2.0'
+  u8 10
+  bytes 37, 226, 227, 207, 211, 10
+  flex offsets, make list
+
+  walk object-chunks
+    take object-chunk
+
+    push(offsets, sink.offset)
+    bytes object-chunk
+
+  firm xref-offset, sink.offset
+  bytes encode-pdf-xref-trailer(offsets, xref-offset, catalog-id, info-id)
+
+task encode-pdf-indirect-object, mark private
+  take object-id, like number
+  take body, like text
+  like bytes
+
+  firm object-text, lace pdf-indirect-object(object-id, body)
+  back bytes-from-text(object-text)
+
+task encode-pdf-stream-object, mark private
+  take object-id, like number
+  take stream-text, like text
+  like bytes
+
+  firm byte-length, bytes-length(bytes-from-text(stream-text))
+  firm object-text, lace pdf-stream-object(object-id, byte-length, stream-text)
+  back bytes-from-text(object-text)
+
+task encode-pdf-metadata-stream-object, mark private
+  take object-id, like number
+  take xmp-text, like text
+  like bytes
+
+  firm byte-length, bytes-length(bytes-from-text(xmp-text))
+  firm object-text, lace pdf-metadata-stream-object(object-id, byte-length, xmp-text)
+  back bytes-from-text(object-text)
+
+task build-sequential-ids, mark private
+  take start-id, like number
+  take count, like number
+  like list, like number
+
+  flex identifiers
+    like list, like number
+    make list
+
+  flex offset, 0
+
+  walk case, is-below(offset, count)
+    identifiers.push(add(start-id, offset))
+    save offset, add(offset, 1)
+
+  back identifiers
+
+# ---- Full document Tagged `%PDF-2.0` (PDF/UA-2 + PDF/A-4) binary emitter ----
+
+task emit-pdf-bytes
+  take laid-out, like laid-out-document
+  like bytes
+
+  firm style, laid-out.style
+  firm document, laid-out.resolved.document
+  firm metadata, document.metadata
+  firm pages, laid-out.pages
+  firm outlines, laid-out.outline-pages
+  firm body-font, sfnt-builtin-font(style.body-font)
+  firm contour-cache, contour-make-cache(body-font)
+
+  # Pre-render page streams, link annotations, and PDF/UA-2 structure
+  # items so object IDs are assigned sequentially with exact `xref`
+  # byte offsets.
+  flex rendered-pages
+    like list, like rendered-page-stream
+    make list
+  flex all-structs
+    like list, like page-struct-record
+    make list
+
+  flex render-index, 0
+
+  walk case, is-below(render-index, pages.length)
+    firm page, pages.get(render-index)
+    firm rendered
+      render-page-stream
+        bind style, style
+        bind page, page
+        bind page-index, render-index
+        bind contour-cache, contour-cache
+
+    rendered-pages.push(rendered)
+
+    walk rendered.structs
+      take struct-record
+
+      all-structs.push(struct-record)
+
+    save render-index, add(render-index, 1)
+
+  # Object ID layout:
+  # 1: /Catalog (with /Lang, /MarkInfo, /Metadata, /StructTreeRoot)
+  # 2: /Pages
+  # 3: /Info
+  # 4: /Metadata (XMP PDF/A-4 + PDF/UA-2 XML stream)
+  # 5..12: /F1../F8 Type 1 Fonts
+  # Next: per-page (content-stream, optional link annotations..., /Page)
+  # Next (if outlines > 0): /Outlines root + outline item objects
+  # Final: /StructTreeRoot + /Document root + /StructElem leaf nodes
+  firm catalog-id, 1
+  firm pages-id, 2
+  firm info-id, 3
+  firm metadata-id, 4
+  firm first-font-id, 5
+
+  flex next-id, 13
+  flex page-object-ids
+    like list, like number
+    make list
+
+  flex content-object-ids
+    like list, like number
+    make list
+
+  flex page-annotation-starts
+    like list, like number
+    make list
+
+  flex page-index, 0
+
+  walk case, is-below(page-index, rendered-pages.length)
+    firm rendered, rendered-pages.get(page-index)
+    content-object-ids.push(next-id)
+    save next-id, add(next-id, 1)
+
+    page-annotation-starts.push(next-id)
+    save next-id, add(next-id, rendered.links.length)
+
+    page-object-ids.push(next-id)
+    save next-id, add(next-id, 1)
+    save page-index, add(page-index, 1)
+
+  firm outlines-id, next-id
+  firm first-outline-item-id, add(outlines-id, 1)
+  firm has-outlines, is-above(outlines.length, 0)
+
+  case has-outlines
+    save next-id, add(next-id, add(1, outlines.length))
+
+  firm struct-root-id, next-id
+  firm document-struct-id, add(struct-root-id, 1)
+  firm first-struct-element-id, add(document-struct-id, 1)
+
+  flex object-chunks
+    like list, like bytes
+    make list
+
+  # 1. /Catalog object with PDF/UA-2 and PDF/A-4 entries.
+  firm catalog-body
+    lace pdf-catalog-object(pages-id, metadata-id, struct-root-id, has-outlines, outlines-id)
+
+  object-chunks.push(encode-pdf-indirect-object(catalog-id, catalog-body))
+
+  # 2. /Pages object.
+  firm pages-body, lace pdf-pages-object(page-object-ids)
+  object-chunks.push(encode-pdf-indirect-object(pages-id, pages-body))
+
+  # 3. /Info metadata object.
+  firm info-body
+    lace pdf-info-object(metadata.title, metadata.authors.join(', '), metadata.subject, metadata.keywords.join(', '))
+
+  object-chunks.push(encode-pdf-indirect-object(info-id, info-body))
+
+  # 4. /Metadata XMP PDF/A-4 + PDF/UA-2 stream.
+  firm xmp-packet, lace xmp-metadata-packet(metadata)
+  object-chunks.push(encode-pdf-metadata-stream-object(metadata-id, xmp-packet))
+
+  # 5..12. Standard Type 1 fonts.
+  flex slot, 1
+
+  walk case, is-maximum(slot, 8)
+    firm font-body, lace pdf-font-object-body(slot)
+    firm font-object-id, add(first-font-id, subtract(slot, 1))
+    object-chunks.push(encode-pdf-indirect-object(font-object-id, font-body))
+    save slot, add(slot, 1)
+
+  # Per-page stream, link annotations, and `/Page` dictionary.
+  flex emit-index, 0
+
+  walk case, is-below(emit-index, pages.length)
+    firm page, pages.get(emit-index)
+    firm rendered, rendered-pages.get(emit-index)
+    firm stream-id, content-object-ids.get(emit-index)
+    firm annotation-start, page-annotation-starts.get(emit-index)
+    firm page-id, page-object-ids.get(emit-index)
+
+    object-chunks.push(encode-pdf-stream-object(stream-id, rendered.stream-text))
+
+    flex annotation-index, 0
+
+    walk case, is-below(annotation-index, rendered.links.length)
+      firm link-record, rendered.links.get(annotation-index)
+      firm annotation-body
+        lace pdf-link-annotation-object(format-pdf-number(link-record.rectangle-x0), format-pdf-number(link-record.rectangle-y0), format-pdf-number(link-record.rectangle-x1), format-pdf-number(link-record.rectangle-y1), link-record.url)
+
+      object-chunks.push(encode-pdf-indirect-object(add(annotation-start, annotation-index), annotation-body))
+      save annotation-index, add(annotation-index, 1)
+
+    firm annotation-ids, build-sequential-ids(annotation-start, rendered.links.length)
+    firm page-body
+      lace pdf-page-object(pages-id, format-pdf-number(page.width), format-pdf-number(page.height), true, emit-index, first-font-id, stream-id, annotation-ids)
+
+    object-chunks.push(encode-pdf-indirect-object(page-id, page-body))
+    save emit-index, add(emit-index, 1)
+
+  # `/Outlines` bookmark tree for PDF viewers.
+  case has-outlines
+    firm last-outline-id, add(first-outline-item-id, subtract(outlines.length, 1))
+    firm outline-root-body
+      lace pdf-outline-root-object(first-outline-item-id, last-outline-id, outlines.length)
+
+    object-chunks.push(encode-pdf-indirect-object(outlines-id, outline-root-body))
+
+    flex outline-index, 0
+
+    walk case, is-below(outline-index, outlines.length)
+      firm entry, outlines.get(outline-index)
+      firm item-id, add(first-outline-item-id, outline-index)
+      firm target-page-index, subtract(entry.page-number, 1)
+      firm target-page-object-id
+        fork
+          case and(is-minimum(target-page-index, 0), is-below(target-page-index, page-object-ids.length))
+            page-object-ids.get(target-page-index)
+          miss page-object-ids.get(0)
+
+      firm destination-y, subtract(style.page-height, entry.y-top)
+      firm has-previous, is-above(outline-index, 0)
+      firm has-next, is-below(add(outline-index, 1), outlines.length)
+      firm item-body
+        lace pdf-outline-item-object(entry.title, outlines-id, has-previous, subtract(item-id, 1), has-next, add(item-id, 1), target-page-object-id, format-pdf-number(destination-y))
+
+      object-chunks.push(encode-pdf-indirect-object(item-id, item-body))
+      save outline-index, add(outline-index, 1)
+
+  # PDF/UA-2 `/StructTreeRoot`, `/Document`, and `/StructElem` nodes.
+  firm struct-root-body, lace pdf-struct-root-object(document-struct-id)
+  object-chunks.push(encode-pdf-indirect-object(struct-root-id, struct-root-body))
+
+  firm child-struct-ids, build-sequential-ids(first-struct-element-id, all-structs.length)
+  firm document-struct-body
+    lace pdf-document-struct-object(struct-root-id, child-struct-ids)
+
+  object-chunks.push(encode-pdf-indirect-object(document-struct-id, document-struct-body))
+
+  flex element-index, 0
+
+  walk case, is-below(element-index, all-structs.length)
+    firm struct-record, all-structs.get(element-index)
+    firm target-page-id, page-object-ids.get(struct-record.page-index)
+    firm element-body
+      lace pdf-struct-element-object(struct-record.tag, document-struct-id, target-page-id, struct-record.marked-content-id)
+
+    object-chunks.push(encode-pdf-indirect-object(add(first-struct-element-id, element-index), element-body))
+    save element-index, add(element-index, 1)
+
+  back lace pdf-document-bytes(object-chunks, catalog-id, info-id)
+
+# ---- Standalone cropped vector PDF emitter for figures (`figures/fig-NN-<slug>.pdf`) ----
+
+task emit-figure-pdf
+  take graphic, like figure-graphic
+  take style, like resolved-style
+  like bytes
+
+  firm width
+    fork
+      case is-above(graphic.width-points, 1.0)
+        graphic.width-points
+      miss 360.0
+
+  firm height
+    fork
+      case is-above(graphic.height-points, 1.0)
+        graphic.height-points
+      miss 180.0
+
+  firm stream-text, lace pdf-figure-graphic(style, height, 0.0, 0.0, graphic)
+
+  flex object-chunks
+    like list, like bytes
+    make list
+
+  flex figure-page-ids
+    like list, like number
+    make list
+
+  figure-page-ids.push(12)
+
+  firm no-annotations
+    like list, like number
+    make list
+
+  # 1: Catalog, 2: Pages, 3..10: Fonts, 11: Content Stream, 12: Page
+  object-chunks.push(encode-pdf-indirect-object(1, '<< /Type /Catalog /Pages 2 0 R >>'))
+  object-chunks.push(encode-pdf-indirect-object(2, lace pdf-pages-object(figure-page-ids)))
+
+  flex slot, 1
+
+  walk case, is-maximum(slot, 8)
+    firm font-body, lace pdf-font-object-body(slot)
+    object-chunks.push(encode-pdf-indirect-object(add(2, slot), font-body))
+    save slot, add(slot, 1)
+
+  object-chunks.push(encode-pdf-stream-object(11, stream-text))
+
+  firm page-body
+    lace pdf-page-object(2, format-pdf-number(width), format-pdf-number(height), false, 0, 3, 11, no-annotations)
+
+  object-chunks.push(encode-pdf-indirect-object(12, page-body))
+
+  back lace pdf-document-bytes(object-chunks, 1, 0)

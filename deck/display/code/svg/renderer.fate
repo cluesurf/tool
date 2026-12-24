@@ -1,0 +1,519 @@
+# Dedicated standalone pure-vector SVG renderer underneath `@tool/display/view`.
+#
+# Converts any generic `view-node` tree (UI blocks, planes, circles, rectangles,
+# lines, paths, points, text, images, groups, gradients, and animations) into a
+# self-contained SVG XML AST (`<svg xmlns="..." viewBox="...">` + `<defs>` gradients
+# + `<style>`) and serializes strictly via `@tool/grammar/text/xml/lace`.
+mark stable
+
+load @fate/base/float
+  find round
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/grammar/text/xml/form
+  find xml-attribute
+  find xml-attribute-value
+  find xml-document
+  find xml-node
+
+load @tool/grammar/text/xml/lace
+  find render-xml-pretty
+
+load ../html/renderer
+  find collect-html-stylesheet
+
+load ../view/scene
+  find is-non-identity-transform
+  find view-color
+  find view-node
+  find view-paint
+  find view-primitive
+  find view-stroke
+  find view-transform
+
+task make-svg-attribute, mark private
+  take name, like text
+  take value, like text
+  like xml-attribute
+
+  back
+    make xml-attribute
+      bind name, name
+      bind value
+        make xml-attribute-value.xml-attribute-text
+          bind value, value
+
+task make-svg-element, mark private
+  take tag, like text
+  take attributes, like list, like xml-attribute
+  take children, like list, like xml-node
+  take self-closing, like boolean
+    fall false
+  like xml-node
+
+  back
+    make xml-node.xml-element
+      bind name, tag
+      bind attributes, attributes
+      bind children, children
+      bind self-closing, self-closing
+
+task empty-svg-attributes, mark private
+  like list, like xml-attribute
+  back make list
+
+task empty-svg-children, mark private
+  like list, like xml-node
+  back make list
+
+task svg-color-css, mark private
+  take value, like view-color
+  like text
+
+  firm red-byte, to-number(round(multiply(value.red, 255.0)))
+  firm green-byte, to-number(round(multiply(value.green, 255.0)))
+  firm blue-byte, to-number(round(multiply(value.blue, 255.0)))
+
+  case is-below(value.alpha, 0.999)
+    back 'rgba({red-byte}, {green-byte}, {blue-byte}, {value.alpha})'
+
+  back 'rgb({red-byte}, {green-byte}, {blue-byte})'
+
+task register-paint-in-defs, mark private
+  take paint, like view-paint
+  take defs, like list, like xml-node
+  like text
+
+  sift paint
+    case paint-none
+      back 'none'
+    case paint-solid
+      take color
+      back svg-color-css(color)
+    case paint-linear-gradient
+      take angle-degrees
+      take start-color
+      take end-color
+
+      firm gradient-id, 'grad-{defs.length}'
+
+      flex stop-one-attrs, make list
+      stop-one-attrs.push(make-svg-attribute('offset', '0%'))
+      stop-one-attrs.push(make-svg-attribute('stop-color', svg-color-css(start-color)))
+
+      flex stop-two-attrs, make list
+      stop-two-attrs.push(make-svg-attribute('offset', '100%'))
+      stop-two-attrs.push(make-svg-attribute('stop-color', svg-color-css(end-color)))
+
+      flex grad-children, like list, like xml-node
+        make list
+      grad-children.push(make-svg-element('stop', stop-one-attrs, empty-svg-children(), true))
+      grad-children.push(make-svg-element('stop', stop-two-attrs, empty-svg-children(), true))
+
+      flex grad-attrs, make list
+      grad-attrs.push(make-svg-attribute('id', gradient-id))
+      grad-attrs.push(make-svg-attribute('gradientTransform', 'rotate({angle-degrees})'))
+
+      defs.push(make-svg-element('linearGradient', grad-attrs, grad-children, false))
+      back 'url(#{gradient-id})'
+
+task append-svg-stroke, mark private
+  take stroke, like view-stroke
+  take attributes, like list, like xml-attribute
+  take defs, like list, like xml-node
+
+  case is-above(stroke.width, 0.0)
+    attributes.push(make-svg-attribute('stroke', register-paint-in-defs(stroke.paint, defs)))
+    attributes.push(make-svg-attribute('stroke-width', '{stroke.width}'))
+
+    case is-present(stroke.line-cap)
+      attributes.push(make-svg-attribute('stroke-linecap', stroke.line-cap))
+
+    case is-present(stroke.line-join)
+      attributes.push(make-svg-attribute('stroke-linejoin', stroke.line-join))
+
+task append-svg-transform, mark private
+  take transform, like view-transform
+  take attributes, like list, like xml-attribute
+
+  case is-non-identity-transform(transform)
+    attributes.push(make-svg-attribute('transform', 'matrix({transform.a} {transform.b} {transform.c} {transform.d} {transform.tx} {transform.ty})'))
+
+  case is-below(transform.opacity, 0.999)
+    attributes.push(make-svg-attribute('opacity', '{transform.opacity}'))
+
+task map-svg-children, mark private
+  mark roam
+  take children, like list, like view-node
+  take defs, like list, like xml-node
+  like list, like xml-node
+
+  flex out, like list, like xml-node
+    make list
+
+  walk children
+    take child
+    out.push(view-node-to-svg-node(child, defs))
+
+  back out
+
+# Convert a single generic `view-node` into a pure SVG `xml-node`.
+task view-node-to-svg-node
+  mark roam
+  take node, like view-node
+  take defs, like list, like xml-node
+  like xml-node
+
+  flex attrs, make list
+
+  case is-present(node.id)
+    attrs.push(make-svg-attribute('id', node.id))
+
+  append-svg-transform(node.transform, attrs)
+
+  sift node.primitive
+    case view-block
+      take class-name
+      take box
+      take fill
+      take stroke
+      take radius
+      take clip
+      take children
+
+      case is-present(class-name)
+        attrs.push(make-svg-attribute('class', class-name))
+
+      flex group-children, like list, like xml-node
+        make list
+
+      case and(is-above(box.width, 0.0), is-above(box.height, 0.0))
+        flex rect-attrs, make list
+        rect-attrs.push(make-svg-attribute('x', '{box.x}'))
+        rect-attrs.push(make-svg-attribute('y', '{box.y}'))
+        rect-attrs.push(make-svg-attribute('width', '{box.width}'))
+        rect-attrs.push(make-svg-attribute('height', '{box.height}'))
+
+        case is-above(radius, 0.0)
+          rect-attrs.push(make-svg-attribute('rx', '{radius}'))
+
+        rect-attrs.push(make-svg-attribute('fill', register-paint-in-defs(fill, defs)))
+        append-svg-stroke(stroke, rect-attrs, defs)
+        group-children.push(make-svg-element('rect', rect-attrs, empty-svg-children(), true))
+
+      walk children
+        take child
+        group-children.push(view-node-to-svg-node(child, defs))
+
+      back make-svg-element('g', attrs, group-children, false)
+
+    case view-plane
+      take class-name
+      take width
+      take height
+      take children
+
+      case is-present(class-name)
+        attrs.push(make-svg-attribute('class', class-name))
+
+      back make-svg-element('g', attrs, map-svg-children(children, defs), false)
+
+    case view-flow
+      take class-name
+      take children
+
+      case is-present(class-name)
+        attrs.push(make-svg-attribute('class', class-name))
+
+      back make-svg-element('g', attrs, map-svg-children(children, defs), false)
+
+    case view-link
+      take path
+      take class-name
+      take children
+
+      attrs.push(make-svg-attribute('href', path))
+
+      case is-present(class-name)
+        attrs.push(make-svg-attribute('class', class-name))
+
+      back make-svg-element('a', attrs, map-svg-children(children, defs), false)
+
+    case view-text
+      take content
+      take font-family
+      take font-size
+      take font-weight
+      take fill
+
+      attrs.push(make-svg-attribute('font-family', font-family))
+      attrs.push(make-svg-attribute('font-size', '{font-size}'))
+      attrs.push(make-svg-attribute('font-weight', '{font-weight}'))
+      attrs.push(make-svg-attribute('fill', register-paint-in-defs(fill, defs)))
+
+      flex text-children, like list, like xml-node
+        make list
+      text-children.push(make xml-node.xml-text, bind value, content)
+
+      back make-svg-element('text', attrs, text-children, false)
+
+    case view-image
+      take source
+      take alternative
+      take width
+      take height
+
+      attrs.push(make-svg-attribute('href', source))
+      attrs.push(make-svg-attribute('width', '{width}'))
+      attrs.push(make-svg-attribute('height', '{height}'))
+
+      back make-svg-element('image', attrs, empty-svg-children(), true)
+
+    case view-control
+      take kind
+      take name
+      take value
+      take placeholder
+      take disabled
+      take label
+
+      attrs.push(make-svg-attribute('role', kind))
+
+      flex label-children, like list, like xml-node
+        make list
+
+      case is-present(label)
+        flex text-nodes, like list, like xml-node
+          make list
+        text-nodes.push(make xml-node.xml-text, bind value, label)
+        label-children.push(make-svg-element('text', empty-svg-attributes(), text-nodes, false))
+
+      back make-svg-element('g', attrs, label-children, false)
+
+    case view-group
+      take clip
+      take children
+
+      back make-svg-element('g', attrs, map-svg-children(children, defs), false)
+
+    case view-rectangle
+      take x
+      take y
+      take width
+      take height
+      take radius
+      take fill
+      take stroke
+
+      attrs.push(make-svg-attribute('x', '{x}'))
+      attrs.push(make-svg-attribute('y', '{y}'))
+      attrs.push(make-svg-attribute('width', '{width}'))
+      attrs.push(make-svg-attribute('height', '{height}'))
+
+      case is-above(radius, 0.0)
+        attrs.push(make-svg-attribute('rx', '{radius}'))
+
+      attrs.push(make-svg-attribute('fill', register-paint-in-defs(fill, defs)))
+      append-svg-stroke(stroke, attrs, defs)
+
+      back make-svg-element('rect', attrs, empty-svg-children(), true)
+
+    case view-circle
+      take cx
+      take cy
+      take radius
+      take fill
+      take stroke
+
+      attrs.push(make-svg-attribute('cx', '{cx}'))
+      attrs.push(make-svg-attribute('cy', '{cy}'))
+      attrs.push(make-svg-attribute('r', '{radius}'))
+      attrs.push(make-svg-attribute('fill', register-paint-in-defs(fill, defs)))
+      append-svg-stroke(stroke, attrs, defs)
+
+      back make-svg-element('circle', attrs, empty-svg-children(), true)
+
+    case view-point
+      take x
+      take y
+      take z
+      take size
+      take fill
+
+      attrs.push(make-svg-attribute('cx', '{x}'))
+      attrs.push(make-svg-attribute('cy', '{y}'))
+      attrs.push(make-svg-attribute('r', '{size}'))
+      attrs.push(make-svg-attribute('fill', register-paint-in-defs(fill, defs)))
+
+      back make-svg-element('circle', attrs, empty-svg-children(), true)
+
+    case view-line
+      take x1
+      take y1
+      take x2
+      take y2
+      take stroke
+
+      attrs.push(make-svg-attribute('x1', '{x1}'))
+      attrs.push(make-svg-attribute('y1', '{y1}'))
+      attrs.push(make-svg-attribute('x2', '{x2}'))
+      attrs.push(make-svg-attribute('y2', '{y2}'))
+      append-svg-stroke(stroke, attrs, defs)
+
+      back make-svg-element('line', attrs, empty-svg-children(), true)
+
+    case view-path
+      take data
+      take fill
+      take stroke
+
+      attrs.push(make-svg-attribute('d', data))
+      attrs.push(make-svg-attribute('fill', register-paint-in-defs(fill, defs)))
+      append-svg-stroke(stroke, attrs, defs)
+
+      back make-svg-element('path', attrs, empty-svg-children(), true)
+
+    case view-canvas
+      take width
+      take height
+      take pixel-scale
+      take surface-id
+      take children
+
+      back make-svg-element('g', attrs, map-svg-children(children, defs), false)
+
+    case view-space
+      take mode
+      take target
+      take children
+
+      attrs.push(make-svg-attribute('data-space', mode))
+      back make-svg-element('g', attrs, map-svg-children(children, defs), false)
+
+    case view-overlay
+      take children
+
+      attrs.push(make-svg-attribute('data-overlay', 'true'))
+      back make-svg-element('g', attrs, map-svg-children(children, defs), false)
+
+    case view-billboard
+      take x
+      take y
+      take z
+      take children
+
+      attrs.push(make-svg-attribute('transform', 'translate({x} {y})'))
+      back make-svg-element('g', attrs, map-svg-children(children, defs), false)
+
+    case view-volume
+      take kind
+      take source
+      take x
+      take y
+      take z
+      take radius
+      take width
+      take height
+      take depth
+
+      # Project 3D volume footprint onto 2D SVG proxy silhouette
+      attrs.push(make-svg-attribute('cx', '{x}'))
+      attrs.push(make-svg-attribute('cy', '{y}'))
+      attrs.push(make-svg-attribute('r', '{radius}'))
+      attrs.push(make-svg-attribute('data-volume', kind))
+      attrs.push(make-svg-attribute('fill', 'none'))
+      attrs.push(make-svg-attribute('stroke', '#71717a'))
+
+      back make-svg-element('circle', attrs, empty-svg-children(), true)
+
+    case view-camera
+      take x
+      take y
+      take z
+      take target-x
+      take target-y
+      take target-z
+      take field-of-view
+
+      attrs.push(make-svg-attribute('data-camera', '{field-of-view}'))
+      back make-svg-element('g', attrs, empty-svg-children(), true)
+
+    case view-light
+      take kind
+      take x
+      take y
+      take z
+      take intensity
+      take color
+
+      attrs.push(make-svg-attribute('data-light', kind))
+      back make-svg-element('g', attrs, empty-svg-children(), true)
+
+    case view-stage
+      take stage-id
+      take backend
+      take width
+      take height
+
+      attrs.push(make-svg-attribute('width', '{width}'))
+      attrs.push(make-svg-attribute('height', '{height}'))
+      attrs.push(make-svg-attribute('data-stage', stage-id))
+      attrs.push(make-svg-attribute('fill', 'none'))
+
+      back make-svg-element('rect', attrs, empty-svg-children(), true)
+
+# Build a standalone SVG `xml-document` AST with `<defs>` gradients and `<style>`.
+task view-to-svg-document-ast
+  take root, like view-node
+  take width, like float
+  take height, like float
+  like xml-document
+
+  flex defs, like list, like xml-node
+    make list
+
+  firm body-node, view-node-to-svg-node(root, defs)
+  flex svg-children, like list, like xml-node
+    make list
+
+  case is-above(defs.length, 0)
+    svg-children.push(make-svg-element('defs', empty-svg-attributes(), defs, false))
+
+  firm stylesheet, collect-html-stylesheet(root)
+
+  case is-present(stylesheet)
+    flex style-children, like list, like xml-node
+      make list
+    style-children.push(make xml-node.xml-text, bind value, stylesheet)
+    svg-children.push(make-svg-element('style', empty-svg-attributes(), style-children, false))
+
+  svg-children.push(body-node)
+
+  flex svg-attrs, make list
+  svg-attrs.push(make-svg-attribute('xmlns', 'http://www.w3.org/2000/svg'))
+  svg-attrs.push(make-svg-attribute('width', '{width}'))
+  svg-attrs.push(make-svg-attribute('height', '{height}'))
+  svg-attrs.push(make-svg-attribute('viewBox', '0 0 {width} {height}'))
+
+  flex root-nodes, like list, like xml-node
+    make list
+  root-nodes.push(make-svg-element('svg', svg-attrs, svg-children, false))
+
+  back
+    make xml-document
+      bind ok, true
+      bind source, ''
+      bind nodes, root-nodes
+      bind problems, make list
+
+# Render any generic `view-node` tree as a standalone pure-vector SVG document via XML `lace`.
+task render-svg-document
+  take root, like view-node
+  take width, like float
+  take height, like float
+  like text
+
+  back render-xml-pretty(view-to-svg-document-ast(root, width, height))

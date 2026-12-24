@@ -1,0 +1,522 @@
+# Pure-Term OpenEXR 2.0 32-bit IEEE-754 float multi-AOV scanline writer
+# built strictly on declarative `lace, mark bytes` templates with zero
+# imperative byte sinks and zero external dependencies. Supports standard
+# film AOV layers (`B`, `G`, `R`, `albedo.R/G/B`, `cryptomatte.id`,
+# `depth.Z`, `motion.X/Y`, `normal.X/Y/Z`) sorted lexicographically per
+# the OpenEXR 2.0 specification (matching `@tool/grammar/blob/image/exr`).
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find from-text
+  find to-byte-list
+
+load @fate/base/float
+  find absolute
+  find is-infinite
+  find is-not-a-number
+  find logarithm-2
+  find power
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# ---- Public AOV Layer Form ----
+
+# Single 32-bit float AOV channel buffer (`width * height` row-major floats).
+form exr-aov-layer
+  link name, like text
+  link width, like number
+  link height, like number
+  link values, like list float
+
+# Construct one OpenEXR AOV channel layer.
+task make-exr-aov-layer
+  take name, like text
+  take width, like number
+  take height, like number
+  take values, like list float
+  like exr-aov-layer
+
+  back
+    make exr-aov-layer
+      bind name
+      bind width
+      bind height
+      bind values
+
+# ---- Internal Wire Plan Forms for Pure Declarative `lace, mark bytes` ----
+
+form exr-prepared-channel, mark private
+  link name-bytes, like bytes
+
+form exr-window-box, mark private
+  link x-minimum, like number
+  link y-minimum, like number
+  link x-maximum, like number
+  link y-maximum, like number
+
+form exr-packed-sample, mark private
+  link bits, like number
+
+form exr-scanline-block-plan, mark private
+  link y-coordinate, like number
+  link pixel-data-size, like number
+  link pixel-words, like list exr-packed-sample
+
+form exr-document-plan, mark private
+  link channels, like list exr-prepared-channel
+  link window, like exr-window-box
+  link one-float-bits, like number
+  link scanline-height, like number
+  link scanline-block-bytes, like number
+  link scanline-blocks, like list exr-scanline-block-plan
+
+# ---- Exact IEEE-754 Binary32 Bit Packing ----
+
+# Pack a Term `float` into its exact unsigned 32-bit IEEE-754 binary32
+# integer representation (`0..4294967295`) across every backend.
+task float-to-ieee754-bits
+  take value, like float
+  like number
+
+  # Quiet NaN -> 0x7FC00000
+  case is-not-a-number(value)
+    back 2143289344
+
+  # Positive / negative infinity -> 0x7F800000 / 0xFF800000
+  case is-infinite(value)
+    fork
+      case is-below(value, 0.0)
+        back 4286578688
+      miss
+        back 2139095040
+
+  case is-equal(value, 0.0)
+    back 0
+
+  firm sign-bit
+    fork
+      case is-below(value, 0.0)
+        2147483648
+      miss
+        0
+
+  firm magnitude, absolute(value)
+  flex exponent-unbiased, to-number(round-down(logarithm-2(magnitude)))
+
+  case is-above(exponent-unbiased, 127)
+    back add(sign-bit, 2139095040)
+
+  # Subnormal range (exponent < -126).
+  case is-below(exponent-unbiased, -126)
+    firm subnormal-scaled, multiply(magnitude, power(2.0, 149.0))
+    flex subnormal-mantissa, to-number(round-down(add(subnormal-scaled, 0.5)))
+
+    case is-below(subnormal-mantissa, 0)
+      save subnormal-mantissa, 0
+
+    case is-above(subnormal-mantissa, 8388607)
+      back add(sign-bit, 8388608)
+
+    back add(sign-bit, subnormal-mantissa)
+
+  # Normal range (-126 <= exponent <= 127).
+  flex normalized, divide(magnitude, power(2.0, to-decimal(exponent-unbiased)))
+
+  case is-minimum(normalized, 2.0)
+    save normalized, divide(normalized, 2.0)
+    save exponent-unbiased, add(exponent-unbiased, 1)
+
+  case is-below(normalized, 1.0)
+    save normalized, multiply(normalized, 2.0)
+    save exponent-unbiased, subtract(exponent-unbiased, 1)
+
+  flex exponent-biased, add(exponent-unbiased, 127)
+  flex mantissa, to-number(round-down(add(multiply(subtract(normalized, 1.0), 8388608.0), 0.5)))
+
+  case is-minimum(mantissa, 8388608)
+    save mantissa, 0
+    save exponent-biased, add(exponent-biased, 1)
+
+  case is-minimum(exponent-biased, 255)
+    back add(sign-bit, 2139095040)
+
+  back add(add(sign-bit, multiply(exponent-biased, 8388608)), mantissa)
+
+# ---- Pure Declarative `lace, mark bytes` OpenEXR 2.0 Emitters ----
+
+# Emit one OpenEXR `chlist` channel entry for 32-bit FLOAT (`pixel_type = 2`),
+# `pLinear = 0`, 3 reserved zero bytes, `xSampling = 1`, `ySampling = 1`.
+lace exr-channel-entry-bytes, mark bytes
+  take channel, like exr-prepared-channel
+
+  bytes channel.name-bytes
+  u8 0
+  u32-le 2
+  u8 0
+  u8 0
+  u8 0
+  u8 0
+  u32-le 1
+  u32-le 1
+
+# Emit one uncompressed OpenEXR scanline pixel block (`y`, `pixel-data-size`,
+# channel-planar 32-bit IEEE-754 float words).
+lace exr-scanline-block-bytes, mark bytes
+  take block, like exr-scanline-block-plan
+
+  u32-le block.y-coordinate
+  u32-le block.pixel-data-size
+
+  walk block.pixel-words
+    take sample
+
+    u32-le sample.bits
+
+# Emit a complete spec-compliant OpenEXR 2.0 single-part scanline document
+# in a single streaming pass with zero intermediate byte sinks.
+lace openexr-document-bytes, mark bytes
+  take document, like exr-document-plan
+
+  # 1. Magic number (0x76 0x2F 0x31 0x01) + version 2 (single-part scanline).
+  bytes 0x76, 0x2f, 0x31, 0x01
+  u32-le 2
+
+  # 2. `channels` (`chlist`) attribute in sorted lexicographical order.
+  bytes 'channels'
+  u8 0
+  bytes 'chlist'
+  u8 0
+  span u32-le
+    walk document.channels
+      take channel
+
+      lace exr-channel-entry-bytes(channel)
+
+    u8 0
+
+  # 3. `compression` = NO_COMPRESSION (0).
+  bytes 'compression'
+  u8 0
+  bytes 'compression'
+  u8 0
+  u32-le 1
+  u8 0
+
+  # 4. `dataWindow` and `displayWindow` (`box2i`: 0, 0, width - 1, height - 1).
+  bytes 'dataWindow'
+  u8 0
+  bytes 'box2i'
+  u8 0
+  u32-le 16
+  u32-le document.window.x-minimum
+  u32-le document.window.y-minimum
+  u32-le document.window.x-maximum
+  u32-le document.window.y-maximum
+
+  bytes 'displayWindow'
+  u8 0
+  bytes 'box2i'
+  u8 0
+  u32-le 16
+  u32-le document.window.x-minimum
+  u32-le document.window.y-minimum
+  u32-le document.window.x-maximum
+  u32-le document.window.y-maximum
+
+  # 5. `lineOrder` = INCREASING_Y (0).
+  bytes 'lineOrder'
+  u8 0
+  bytes 'lineOrder'
+  u8 0
+  u32-le 1
+  u8 0
+
+  # 6. `pixelAspectRatio` = 1.0f.
+  bytes 'pixelAspectRatio'
+  u8 0
+  bytes 'float'
+  u8 0
+  u32-le 4
+  u32-le document.one-float-bits
+
+  # 7. `screenWindowCenter` = (0.0f, 0.0f).
+  bytes 'screenWindowCenter'
+  u8 0
+  bytes 'v2f'
+  u8 0
+  u32-le 8
+  u32-le 0
+  u32-le 0
+
+  # 8. `screenWindowWidth` = 1.0f.
+  bytes 'screenWindowWidth'
+  u8 0
+  bytes 'float'
+  u8 0
+  u32-le 4
+  u32-le document.one-float-bits
+
+  # 9. End-of-header null terminator byte.
+  u8 0
+
+  # 10. Scanline offset table (`height` 64-bit little-endian file offsets).
+  firm header-end-offset, sink.offset
+  firm first-scanline-offset, add(header-end-offset, multiply(document.scanline-height, 8))
+  flex offset-row, 0
+
+  meet is-below(offset-row, document.scanline-height)
+    u64-le add(first-scanline-offset, multiply(offset-row, document.scanline-block-bytes))
+    save offset-row, add(offset-row, 1)
+
+  # 11. Uncompressed scanline blocks (`y`, `pixel-data-size`, channel-planar f32).
+  walk document.scanline-blocks
+    take block
+
+    lace exr-scanline-block-bytes(block)
+
+# ---- O(N log N) Lexicographical Channel Sorting ----
+
+# Compare two ASCII/UTF-8 channel names in ascending OpenEXR `strcmp` order.
+task compare-channel-names, mark private
+  take left, like text
+  take right, like text
+  like number
+
+  firm left-octets, to-byte-list(from-text(left))
+  firm right-octets, to-byte-list(from-text(right))
+  firm left-length, left-octets.length
+  firm right-length, right-octets.length
+  firm shared-length
+    fork
+      case is-below(left-length, right-length)
+        left-length
+      miss
+        right-length
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, shared-length)
+    firm left-byte, left-octets.get(cursor)
+    firm right-byte, right-octets.get(cursor)
+
+    case is-below(left-byte, right-byte)
+      back -1
+
+    case is-above(left-byte, right-byte)
+      back 1
+
+    save cursor, add(cursor, 1)
+
+  case is-below(left-length, right-length)
+    back -1
+
+  case is-above(left-length, right-length)
+    back 1
+
+  back 0
+
+task merge-sorted-layers, mark private
+  take left, like list exr-aov-layer
+  take right, like list exr-aov-layer
+  like list exr-aov-layer
+
+  flex merged, like list exr-aov-layer
+    make list
+  flex left-index, 0
+  flex right-index, 0
+  firm left-count, left.length
+  firm right-count, right.length
+
+  walk case, and(is-below(left-index, left-count), is-below(right-index, right-count))
+    firm left-item, left.get(left-index)
+    firm right-item, right.get(right-index)
+
+    fork
+      case is-maximum(compare-channel-names(left-item.name, right-item.name), 0)
+        merged.push(left-item)
+        save left-index, add(left-index, 1)
+      miss
+        merged.push(right-item)
+        save right-index, add(right-index, 1)
+
+  walk case, is-below(left-index, left-count)
+    merged.push(left.get(left-index))
+    save left-index, add(left-index, 1)
+
+  walk case, is-below(right-index, right-count)
+    merged.push(right.get(right-index))
+    save right-index, add(right-index, 1)
+
+  back merged
+
+# Bottom-up O(N log N) merge sort ordering AOV layers lexicographically
+# by `name` as required by the OpenEXR 2.0 `chlist` specification.
+task sort-exr-layers
+  take layers, like list exr-aov-layer
+  like list exr-aov-layer
+
+  firm count, layers.length
+
+  case is-maximum(count, 1)
+    back layers
+
+  flex current, like list exr-aov-layer
+    make list
+
+  walk layers
+    take entry
+
+    current.push(entry)
+
+  flex run-size, 1
+
+  walk case, is-below(run-size, count)
+    flex next-pass, like list exr-aov-layer
+      make list
+    flex start, 0
+
+    walk case, is-below(start, count)
+      firm mid-raw, add(start, run-size)
+      firm mid
+        fork
+          case is-above(mid-raw, count)
+            count
+          miss
+            mid-raw
+
+      firm end-raw, add(start, multiply(run-size, 2))
+      firm end-index
+        fork
+          case is-above(end-raw, count)
+            count
+          miss
+            end-raw
+
+      flex left-run, like list exr-aov-layer
+        make list
+      flex left-cursor, start
+
+      walk case, is-below(left-cursor, mid)
+        left-run.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      flex right-run, like list exr-aov-layer
+        make list
+      flex right-cursor, mid
+
+      walk case, is-below(right-cursor, end-index)
+        right-run.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      firm combined, merge-sorted-layers(left-run, right-run)
+
+      walk combined
+        take item
+
+        next-pass.push(item)
+
+      save start, end-index
+
+    save current, next-pass
+    save run-size, multiply(run-size, 2)
+
+  back current
+
+# ---- OpenEXR 2.0 Multi-AOV Encoder ----
+
+# Encode `width x height` 32-bit float multi-AOV image `layers` into a
+# spec-compliant uncompressed OpenEXR 2.0 single-part scanline binary buffer.
+task encode-openexr-multi-aov
+  take width, like number
+  take height, like number
+  take layers, like list exr-aov-layer
+  like bytes
+
+  firm safe-width
+    fork
+      case is-above(width, 0)
+        width
+      miss
+        1
+
+  firm safe-height
+    fork
+      case is-above(height, 0)
+        height
+      miss
+        1
+
+  firm sorted-layers, sort-exr-layers(layers)
+  firm channel-count, sorted-layers.length
+  firm scanline-pixel-bytes, multiply(multiply(channel-count, safe-width), 4)
+  firm scanline-block-bytes, add(8, scanline-pixel-bytes)
+
+  flex prepared-channels, like list exr-prepared-channel
+    make list
+
+  walk sorted-layers
+    take layer
+
+    prepared-channels.push
+      make exr-prepared-channel
+        bind name-bytes, from-text(layer.name)
+
+  flex scanline-blocks, like list exr-scanline-block-plan
+    make list
+  flex scanline-y, 0
+
+  walk case, is-below(scanline-y, safe-height)
+    firm row-start, multiply(scanline-y, safe-width)
+    flex pixel-words, like list exr-packed-sample
+      make list
+
+    walk sorted-layers
+      take layer
+
+      firm layer-value-count, layer.values.length
+      flex pixel-x, 0
+
+      walk case, is-below(pixel-x, safe-width)
+        firm flat-index, add(row-start, pixel-x)
+        firm sample-value
+          fork
+            case is-below(flat-index, layer-value-count)
+              layer.values.get(flat-index)
+            miss
+              0.0
+
+        pixel-words.push
+          make exr-packed-sample
+            bind bits, float-to-ieee754-bits(sample-value)
+        save pixel-x, add(pixel-x, 1)
+
+    scanline-blocks.push
+      make exr-scanline-block-plan
+        bind y-coordinate, scanline-y
+        bind pixel-data-size, scanline-pixel-bytes
+        bind pixel-words
+
+    save scanline-y, add(scanline-y, 1)
+
+  firm window-box
+    make exr-window-box
+      bind x-minimum, 0
+      bind y-minimum, 0
+      bind x-maximum, subtract(safe-width, 1)
+      bind y-maximum, subtract(safe-height, 1)
+
+  firm document-plan
+    make exr-document-plan
+      bind channels, prepared-channels
+      bind window, window-box
+      bind one-float-bits, float-to-ieee754-bits(1.0)
+      bind scanline-height, safe-height
+      bind scanline-block-bytes
+      bind scanline-blocks
+
+  back lace openexr-document-bytes(document-plan)

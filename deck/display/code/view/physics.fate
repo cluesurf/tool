@@ -1,0 +1,636 @@
+# Renderer-independent analytical motion physics for `@tool/display`.
+#
+# Combines the strongest closed-form mathematical foundations studied from:
+#   - Ryan Juckett's Damped Springs: precomputed 4-coefficient transition matrix
+#     (pos-from-pos, pos-from-vel, vel-from-pos, vel-from-vel) reusable across
+#     100,000 springs per frame in O(1) (4 muls + 2 adds, unconditionally stable).
+#   - Flutter Physics: stateless arbitrary-time `x(t)`, `dx(t)`, `is-settled(t)`
+#     simulations across underdamped, critically damped, and overdamped springs,
+#     plus exact `friction-simulation` and `gravity-simulation`.
+#   - Motion (motiondivision/motion): `duration` + `bounce` parameterization with
+#     SwiftUI damping-ratio mapping, Newton-solved overdamped frequency scaling,
+#     and momentum `inertia-simulation` with automatic boundary-catching spring.
+#   - Wave (jtrivedi/Wave): velocity-preserving mid-flight retargeting and
+#     closed-form settling-time estimation.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find natural-logarithm
+  find pi
+  find power
+  find sine
+  find square-root
+  find tau
+
+load @fate/base/list
+  find list
+
+# Settling thresholds shared by spring, friction, and inertia simulations.
+form physics-tolerance
+  link distance, like float
+    fall 0.001
+  link velocity, like float
+    fall 0.001
+
+# Physical description of a damped harmonic oscillator (`m x'' + c x' + k x = 0`).
+form spring-spec
+  link stiffness, like float
+    fall 170.0
+  link damping, like float
+    fall 26.0
+  link mass, like float
+    fall 1.0
+
+# Ryan Juckett's precomputed 2x2 analytical step matrix for fixed `(omega, zeta, dt)`.
+# Reusable across any number of independent springs sharing the same parameters and step.
+form spring-coefficients
+  link position-from-position, like float
+  link position-from-velocity, like float
+  link velocity-from-position, like float
+  link velocity-from-velocity, like float
+
+# Mutable or immutable state of one live interactive spring (supports velocity-preserving retargeting).
+form spring-state
+  link position, like float
+  link velocity, like float
+  link target, like float
+
+# Stateless arbitrary-time analytical spring simulation (Flutter-style `x(t)`, `dx(t)`, `is-settled(t)`).
+form spring-simulation
+  link spec, like spring-spec
+  link start-position, like float
+  link target-position, like float
+  link initial-velocity, like float
+  link snap-to-end, like boolean
+    fall true
+  link tolerance, like physics-tolerance
+
+# Stateless exponential fluid-drag simulation (Flutter `FrictionSimulation`).
+form friction-simulation
+  link drag, like float
+  link drag-log, like float
+  link start-position, like float
+  link initial-velocity, like float
+  link tolerance, like physics-tolerance
+
+# Stateless constant-acceleration simulation (Flutter `GravitySimulation`).
+form gravity-simulation
+  link acceleration, like float
+  link start-position, like float
+  link initial-velocity, like float
+  link maximum-distance, like float
+
+# Momentum decay with optional clamped `[minimum, maximum]` spring catch (Motion `inertia`).
+form inertia-simulation
+  link origin, like float
+  link velocity, like float
+  link power-factor, like float
+    fall 0.8
+  link time-constant-seconds, like float
+    fall 0.325
+  link has-minimum, like boolean
+    fall false
+  link minimum-bound, like float
+    fall 0.0
+  link has-maximum, like boolean
+    fall false
+  link maximum-bound, like float
+    fall 0.0
+  link bounce-stiffness, like float
+    fall 500.0
+  link bounce-damping, like float
+    fall 10.0
+  link rest-delta, like float
+    fall 0.5
+
+# ---- Spring Constructors (Physical, Designer Duration+Bounce, Frequency+Ratio) ----
+
+task make-default-tolerance
+  like physics-tolerance
+
+  back
+    make physics-tolerance
+      bind distance, 0.001
+      bind velocity, 0.001
+
+# Construct a `spring-spec` from physical `(stiffness, damping, mass)`.
+task make-spring-physical
+  take stiffness, like float
+  take damping, like float
+  take mass, like float
+    fall 1.0
+  like spring-spec
+
+  flex safe-mass, mass
+  flex safe-stiffness, stiffness
+  flex safe-damping, damping
+
+  case is-maximum(safe-mass, 0.000001)
+    save safe-mass, 1.0
+
+  case is-maximum(safe-stiffness, 0.000001)
+    save safe-stiffness, 100.0
+
+  case is-below(safe-damping, 0.0)
+    save safe-damping, 0.0
+
+  back
+    make spring-spec
+      bind stiffness, safe-stiffness
+      bind damping, safe-damping
+      bind mass, safe-mass
+
+# Construct a `spring-spec` from natural frequency in Hertz and unitless damping ratio `zeta`.
+task make-spring-frequency
+  take frequency-hertz, like float
+  take damping-ratio, like float
+    fall 1.0
+  take mass, like float
+    fall 1.0
+  like spring-spec
+
+  flex safe-freq, frequency-hertz
+  flex safe-zeta, damping-ratio
+  flex safe-mass, mass
+
+  case is-maximum(safe-freq, 0.0001)
+    save safe-freq, 1.0
+
+  case is-below(safe-zeta, 0.0)
+    save safe-zeta, 0.0
+
+  case is-maximum(safe-mass, 0.000001)
+    save safe-mass, 1.0
+
+  firm omega, multiply(tau, safe-freq)
+  firm stiffness, multiply(multiply(omega, omega), safe-mass)
+  firm damping, multiply(multiply(2.0, safe-zeta), square-root(multiply(safe-mass, stiffness)))
+
+  back
+    make spring-spec
+      bind stiffness
+      bind damping
+      bind mass, safe-mass
+
+# SwiftUI / Flutter / Motion bounce (`-1..1`) -> damping ratio mapping (`0` = critically damped).
+task bounce-to-damping-ratio
+  take bounce, like float
+  like float
+
+  firm minimum-damping, 0.05
+
+  case is-below(bounce, 0.0)
+    flex denom, add(1.0, bounce)
+
+    case is-below(denom, minimum-damping)
+      save denom, minimum-damping
+
+    back divide(1.0, denom)
+
+  flex ratio, subtract(1.0, bounce)
+
+  case is-below(ratio, minimum-damping)
+    save ratio, minimum-damping
+
+  back ratio
+
+# Motion's Newton-solved overdamped frequency scale so negative bounce changes curve shape
+# without silently shifting visual arrival time (`1.0` for `damping-ratio <= 1.0`).
+task overdamped-frequency-scale, mark private
+  take damping-ratio, like float
+  take critical-phase, like float
+  like float
+
+  case is-maximum(damping-ratio, 1.0)
+    back 1.0
+
+  firm root, square-root(subtract(multiply(damping-ratio, damping-ratio), 1.0))
+  firm slow, subtract(damping-ratio, root)
+  firm fast, add(damping-ratio, root)
+  firm target
+    multiply
+      multiply(2.0, root)
+      multiply(exponent(subtract(0.0, critical-phase)), add(1.0, critical-phase))
+
+  flex phase, critical-phase
+  flex step, 0
+
+  walk case, is-below(step, 12)
+    firm exp-slow, exponent(subtract(0.0, multiply(slow, phase)))
+    firm exp-fast, exponent(subtract(0.0, multiply(fast, phase)))
+    firm envelope, subtract(subtract(multiply(fast, exp-slow), multiply(slow, exp-fast)), target)
+    firm derivative, subtract(exp-fast, exp-slow)
+
+    case is-above(absolute(derivative), 0.0000000001)
+      save phase, subtract(phase, divide(envelope, derivative))
+
+    save step, add(step, 1)
+
+  back divide(phase, critical-phase)
+
+# Construct a designer-friendly `spring-spec` from `duration-seconds` and `bounce` (`-1..1`).
+# Matches SwiftUI / Flutter / Motion conventions cleanly across underdamped, critical, and overdamped regimes.
+task make-spring-duration-bounce
+  take duration-seconds, like float
+    fall 0.5
+  take bounce, like float
+    fall 0.0
+  like spring-spec
+
+  flex safe-duration, duration-seconds
+
+  case is-maximum(safe-duration, 0.01)
+    save safe-duration, 0.01
+
+  firm damping-ratio, bounce-to-damping-ratio(bounce)
+  firm base-omega, divide(tau, safe-duration)
+  firm scaled-omega, multiply(base-omega, overdamped-frequency-scale(damping-ratio, tau))
+  firm stiffness, multiply(scaled-omega, scaled-omega)
+  firm damping, multiply(multiply(2.0, damping-ratio), square-root(stiffness))
+
+  back
+    make spring-spec
+      bind stiffness
+      bind damping
+      bind mass, 1.0
+
+# Undamped angular frequency `omega = sqrt(k / m)`.
+task spring-angular-frequency
+  take spec, like spring-spec
+  like float
+
+  back square-root(divide(spec.stiffness, spec.mass))
+
+# Unitless damping ratio `zeta = c / (2 * sqrt(k * m))`.
+task spring-damping-ratio
+  take spec, like spring-spec
+  like float
+
+  back divide(spec.damping, multiply(2.0, square-root(multiply(spec.stiffness, spec.mass))))
+
+# Closed-form settling time estimate in seconds (Wave formula for 0.01% envelope).
+task estimate-spring-settling-seconds
+  take spec, like spring-spec
+  like float
+
+  firm omega, spring-angular-frequency(spec)
+  firm zeta, spring-damping-ratio(spec)
+
+  case is-maximum(zeta, 0.0001)
+    back 10.0
+
+  firm log-threshold, -9.210340371976182
+
+  case is-minimum(zeta, 1.0)
+    firm critical-time, divide(subtract(0.0, log-threshold), omega)
+    back multiply(critical-time, 1.25)
+
+  back divide(subtract(0.0, log-threshold), multiply(zeta, omega))
+
+# ---- Ryan Juckett's Precomputed 4-Coefficient Analytical Matrix ----
+
+# Precompute the exact 2x2 analytical step matrix for `(spec, delta-seconds)` covering
+# all 4 damping regimes (`undamped`, `underdamped`, `critically damped`, `overdamped`).
+task compute-spring-coefficients
+  take spec, like spring-spec
+  take delta-seconds, like float
+  like spring-coefficients
+
+  firm epsilon, 0.0001
+  firm omega, spring-angular-frequency(spec)
+  firm zeta, spring-damping-ratio(spec)
+
+  case or(is-maximum(delta-seconds, 0.0), is-below(omega, epsilon))
+    back
+      make spring-coefficients
+        bind position-from-position, 1.0
+        bind position-from-velocity, delta-seconds
+        bind velocity-from-position, 0.0
+        bind velocity-from-velocity, 1.0
+
+  fork
+    case is-above(zeta, add(1.0, epsilon))
+      # Overdamped (`zeta > 1`)
+      firm za, subtract(0.0, multiply(omega, zeta))
+      firm zb, multiply(omega, square-root(subtract(multiply(zeta, zeta), 1.0)))
+      firm z1, subtract(za, zb)
+      firm z2, add(za, zb)
+      firm e1, exponent(multiply(z1, delta-seconds))
+      firm e2, exponent(multiply(z2, delta-seconds))
+      firm inv-two-zb, divide(1.0, multiply(2.0, zb))
+      firm e1-over, multiply(e1, inv-two-zb)
+      firm e2-over, multiply(e2, inv-two-zb)
+      firm z1e1-over, multiply(z1, e1-over)
+      firm z2e2-over, multiply(z2, e2-over)
+
+      back
+        make spring-coefficients
+          bind position-from-position, add(subtract(multiply(e1-over, z2), z2e2-over), e2)
+          bind position-from-velocity, add(subtract(0.0, e1-over), e2-over)
+          bind velocity-from-position, multiply(subtract(z1e1-over, z2e2-over), z2)
+          bind velocity-from-velocity, add(subtract(0.0, z1e1-over), z2e2-over)
+
+    case is-below(zeta, subtract(1.0, epsilon))
+      # Underdamped (`0 <= zeta < 1`, includes exact undamped `zeta = 0`)
+      firm omega-zeta, multiply(omega, zeta)
+      firm alpha, multiply(omega, square-root(subtract(1.0, multiply(zeta, zeta))))
+      firm exp-term, exponent(subtract(0.0, multiply(omega-zeta, delta-seconds)))
+      firm cos-term, cosine(multiply(alpha, delta-seconds))
+      firm sin-term, sine(multiply(alpha, delta-seconds))
+      firm inv-alpha, divide(1.0, alpha)
+      firm exp-sin, multiply(exp-term, sin-term)
+      firm exp-cos, multiply(exp-term, cos-term)
+      firm exp-oz-sin-over-alpha, multiply(multiply(exp-term, omega-zeta), multiply(sin-term, inv-alpha))
+
+      back
+        make spring-coefficients
+          bind position-from-position, add(exp-cos, exp-oz-sin-over-alpha)
+          bind position-from-velocity, multiply(exp-sin, inv-alpha)
+          bind velocity-from-position, subtract(0.0, multiply(exp-sin, add(alpha, multiply(omega-zeta, multiply(omega-zeta, inv-alpha)))))
+          bind velocity-from-velocity, subtract(exp-cos, exp-oz-sin-over-alpha)
+
+    miss
+      # Critically damped (`zeta == 1`)
+      firm exp-term, exponent(subtract(0.0, multiply(omega, delta-seconds)))
+      firm time-exp, multiply(delta-seconds, exp-term)
+      firm time-exp-freq, multiply(time-exp, omega)
+
+      back
+        make spring-coefficients
+          bind position-from-position, add(time-exp-freq, exp-term)
+          bind position-from-velocity, time-exp
+          bind velocity-from-position, subtract(0.0, multiply(omega, time-exp-freq))
+          bind velocity-from-velocity, add(subtract(0.0, time-exp-freq), exp-term)
+
+# Advance one `spring-state` analytically by one timestep using precomputed `spring-coefficients` (4 muls + 2 adds).
+task step-spring-with-coefficients
+  take state, like spring-state
+  take coefficients, like spring-coefficients
+  like spring-state
+
+  firm old-offset, subtract(state.position, state.target)
+  firm new-offset
+    add
+      multiply(old-offset, coefficients.position-from-position)
+      multiply(state.velocity, coefficients.position-from-velocity)
+  firm new-velocity
+    add
+      multiply(old-offset, coefficients.velocity-from-position)
+      multiply(state.velocity, coefficients.velocity-from-velocity)
+
+  back
+    make spring-state
+      bind position, add(state.target, new-offset)
+      bind velocity, new-velocity
+      bind target, state.target
+
+# Advance an entire batch of `spring-state` entries sharing one `(spec, delta-seconds)` in a single O(N) pass.
+task step-spring-batch
+  take states, like list spring-state
+  take spec, like spring-spec
+  take delta-seconds, like float
+  like list spring-state
+
+  firm coefficients, compute-spring-coefficients(spec, delta-seconds)
+  flex next-states, like list spring-state
+    make list
+
+  walk states
+    take entry
+
+    next-states.push(step-spring-with-coefficients(entry, coefficients))
+
+  back next-states
+
+# Wave-style velocity-preserving mid-flight retargeting: updates `target` while keeping `(position, velocity)` continuous.
+task retarget-spring
+  take state, like spring-state
+  take next-target, like float
+  like spring-state
+
+  back
+    make spring-state
+      bind position, state.position
+      bind velocity, state.velocity
+      bind target, next-target
+
+# ---- Flutter-Style Stateless Arbitrary-Time Spring Simulation ----
+
+task make-spring-simulation
+  take spec, like spring-spec
+  take start-position, like float
+  take target-position, like float
+  take initial-velocity, like float
+    fall 0.0
+  take snap-to-end, like boolean
+    fall true
+  like spring-simulation
+
+  back
+    make spring-simulation
+      bind spec
+      bind start-position
+      bind target-position
+      bind initial-velocity
+      bind snap-to-end
+      bind tolerance, make-default-tolerance()
+
+# Sample exact `(position, velocity)` of a `spring-simulation` at any arbitrary `time-seconds >= 0`.
+task sample-spring-state
+  take simulation, like spring-simulation
+  take time-seconds, like float
+  like spring-state
+
+  flex clamped-time, time-seconds
+
+  case is-below(clamped-time, 0.0)
+    save clamped-time, 0.0
+
+  firm initial
+    make spring-state
+      bind position, simulation.start-position
+      bind velocity, simulation.initial-velocity
+      bind target, simulation.target-position
+  firm coefficients, compute-spring-coefficients(simulation.spec, clamped-time)
+  firm raw, step-spring-with-coefficients(initial, coefficients)
+
+  case simulation.snap-to-end
+    firm distance-left, absolute(subtract(raw.position, simulation.target-position))
+    firm speed-left, absolute(raw.velocity)
+
+    case and(is-below(distance-left, simulation.tolerance.distance), is-below(speed-left, simulation.tolerance.velocity))
+      back
+        make spring-state
+          bind position, simulation.target-position
+          bind velocity, 0.0
+          bind target, simulation.target-position
+
+  back raw
+
+task sample-spring-position
+  take simulation, like spring-simulation
+  take time-seconds, like float
+  like float
+
+  back sample-spring-state(simulation, time-seconds).position
+
+task sample-spring-velocity
+  take simulation, like spring-simulation
+  take time-seconds, like float
+  like float
+
+  back sample-spring-state(simulation, time-seconds).velocity
+
+task is-spring-settled
+  take simulation, like spring-simulation
+  take time-seconds, like float
+  like boolean
+
+  firm state, sample-spring-state(simulation, time-seconds)
+  firm distance-left, absolute(subtract(state.position, simulation.target-position))
+  firm speed-left, absolute(state.velocity)
+
+  back and(is-below(distance-left, simulation.tolerance.distance), is-below(speed-left, simulation.tolerance.velocity))
+
+# ---- Analytical Friction / Decay Simulation (Flutter) ----
+
+task make-friction-simulation
+  take drag, like float
+  take start-position, like float
+  take initial-velocity, like float
+  like friction-simulation
+
+  flex safe-drag, drag
+
+  case is-maximum(safe-drag, 0.0001)
+    save safe-drag, 0.0001
+
+  case is-minimum(safe-drag, 0.9999)
+    save safe-drag, 0.9999
+
+  back
+    make friction-simulation
+      bind drag, safe-drag
+      bind drag-log, natural-logarithm(safe-drag)
+      bind start-position
+      bind initial-velocity
+      bind tolerance, make-default-tolerance()
+
+task sample-friction-position
+  take simulation, like friction-simulation
+  take time-seconds, like float
+  like float
+
+  firm decay, power(simulation.drag, time-seconds)
+  back
+    subtract
+      add(simulation.start-position, divide(multiply(simulation.initial-velocity, decay), simulation.drag-log))
+      divide(simulation.initial-velocity, simulation.drag-log)
+
+task sample-friction-velocity
+  take simulation, like friction-simulation
+  take time-seconds, like float
+  like float
+
+  back multiply(simulation.initial-velocity, power(simulation.drag, time-seconds))
+
+task friction-final-position
+  take simulation, like friction-simulation
+  like float
+
+  back subtract(simulation.start-position, divide(simulation.initial-velocity, simulation.drag-log))
+
+task is-friction-settled
+  take simulation, like friction-simulation
+  take time-seconds, like float
+  like boolean
+
+  back is-below(absolute(sample-friction-velocity(simulation, time-seconds)), simulation.tolerance.velocity)
+
+# ---- Analytical Gravity Simulation (Flutter) ----
+
+task make-gravity-simulation
+  take acceleration, like float
+  take start-position, like float
+  take initial-velocity, like float
+  take maximum-distance, like float
+  like gravity-simulation
+
+  back
+    make gravity-simulation
+      bind acceleration
+      bind start-position
+      bind initial-velocity
+      bind maximum-distance
+
+task sample-gravity-position
+  take simulation, like gravity-simulation
+  take time-seconds, like float
+  like float
+
+  back
+    add
+      add(simulation.start-position, multiply(simulation.initial-velocity, time-seconds))
+      multiply(multiply(0.5, simulation.acceleration), multiply(time-seconds, time-seconds))
+
+task sample-gravity-velocity
+  take simulation, like gravity-simulation
+  take time-seconds, like float
+  like float
+
+  back add(simulation.initial-velocity, multiply(simulation.acceleration, time-seconds))
+
+task is-gravity-settled
+  take simulation, like gravity-simulation
+  take time-seconds, like float
+  like boolean
+
+  back is-minimum(absolute(sample-gravity-position(simulation, time-seconds)), simulation.maximum-distance)
+
+# ---- Momentum Inertia with Optional Boundary Spring (Motion) ----
+
+task sample-inertia-position
+  take simulation, like inertia-simulation
+  take time-seconds, like float
+  like float
+
+  firm amplitude, multiply(simulation.power-factor, simulation.velocity)
+  firm target, add(simulation.origin, amplitude)
+  firm delta, multiply(subtract(0.0, amplitude), exponent(subtract(0.0, divide(time-seconds, simulation.time-constant-seconds))))
+  firm raw-position, add(target, delta)
+
+  case and(simulation.has-minimum, is-below(raw-position, simulation.minimum-bound))
+    firm catch-spring
+      make-spring-physical
+        bind stiffness, simulation.bounce-stiffness
+        bind damping, simulation.bounce-damping
+        bind mass, 1.0
+    firm boundary-sim
+      make-spring-simulation
+        bind spec, catch-spring
+        bind start-position, raw-position
+        bind target-position, simulation.minimum-bound
+        bind initial-velocity, divide(subtract(0.0, delta), simulation.time-constant-seconds)
+    back sample-spring-position(boundary-sim, 0.016)
+
+  case and(simulation.has-maximum, is-above(raw-position, simulation.maximum-bound))
+    firm catch-spring
+      make-spring-physical
+        bind stiffness, simulation.bounce-stiffness
+        bind damping, simulation.bounce-damping
+        bind mass, 1.0
+    firm boundary-sim
+      make-spring-simulation
+        bind spec, catch-spring
+        bind start-position, raw-position
+        bind target-position, simulation.maximum-bound
+        bind initial-velocity, divide(subtract(0.0, delta), simulation.time-constant-seconds)
+    back sample-spring-position(boundary-sim, 0.016)
+
+  case is-maximum(absolute(delta), simulation.rest-delta)
+    back target
+
+  back raw-position

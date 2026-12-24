@@ -1,0 +1,548 @@
+# Non-Destructive World Dependency DAG (`W = G(Sketch, Constraints, Seed) + Delta`)
+# with Transitive Stage Invalidation, Hero Sculpt Preservation, and `.roll` Delta
+# Record Encoding for `@tool/world`.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+
+load @fate/base/float
+  find absolute
+  find round-down
+  find round-up
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/data/format/common
+  find encode-be-key-8
+  find make-word-64
+  find word-64-from-number
+
+load @tool/data/format/roll
+  find make-roll-record-put
+  find roll-record
+
+# Nine causal world-compilation stages forming the Sketch-to-World dependency DAG.
+form world-stage-kind
+  case stage-sketch
+  case stage-tectonics
+  case stage-erosion
+  case stage-climate
+  case stage-hydrology
+  case stage-lithology
+  case stage-ecology
+  case stage-settlements
+  case stage-tiles
+
+# Non-destructive artist sculpt or material override patch layered over procedural output.
+form tile-delta-patch
+  link tile-x, like number
+  link tile-y, like number
+  link revision, like number
+  link blend-radius-meters, like float
+  link preserve-hero-sculpt, like boolean
+  link elevation-offset-meters, like float
+  link material-override-id, like number
+
+# Per-tile dirty-stage bitmask and compiled revision tracker inside the dependency DAG.
+form world-dag-node, mark shared
+  link tile-x, like number
+  link tile-y, like number
+  link dirty-stages-mask, like number
+  link last-compiled-revision, like number
+
+# Persistent tile-level dependency DAG and hero delta log (`W = G(...) + Delta`).
+form world-delta-dag, mark shared
+  link grid-tiles-x, like number
+  link grid-tiles-y, like number
+  link current-revision, like number
+  link nodes, like list world-dag-node
+  link hero-deltas, like list tile-delta-patch
+
+form hero-delta-wire-record, mark hide
+  link tile-x, like number
+  link tile-y, like number
+  link revision, like number
+  link elevation-sign, like number
+  link elevation-millimeters, like number
+  link blend-millimeters, like number
+  link material-override-id, like number
+  link preserve-flag, like number
+
+# Declarative binary payload serializer for persisting hero `tile-delta-patch`
+# entries inside append-only `term/roll` v1 delta logs.
+lace hero-delta-payload-bytes, mark bytes
+  take entry, like hero-delta-wire-record
+
+  u32-le entry.tile-x
+  u32-le entry.tile-y
+  u32-le entry.revision
+  u8 entry.elevation-sign
+  u32-le entry.elevation-millimeters
+  u32-le entry.blend-millimeters
+  u32-le entry.material-override-id
+  u8 entry.preserve-flag
+
+# Construct a non-destructive tile delta patch.
+task make-tile-delta-patch
+  take tile-x, like number
+  take tile-y, like number
+  take revision, like number
+  take blend-radius-meters, like float
+  take preserve-hero-sculpt, like boolean
+  take elevation-offset-meters, like float
+  take material-override-id, like number
+  like tile-delta-patch
+
+  back
+    make tile-delta-patch
+      bind tile-x
+      bind tile-y
+      bind revision
+      bind blend-radius-meters
+      bind preserve-hero-sculpt
+      bind elevation-offset-meters
+      bind material-override-id
+
+# Single bit flag representing one `world-stage-kind`.
+task stage-bit
+  take stage, like world-stage-kind
+  like number
+
+  sift stage
+    case stage-sketch
+      back 1
+    case stage-tectonics
+      back 2
+    case stage-erosion
+      back 4
+    case stage-climate
+      back 8
+    case stage-hydrology
+      back 16
+    case stage-lithology
+      back 32
+    case stage-ecology
+      back 64
+    case stage-settlements
+      back 128
+    case stage-tiles
+      back 256
+
+# Exact transitive downstream closure bitmask for editing `stage`.
+task stage-downstream-bitmask
+  take stage, like world-stage-kind
+  like number
+
+  sift stage
+    case stage-sketch
+      back 511
+    case stage-tectonics
+      back 510
+    case stage-erosion
+      back 508
+    case stage-climate
+      back 472
+    case stage-hydrology
+      back 464
+    case stage-lithology
+      back 352
+    case stage-ecology
+      back 320
+    case stage-settlements
+      back 384
+    case stage-tiles
+      back 256
+
+# Test whether `dirty-stages-mask` includes `stage`.
+task stage-is-dirty
+  take dirty-stages-mask, like number
+  take stage, like world-stage-kind
+  like boolean
+
+  back is-above(bitwise-and(dirty-stages-mask, stage-bit(stage)), 0)
+
+# Initialize a clean `grid-tiles-x` by `grid-tiles-y` world dependency DAG.
+task make-world-delta-dag
+  take grid-tiles-x, like number
+  take grid-tiles-y, like number
+  like world-delta-dag
+
+  flex safe-x, grid-tiles-x
+  flex safe-y, grid-tiles-y
+
+  case is-below(safe-x, 0)
+    save safe-x, 0
+
+  case is-below(safe-y, 0)
+    save safe-y, 0
+
+  flex nodes, like list world-dag-node
+    make list
+
+  flex tile-y, 0
+
+  walk case, is-below(tile-y, safe-y)
+    flex tile-x, 0
+
+    walk case, is-below(tile-x, safe-x)
+      nodes.push
+        make world-dag-node
+          bind tile-x
+          bind tile-y
+          bind dirty-stages-mask, 0
+          bind last-compiled-revision, 0
+
+      save tile-x, add(tile-x, 1)
+
+    save tile-y, add(tile-y, 1)
+
+  flex hero-deltas, like list tile-delta-patch
+    make list
+
+  back
+    make world-delta-dag
+      bind grid-tiles-x, safe-x
+      bind grid-tiles-y, safe-y
+      bind current-revision, 0
+      bind nodes
+      bind hero-deltas
+
+task clamp-integer, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  flex clamped, value
+
+  case is-below(clamped, minimum-value)
+    save clamped, minimum-value
+
+  case is-above(clamped, maximum-value)
+    save clamped, maximum-value
+
+  back clamped
+
+# Mark ONLY tiles overlapping `[min-tile-x, max-tile-x] x [min-tile-y, max-tile-y]`
+# dirty for `origin-stage` and its transitive downstream closure, advancing
+# `dag.current-revision` and returning the affected tile count.
+task invalidate-world-region
+  take dag, like world-delta-dag
+  take min-tile-x, like number
+  take max-tile-x, like number
+  take min-tile-y, like number
+  take max-tile-y, like number
+  take origin-stage, like world-stage-kind
+  like number
+
+  firm empty-region
+    or
+      is-maximum(dag.grid-tiles-x, 0)
+      is-maximum(dag.grid-tiles-y, 0)
+      is-above(min-tile-x, max-tile-x)
+      is-above(min-tile-y, max-tile-y)
+      is-below(max-tile-x, 0)
+      is-below(max-tile-y, 0)
+      is-minimum(min-tile-x, dag.grid-tiles-x)
+      is-minimum(min-tile-y, dag.grid-tiles-y)
+
+  case empty-region
+    back 0
+
+  flex start-x, min-tile-x
+  flex end-x, max-tile-x
+  flex start-y, min-tile-y
+  flex end-y, max-tile-y
+
+  case is-below(start-x, 0)
+    save start-x, 0
+
+  case is-minimum(end-x, dag.grid-tiles-x)
+    save end-x, subtract(dag.grid-tiles-x, 1)
+
+  case is-below(start-y, 0)
+    save start-y, 0
+
+  case is-minimum(end-y, dag.grid-tiles-y)
+    save end-y, subtract(dag.grid-tiles-y, 1)
+
+  firm closure-mask, stage-downstream-bitmask(origin-stage)
+
+  save dag.current-revision, add(dag.current-revision, 1)
+
+  flex affected-count, 0
+  flex tile-y, start-y
+
+  walk case, is-maximum(tile-y, end-y)
+    flex tile-x, start-x
+
+    walk case, is-maximum(tile-x, end-x)
+      firm node, dag.nodes.get(add(multiply(tile-y, dag.grid-tiles-x), tile-x))
+
+      save node.dirty-stages-mask, bitwise-or(node.dirty-stages-mask, closure-mask)
+      save affected-count, add(affected-count, 1)
+      save tile-x, add(tile-x, 1)
+
+    save tile-y, add(tile-y, 1)
+
+  back affected-count
+
+# Append a non-destructive hero `tile-delta-patch` to `dag.hero-deltas` and mark
+# its tile dirty for final tile recomposition (`stage-tiles`).
+task register-hero-delta
+  take dag, like world-delta-dag
+  take patch, like tile-delta-patch
+
+  dag.hero-deltas.push(patch)
+  save dag.current-revision, add(dag.current-revision, 1)
+
+  firm tile-in-bounds
+    and
+      is-minimum(patch.tile-x, 0)
+      is-below(patch.tile-x, dag.grid-tiles-x)
+      is-minimum(patch.tile-y, 0)
+      is-below(patch.tile-y, dag.grid-tiles-y)
+
+  case tile-in-bounds
+    firm node, dag.nodes.get(add(multiply(patch.tile-y, dag.grid-tiles-x), patch.tile-x))
+
+    save node.dirty-stages-mask, bitwise-or(node.dirty-stages-mask, stage-bit(make stage-tiles))
+
+# Non-destructively layer every preserved hero `tile-delta-patch` in `dag.hero-deltas`
+# onto a freshly compiled procedural heightfield (`W = G(...) + Delta`), feathering
+# tile boundaries smoothly when `blend-radius-meters > 0`.
+task apply-hero-deltas-to-heightfield
+  take dag, like world-delta-dag
+  take heights, like list float
+  take width, like number
+  take height, like number
+  like list float
+
+  flex result, like list float
+    make list
+
+  walk heights
+    take elevation
+
+    result.push(elevation)
+
+  firm invalid-dimensions
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-maximum(dag.grid-tiles-x, 0)
+      is-maximum(dag.grid-tiles-y, 0)
+      is-below(result.length, multiply(width, height))
+
+  case invalid-dimensions
+    back result
+
+  firm tile-cell-width, divide(to-decimal(width), to-decimal(dag.grid-tiles-x))
+  firm tile-cell-height, divide(to-decimal(height), to-decimal(dag.grid-tiles-y))
+  flex maximum-tile-span, tile-cell-width
+
+  case is-above(tile-cell-height, maximum-tile-span)
+    save maximum-tile-span, tile-cell-height
+
+  walk dag.hero-deltas
+    take patch
+
+    firm patch-active
+      and
+        patch.preserve-hero-sculpt
+        is-minimum(patch.tile-x, 0)
+        is-below(patch.tile-x, dag.grid-tiles-x)
+        is-minimum(patch.tile-y, 0)
+        is-below(patch.tile-y, dag.grid-tiles-y)
+
+    case patch-active
+      firm box-min-x, multiply(to-decimal(patch.tile-x), tile-cell-width)
+      firm box-max-x, multiply(to-decimal(add(patch.tile-x, 1)), tile-cell-width)
+      firm box-min-y, multiply(to-decimal(patch.tile-y), tile-cell-height)
+      firm box-max-y, multiply(to-decimal(add(patch.tile-y, 1)), tile-cell-height)
+      flex skirt-cells, 0.0
+
+      case is-above(patch.blend-radius-meters, 0.0)
+        save skirt-cells, divide(patch.blend-radius-meters, 250.0)
+
+        case is-below(skirt-cells, 0.5)
+          save skirt-cells, 0.5
+
+        case is-above(skirt-cells, maximum-tile-span)
+          save skirt-cells, maximum-tile-span
+
+      firm skirt-pad, to-number(round-up(skirt-cells))
+      firm start-column
+        clamp-integer
+          bind value, subtract(to-number(round-down(box-min-x)), skirt-pad)
+          bind minimum-value, 0
+          bind maximum-value, subtract(width, 1)
+      firm end-column
+        clamp-integer
+          bind value, add(to-number(round-up(box-max-x)), skirt-pad)
+          bind minimum-value, 0
+          bind maximum-value, subtract(width, 1)
+      firm start-row
+        clamp-integer
+          bind value, subtract(to-number(round-down(box-min-y)), skirt-pad)
+          bind minimum-value, 0
+          bind maximum-value, subtract(height, 1)
+      firm end-row
+        clamp-integer
+          bind value, add(to-number(round-up(box-max-y)), skirt-pad)
+          bind minimum-value, 0
+          bind maximum-value, subtract(height, 1)
+
+      flex row, start-row
+
+      walk case, is-maximum(row, end-row)
+        firm center-y, add(to-decimal(row), 0.5)
+        flex gap-y, 0.0
+
+        fork
+          case is-below(center-y, box-min-y)
+            save gap-y, subtract(box-min-y, center-y)
+          case is-above(center-y, box-max-y)
+            save gap-y, subtract(center-y, box-max-y)
+
+        flex column, start-column
+
+        walk case, is-maximum(column, end-column)
+          firm center-x, add(to-decimal(column), 0.5)
+          flex gap-x, 0.0
+
+          fork
+            case is-below(center-x, box-min-x)
+              save gap-x, subtract(box-min-x, center-x)
+            case is-above(center-x, box-max-x)
+              save gap-x, subtract(center-x, box-max-x)
+
+          firm box-distance, square-root(add(multiply(gap-x, gap-x), multiply(gap-y, gap-y)))
+          flex weight, 0.0
+
+          fork
+            case is-maximum(box-distance, 0.0)
+              save weight, 1.0
+            case and(is-above(skirt-cells, 0.0), is-below(box-distance, skirt-cells))
+              firm fraction, divide(box-distance, skirt-cells)
+              firm smoothstep, subtract(multiply(3.0, multiply(fraction, fraction)), multiply(2.0, multiply(fraction, multiply(fraction, fraction))))
+
+              save weight, subtract(1.0, smoothstep)
+
+          case is-above(weight, 0.0)
+            firm flat-index, add(multiply(row, width), column)
+
+            result.set(flat-index, add(result.get(flat-index), multiply(patch.elevation-offset-meters, weight)))
+
+          save column, add(column, 1)
+
+        save row, add(row, 1)
+
+  back result
+
+# Collect all DAG tile nodes carrying one or more dirty compilation stages.
+task collect-dirty-tiles
+  take dag, like world-delta-dag
+  like list world-dag-node
+
+  flex dirty, like list world-dag-node
+    make list
+
+  walk dag.nodes
+    take node
+
+    case is-above(node.dirty-stages-mask, 0)
+      dirty.push(node)
+
+  back dirty
+
+# Clear all dirty flags for tile `(tile-x, tile-y)` and record `dag.current-revision`.
+task mark-tile-clean
+  take dag, like world-delta-dag
+  take tile-x, like number
+  take tile-y, like number
+  like boolean
+
+  firm in-bounds
+    and
+      is-minimum(tile-x, 0)
+      is-below(tile-x, dag.grid-tiles-x)
+      is-minimum(tile-y, 0)
+      is-below(tile-y, dag.grid-tiles-y)
+
+  case not(in-bounds)
+    back false
+
+  firm node, dag.nodes.get(add(multiply(tile-y, dag.grid-tiles-x), tile-x))
+
+  save node.dirty-stages-mask, 0
+  save node.last-compiled-revision, dag.current-revision
+
+  back true
+
+# Encode every hero `tile-delta-patch` into canonical `term/roll` v1 `put` records
+# keyed by `(tile-y, tile-x)` for persistent append-only delta storage.
+task encode-hero-deltas-to-roll-records
+  take dag, like world-delta-dag
+  like list roll-record
+
+  flex records, like list roll-record
+    make list
+
+  walk dag.hero-deltas
+    take patch
+
+    firm tile-word, make-word-64(patch.tile-y, patch.tile-x)
+    firm tile-key, encode-be-key-8(tile-word)
+    flex elevation-sign, 0
+
+    case is-below(patch.elevation-offset-meters, 0.0)
+      save elevation-sign, 1
+
+    firm elevation-millimeters, to-number(round-down(multiply(absolute(patch.elevation-offset-meters), 1000.0)))
+    flex safe-blend-meters, patch.blend-radius-meters
+
+    case is-below(safe-blend-meters, 0.0)
+      save safe-blend-meters, 0.0
+
+    firm blend-millimeters, to-number(round-down(multiply(safe-blend-meters, 1000.0)))
+    flex preserve-flag, 0
+
+    case patch.preserve-hero-sculpt
+      save preserve-flag, 1
+
+    flex safe-material, patch.material-override-id
+
+    case is-below(safe-material, 0)
+      save safe-material, 0
+
+    firm wire-entry
+      make hero-delta-wire-record
+        bind tile-x, patch.tile-x
+        bind tile-y, patch.tile-y
+        bind revision, patch.revision
+        bind elevation-sign
+        bind elevation-millimeters
+        bind blend-millimeters
+        bind material-override-id, safe-material
+        bind preserve-flag
+
+    firm payload, lace hero-delta-payload-bytes(wire-entry)
+
+    records.push
+      make-roll-record-put
+        bind level, 0
+        bind payload-kind, 1
+        bind record-flags, preserve-flag
+        bind key, tile-key
+        bind secondary-key, word-64-from-number(patch.revision)
+        bind error-or-metadata, safe-material
+        bind payload, payload
+
+  back records

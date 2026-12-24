@@ -1,0 +1,1088 @@
+# Production motion and animation runtime built explicitly on `@tool/display/view/reactive`
+# signals, `@tool/display/view/curve` ramps, and `@tool/display/view/surface` easing.
+#
+# Design laws:
+# - Static fields stay plain concrete values (`float`, `quantity`, `color`) with zero `Property<T>` union overhead.
+# - No hidden global wall clock: every `spring-driver` and `timeline-player` takes explicit `dt` or `seek(ms)`.
+# - Multi-track frames update inside a single `batch(...)` pass so subscribers run once per frame.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load ./curve
+  find curl-noise-2d
+  find deterministic-hash-float
+  find point-three
+  find sample-scalar-ramp
+  find scalar-ramp
+
+load ./physics
+  find compute-spring-coefficients
+  find estimate-spring-settling-seconds
+  find friction-simulation
+  find gravity-simulation
+  find inertia-simulation
+  find is-friction-settled
+  find is-gravity-settled
+  find make-friction-simulation
+  find make-gravity-simulation
+  find make-spring-duration-bounce
+  find make-spring-frequency
+  find make-spring-physical
+  find retarget-spring
+  find sample-friction-position
+  find sample-gravity-position
+  find sample-inertia-position
+  find spring-spec
+  find spring-state
+  find step-spring-with-coefficients
+
+load ./quantity
+  find convert-quantity
+  find make-quantity
+
+load ./surface
+  find evaluate-easing
+  find flow-binding
+  find flow-sample
+  find flow-timeline
+  find sample-flow-binding
+
+load ./reactive
+  find batch
+  find make-signal
+  find read-signal
+  find signal
+  find write-signal
+
+# Interruptible analytical damped-harmonic spring driver writing to a live `signal<float>`.
+# Powered by Ryan Juckett's unconditionally stable 4-coefficient transition matrix across
+# undamped, underdamped, critically damped, and overdamped regimes.
+# Auto-sleeps (`settled = true`) once position and velocity are within `epsilon`.
+form spring-driver, mark shared
+  link current, like signal, like float
+  link target, like float
+  link velocity, like float
+    fall 0.0
+  link stiffness, like float
+    fall 220.0
+  link damping, like float
+    fall 24.0
+  link mass, like float
+    fall 1.0
+  link epsilon, like float
+    fall 0.001
+  link settled, like boolean
+    fall true
+
+# Create a `spring-driver` initialized at `initial` from physical `(stiffness, damping, mass)`.
+task make-spring-driver
+  take initial, like float
+  take stiffness, like float
+    fall 220.0
+  take damping, like float
+    fall 24.0
+  take mass, like float
+    fall 1.0
+  like spring-driver
+
+  firm spec
+    make-spring-physical
+      bind stiffness
+      bind damping
+      bind mass
+
+  back
+    make spring-driver
+      bind current, make-signal(initial)
+      bind target, initial
+      bind velocity, 0.0
+      bind stiffness, spec.stiffness
+      bind damping, spec.damping
+      bind mass, spec.mass
+      bind epsilon, 0.001
+      bind settled, true
+
+# Create a `spring-driver` from designer-friendly `(duration-seconds, bounce)` (`-1..1`).
+task make-spring-driver-duration
+  take initial, like float
+  take duration-seconds, like float
+    fall 0.5
+  take bounce, like float
+    fall 0.0
+  like spring-driver
+
+  firm spec, make-spring-duration-bounce(duration-seconds, bounce)
+
+  back
+    make spring-driver
+      bind current, make-signal(initial)
+      bind target, initial
+      bind velocity, 0.0
+      bind stiffness, spec.stiffness
+      bind damping, spec.damping
+      bind mass, spec.mass
+      bind epsilon, 0.001
+      bind settled, true
+
+# Create a `spring-driver` from natural `frequency-hertz` and `damping-ratio` (`zeta`).
+task make-spring-driver-frequency
+  take initial, like float
+  take frequency-hertz, like float
+    fall 2.0
+  take damping-ratio, like float
+    fall 1.0
+  take mass, like float
+    fall 1.0
+  like spring-driver
+
+  firm spec
+    make-spring-frequency
+      bind frequency-hertz
+      bind damping-ratio
+      bind mass
+
+  back
+    make spring-driver
+      bind current, make-signal(initial)
+      bind target, initial
+      bind velocity, 0.0
+      bind stiffness, spec.stiffness
+      bind damping, spec.damping
+      bind mass, spec.mass
+      bind epsilon, 0.001
+      bind settled, true
+
+# Estimate closed-form settling time in seconds for a `spring-driver`.
+task spring-driver-settling-seconds
+  take driver, like spring-driver
+  like float
+
+  firm spec
+    make-spring-physical
+      bind stiffness, driver.stiffness
+      bind damping, driver.damping
+      bind mass, driver.mass
+
+  back estimate-spring-settling-seconds(spec)
+
+# Retarget a running or idle spring mid-flight (preserves current velocity for smooth interruption).
+task set-spring-target
+  take driver, like spring-driver
+  take next-target, like float
+
+  save driver.target, next-target
+  save driver.settled, false
+
+# Advance a `spring-driver` analytically by `delta-seconds` using Ryan Juckett's exact 4-coeff matrix.
+task step-spring
+  take driver, like spring-driver
+  take delta-seconds, like float
+  like float
+
+  case driver.settled
+    back read-signal(driver.current)
+
+  case is-maximum(delta-seconds, 0.0)
+    back read-signal(driver.current)
+
+  firm spec
+    make-spring-physical
+      bind stiffness, driver.stiffness
+      bind damping, driver.damping
+      bind mass, driver.mass
+  firm coefficients, compute-spring-coefficients(spec, delta-seconds)
+  firm prior
+    make spring-state
+      bind position, read-signal(driver.current)
+      bind velocity, driver.velocity
+      bind target, driver.target
+  firm next, step-spring-with-coefficients(prior, coefficients)
+
+  case and(is-below(absolute(subtract(next.position, driver.target)), driver.epsilon), is-below(absolute(next.velocity), driver.epsilon))
+    save driver.velocity, 0.0
+    save driver.settled, true
+    write-signal(driver.current, driver.target)
+    back driver.target
+
+  save driver.velocity, next.velocity
+  write-signal(driver.current, next.position)
+  back next.position
+
+# One member inside a batched `spring-group` sharing a single Juckett transition matrix per frame.
+form spring-group-member, mark shared
+  link key, like text
+  link output, like signal, like float
+  link state, like spring-state
+  link settled, like boolean
+    fall true
+
+# High-throughput multi-spring pool: computes Juckett's 4 coefficients ONCE per frame
+# and steps all active springs inside a single reactive `batch(...)` pass.
+form spring-group, mark shared
+  link spec, like spring-spec
+  link epsilon, like float
+    fall 0.001
+  link members, like list, like spring-group-member
+    fall make list
+  link member-index
+    like hash
+      like text
+      like number
+    fall make hash
+
+task make-spring-group
+  take spec, like spring-spec
+  like spring-group
+
+  back
+    make spring-group
+      bind spec
+      bind epsilon, 0.001
+      bind members, make list
+      bind member-index, make hash
+
+task add-spring-member
+  take group, like spring-group
+  take key, like text
+  take initial, like float
+  like signal, like float
+
+  firm out, make-signal(initial)
+  firm slot, group.members.length
+  firm initial-state
+    make spring-state
+      bind position, initial
+      bind velocity, 0.0
+      bind target, initial
+
+  group.members.push
+    make spring-group-member
+      bind key
+      bind output, out
+      bind state, initial-state
+      bind settled, true
+  group.member-index.set(key, slot)
+  back out
+
+task retarget-spring-member
+  take group, like spring-group
+  take key, like text
+  take next-target, like float
+
+  case not(group.member-index.has(key))
+    back
+
+  firm slot, group.member-index.get(key)
+  firm member, group.members.get(slot)
+
+  save member.state, retarget-spring(member.state, next-target)
+  save member.settled, false
+
+# Advance every active spring in `group` by `delta-seconds` with ONE coefficient matrix computation.
+# Returns the count of members that are still active (non-settled).
+task step-spring-group
+  take group, like spring-group
+  take delta-seconds, like float
+  like number
+
+  case is-maximum(delta-seconds, 0.0)
+    back 0
+
+  firm coefficients, compute-spring-coefficients(group.spec, delta-seconds)
+  flex active-count, 0
+
+  batch
+    task
+      walk group.members
+        take member
+
+        case member.settled
+          turn next
+
+        firm next, step-spring-with-coefficients(member.state, coefficients)
+        firm done
+          and
+            is-below(absolute(subtract(next.position, next.target)), group.epsilon)
+            is-below(absolute(next.velocity), group.epsilon)
+
+        fork
+          case done
+            save member.state
+              make spring-state
+                bind position, next.target
+                bind velocity, 0.0
+                bind target, next.target
+            save member.settled, true
+            write-signal(member.output, next.target)
+          miss
+            save member.state, next
+            save active-count, add(active-count, 1)
+            write-signal(member.output, next.position)
+
+  back active-count
+
+# Reactive signal driver for Flutter-style analytical exponential fluid drag.
+form friction-driver, mark shared
+  link simulation, like friction-simulation
+  link elapsed-seconds, like float
+    fall 0.0
+  link settled, like boolean
+    fall false
+  link current, like signal, like float
+
+task make-friction-driver
+  take drag, like float
+  take start-position, like float
+  take initial-velocity, like float
+  like friction-driver
+
+  firm simulation
+    make-friction-simulation
+      bind drag
+      bind start-position
+      bind initial-velocity
+
+  back
+    make friction-driver
+      bind simulation
+      bind elapsed-seconds, 0.0
+      bind settled, false
+      bind current, make-signal(start-position)
+
+task step-friction-driver
+  take driver, like friction-driver
+  take delta-seconds, like float
+  like float
+
+  case or(driver.settled, is-maximum(delta-seconds, 0.0))
+    back read-signal(driver.current)
+
+  firm next-time, add(driver.elapsed-seconds, delta-seconds)
+  firm position, sample-friction-position(driver.simulation, next-time)
+
+  save driver.elapsed-seconds, next-time
+  save driver.settled, is-friction-settled(driver.simulation, next-time)
+  write-signal(driver.current, position)
+  back position
+
+# Reactive signal driver for Flutter-style constant-acceleration gravity.
+form gravity-driver, mark shared
+  link simulation, like gravity-simulation
+  link elapsed-seconds, like float
+    fall 0.0
+  link settled, like boolean
+    fall false
+  link current, like signal, like float
+
+task make-gravity-driver
+  take acceleration, like float
+  take start-position, like float
+  take initial-velocity, like float
+  take maximum-distance, like float
+  like gravity-driver
+
+  firm simulation
+    make-gravity-simulation
+      bind acceleration
+      bind start-position
+      bind initial-velocity
+      bind maximum-distance
+
+  back
+    make gravity-driver
+      bind simulation
+      bind elapsed-seconds, 0.0
+      bind settled, false
+      bind current, make-signal(start-position)
+
+task step-gravity-driver
+  take driver, like gravity-driver
+  take delta-seconds, like float
+  like float
+
+  case or(driver.settled, is-maximum(delta-seconds, 0.0))
+    back read-signal(driver.current)
+
+  firm next-time, add(driver.elapsed-seconds, delta-seconds)
+  firm position, sample-gravity-position(driver.simulation, next-time)
+
+  save driver.elapsed-seconds, next-time
+  save driver.settled, is-gravity-settled(driver.simulation, next-time)
+  write-signal(driver.current, position)
+  back position
+
+# Reactive signal driver for Motion-style bounded momentum inertia with spring catch.
+form inertia-driver, mark shared
+  link simulation, like inertia-simulation
+  link elapsed-seconds, like float
+    fall 0.0
+  link current, like signal, like float
+
+task make-inertia-driver
+  take simulation, like inertia-simulation
+  like inertia-driver
+
+  back
+    make inertia-driver
+      bind simulation
+      bind elapsed-seconds, 0.0
+      bind current, make-signal(simulation.origin)
+
+task step-inertia-driver
+  take driver, like inertia-driver
+  take delta-seconds, like float
+  like float
+
+  case is-maximum(delta-seconds, 0.0)
+    back read-signal(driver.current)
+
+  firm next-time, add(driver.elapsed-seconds, delta-seconds)
+  firm position, sample-inertia-position(driver.simulation, next-time)
+
+  save driver.elapsed-seconds, next-time
+  write-signal(driver.current, position)
+  back position
+
+# One scheduled track inside a `timeline-player` (supports sequence, parallel, and stagger offsets).
+form timeline-track, mark shared
+  link name, like text
+  link start-milliseconds, like float
+  link duration-milliseconds, like float
+  link ramp, like scalar-ramp
+  link output, like signal, like float
+
+# Explicit, deterministic, seekable animation timeline driving N reactive `signal<float>` tracks.
+form timeline-player, mark shared
+  link time-milliseconds, like signal, like float
+  link playing, like boolean
+    fall false
+  link speed, like float
+    fall 1.0
+  link total-milliseconds, like float
+    fall 0.0
+  link tracks, like list, like timeline-track
+    fall make list
+
+# Create an empty `timeline-player` at `t = 0ms`.
+task make-timeline-player
+  like timeline-player
+
+  back
+    make timeline-player
+      bind time-milliseconds, make-signal(0.0)
+      bind playing, false
+      bind speed, 1.0
+      bind total-milliseconds, 0.0
+      bind tracks, make list
+
+# Register a track at an explicit `start-milliseconds` offset (enables parallel, sequence, and stagger).
+task add-timeline-track
+  take player, like timeline-player
+  take name, like text
+  take start-milliseconds, like float
+  take duration-milliseconds, like float
+  take ramp, like scalar-ramp
+  like signal, like float
+
+  firm initial, sample-scalar-ramp(ramp, 0.0)
+  firm out, make-signal(initial)
+  firm track
+    make timeline-track
+      bind name, name
+      bind start-milliseconds, start-milliseconds
+      bind duration-milliseconds, duration-milliseconds
+      bind ramp, ramp
+      bind output, out
+
+  player.tracks.push(track)
+
+  firm end-ms, add(start-milliseconds, duration-milliseconds)
+
+  case is-above(end-ms, player.total-milliseconds)
+    save player.total-milliseconds, end-ms
+
+  back out
+
+# Append a track sequentially right after the current end of the timeline (plus optional `gap-milliseconds`).
+task append-sequence-track
+  take player, like timeline-player
+  take name, like text
+  take duration-milliseconds, like float
+  take ramp, like scalar-ramp
+  take gap-milliseconds, like float
+    fall 0.0
+  like signal, like float
+
+  firm start-ms, add(player.total-milliseconds, gap-milliseconds)
+
+  back
+    add-timeline-track
+      bind player
+      bind name
+      bind start-milliseconds, start-ms
+      bind duration-milliseconds
+      bind ramp
+
+# Add `count` staggered tracks sharing one `ramp`, each delayed by `index * stagger-milliseconds`.
+task add-stagger-tracks
+  take player, like timeline-player
+  take prefix, like text
+  take count, like number
+  take start-milliseconds, like float
+  take stagger-milliseconds, like float
+  take duration-milliseconds, like float
+  take ramp, like scalar-ramp
+  like list, like signal, like float
+
+  flex outputs, make list
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm offset, add(start-milliseconds, multiply(index, stagger-milliseconds))
+    firm sig
+      add-timeline-track
+        bind player
+        bind name, '{prefix}-{index}'
+        bind start-milliseconds, offset
+        bind duration-milliseconds
+        bind ramp
+    outputs.push(sig)
+    save index, add(index, 1)
+
+  back outputs
+
+# Deterministically seek the entire timeline to `milliseconds` and atomically flush all tracks.
+task seek-timeline
+  take player, like timeline-player
+  take milliseconds, like float
+
+  flex clamped, milliseconds
+
+  case is-below(clamped, 0.0)
+    save clamped, 0.0
+
+  case and(is-above(player.total-milliseconds, 0.0), is-above(clamped, player.total-milliseconds))
+    save clamped, player.total-milliseconds
+
+  write-signal(player.time-milliseconds, clamped)
+
+  batch
+    task
+      walk player.tracks
+        take track
+        firm local-milliseconds, subtract(clamped, track.start-milliseconds)
+        flex normalized, 0.0
+
+        case and(is-above(track.duration-milliseconds, 0.0), is-above(local-milliseconds, 0.0))
+          save normalized, divide(local-milliseconds, track.duration-milliseconds)
+
+          case is-above(normalized, 1.0)
+            save normalized, 1.0
+
+        firm sampled, sample-scalar-ramp(track.ramp, normalized)
+        write-signal(track.output, sampled)
+
+# Advance a playing timeline by `delta-milliseconds` (scaled by `player.speed`, including negative reverse).
+task step-timeline
+  take player, like timeline-player
+  take delta-milliseconds, like float
+
+  case not(player.playing)
+    back
+
+  firm next-ms, add(read-signal(player.time-milliseconds), multiply(delta-milliseconds, player.speed))
+  seek-timeline(player, next-ms)
+
+# Remove a named track dynamically from a `timeline-player` and recompute `total-milliseconds`.
+task remove-timeline-track
+  take player, like timeline-player
+  take name, like text
+
+  flex remaining, make list
+  flex maximum-end, 0.0
+
+  walk player.tracks
+    take track
+
+    case is-unequal(track.name, name)
+      remaining.push(track)
+      firm end-ms, add(track.start-milliseconds, track.duration-milliseconds)
+
+      case is-above(end-ms, maximum-end)
+        save maximum-end, end-ms
+
+  save player.tracks, remaining
+  save player.total-milliseconds, maximum-end
+
+# One dynamically attached `flow` animation instance on a host node.
+form active-flow, mark shared
+  link key, like text
+  link binding, like flow-binding
+  link elapsed-milliseconds, like float
+    fall 0.0
+  link paused, like boolean
+    fall false
+
+# Dynamic animation controller for a host node: supports O(1) keyed presence checks,
+# attach/replace by key, pause/resume, explicit remove, multi-flow composition, and
+# automatic pruning of completed `'once'` flows.
+form flow-controller, mark shared
+  link active, like list, like active-flow
+    fall make list
+  link active-keys
+    like hash
+      like text
+      like boolean
+    fall make hash
+  link latest, like signal, like flow-sample
+
+# Create an empty `flow-controller` (idle, zero per-frame work until a flow is attached).
+task make-flow-controller
+  like flow-controller
+
+  back
+    make flow-controller
+      bind active, make list
+      bind active-keys, make hash
+      bind latest, make-signal(make flow-sample)
+
+# Attach (or restart by replacing an existing key) a `flow-binding` dynamically.
+task attach-flow
+  take controller, like flow-controller
+  take key, like text
+  take binding, like flow-binding
+
+  flex rebuilt, make list
+
+  case controller.active-keys.has(key)
+    walk controller.active
+      take entry
+      case is-unequal(entry.key, key)
+        rebuilt.push(entry)
+
+  case not(controller.active-keys.has(key))
+    save rebuilt, controller.active
+
+  rebuilt.push
+    make active-flow
+      bind key, key
+      bind binding, binding
+      bind elapsed-milliseconds, 0.0
+      bind paused, false
+
+  save controller.active, rebuilt
+  controller.active-keys.set(key, true)
+
+# Remove an active `flow` animation dynamically by key.
+task remove-flow
+  take controller, like flow-controller
+  take key, like text
+
+  case not(controller.active-keys.has(key))
+    back
+
+  flex rebuilt, make list
+  flex next-keys, make hash
+
+  walk controller.active
+    take entry
+    case is-unequal(entry.key, key)
+      rebuilt.push(entry)
+      next-keys.set(entry.key, true)
+
+  save controller.active, rebuilt
+  save controller.active-keys, next-keys
+
+# Pause an active `flow` animation by key.
+task pause-flow
+  take controller, like flow-controller
+  take key, like text
+
+  walk controller.active
+    take entry
+    case is-equal(entry.key, key)
+      save entry.paused, true
+
+# Resume a paused `flow` animation by key.
+task resume-flow
+  take controller, like flow-controller
+  take key, like text
+
+  walk controller.active
+    take entry
+    case is-equal(entry.key, key)
+      save entry.paused, false
+
+# Check in O(1) whether a keyed `flow` animation is currently attached.
+task has-active-flow
+  take controller, like flow-controller
+  take key, like text
+  like boolean
+
+  back controller.active-keys.has(key)
+
+# Advance all active `flow` animations by `delta-milliseconds`, compositing concurrent
+# active flows cleanly (multiplying opacity/scale/sound-volume and summing rotation),
+# auto-pruning finished `'once'` flows, and writing the result to `controller.latest`.
+task step-flows
+  take controller, like flow-controller
+  take delta-milliseconds, like float
+  take reduced-motion, like boolean
+    fall false
+  like flow-sample
+
+  case is-equal(controller.active.length, 0)
+    back read-signal(controller.latest)
+
+  flex kept, make list
+  flex next-keys, make hash
+  flex total-opacity, 1.0
+  flex total-scale, 1.0
+  flex total-rotate, 0.0
+  flex total-volume, 1.0
+  flex latest-background, read-signal(controller.latest).background
+
+  walk controller.active
+    take entry
+
+    case not(entry.paused)
+      save entry.elapsed-milliseconds, add(entry.elapsed-milliseconds, delta-milliseconds)
+
+    firm sampled
+      sample-flow-binding
+        bind binding, entry.binding
+        bind elapsed-milliseconds, entry.elapsed-milliseconds
+        bind reduced-motion
+    save total-opacity, multiply(total-opacity, sampled.opacity)
+    save total-scale, multiply(total-scale, sampled.scale)
+    save total-rotate, add(total-rotate, sampled.rotate-degrees)
+    save total-volume, multiply(total-volume, sampled.sound-volume)
+
+    sift sampled.background
+      case some
+        save latest-background, sampled.background
+      case none
+        firm nothing, 0
+
+    firm total-milliseconds, add(convert-quantity(entry.binding.delay, 'ms').measure, convert-quantity(entry.binding.duration, 'ms').measure)
+    firm finished-once, and(is-equal(entry.binding.repeat, 'once'), is-minimum(entry.elapsed-milliseconds, total-milliseconds))
+
+    case not(finished-once)
+      kept.push(entry)
+      next-keys.set(entry.key, true)
+
+  firm composed
+    make flow-sample
+      bind opacity, total-opacity
+      bind scale, total-scale
+      bind rotate-degrees, total-rotate
+      bind sound-volume, total-volume
+      bind background, latest-background
+
+  save controller.active, kept
+  save controller.active-keys, next-keys
+  write-signal(controller.latest, composed)
+  back composed
+
+# Sample any `flow-timeline` driven by an arbitrary normalized `driver-value` (`0.0..1.0`),
+# enabling `bind seek, scroll.progress`, `pointer.unit-x`, `slider.value`, `camera.distance`,
+# or `age` through the exact same `flow-timeline` model as time keyframes.
+task sample-driven-flow
+  take timeline, like flow-timeline
+  take driver-value, like float
+  take easing, like text
+    fall 'linear'
+  like flow-sample
+
+  flex clamped, driver-value
+
+  case is-below(clamped, 0.0)
+    save clamped, 0.0
+
+  case is-above(clamped, 1.0)
+    save clamped, 1.0
+
+  firm unit-binding
+    make flow-binding
+      bind timeline, timeline
+      bind duration, make-quantity(1000.0, 'ms')
+      bind delay, make-quantity(0.0, 'ms')
+      bind easing, easing
+      bind repeat, 'once'
+      bind direction, 'normal'
+
+  back
+    sample-flow-binding
+      bind binding, unit-binding
+      bind elapsed-milliseconds, multiply(clamped, 1000.0)
+      bind reduced-motion, false
+
+# One deterministic simulated particle (sparks, fire, smoke, embers, vortex, curl-noise flow field).
+form particle-state, mark shared
+  link x, like float
+  link y, like float
+  link z, like float
+    fall 0.0
+  link velocity-x, like float
+    fall 0.0
+  link velocity-y, like float
+    fall 0.0
+  link velocity-z, like float
+    fall 0.0
+  link age-seconds, like float
+    fall 0.0
+  link lifetime-seconds, like float
+    fall 1.0
+  link radius, like float
+    fall 2.0
+  link seed, like number
+    fall 1
+
+# Deterministic particle emitter configuration (`rate`, `capacity`, buoyancy, wind, curl-noise turbulence).
+form particle-emitter-spec
+  link origin-x, like float
+    fall 0.0
+  link origin-y, like float
+    fall 0.0
+  link origin-z, like float
+    fall 0.0
+  link emit-rate-per-second, like float
+    fall 100.0
+  link capacity, like number
+    fall 1000
+  link minimum-lifetime, like float
+    fall 0.5
+  link maximum-lifetime, like float
+    fall 1.5
+  link buoyancy-y, like float
+    fall 2.0
+  link wind-x, like float
+    fall 0.0
+  link turbulence-strength, like float
+    fall 0.0
+  link turbulence-scale, like float
+    fall 0.04
+
+# Stateful deterministic particle system (`particles`, explicit `seed`, emission accumulator).
+form particle-system, mark shared
+  link spec, like particle-emitter-spec
+  link particles, like list, like particle-state
+    fall make list
+  link emit-accumulator, like float
+    fall 0.0
+  link elapsed-seconds, like float
+    fall 0.0
+  link next-seed, like number
+    fall 1
+
+# Create a deterministic `particle-system` with an explicit initial integer `seed`.
+task make-particle-system
+  take spec, like particle-emitter-spec
+  take seed, like number
+    fall 1
+  like particle-system
+
+  back
+    make particle-system
+      bind spec, spec
+      bind particles, make list
+      bind emit-accumulator, 0.0
+      bind elapsed-seconds, 0.0
+      bind next-seed, seed
+
+# Advance a `particle-system` by `delta-seconds` (emits deterministically, integrates
+# buoyancy + wind + optional curl-noise turbulence, and prunes expired particles).
+task step-particle-system
+  take system, like particle-system
+  take delta-seconds, like float
+  like number
+
+  case is-maximum(delta-seconds, 0.0)
+    back system.particles.length
+
+  save system.elapsed-seconds, add(system.elapsed-seconds, delta-seconds)
+  save system.emit-accumulator, add(system.emit-accumulator, multiply(system.spec.emit-rate-per-second, delta-seconds))
+
+  flex alive, make list
+
+  walk system.particles
+    take particle
+    firm next-age, add(particle.age-seconds, delta-seconds)
+
+    case is-below(next-age, particle.lifetime-seconds)
+      flex accel-x, system.spec.wind-x
+      flex accel-y, system.spec.buoyancy-y
+
+      case is-above(system.spec.turbulence-strength, 0.0)
+        firm curl
+          curl-noise-2d
+            bind x, multiply(particle.x, system.spec.turbulence-scale)
+            bind y, multiply(particle.y, system.spec.turbulence-scale)
+            bind time, system.elapsed-seconds
+            bind seed, particle.seed
+        save accel-x, add(accel-x, multiply(curl.x, system.spec.turbulence-strength))
+        save accel-y, add(accel-y, multiply(curl.y, system.spec.turbulence-strength))
+
+      firm next-vx, add(particle.velocity-x, multiply(accel-x, delta-seconds))
+      firm next-vy, add(particle.velocity-y, multiply(accel-y, delta-seconds))
+      firm next-x, add(particle.x, multiply(next-vx, delta-seconds))
+      firm next-y, add(particle.y, multiply(next-vy, delta-seconds))
+
+      alive.push
+        make particle-state
+          bind x, next-x
+          bind y, next-y
+          bind z, particle.z
+          bind velocity-x, next-vx
+          bind velocity-y, next-vy
+          bind velocity-z, particle.velocity-z
+          bind age-seconds, next-age
+          bind lifetime-seconds, particle.lifetime-seconds
+          bind radius, particle.radius
+          bind seed, particle.seed
+
+  walk case, and(is-minimum(system.emit-accumulator, 1.0), is-below(alive.length, system.spec.capacity))
+    save system.emit-accumulator, subtract(system.emit-accumulator, 1.0)
+    firm seed-a, system.next-seed
+    firm seed-b, add(seed-a, 1)
+    firm seed-c, add(seed-a, 2)
+    save system.next-seed, add(seed-a, 3)
+
+    firm rand-life, deterministic-hash-float(seed-a)
+    firm rand-vx, subtract(multiply(deterministic-hash-float(seed-b), 2.0), 1.0)
+    firm rand-vy, deterministic-hash-float(seed-c)
+    firm lifetime, add(system.spec.minimum-lifetime, multiply(rand-life, subtract(system.spec.maximum-lifetime, system.spec.minimum-lifetime)))
+
+    alive.push
+      make particle-state
+        bind x, system.spec.origin-x
+        bind y, system.spec.origin-y
+        bind z, system.spec.origin-z
+        bind velocity-x, multiply(rand-vx, 1.5)
+        bind velocity-y, multiply(rand-vy, 1.0)
+        bind velocity-z, 0.0
+        bind age-seconds, 0.0
+        bind lifetime-seconds, lifetime
+        bind radius, 2.0
+        bind seed, seed-a
+
+  save system.particles, alive
+  back alive.length
+
+# One node inside a 2D force-directed graph simulation.
+form force-node-2d, mark shared
+  link id, like number
+  link x, like float
+  link y, like float
+  link velocity-x, like float
+    fall 0.0
+  link velocity-y, like float
+    fall 0.0
+  link radius, like float
+    fall 16.0
+
+# One spring edge connecting two node indices in a `force-graph-2d`.
+form force-edge-2d
+  link source-index, like number
+  link target-index, like number
+  link rest-length, like float
+    fall 80.0
+
+# Tuning parameters for `step-force-graph-2d` (repulsion, spring attraction, damping, collision).
+form force-graph-settings
+  link repulsion, like float
+    fall 400.0
+  link attraction, like float
+    fall 0.1
+  link damping, like float
+    fall 0.92
+  link collision-padding, like float
+    fall 4.0
+
+# Run one deterministic integration step of a 2D force-directed graph (repulsion + spring edges + collision + damping).
+task step-force-graph-2d
+  take nodes, like list, like force-node-2d
+  take edges, like list, like force-edge-2d
+  take settings, like force-graph-settings
+  take delta-seconds, like float
+
+  firm count, nodes.length
+  flex force-x, make list
+  flex force-y, make list
+  flex init-index, 0
+
+  walk case, is-below(init-index, count)
+    force-x.push(0.0)
+    force-y.push(0.0)
+    save init-index, add(init-index, 1)
+
+  # Pairwise Coulomb repulsion + collision separation
+  flex first-index, 0
+
+  walk case, is-below(first-index, count)
+    firm first-node, nodes.get(first-index)
+    flex second-index, add(first-index, 1)
+
+    walk case, is-below(second-index, count)
+      firm second-node, nodes.get(second-index)
+      firm delta-x, subtract(first-node.x, second-node.x)
+      firm delta-y, subtract(first-node.y, second-node.y)
+      firm distance-squared, add(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)), 0.01)
+      firm distance, square-root(distance-squared)
+      firm unit-x, divide(delta-x, distance)
+      firm unit-y, divide(delta-y, distance)
+      flex magnitude, divide(settings.repulsion, distance-squared)
+      firm minimum-separation, add(add(first-node.radius, second-node.radius), settings.collision-padding)
+
+      case is-below(distance, minimum-separation)
+        save magnitude, add(magnitude, multiply(subtract(minimum-separation, distance), 20.0))
+
+      firm push-x, multiply(unit-x, magnitude)
+      firm push-y, multiply(unit-y, magnitude)
+      save force-x.{first-index}, add(force-x.get(first-index), push-x)
+      save force-y.{first-index}, add(force-y.get(first-index), push-y)
+      save force-x.{second-index}, subtract(force-x.get(second-index), push-x)
+      save force-y.{second-index}, subtract(force-y.get(second-index), push-y)
+      save second-index, add(second-index, 1)
+
+    save first-index, add(first-index, 1)
+
+  # Hooke spring attraction along edges
+  walk edges
+    take edge
+    firm source-node, nodes.get(edge.source-index)
+    firm target-node, nodes.get(edge.target-index)
+    firm delta-x, subtract(target-node.x, source-node.x)
+    firm delta-y, subtract(target-node.y, source-node.y)
+    firm distance, square-root(add(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)), 0.0001))
+    firm displacement, subtract(distance, edge.rest-length)
+    firm pull, multiply(displacement, settings.attraction)
+    firm pull-x, multiply(divide(delta-x, distance), pull)
+    firm pull-y, multiply(divide(delta-y, distance), pull)
+
+    save force-x.{edge.source-index}, add(force-x.get(edge.source-index), pull-x)
+    save force-y.{edge.source-index}, add(force-y.get(edge.source-index), pull-y)
+    save force-x.{edge.target-index}, subtract(force-x.get(edge.target-index), pull-x)
+    save force-y.{edge.target-index}, subtract(force-y.get(edge.target-index), pull-y)
+
+  # Semi-implicit Euler integration with damping
+  flex node-index, 0
+
+  walk case, is-below(node-index, count)
+    firm node, nodes.get(node-index)
+    firm next-vx, multiply(add(node.velocity-x, multiply(force-x.get(node-index), delta-seconds)), settings.damping)
+    firm next-vy, multiply(add(node.velocity-y, multiply(force-y.get(node-index), delta-seconds)), settings.damping)
+    save node.velocity-x, next-vx
+    save node.velocity-y, next-vy
+    save node.x, add(node.x, multiply(next-vx, delta-seconds))
+    save node.y, add(node.y, multiply(next-vy, delta-seconds))
+    save node-index, add(node-index, 1)

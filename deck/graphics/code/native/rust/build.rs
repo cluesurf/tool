@@ -20,13 +20,17 @@ fn locate_slangc() -> PathBuf {
 }
 
 fn locate_term_binary() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("TERM_BIN") {
+    if let Ok(explicit) = env::var("FATE_BIN").or_else(|_| env::var("TERM_BIN")) {
         let candidate = PathBuf::from(explicit);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     if let Ok(home) = env::var("HOME") {
+        let local_fate = PathBuf::from(&home).join(".base/@fate/code/call/fate");
+        if local_fate.is_file() {
+            return Some(local_fate);
+        }
         let local_candidate = PathBuf::from(home).join(".base/@term/code/call/term");
         if local_candidate.is_file() {
             return Some(local_candidate);
@@ -38,7 +42,7 @@ fn locate_term_binary() -> Option<PathBuf> {
 fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Path) {
     fs::create_dir_all(slang_out_directory).expect("Create generated slang directory");
 
-    let term_line_js = env::var("TERM_LINE_JS")
+    let term_line_js = env::var("FATE_LINE_JS").or_else(|_| env::var("TERM_LINE_JS"))
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.is_file())
@@ -58,7 +62,7 @@ fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Pa
         let root_link = tool_root.join("link");
         if root_link.is_dir() {
             let _ = fs::create_dir_all(&local_link);
-            for scope in ["@tool", "@term"] {
+            for scope in ["@tool", "@fate", "@term"] {
                 let dst = local_link.join(scope);
                 let src = root_link.join(scope);
                 if !dst.exists() && src.exists() {
@@ -69,7 +73,7 @@ fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Pa
         }
     }
 
-    let (run_dir, emit_target) = (graphics_deck_root.to_path_buf(), "code/shader/engine/emit.term");
+    let (run_dir, emit_target) = (graphics_deck_root.to_path_buf(), "code/shader/engine/emit.fate");
 
     let output = if let Some(ref line_js) = term_line_js {
         Command::new("node")

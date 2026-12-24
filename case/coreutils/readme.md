@@ -1,33 +1,33 @@
 # Coreutils Showcase
 
-Standalone, idiomatic Term 4.0 command-line utilities implementing classic POSIX and GNU coreutils workloads. Every program is written in pure readable Term using `@term/base` with zero inline native code blocks, zero raw machine-code hex, zero infix operators, and zero per-line string allocations on the hot path.
+Standalone, idiomatic Term 4.0 command-line utilities implementing classic POSIX and GNU coreutils workloads. Every program is written in pure readable Term using `@fate/base` with zero inline native code blocks, zero raw machine-code hex, zero infix operators, and zero per-line string allocations on the hot path.
 
 ## Programs
 
 | File | Lines | Counterpart | Algorithm and Supported Surface |
 | --- | --- | --- | --- |
-| [`wc.term`](./code/wc.term) | 379 | GNU `wc` | Single-pass raw byte scan counting lines (`0x0A`), ASCII words, and bytes. Supports `-l`, `-w`, `-c`, combined clusters, `--`, `-`, stdin, multi-file `total`, GNU column-width alignment, and POSIX error handling. |
-| [`sort.term`](./code/sort.term) | 881 | GNU `sort` (`LC_ALL=C`) | Zero-copy line indexing over one flat byte buffer. Adaptive iterative MSD radix sort (257 buckets with common-prefix skip and stable insertion sort for small runs) for byte order, plus stable bottom-up mergesort for `-n`. Supports `-r`, `-n`, `-u`, `-s`, `--`, `-`, stdin, and multiple files. |
-| [`grep-scan.term`](./code/grep-scan.term) | 448 | POSIX `grep -F` | Zero-allocation Boyer-Moore-Horspool substring search over raw bytes. With no arguments, runs the built-in self-test check and prints `grep scan ok`. With `<pattern> [file...]`, scans files or stdin with `-c` (`--count`), `-n` (`--line-number`), `--`, and POSIX exit codes (`0`, `1`, `2`). |
+| [`wc.fate`](./code/wc.fate) | 379 | GNU `wc` | Single-pass raw byte scan counting lines (`0x0A`), ASCII words, and bytes. Supports `-l`, `-w`, `-c`, combined clusters, `--`, `-`, stdin, multi-file `total`, GNU column-width alignment, and POSIX error handling. |
+| [`sort.fate`](./code/sort.fate) | 881 | GNU `sort` (`LC_ALL=C`) | Zero-copy line indexing over one flat byte buffer. Adaptive iterative MSD radix sort (257 buckets with common-prefix skip and stable insertion sort for small runs) for byte order, plus stable bottom-up mergesort for `-n`. Supports `-r`, `-n`, `-u`, `-s`, `--`, `-`, stdin, and multiple files. |
+| [`grep-scan.fate`](./code/grep-scan.fate) | 448 | POSIX `grep -F` | Zero-allocation Boyer-Moore-Horspool substring search over raw bytes. With no arguments, runs the built-in self-test check and prints `grep scan ok`. With `<pattern> [file...]`, scans files or stdin with `-c` (`--count`), `-n` (`--line-number`), `--`, and POSIX exit codes (`0`, `1`, `2`). |
 
 ## Build and Run
 
 Typecheck, lint, and verify formatting from the repository root:
 
 ```sh
-term check case/coreutils/code/wc.term
-term check case/coreutils/code/sort.term
-term check case/coreutils/code/grep-scan.term
-term lint case/coreutils/code/wc.term case/coreutils/code/sort.term case/coreutils/code/grep-scan.term
-term format --check case/coreutils/code/wc.term case/coreutils/code/sort.term case/coreutils/code/grep-scan.term
+term check case/coreutils/code/wc.fate
+term check case/coreutils/code/sort.fate
+term check case/coreutils/code/grep-scan.fate
+term lint case/coreutils/code/wc.fate case/coreutils/code/sort.fate case/coreutils/code/grep-scan.fate
+term format --check case/coreutils/code/wc.fate case/coreutils/code/sort.fate case/coreutils/code/grep-scan.fate
 ```
 
 Build native release binaries via the Rust emitter:
 
 ```sh
-RUSTFLAGS="-C opt-level=3 -C target-cpu=native" term build -e rust --compile --release case/coreutils/code/wc.term -o out/wc
-RUSTFLAGS="-C opt-level=3 -C target-cpu=native" term build -e rust --compile --release case/coreutils/code/sort.term -o out/sort
-RUSTFLAGS="-C opt-level=3 -C target-cpu=native" term build -e rust --compile --release case/coreutils/code/grep-scan.term -o out/grep-scan
+RUSTFLAGS="-C opt-level=3 -C target-cpu=native" term build -e rust --compile --release case/coreutils/code/wc.fate -o out/wc
+RUSTFLAGS="-C opt-level=3 -C target-cpu=native" term build -e rust --compile --release case/coreutils/code/sort.fate -o out/sort
+RUSTFLAGS="-C opt-level=3 -C target-cpu=native" term build -e rust --compile --release case/coreutils/code/grep-scan.fate -o out/grep-scan
 ```
 
 For stripped LTO binaries from the emitted `.rs` source:

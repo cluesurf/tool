@@ -1,0 +1,474 @@
+# Version-counter ETag + bounded LRU body cache with optional Redis/Valkey
+# backend interface, `serve-stale` fallback, and per-caller write-mark bypass
+# window (`150s` default) for `@tool/web/cache`.
+mark stable
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find substring
+
+load @tool/web/cache/etag
+  find etag-matches
+
+# Optional remote cache adapter (Redis, Valkey, or Cloudflare KV).
+form cache-remote-backend
+  link get
+    like task
+      mark async
+      take key, like text
+      like maybe text
+  link set
+    like task
+      mark async
+      take key, like text
+      take value, like text
+      take time-to-live-seconds, like number
+      like boolean
+  link delete
+    like task
+      mark async
+      take key, like text
+      like boolean
+  link get-version
+    like task
+      mark async
+      take namespace, like text
+      like maybe number
+  link bump-version
+    like task
+      mark async
+      take namespace, like text
+      like number
+
+# Bounded LRU, freshness, stale-fallback, and caller write-bypass configuration.
+form versioned-cache-options
+  link maximum-entries, like number
+    fall 1024
+  link default-time-to-live-milliseconds, like number
+    fall 60000
+  link stale-time-to-live-milliseconds, like number
+    fall 300000
+  link write-bypass-milliseconds, like number
+    fall 150000
+  link remote, like maybe cache-remote-backend
+    fall make none
+
+# One cached HTTP body entry carrying version counter, weak ETag, and deadlines.
+form versioned-cache-entry
+  link key, like text
+  link namespace, like text
+  link version, like number
+  link etag, like text
+  link body, like text
+  link content-type, like text
+  link stored-at-milliseconds, like number
+  link fresh-until-milliseconds, like number
+  link stale-until-milliseconds, like number
+
+# Outcome of querying `versioned-cache-store`.
+form cache-lookup-outcome
+  case cache-hit-fresh
+    link entry, like versioned-cache-entry
+  case cache-hit-not-modified
+    link entry, like versioned-cache-entry
+  case cache-hit-stale
+    link entry, like versioned-cache-entry
+  case cache-bypassed
+    link reason, like text
+  case cache-miss
+
+# Read-only cache metrics snapshot.
+form versioned-cache-statistics
+  link entry-count, like number
+  link hit-count, like number
+  link stale-hit-count, like number
+  link miss-count, like number
+  link bypass-count, like number
+  link eviction-count, like number
+
+# Shared bounded LRU + versioned ETag cache store with write-mark bypass tracking.
+form versioned-cache-store, mark shared
+  link options, like versioned-cache-options
+  link versions, like hash text number
+  link entries, like hash text versioned-cache-entry
+  link latest-by-logical-key, like hash text versioned-cache-entry
+  link write-marks, like hash text number
+  link hit-count, like number
+  link stale-hit-count, like number
+  link miss-count, like number
+  link bypass-count, like number
+  link eviction-count, like number
+
+# Return default production versioned cache options (1,024 entries, 60s fresh,
+# 300s serve-stale fallback, 150s per-caller write-mark bypass window).
+task default-versioned-cache-options
+  like versioned-cache-options
+
+  back
+    make versioned-cache-options
+      bind maximum-entries, 1024
+      bind default-time-to-live-milliseconds, 60000
+      bind stale-time-to-live-milliseconds, 300000
+      bind write-bypass-milliseconds, 150000
+      bind remote, make none
+
+# Create a new `versioned-cache-store`.
+task make-versioned-cache-store
+  take options, like versioned-cache-options
+    fall default-versioned-cache-options()
+  like versioned-cache-store
+
+  flex maximum-entries, options.maximum-entries
+
+  case is-below(maximum-entries, 1)
+    save maximum-entries, 1
+
+  flex default-time-to-live-milliseconds, options.default-time-to-live-milliseconds
+
+  case is-below(default-time-to-live-milliseconds, 1)
+    save default-time-to-live-milliseconds, 1
+
+  flex stale-time-to-live-milliseconds, options.stale-time-to-live-milliseconds
+
+  case is-below(stale-time-to-live-milliseconds, 0)
+    save stale-time-to-live-milliseconds, 0
+
+  flex write-bypass-milliseconds, options.write-bypass-milliseconds
+
+  case is-below(write-bypass-milliseconds, 0)
+    save write-bypass-milliseconds, 0
+
+  firm normalized
+    make versioned-cache-options
+      bind maximum-entries
+      bind default-time-to-live-milliseconds
+      bind stale-time-to-live-milliseconds
+      bind write-bypass-milliseconds
+      bind remote, options.remote
+
+  flex versions, like hash text number
+    make hash
+  flex entries, like hash text versioned-cache-entry
+    make hash
+  flex latest-by-logical-key, like hash text versioned-cache-entry
+    make hash
+  flex write-marks, like hash text number
+    make hash
+
+  back
+    make versioned-cache-store
+      bind options, normalized
+      bind versions
+      bind entries
+      bind latest-by-logical-key
+      bind write-marks
+      bind hit-count, 0
+      bind stale-hit-count, 0
+      bind miss-count, 0
+      bind bypass-count, 0
+      bind eviction-count, 0
+
+# Return the active version counter for `namespace` (initialized to 1).
+task current-namespace-version
+  take store, like versioned-cache-store
+  take namespace, like text
+  like number
+
+  case store.versions.has(namespace)
+    back store.versions.get(namespace)
+
+  back 1
+
+# Atomically bump the version counter for `namespace`, invalidating older
+# versioned keys without issuing wildcard purges.
+task bump-namespace-version
+  take store, like versioned-cache-store
+  take namespace, like text
+  like number
+
+  firm next-version, add(current-namespace-version(store, namespace), 1)
+
+  store.versions.set(namespace, next-version)
+  back next-version
+
+# Construct the versioned storage key `<namespace>:v<version>:<logical-key>`.
+task versioned-cache-key
+  take namespace, like text
+  take version, like number
+  take logical-key, like text
+  like text
+
+  back '{namespace}:v{version}:{logical-key}'
+
+# Construct the logical fallback key `<namespace>:<logical-key>`.
+task logical-fallback-key, mark private
+  take namespace, like text
+  take logical-key, like text
+  like text
+
+  back '{namespace}:{logical-key}'
+
+# Compute a version-scoped weak ETag (`W/"v<version>-<first-16-hex-of-sha256>"`).
+task compute-versioned-etag
+  take version, like number
+  take body, like text
+  like text
+
+  firm digest, digest-sha256-text(body)
+  firm prefix
+    substring
+      bind value, digest
+      bind start-index, 0
+      bind end-index, 16
+
+  back 'W/"v{version}-{prefix}"'
+
+# Record a write mutation for `caller-key` at `now-milliseconds` so subsequent
+# reads by that caller bypass stale caches for `write-bypass-milliseconds` (150s default).
+task mark-caller-write
+  take store, like versioned-cache-store
+  take caller-key, like text
+  take now-milliseconds, like number
+
+  case is-absent(caller-key)
+    back
+
+  store.write-marks.set(caller-key, now-milliseconds)
+
+# True when `caller-key` wrote within the configured bypass window.
+task is-caller-bypassed
+  take store, like versioned-cache-store
+  take caller-key, like text
+  take now-milliseconds, like number
+  like boolean
+
+  case is-absent(caller-key)
+    back false
+
+  case not(store.write-marks.has(caller-key))
+    back false
+
+  firm marked-at, store.write-marks.get(caller-key)
+  firm elapsed, subtract(now-milliseconds, marked-at)
+
+  case is-below(elapsed, store.options.write-bypass-milliseconds)
+    back true
+
+  store.write-marks.remove(caller-key)
+  back false
+
+# Touch an entry in insertion-ordered `store.entries` so it becomes most-recently used.
+task promote-lru-entry, mark private
+  take store, like versioned-cache-store
+  take entry, like versioned-cache-entry
+
+  store.entries.remove(entry.key)
+  store.entries.set(entry.key, entry)
+
+# Evict the least-recently-used entry when `store.entries` is at `maximum-entries`.
+task evict-lru-if-full, mark private
+  take store, like versioned-cache-store
+
+  case is-below(store.entries.length, store.options.maximum-entries)
+    back
+
+  firm ordered-keys, keys(store.entries)
+
+  case is-above(ordered-keys.length, 0)
+    firm oldest-key, ordered-keys.get(0)
+
+    store.entries.remove(oldest-key)
+    save store.eviction-count, add(store.eviction-count, 1)
+
+# Store a rendered body under the current version of `namespace`, updating LRU
+# recency and the `serve-stale` fallback slot.
+task store-versioned-entry
+  take store, like versioned-cache-store
+  take namespace, like text
+  take logical-key, like text
+  take body, like text
+  take content-type, like text
+  take now-milliseconds, like number
+  take time-to-live-milliseconds, like number
+    fall 0
+  like versioned-cache-entry
+
+  firm version, current-namespace-version(store, namespace)
+  firm key
+    versioned-cache-key
+      bind namespace
+      bind version
+      bind logical-key
+  firm etag, compute-versioned-etag(version, body)
+  flex effective-ttl, time-to-live-milliseconds
+
+  case is-maximum(effective-ttl, 0)
+    save effective-ttl, store.options.default-time-to-live-milliseconds
+
+  firm fresh-until-milliseconds, add(now-milliseconds, effective-ttl)
+  firm stale-until-milliseconds
+    add(fresh-until-milliseconds, store.options.stale-time-to-live-milliseconds)
+  firm entry
+    make versioned-cache-entry
+      bind key
+      bind namespace
+      bind version
+      bind etag
+      bind body
+      bind content-type
+      bind stored-at-milliseconds, now-milliseconds
+      bind fresh-until-milliseconds
+      bind stale-until-milliseconds
+
+  case not(store.entries.has(key))
+    evict-lru-if-full(store)
+
+  promote-lru-entry(store, entry)
+  store.latest-by-logical-key.set(logical-fallback-key(namespace, logical-key), entry)
+  back entry
+
+# Query the versioned cache store, honoring per-caller write-mark bypass,
+# conditional `If-None-Match` (`304`), freshness, and `serve-stale` windows.
+task lookup-versioned-entry
+  take store, like versioned-cache-store
+  take namespace, like text
+  take logical-key, like text
+  take caller-key, like text
+  take if-none-match, like text
+  take now-milliseconds, like number
+  like cache-lookup-outcome
+
+  firm bypassed
+    is-caller-bypassed
+      bind store
+      bind caller-key
+      bind now-milliseconds
+
+  case bypassed
+    save store.bypass-count, add(store.bypass-count, 1)
+    back
+      make cache-bypassed
+        bind reason, 'caller-write-mark'
+
+  firm version, current-namespace-version(store, namespace)
+  firm key
+    versioned-cache-key
+      bind namespace
+      bind version
+      bind logical-key
+
+  case store.entries.has(key)
+    firm entry, store.entries.get(key)
+
+    promote-lru-entry(store, entry)
+
+    case is-below(now-milliseconds, entry.fresh-until-milliseconds)
+      save store.hit-count, add(store.hit-count, 1)
+
+      case and(is-present(if-none-match), etag-matches(if-none-match, entry.etag))
+        back
+          make cache-hit-not-modified
+            bind entry
+
+      back
+        make cache-hit-fresh
+          bind entry
+
+    case is-below(now-milliseconds, entry.stale-until-milliseconds)
+      save store.stale-hit-count, add(store.stale-hit-count, 1)
+      back
+        make cache-hit-stale
+          bind entry
+
+  save store.miss-count, add(store.miss-count, 1)
+  back make cache-miss
+
+# Return the most recent cached body for `(namespace, logical-key)` if it is
+# still inside its `serve-stale` window, even after a namespace version bump.
+task lookup-stale-fallback
+  take store, like versioned-cache-store
+  take namespace, like text
+  take logical-key, like text
+  take now-milliseconds, like number
+  like maybe versioned-cache-entry
+
+  firm fallback-key, logical-fallback-key(namespace, logical-key)
+
+  case not(store.latest-by-logical-key.has(fallback-key))
+    back make none
+
+  firm entry, store.latest-by-logical-key.get(fallback-key)
+
+  case is-below(now-milliseconds, entry.stale-until-milliseconds)
+    save store.stale-hit-count, add(store.stale-hit-count, 1)
+    back make some, bind value, entry
+
+  back make none
+
+# Capture a read-only telemetry snapshot of cache hit/miss/eviction counters.
+task read-versioned-cache-statistics
+  take store, like versioned-cache-store
+  like versioned-cache-statistics
+
+  back
+    make versioned-cache-statistics
+      bind entry-count, store.entries.length
+      bind hit-count, store.hit-count
+      bind stale-hit-count, store.stale-hit-count
+      bind miss-count, store.miss-count
+      bind bypass-count, store.bypass-count
+      bind eviction-count, store.eviction-count
+
+# Write `entry` to the optional remote Redis/Valkey backend when configured.
+task sync-remote-store-put, mark async
+  take store, like versioned-cache-store
+  take entry, like versioned-cache-entry
+  take time-to-live-seconds, like number
+  like boolean
+
+  sift store.options.remote
+    case some
+      take backend
+      back backend.set(entry.key, entry.body, time-to-live-seconds, wait true)
+    case none
+      back false
+
+# Read a versioned key from the optional remote Redis/Valkey backend when configured.
+task sync-remote-store-get, mark async
+  take store, like versioned-cache-store
+  take namespace, like text
+  take logical-key, like text
+  like maybe text
+
+  sift store.options.remote
+    case some
+      take backend
+      firm remote-version, backend.get-version(namespace, wait true)
+      flex version, current-namespace-version(store, namespace)
+
+      sift remote-version
+        case some
+          take discovered-version
+          save version, discovered-version
+          store.versions.set(namespace, discovered-version)
+        case none
+          firm keep-local-version, 0
+
+      firm key
+        versioned-cache-key
+          bind namespace
+          bind version
+          bind logical-key
+
+      back backend.get(key, wait true)
+    case none
+      back make none

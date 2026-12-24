@@ -1,0 +1,684 @@
+# Composable HTTP middleware pipeline and built-in CORS, CSRF,
+# and security-headers middleware.
+#
+# Production defaults wrap platform HTTP header layers via
+# `./native/security`, `./cors`, and `./csrf`:
+#
+# - Node / Cloudflare Workers: Web `Headers` non-clobbering `hono/secure-headers({
+# overwrite: false })` defaults
+#
+# - Rust: `hyper::header::{HeaderName, HeaderValue}` + `tower-http::set_header`
+# (`if_not_present`) semantics
+#
+# Pure-Term non-clobbering header application lives in
+# `@tool/network/http/draft` (`mark unstable`) for
+# differential oracle verification (see
+# `note/practices/security.md`).
+mark stable
+
+load @fate/base/list
+  find list
+  find length
+  find get
+  find push
+
+load @fate/base/hash
+  find keys
+  find has
+  find set
+  find get-or
+
+load @fate/base/text
+  find contains
+  find index-of
+  find replace-all
+  find rune-count
+  find split
+  find substring
+  find to-lower-case
+  find to-upper-case
+  find trim
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/gzip
+  find gzip
+
+load ./http
+  find request
+  find response
+  find header-pair
+  find is-streaming-response
+  find is-upstream-response
+  find set-header
+
+load ./cors
+  find cors-options
+  find apply-cors
+  find handle-cors-preflight
+
+load ./csrf
+  find require-csrf
+
+load ./logging
+  find begin-http-request-scope
+  find end-http-request-scope
+  find extract-http-context
+  find format-traceparent
+  find make-http-log-error
+  find yield-async-frame
+
+load @fate/base/log/event
+  find no-log-error
+
+load ./native/security
+  find host-apply-security-headers
+
+# One middleware layer: receives the incoming `req` and `next`
+# downstream handler, returning a `response`.
+form http-middleware
+  link run
+    like task
+      mark async
+      take req, like request
+      take next
+        like task
+          mark async
+          take incoming, like request
+          like response
+      like response
+
+# Bind one middleware layer around `next` in its own frame so
+# composed closures never share a loop variable.
+task wrap-middleware, mark private
+  take layer, like http-middleware
+  take next
+    like task
+      mark async
+      take incoming, like request
+      like response
+  like task
+    mark async
+    take incoming, like request
+    like response
+
+  back
+    task run-layer, mark async
+      take req, like request
+      like response
+
+      back layer.run(req, read(next), wait true)
+
+# Compose `middlewares` around `handler` in onion order:
+# `middlewares[0]` runs first on the request and last on the
+# response.
+task compose-middleware
+  take middlewares, like list, like http-middleware
+  take handler
+    like task
+      mark async
+      take incoming, like request
+      like response
+  like task
+    mark async
+    take incoming, like request
+    like response
+
+  flex current, handler
+  flex index, subtract(length(middlewares), 1)
+
+  walk case, is-minimum(index, 0)
+    firm layer, get(middlewares, index)
+    save current, wrap-middleware(layer, current)
+    save index, subtract(index, 1)
+
+  back current
+
+# Shallow-copy `extra-headers` so security-header helpers never
+# mutate or drop repeated headers like `Set-Cookie`.
+task clone-extra-headers, mark private
+  take source, like list, like header-pair
+  like list, like header-pair
+
+  flex out, make list
+
+  walk source
+    take site, name pair
+    call push
+      bind list, out
+      bind item, pair
+
+  back out
+
+# Optional extended security headers configuration adding
+# non-clobbering Content-Security-Policy (with optional per-request
+# nonce), Strict-Transport-Security (HSTS), and Permissions-Policy.
+form security-headers-options
+  link content-security-policy, like text
+    fall text ''
+  link csp-nonce, like text
+    fall text ''
+  link strict-transport-security, like text
+    fall text 'max-age=63072000; includeSubDomains'
+  link permissions-policy, like text
+    fall text 'camera=(), microphone=(), geolocation=()'
+
+# Return default hardened security-headers options with HSTS and
+# restrictive Permissions-Policy enabled.
+task default-security-headers-options
+  like security-headers-options
+
+  back make security-headers-options
+
+# Check whether `headers` already defines `target-lower` (case-insensitively).
+task has-header-case-insensitive, mark private
+  take headers
+    like hash
+      like text
+      like text
+  take target-lower, like text
+  like boolean
+
+  walk keys(headers)
+    take site, name key
+
+    case is-equal(to-lower-case(key), target-lower)
+      back true
+
+  back false
+
+# ---- Production Platform-Wrapped Security Headers & Middleware ----
+# Apply standard defensive HTTP response headers
+# (`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+# `Referrer-Policy: strict-origin-when-cross-origin`) through
+# the platform header layer (`host-apply-security-headers`)
+# without clobbering headers already set explicitly by a
+# downstream handler or altering `extra-headers`, `stream`, or
+# `upstream`.
+task apply-security-headers
+  take res, like response
+  like response
+
+  firm next-headers, host-apply-security-headers(res.headers)
+  firm next-extra, clone-extra-headers(res.extra-headers)
+
+  back
+    make response
+      bind status, res.status
+      bind body, res.body
+      bind headers, next-headers
+      bind extra-headers, next-extra
+      bind stream, res.stream
+      bind upstream, res.upstream
+      bind body-bytes, res.body-bytes
+
+# Apply defensive HTTP response headers plus optional CSP
+# (interpolating `csp-nonce` when present), HSTS, and
+# Permissions-Policy without clobbering downstream headers or
+# dropping `extra-headers`, `stream`, or `upstream`.
+task apply-security-headers-with-options
+  take res, like response
+  take options, like security-headers-options
+  like response
+
+  firm next-headers, host-apply-security-headers(res.headers)
+  firm next-extra, clone-extra-headers(res.extra-headers)
+
+  case
+    and
+      is-unequal(trim(options.strict-transport-security), '')
+      not(has-header-case-insensitive(next-headers, 'strict-transport-security'))
+
+    set(next-headers, 'Strict-Transport-Security', options.strict-transport-security)
+
+  case
+    and
+      is-unequal(trim(options.permissions-policy), '')
+      not(has-header-case-insensitive(next-headers, 'permissions-policy'))
+
+    set(next-headers, 'Permissions-Policy', options.permissions-policy)
+
+  case not(has-header-case-insensitive(next-headers, 'content-security-policy'))
+    fork
+      case is-unequal(trim(options.content-security-policy), '')
+        set(next-headers, 'Content-Security-Policy', options.content-security-policy)
+      case is-unequal(trim(options.csp-nonce), '')
+        set
+          next-headers
+          'Content-Security-Policy'
+          'default-src \'self\'; script-src \'self\' \'nonce-{options.csp-nonce}\'; object-src \'none\'; base-uri \'self\''
+
+  back
+    make response
+      bind status, res.status
+      bind body, res.body
+      bind headers, next-headers
+      bind extra-headers, next-extra
+      bind stream, res.stream
+      bind upstream, res.upstream
+      bind body-bytes, res.body-bytes
+
+# Middleware that attaches `X-Content-Type-Options: nosniff`,
+# `X-Frame-Options: DENY`, and
+# `Referrer-Policy: strict-origin-when-cross-origin` to every
+# downstream response while preserving streams and upstreams.
+task security-headers-middleware
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-security-headers, mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          flex answered, call next, req, wait true
+          back apply-security-headers(answered)
+
+# Middleware attaching standard defensive headers plus configured
+# CSP / nonce, HSTS, and Permissions-Policy while preserving
+# streams and upstreams.
+task security-headers-middleware-with-options
+  take options, like security-headers-options
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-security-headers-opts, mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          flex answered, call next, req, wait true
+          back apply-security-headers-with-options(answered, options)
+
+# Middleware enforcing CORS policy: short-circuits `OPTIONS`
+# preflights and attaches CORS response headers otherwise.
+task cors-middleware
+  take options, like cors-options
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-cors, mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          firm preflight, handle-cors-preflight(req, options)
+
+          sift preflight
+            case some
+              take early
+              back early
+            case none
+              flex answered, call next, req, wait true
+              back apply-cors(req, answered, options)
+
+# Middleware enforcing signed double-submit CSRF protection on
+# state-changing requests, returning 403 on failure.
+task csrf-middleware
+  take secret, like text
+  take cookie-name, like text
+    fall text '__Host-csrf'
+  take header-name, like text
+    fall text 'x-csrf-token'
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-csrf, mark async
+          take req, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          flex allowed, false
+
+          fork
+            mark unsafe
+            save allowed, require-csrf(req, secret, cookie-name, header-name, wait true)
+
+          halt take
+            take problem
+            read problem
+
+          case not(allowed)
+            firm denied
+              make response
+                bind status, 403
+                bind body, 'invalid csrf token'
+
+            back set-header(denied, 'Content-Type', 'text/plain; charset=utf-8')
+
+          back call next, req, wait true
+
+# Middleware establishing automatic HTTP request context
+# propagation (`request_id`, `trace_id`, `scope: 'http'`) across
+# async downstream handlers and emitting one standardized
+# `@fate/base/log` access event per request without
+# double-logging when wrapping `handle-request`.
+task request-logging-middleware
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-request-logging, mark async
+          take incoming-request, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          call yield-async-frame, wait true
+
+          firm request-scope, begin-http-request-scope(incoming-request.headers)
+
+          flex answered
+            make response
+              bind status, 500
+              bind body, 'internal error'
+          flex failure, no-log-error()
+
+          fork
+            mark unsafe
+            save answered, call next, incoming-request, wait true
+
+          halt take
+            take problem
+            save failure
+              make some
+                bind value
+                  make-http-log-error(problem.form, problem.code, problem.note)
+
+          end-http-request-scope request-scope
+            incoming-request.method
+            incoming-request.path
+            answered.status
+            incoming-request.headers
+            failure
+
+          back answered
+
+# Append `header-name` to the response's `Vary` header
+# case-insensitively without duplicates so shared caches never
+# mix negotiated representations.
+task append-vary-header
+  take res, like response
+  take header-name, like text
+  like response
+
+  firm clean-name, trim(header-name)
+
+  case is-absent(clean-name)
+    back res
+
+  flex existing, ''
+
+  walk keys(res.headers)
+    take site, name key-name
+
+    case is-equal(to-lower-case(key-name), 'vary')
+      save existing, get-or(res.headers, key-name, '')
+
+  case is-equal(trim(existing), '')
+    back set-header(res, 'Vary', clean-name)
+
+  firm target-lower, to-lower-case(clean-name)
+
+  walk split(existing, ',')
+    take site, name part
+
+    case is-equal(to-lower-case(trim(part)), target-lower)
+      back res
+
+  back set-header(res, 'Vary', '{existing}, {clean-name}')
+
+# Middleware that merges every declared `header-names` entry
+# into the outgoing response's `Vary` header without clobbering
+# existing values.
+task vary-middleware
+  take header-names, like list, like text
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-vary, mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take req, like request
+              like response
+          like response
+
+          flex answered, call next, incoming, wait true
+
+          walk header-names
+            take site, name header-name
+            save answered, append-vary-header(answered, header-name)
+
+          back answered
+
+# Middleware that propagates sanitized `x-request-id` and W3C
+# `traceparent` correlation identifiers onto responses without
+# reflecting credentials.
+task trace-correlation-middleware
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-trace-correlation, mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take req, like request
+              like response
+          like response
+
+          firm extracted, extract-http-context(incoming.headers)
+          flex answered, call next, incoming, wait true
+
+          case is-present(extracted.request-id)
+            save answered, set-header(answered, 'X-Request-Id', extracted.request-id)
+
+          case is-present(extracted.trace-id)
+            firm formatted, format-traceparent(extracted.trace-id, '0000000000000001')
+
+            case is-present(formatted)
+              save answered, set-header(answered, 'traceparent', formatted)
+
+          back answered
+
+# Check whether an `Accept-Encoding` header value accepts `gzip`
+# (or `x-gzip`) with a non-zero quality weight.
+task accepts-gzip
+  take accept-encoding, like text
+  like boolean
+
+  case is-equal(trim(accept-encoding), '')
+    back false
+
+  walk split(to-lower-case(accept-encoding), ',')
+    take part
+
+    firm trimmed, trim(part)
+    firm pieces, split(trimmed, ';')
+    firm coding, trim(pieces.get(0))
+    firm is-gzip-token
+      or
+        is-equal(coding, 'gzip')
+        is-equal(coding, 'x-gzip')
+
+    case is-gzip-token
+      flex rejected, false
+      flex index, 0
+
+      walk pieces
+        take piece
+
+        case is-above(index, 0)
+          firm param, replace-all(trim(piece), ' ', '')
+          firm is-zero-q
+            or
+              is-equal(param, 'q=0')
+              is-equal(param, 'q=0.0')
+              is-equal(param, 'q=0.00')
+              is-equal(param, 'q=0.000')
+
+          case is-zero-q
+            save rejected, true
+
+        save index, add(index, 1)
+
+      case not(rejected)
+        back true
+
+  back false
+
+# Compress `res` with pure-Term RFC 1952 gzip (`@fate/base/gzip`)
+# when the client advertises `Accept-Encoding: gzip`, the
+# response is a buffered non-SSE, non-encoded body of at least
+# `minimum-bytes` (default 1024), and compression shrinks the
+# payload. Always appends `Vary: Accept-Encoding` when eligible.
+task apply-gzip-compression
+  take req, like request
+  take res, like response
+  take minimum-bytes, like number
+    fall 1024
+  like response
+
+  case is-equal(to-upper-case(trim(req.method)), 'HEAD')
+    back res
+
+  case or(is-streaming-response(res), is-upstream-response(res))
+    back res
+
+  firm skip-status
+    or
+      is-below(res.status, 200)
+      is-equal(res.status, 204)
+      is-equal(res.status, 304)
+
+  case skip-status
+    back res
+
+  sift res.header('content-encoding')
+    case some
+      take existing-encoding
+      firm lowered-encoding, to-lower-case(trim(existing-encoding))
+      firm already-encoded
+        and
+          is-present(lowered-encoding)
+          is-unequal(lowered-encoding, 'identity')
+
+      case already-encoded
+        back res
+    case none
+      code 0
+
+  sift res.header('content-type')
+    case some
+      take content-type
+      case contains(to-lower-case(content-type), 'text/event-stream')
+        back res
+    case none
+      code 0
+
+  flex accept-value, ''
+
+  sift req.header('accept-encoding')
+    case some
+      take raw-accept
+      save accept-value, raw-accept
+    case none
+      code 0
+
+  case not(accepts-gzip(accept-value))
+    back res
+
+  flex plain-bytes, bytes-from-text(res.body)
+
+  sift res.body-bytes
+    case some
+      take existing-bytes
+      save plain-bytes, existing-bytes
+    case none
+      code 0
+
+  firm plain-length, bytes-length(plain-bytes)
+
+  case is-below(plain-length, minimum-bytes)
+    back res
+
+  firm compressed, gzip(plain-bytes)
+  firm compressed-length, bytes-length(compressed)
+
+  case is-minimum(compressed-length, plain-length)
+    back res
+
+  firm with-vary, append-vary-header(res, 'Accept-Encoding')
+  firm with-encoding, set-header(with-vary, 'Content-Encoding', 'gzip')
+  firm with-length, set-header(with-encoding, 'Content-Length', '{compressed-length}')
+
+  back
+    make response
+      bind status, with-length.status
+      bind body, ''
+      bind headers, with-length.headers
+      bind extra-headers, with-length.extra-headers
+      bind stream, make none
+      bind upstream, with-length.upstream
+      bind body-bytes, make some, bind value, compressed
+
+# Opt-in pure-Term gzip response compression middleware using
+# `@fate/base/gzip`. Compresses responses >= `minimum-bytes`
+# (default 1024) when `Accept-Encoding` includes `gzip`,
+# skipping SSE (`text/event-stream`), streaming/upstream, and
+# already-encoded responses.
+task compress-middleware
+  take minimum-bytes, like number
+    fall 1024
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-compress, mark async
+          take incoming, like request
+          take next
+            like task
+              mark async
+              take req, like request
+              like response
+          like response
+
+          firm answered, call next, incoming, wait true
+          back apply-gzip-compression(incoming, answered, minimum-bytes)

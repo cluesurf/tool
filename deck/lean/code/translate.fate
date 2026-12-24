@@ -1,0 +1,2073 @@
+# Translates decoded `lean4export` NDJSON 3.1.0 kernel
+# environments (`lean-export-env`) and decoupled surface Lean
+# declarations (`lean-surface-module`) into structured Term 4.0
+# output IR (`term-module-output`, `term-form-output`,
+# `term-task-output`, `term-rule-output`).
+#
+# Tracks exact transitive dependency graphs and transitive axiom
+# bitmasks (`propext`, `Classical.choice`, `Quot.sound`,
+# `sorryAx`, custom axioms) with memoized DAG traversal,
+# classifies theorem routes (`replayed`, `reproved`, `imported`),
+# and preserves verbatim source provenance on every declaration.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load ./exception
+  find raise-lean-axiom-rejected
+  find raise-lean-unsupported-construct
+
+load ./ir
+  find axiom-mask-from-name
+  find axiom-mask-union
+  find empty-lean-axiom-mask
+  find format-lean-axiom-mask
+  find lean-axiom-mask
+  find lean-binder-kind
+  find lean-constructor-value
+  find lean-decl
+  find lean-definition-safety
+  find lean-export-env
+  find lean-expr
+  find lean-inductive-value
+  find lean-provenance
+  find lean-quotient-kind
+
+load ./name
+  find lean-binder-to-term-name
+  find lean-identifier-to-term-name
+  find lean-module-to-term-path
+  find lookup-lean-concept-alignment
+  find map-lean-symbol
+
+load ./ndjson
+  find resolve-lean-name-text
+
+# ---- Porting Route & Policy Options ----
+
+# Honest verification status attached to every ported theorem
+# per `note/project/term/math-port/pipeline.md`.
+form term-port-route
+  case route-replayed
+  case route-reproved
+  case route-imported
+
+# Policy and metadata options governing Lean-to-Term translation.
+form term-translation-options
+  link module-name, like text
+  link source-locus, like text
+  link source-commit, like text
+  link source-license, like text
+  link reject-sorry, like boolean
+  link reject-classical, like boolean
+  link reject-unsafe, like boolean
+  link skip-internal-helpers, like boolean
+
+# Construct default permissive translation options (rejects
+# `unsafe` declarations, records `sorryAx` and classical axioms
+# honestly without silently promoting unproved theorems).
+task default-term-translation-options
+  like term-translation-options
+
+  back
+    make term-translation-options
+      bind module-name, 'lean'
+      bind source-locus, ''
+      bind source-commit, ''
+      bind source-license, 'Apache-2.0'
+      bind reject-sorry, false
+      bind reject-classical, false
+      bind reject-unsafe, true
+      bind skip-internal-helpers, false
+
+# Format a `term-port-route` variant as its canonical label.
+task port-route-to-text
+  take route, like term-port-route
+  like text
+
+  sift route
+    case route-replayed
+      back 'replayed'
+    case route-reproved
+      back 'reproved'
+    case route-imported
+      back 'imported'
+
+# ---- Structured Term 4.0 Output IR ----
+
+# Parameter, field, or hypothesis entry emitted in Term 4.0.
+form term-parameter-output
+  link name, like text
+  link type-text, like text
+  link is-implicit, like boolean
+  link is-proposition, like boolean
+
+# Inductive constructor variant emitted inside a Term `form`.
+form term-case-output
+  link name, like text
+  link lean-name, like text
+  link fields, like list, like term-parameter-output
+
+# Translated Term 4.0 `form` declaration (from Lean `inductive`
+# or `structure`).
+form term-form-output
+  link name, like text
+  link lean-name, like text
+  link type-parameters, like list, like text
+  link fields, like list, like term-parameter-output
+  link cases, like list, like term-case-output
+  link is-recursive, like boolean
+  link is-structure, like boolean
+  link dependencies, like list, like text
+  link axioms, like lean-axiom-mask
+  link axioms-label, like text
+  link provenance, like lean-provenance
+
+# Translated Term 4.0 `task` declaration (from Lean `def` or
+# `opaque`).
+form term-task-output
+  link name, like text
+  link lean-name, like text
+  link type-parameters, like list, like text
+  link parameters, like list, like term-parameter-output
+  link return-type, like text
+  link body-lines, like list, like text
+  link is-opaque, like boolean
+  link dependencies, like list, like text
+  link axioms, like lean-axiom-mask
+  link axioms-label, like text
+  link provenance, like lean-provenance
+
+# Translated Term 4.0 `rule` declaration (from Lean `theorem`,
+# `axiom`, `quot`, or automatic negative-control perturbation).
+form term-rule-output
+  link name, like text
+  link lean-name, like text
+  link type-parameters, like list, like text
+  link parameters, like list, like term-parameter-output
+  link hypotheses, like list, like term-parameter-output
+  link conclusion, like text
+  link conclusion-is-math, like boolean
+  link proof-steps, like list, like text
+  link is-axiom, like boolean
+  link route, like term-port-route
+  link route-label, like text
+  link dependencies, like list, like text
+  link axioms, like lean-axiom-mask
+  link axioms-label, like text
+  link provenance, like lean-provenance
+  link is-negative-control, like boolean
+  link perturbation-kind, like text
+
+# Complete translated Term 4.0 module ready for `lace` emission
+# and negative-control generation.
+form term-module-output
+  link module-path, like text
+  link provenance, like lean-provenance
+  link imports, like list, like text
+  link forms, like list, like term-form-output
+  link tasks, like list, like term-task-output
+  link rules, like list, like term-rule-output
+  link total-declarations, like number
+  link axiom-count, like number
+  link replayed-count, like number
+  link reproved-count, like number
+  link imported-count, like number
+  link module-axioms, like lean-axiom-mask
+  link module-axioms-label, like text
+
+# ---- Decoupled Surface Lean Declaration IR ----
+
+# Surface parameter parsed from `.lean` source syntax.
+form lean-surface-parameter
+  link name, like text
+  link type-text, like text
+  link is-implicit, like boolean
+  link is-proposition, like boolean
+
+# Surface constructor parsed from a `.lean` `inductive` block.
+form lean-surface-constructor
+  link name, like text
+  link fields, like list, like lean-surface-parameter
+
+# Kind of surface Lean declaration.
+form lean-surface-decl-kind
+  case surface-inductive
+  case surface-structure
+  case surface-definition
+  case surface-theorem
+  case surface-axiom
+
+# Single surface `.lean` declaration ready for translation into
+# Term 4.0 without requiring `lean4export` NDJSON.
+form lean-surface-declaration
+  link kind, like lean-surface-decl-kind
+  link name, like text
+  link type-parameters, like list, like text
+  link parameters, like list, like lean-surface-parameter
+  link return-type, like text
+  link body-text, like text
+  link constructors, like list, like lean-surface-constructor
+  link dependencies, like list, like text
+  link axioms, like lean-axiom-mask
+
+# Surface `.lean` file representation decoupled from any grammar
+# package.
+form lean-surface-module
+  link module-name, like text
+  link provenance, like lean-provenance
+  link declarations, like list, like lean-surface-declaration
+
+# ---- Internal Unpacked Application & Binder Helpers ----
+
+form flattened-application
+  link head-index, like number
+  link arguments, like list, like number
+
+form unpeeled-forall
+  link type-parameters, like list, like text
+  link parameters, like list, like term-parameter-output
+  link hypotheses, like list, like term-parameter-output
+  link binder-stack, like list, like text
+  link conclusion-index, like number
+
+form unpeeled-lambda
+  link type-parameters, like list, like text
+  link parameters, like list, like term-parameter-output
+  link binder-stack, like list, like text
+  link body-index, like number
+
+form decoded-proposition
+  link text-value, like text
+  link is-math, like boolean
+
+# ---- Small Utility Helpers ----
+
+task push-unique-text
+  mark private
+  take target, like list, like text
+  take candidate, like text
+  like void
+
+  case is-equal(candidate, '')
+    back
+
+  walk target
+    take existing
+
+    case is-equal(existing, candidate)
+      back
+
+  target.push(candidate)
+
+task clone-text-list-with
+  mark private
+  take source, like list, like text
+  take appended, like text
+  like list, like text
+
+  flex copy, like list, like text
+    make list
+
+  walk source
+    take item
+
+    copy.push(item)
+
+  copy.push(appended)
+  back copy
+
+task merge-provenance
+  mark private
+  take base-provenance, like lean-provenance
+  take options, like term-translation-options
+  like lean-provenance
+
+  firm locus
+    fork
+      case is-unequal(options.source-locus, '')
+        options.source-locus
+      miss
+        base-provenance.source-locus
+
+  firm commit
+    fork
+      case is-unequal(options.source-commit, '')
+        options.source-commit
+      miss
+        base-provenance.source-commit
+
+  firm license
+    fork
+      case is-unequal(options.source-license, '')
+        options.source-license
+      miss
+        base-provenance.source-license
+
+  back
+    make lean-provenance
+      bind exporter-name, base-provenance.exporter-name
+      bind exporter-version, base-provenance.exporter-version
+      bind format-version, base-provenance.format-version
+      bind lean-version, base-provenance.lean-version
+      bind lean-git-hash, base-provenance.lean-git-hash
+      bind source-locus, locus
+      bind source-commit, commit
+      bind source-license, license
+
+task is-internal-helper-name
+  mark private
+  take lean-name, like text
+  like boolean
+
+  back
+    or
+      lean-name.includes('.match_')
+      lean-name.includes('.brecOn')
+      lean-name.includes('.below')
+      lean-name.includes('.casesOn')
+      lean-name.includes('.recOn')
+      lean-name.includes('.noConfusion')
+
+task is-binder-implicit
+  mark private
+  take kind, like lean-binder-kind
+  like boolean
+
+  sift kind
+    case lean-binder-default
+      back false
+    miss
+      back true
+
+task unwrap-metadata-expr
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  like number
+
+  flex cursor, expr-index
+  flex steps, 0
+
+  walk case, and(is-below(steps, 64), environment.exprs.has('{cursor}'))
+    firm node, environment.exprs.get('{cursor}')
+
+    sift node
+      case lean-expr-metadata
+        take expression-index
+
+        save cursor, expression-index
+      miss
+        back cursor
+
+    save steps, add(steps, 1)
+
+  back cursor
+
+task flatten-application-chain
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  like flattened-application
+
+  flex reversed-arguments, like list, like number
+    make list
+
+  flex cursor, unwrap-metadata-expr(environment, expr-index)
+  flex steps, 0
+  flex done, false
+
+  walk case, and(not(done), is-below(steps, 256))
+    fork
+      case environment.exprs.has('{cursor}')
+        firm node, environment.exprs.get('{cursor}')
+
+        sift node
+          case lean-expr-application
+            take function-index
+            take argument-index
+
+            reversed-arguments.push(argument-index)
+            save cursor, unwrap-metadata-expr(environment, function-index)
+          miss
+            save done, true
+      miss
+        save done, true
+
+    save steps, add(steps, 1)
+
+  flex ordered-arguments, like list, like number
+    make list
+
+  flex reverse-index, subtract(reversed-arguments.length, 1)
+
+  walk case, is-minimum(reverse-index, 0)
+    ordered-arguments.push(reversed-arguments.get(reverse-index))
+    save reverse-index, subtract(reverse-index, 1)
+
+  back
+    make flattened-application
+      bind head-index, cursor
+      bind arguments, ordered-arguments
+
+task expr-constant-name
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  like text
+
+  firm clean-index, unwrap-metadata-expr(environment, expr-index)
+
+  case not(environment.exprs.has('{clean-index}'))
+    back ''
+
+  firm node, environment.exprs.get('{clean-index}')
+
+  sift node
+    case lean-expr-constant
+      take name-index
+
+      back resolve-lean-name-text(environment, name-index)
+    miss
+      back ''
+
+task is-expr-sort-universe
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  like boolean
+
+  firm clean-index, unwrap-metadata-expr(environment, expr-index)
+
+  case not(environment.exprs.has('{clean-index}'))
+    back false
+
+  firm node, environment.exprs.get('{clean-index}')
+
+  sift node
+    case lean-expr-sort
+      back true
+    miss
+      back false
+
+task is-proposition-head-name
+  mark private
+  take head-name, like text
+  like boolean
+
+  sift head-name
+    case 'Eq'
+      back true
+    case 'Ne'
+      back true
+    case 'And'
+      back true
+    case 'Or'
+      back true
+    case 'Not'
+      back true
+    case 'Iff'
+      back true
+    case 'Exists'
+      back true
+    case 'LT.lt'
+      back true
+    case 'LE.le'
+      back true
+    case 'GT.gt'
+      back true
+    case 'GE.ge'
+      back true
+    case 'Nat.lt'
+      back true
+    case 'Nat.le'
+      back true
+    case 'True'
+      back true
+    case 'False'
+      back true
+    miss
+      back false
+
+task is-expr-proposition-type
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  like boolean
+
+  firm flat, flatten-application-chain(environment, expr-index)
+  firm head-name, expr-constant-name(environment, flat.head-index)
+
+  back is-proposition-head-name(head-name)
+
+# ---- Memoized DAG Constant Dependency Collection ----
+
+# Collect every distinct Lean constant name referenced anywhere
+# inside the hash-consed expression DAG rooted at `root-index`
+# in O(V + E) using an explicit stack and visited hash.
+task collect-expr-constants
+  take environment, like lean-export-env
+  take root-index, like number
+  like list, like text
+
+  flex constants, like list, like text
+    make list
+
+  flex seen-names
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex visited-exprs
+    like hash
+      like text
+      like boolean
+    make hash
+
+  flex worklist, like list, like number
+    make list
+
+  worklist.push(root-index)
+
+  walk case, is-above(worklist.length, 0)
+    firm current-index, worklist.pop()
+    firm key, '{current-index}'
+
+    case visited-exprs.has(key)
+      turn next
+
+    visited-exprs.set(key, true)
+
+    case not(environment.exprs.has(key))
+      turn next
+
+    firm node, environment.exprs.get(key)
+
+    sift node
+      case lean-expr-constant
+        take name-index
+
+        firm constant-name, resolve-lean-name-text(environment, name-index)
+
+        case and(is-unequal(constant-name, ''), not(seen-names.has(constant-name)))
+          seen-names.set(constant-name, true)
+          constants.push(constant-name)
+      case lean-expr-application
+        take function-index
+        take argument-index
+
+        worklist.push(argument-index)
+        worklist.push(function-index)
+      case lean-expr-lambda
+        take binder-type-index
+        take body-index
+
+        worklist.push(body-index)
+        worklist.push(binder-type-index)
+      case lean-expr-forall
+        take binder-type-index
+        take body-index
+
+        worklist.push(body-index)
+        worklist.push(binder-type-index)
+      case lean-expr-let
+        take binder-type-index
+        take value-index
+        take body-index
+
+        worklist.push(body-index)
+        worklist.push(value-index)
+        worklist.push(binder-type-index)
+      case lean-expr-projection
+        take type-name-index
+        take structure-index
+
+        firm type-name, resolve-lean-name-text(environment, type-name-index)
+
+        case and(is-unequal(type-name, ''), not(seen-names.has(type-name)))
+          seen-names.set(type-name, true)
+          constants.push(type-name)
+
+        worklist.push(structure-index)
+      case lean-expr-metadata
+        take expression-index
+
+        worklist.push(expression-index)
+      miss
+        true
+
+  back constants
+
+task merge-constant-lists
+  mark private
+  take left, like list, like text
+  take right, like list, like text
+  like list, like text
+
+  flex merged, like list, like text
+    make list
+
+  walk left
+    take item
+
+    push-unique-text(merged, item)
+
+  walk right
+    take item
+
+    push-unique-text(merged, item)
+
+  back merged
+
+# Compute the transitive axiom mask for a declaration whose
+# direct dependencies are `dependencies`, using the running
+# table `axiom-table` of previously translated declarations plus
+# direct recognition of built-in Lean axioms (`propext`,
+# `Classical.choice`, `Quot.sound`, `sorryAx`).
+task compute-transitive-axioms
+  take dependencies, like list, like text
+  take axiom-table
+    like hash
+      like text
+      like lean-axiom-mask
+  take seed-mask, like lean-axiom-mask
+  like lean-axiom-mask
+
+  flex mask, seed-mask
+
+  walk dependencies
+    take dependency-name
+
+    fork
+      case axiom-table.has(dependency-name)
+        save mask, axiom-mask-union(mask, axiom-table.get(dependency-name))
+      case is-equal(dependency-name, 'propext')
+        save mask, axiom-mask-union(mask, axiom-mask-from-name('propext'))
+      case is-equal(dependency-name, 'Classical.choice')
+        save mask, axiom-mask-union(mask, axiom-mask-from-name('Classical.choice'))
+      case is-equal(dependency-name, 'Quot.sound')
+        save mask, axiom-mask-union(mask, axiom-mask-from-name('Quot.sound'))
+      case is-equal(dependency-name, 'sorryAx')
+        save mask, axiom-mask-union(mask, axiom-mask-from-name('sorryAx'))
+      miss
+        true
+
+  back mask
+
+# Enforce translation policy against disallowed axioms
+# (`sorryAx` or `Classical.choice`).
+task enforce-axiom-policy
+  mark private
+  take declaration-name, like text
+  take axioms, like lean-axiom-mask
+  take options, like term-translation-options
+  like void
+
+  case and(options.reject-sorry, axioms.uses-sorry)
+    raise-lean-axiom-rejected
+      bind declaration-name, declaration-name
+      bind axiom-name, 'sorryAx'
+
+  case and(options.reject-classical, axioms.uses-classical-choice)
+    raise-lean-axiom-rejected
+      bind declaration-name, declaration-name
+      bind axiom-name, 'Classical.choice'
+
+# ---- Kernel Expr -> Term 4.0 Expression / Math Renderer ----
+
+task lookup-bound-variable
+  mark private
+  take binder-stack, like list, like text
+  take de-bruijn-index, like number
+  like text
+
+  firm depth, binder-stack.length
+
+  case or(is-below(de-bruijn-index, 0), is-minimum(de-bruijn-index, depth))
+    back 'var-{de-bruijn-index}'
+
+  firm slot, subtract(subtract(depth, 1), de-bruijn-index)
+
+  back binder-stack.get(slot)
+
+task render-expr-bounded
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  take binder-stack, like list, like text
+  take math-mode, like boolean
+  take remaining-depth, like number
+  like text
+
+  case is-maximum(remaining-depth, 0)
+    back 'term-value'
+
+  firm clean-index, unwrap-metadata-expr(environment, expr-index)
+
+  case not(environment.exprs.has('{clean-index}'))
+    back 'term-value'
+
+  firm node, environment.exprs.get('{clean-index}')
+  firm next-depth, subtract(remaining-depth, 1)
+
+  sift node
+    case lean-expr-bound-variable
+      take index, name bvar-index
+
+      back lookup-bound-variable(binder-stack, bvar-index)
+    case lean-expr-sort
+      take level-index
+
+      case is-equal(level-index, 0)
+        back 'proposition'
+
+      back 'type'
+    case lean-expr-natural-literal
+      take digits
+
+      back digits
+    case lean-expr-string-literal
+      take text-value
+
+      back '\'{text-value}\''
+    case lean-expr-constant
+      take name-index
+
+      firm lean-name, resolve-lean-name-text(environment, name-index)
+
+      sift lookup-lean-concept-alignment(lean-name)
+        case some
+          take value, name aligned
+
+          case and(math-mode, is-unequal(aligned.math-operator, ''))
+            back aligned.math-operator
+
+          back aligned.term-name
+        case none
+          back lean-identifier-to-term-name(lean-name)
+    case lean-expr-projection
+      take field-index
+      take structure-index
+
+      firm base-text
+        render-expr-bounded
+          bind environment, environment
+          bind expr-index, structure-index
+          bind binder-stack, binder-stack
+          bind math-mode, math-mode
+          bind remaining-depth, next-depth
+
+      back '{base-text}.field-{field-index}'
+    case lean-expr-let
+      take binder-name-index
+      take value-index
+      take body-index
+
+      firm local-name
+        lean-binder-to-term-name(resolve-lean-name-text(environment, binder-name-index))
+      firm next-stack, clone-text-list-with(binder-stack, local-name)
+
+      firm value-text
+        render-expr-bounded
+          bind environment, environment
+          bind expr-index, value-index
+          bind binder-stack, binder-stack
+          bind math-mode, math-mode
+          bind remaining-depth, next-depth
+
+      firm body-text
+        render-expr-bounded
+          bind environment, environment
+          bind expr-index, body-index
+          bind binder-stack, next-stack
+          bind math-mode, math-mode
+          bind remaining-depth, next-depth
+
+      back '({local-name} := {value-text}; {body-text})'
+    case lean-expr-lambda
+      take binder-name-index
+      take body-index
+
+      firm local-name
+        lean-binder-to-term-name(resolve-lean-name-text(environment, binder-name-index))
+      firm next-stack, clone-text-list-with(binder-stack, local-name)
+
+      back
+        render-expr-bounded
+          bind environment, environment
+          bind expr-index, body-index
+          bind binder-stack, next-stack
+          bind math-mode, math-mode
+          bind remaining-depth, next-depth
+    case lean-expr-forall
+      take binder-name-index
+      take binder-type-index
+      take body-index
+
+      firm param-name
+        lean-binder-to-term-name(resolve-lean-name-text(environment, binder-name-index))
+
+      firm domain-text
+        render-expr-bounded
+          bind environment, environment
+          bind expr-index, binder-type-index
+          bind binder-stack, binder-stack
+          bind math-mode, math-mode
+          bind remaining-depth, next-depth
+
+      firm next-stack, clone-text-list-with(binder-stack, param-name)
+
+      firm codomain-text
+        render-expr-bounded
+          bind environment, environment
+          bind expr-index, body-index
+          bind binder-stack, next-stack
+          bind math-mode, math-mode
+          bind remaining-depth, next-depth
+
+      case math-mode
+        back '({domain-text} -> {codomain-text})'
+
+      back 'task'
+    case lean-expr-application
+      firm flat, flatten-application-chain(environment, clean-index)
+      firm head-name, expr-constant-name(environment, flat.head-index)
+      firm argument-count, flat.arguments.length
+
+      # Binary arithmetic and relation patterns (`Eq`, `Ne`,
+      # `And`, `Or`, `Iff`, `HAdd.hAdd`, `Nat.add`, `LT.lt`, ...).
+      sift lookup-lean-concept-alignment(head-name)
+        case some
+          take value, name aligned
+
+          case and(aligned.is-infix-math, is-minimum(argument-count, 2))
+            firm left-index, flat.arguments.get(subtract(argument-count, 2))
+            firm right-index, flat.arguments.get(subtract(argument-count, 1))
+
+            firm left-text
+              render-expr-bounded
+                bind environment, environment
+                bind expr-index, left-index
+                bind binder-stack, binder-stack
+                bind math-mode, math-mode
+                bind remaining-depth, next-depth
+
+            firm right-text
+              render-expr-bounded
+                bind environment, environment
+                bind expr-index, right-index
+                bind binder-stack, binder-stack
+                bind math-mode, math-mode
+                bind remaining-depth, next-depth
+
+            case math-mode
+              back '({left-text} {aligned.math-operator} {right-text})'
+
+            back '{aligned.term-name}({left-text}, {right-text})'
+
+          case and(is-equal(head-name, 'Nat.succ'), is-equal(argument-count, 1))
+            firm inner-text
+              render-expr-bounded
+                bind environment, environment
+                bind expr-index, flat.arguments.get(0)
+                bind binder-stack, binder-stack
+                bind math-mode, math-mode
+                bind remaining-depth, next-depth
+
+            case math-mode
+              back '({inner-text} + 1)'
+
+            back 'next({inner-text})'
+
+          case and(is-equal(head-name, 'Not'), is-equal(argument-count, 1))
+            firm inner-text
+              render-expr-bounded
+                bind environment, environment
+                bind expr-index, flat.arguments.get(0)
+                bind binder-stack, binder-stack
+                bind math-mode, math-mode
+                bind remaining-depth, next-depth
+
+            case math-mode
+              back 'not ({inner-text})'
+
+            back 'not({inner-text})'
+        case none
+          true
+
+      # Generic type constructor or function application.
+      firm head-text
+        render-expr-bounded
+          bind environment, environment
+          bind expr-index, flat.head-index
+          bind binder-stack, binder-stack
+          bind math-mode, math-mode
+          bind remaining-depth, next-depth
+
+      flex rendered-arguments, like list, like text
+        make list
+
+      walk flat.arguments
+        take argument-index
+
+        rendered-arguments.push
+          render-expr-bounded
+            bind environment, environment
+            bind expr-index, argument-index
+            bind binder-stack, binder-stack
+            bind math-mode, math-mode
+            bind remaining-depth, next-depth
+
+      case is-equal(rendered-arguments.length, 0)
+        back head-text
+
+      firm joined-arguments, rendered-arguments.join(', ')
+
+      back '{head-text}({joined-arguments})'
+    miss
+      back 'term-value'
+
+# Render a Lean type expression into Term 4.0 `like <type>` form.
+task render-lean-type-text
+  take environment, like lean-export-env
+  take expr-index, like number
+  take binder-stack, like list, like text
+  like text
+
+  firm flat, flatten-application-chain(environment, expr-index)
+  firm head-name, expr-constant-name(environment, flat.head-index)
+
+  case and(is-equal(head-name, 'List'), is-equal(flat.arguments.length, 1))
+    firm element-type
+      render-lean-type-text
+        bind environment, environment
+        bind expr-index, flat.arguments.get(0)
+        bind binder-stack, binder-stack
+
+    back 'list, like {element-type}'
+
+  case and(is-equal(head-name, 'Option'), is-equal(flat.arguments.length, 1))
+    firm element-type
+      render-lean-type-text
+        bind environment, environment
+        bind expr-index, flat.arguments.get(0)
+        bind binder-stack, binder-stack
+
+    back 'maybe, like {element-type}'
+
+  back
+    render-expr-bounded
+      bind environment, environment
+      bind expr-index, expr-index
+      bind binder-stack, binder-stack
+      bind math-mode, false
+      bind remaining-depth, 64
+
+# Render a Lean proposition (`Eq`, `And`, `Or`, `Not`, `Iff`,
+# `LT.lt`, `LE.le`, ...) cleanly for `hold math ...` or `hold ...`.
+task decode-lean-proposition
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  take binder-stack, like list, like text
+  like decoded-proposition
+
+  firm flat, flatten-application-chain(environment, expr-index)
+  firm head-name, expr-constant-name(environment, flat.head-index)
+  firm argument-count, flat.arguments.length
+
+  sift lookup-lean-concept-alignment(head-name)
+    case some
+      take value, name aligned
+
+      case and(aligned.is-infix-math, is-minimum(argument-count, 2))
+        firm left-index, flat.arguments.get(subtract(argument-count, 2))
+        firm right-index, flat.arguments.get(subtract(argument-count, 1))
+
+        firm left-text
+          render-expr-bounded
+            bind environment, environment
+            bind expr-index, left-index
+            bind binder-stack, binder-stack
+            bind math-mode, true
+            bind remaining-depth, 64
+
+        firm right-text
+          render-expr-bounded
+            bind environment, environment
+            bind expr-index, right-index
+            bind binder-stack, binder-stack
+            bind math-mode, true
+            bind remaining-depth, 64
+
+        back
+          make decoded-proposition
+            bind text-value, '{left-text} {aligned.math-operator} {right-text}'
+            bind is-math, true
+
+      case and(is-equal(head-name, 'Not'), is-equal(argument-count, 1))
+        firm inner-text
+          render-expr-bounded
+            bind environment, environment
+            bind expr-index, flat.arguments.get(0)
+            bind binder-stack, binder-stack
+            bind math-mode, true
+            bind remaining-depth, 64
+
+        back
+          make decoded-proposition
+            bind text-value, 'not ({inner-text})'
+            bind is-math, true
+    case none
+      true
+
+  firm rendered
+    render-expr-bounded
+      bind environment, environment
+      bind expr-index, expr-index
+      bind binder-stack, binder-stack
+      bind math-mode, false
+      bind remaining-depth, 64
+
+  back
+    make decoded-proposition
+      bind text-value, rendered
+      bind is-math, false
+
+# ---- Binder Unpeeling & Proof-Term Replay Analysis ----
+
+task unpeel-forall-binders
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  like unpeeled-forall
+
+  flex type-parameters, like list, like text
+    make list
+
+  flex parameters, like list, like term-parameter-output
+    make list
+
+  flex hypotheses, like list, like term-parameter-output
+    make list
+
+  flex binder-stack, like list, like text
+    make list
+
+  flex cursor, unwrap-metadata-expr(environment, expr-index)
+  flex steps, 0
+  flex done, false
+
+  walk case, and(not(done), is-below(steps, 128))
+    fork
+      case environment.exprs.has('{cursor}')
+        firm node, environment.exprs.get('{cursor}')
+
+        sift node
+          case lean-expr-forall
+            take binder-name-index
+            take binder-type-index
+            take body-index
+            take binder-kind
+
+            firm raw-name, resolve-lean-name-text(environment, binder-name-index)
+            firm term-name, lean-binder-to-term-name(raw-name)
+            firm implicit, is-binder-implicit(binder-kind)
+
+            fork
+              case is-expr-sort-universe(environment, binder-type-index)
+                push-unique-text(type-parameters, term-name)
+              case is-expr-proposition-type(environment, binder-type-index)
+                firm decoded
+                  decode-lean-proposition
+                    bind environment, environment
+                    bind expr-index, binder-type-index
+                    bind binder-stack, binder-stack
+
+                hypotheses.push
+                  make term-parameter-output
+                    bind name, term-name
+                    bind type-text, decoded.text-value
+                    bind is-implicit, implicit
+                    bind is-proposition, decoded.is-math
+              miss
+                firm type-text
+                  render-lean-type-text
+                    bind environment, environment
+                    bind expr-index, binder-type-index
+                    bind binder-stack, binder-stack
+
+                parameters.push
+                  make term-parameter-output
+                    bind name, term-name
+                    bind type-text, type-text
+                    bind is-implicit, implicit
+                    bind is-proposition, false
+
+            binder-stack.push(term-name)
+            save cursor, unwrap-metadata-expr(environment, body-index)
+          miss
+            save done, true
+      miss
+        save done, true
+
+    save steps, add(steps, 1)
+
+  back
+    make unpeeled-forall
+      bind type-parameters, type-parameters
+      bind parameters, parameters
+      bind hypotheses, hypotheses
+      bind binder-stack, binder-stack
+      bind conclusion-index, cursor
+
+task unpeel-lambda-binders
+  mark private
+  take environment, like lean-export-env
+  take expr-index, like number
+  like unpeeled-lambda
+
+  flex type-parameters, like list, like text
+    make list
+
+  flex parameters, like list, like term-parameter-output
+    make list
+
+  flex binder-stack, like list, like text
+    make list
+
+  flex cursor, unwrap-metadata-expr(environment, expr-index)
+  flex steps, 0
+  flex done, false
+
+  walk case, and(not(done), is-below(steps, 128))
+    fork
+      case environment.exprs.has('{cursor}')
+        firm node, environment.exprs.get('{cursor}')
+
+        sift node
+          case lean-expr-lambda
+            take binder-name-index
+            take binder-type-index
+            take body-index
+            take binder-kind
+
+            firm raw-name, resolve-lean-name-text(environment, binder-name-index)
+            firm term-name, lean-binder-to-term-name(raw-name)
+            firm implicit, is-binder-implicit(binder-kind)
+
+            fork
+              case is-expr-sort-universe(environment, binder-type-index)
+                push-unique-text(type-parameters, term-name)
+              miss
+                firm type-text
+                  render-lean-type-text
+                    bind environment, environment
+                    bind expr-index, binder-type-index
+                    bind binder-stack, binder-stack
+
+                parameters.push
+                  make term-parameter-output
+                    bind name, term-name
+                    bind type-text, type-text
+                    bind is-implicit, implicit
+                    bind is-proposition, false
+
+            binder-stack.push(term-name)
+            save cursor, unwrap-metadata-expr(environment, body-index)
+          miss
+            save done, true
+      miss
+        save done, true
+
+    save steps, add(steps, 1)
+
+  back
+    make unpeeled-lambda
+      bind type-parameters, type-parameters
+      bind parameters, parameters
+      bind binder-stack, binder-stack
+      bind body-index, cursor
+
+form analyzed-proof-term
+  link route, like term-port-route
+  link steps, like list, like text
+
+# Analyze a Lean 4 kernel proof term (`value-index`) to decide
+# whether it replays directly into Term 4.0 proof tactics
+# (`same` for `Eq.refl`/`rfl`, `back <hyp>` for direct
+# assumption, `cite <lemma>` for direct theorem application) or
+# must stay honestly classified as `route-imported`.
+task analyze-kernel-proof-term
+  mark private
+  take environment, like lean-export-env
+  take value-index, like number
+  take axioms, like lean-axiom-mask
+  like analyzed-proof-term
+
+  flex steps, like list, like text
+    make list
+
+  case axioms.uses-sorry
+    back
+      make analyzed-proof-term
+        bind route, make term-port-route.route-imported
+        bind steps, steps
+
+  firm unpeeled, unpeel-lambda-binders(environment, value-index)
+  firm body-index, unwrap-metadata-expr(environment, unpeeled.body-index)
+
+  case not(environment.exprs.has('{body-index}'))
+    back
+      make analyzed-proof-term
+        bind route, make term-port-route.route-imported
+        bind steps, steps
+
+  firm body-node, environment.exprs.get('{body-index}')
+
+  sift body-node
+    case lean-expr-bound-variable
+      take index, name bvar-index
+
+      firm assumption-name, lookup-bound-variable(unpeeled.binder-stack, bvar-index)
+
+      steps.push('back {assumption-name}')
+
+      back
+        make analyzed-proof-term
+          bind route, make term-port-route.route-replayed
+          bind steps, steps
+    miss
+      true
+
+  firm flat, flatten-application-chain(environment, body-index)
+  firm head-name, expr-constant-name(environment, flat.head-index)
+
+  fork
+    case or(is-equal(head-name, 'Eq.refl'), is-equal(head-name, 'rfl'))
+      steps.push('same')
+
+      back
+        make analyzed-proof-term
+          bind route, make term-port-route.route-replayed
+          bind steps, steps
+    case is-equal(head-name, 'True.intro')
+      steps.push('decide')
+
+      back
+        make analyzed-proof-term
+          bind route, make term-port-route.route-replayed
+          bind steps, steps
+    case is-equal(head-name, 'Eq.symm')
+      steps.push('flip')
+
+      back
+        make analyzed-proof-term
+          bind route, make term-port-route.route-replayed
+          bind steps, steps
+    case is-equal(head-name, 'Eq.trans')
+      steps.push('step')
+
+      back
+        make analyzed-proof-term
+          bind route, make term-port-route.route-replayed
+          bind steps, steps
+    case is-equal(head-name, 'And.intro')
+      steps.push('split')
+
+      back
+        make analyzed-proof-term
+          bind route, make term-port-route.route-replayed
+          bind steps, steps
+    miss
+      back
+        make analyzed-proof-term
+          bind route, make term-port-route.route-imported
+          bind steps, steps
+
+# ---- Declaration Translators ----
+
+task collect-aligned-imports
+  mark private
+  take dependencies, like list, like text
+  take imports, like list, like text
+  like void
+
+  walk dependencies
+    take dependency-name
+
+    sift lookup-lean-concept-alignment(dependency-name)
+      case some
+        take value, name aligned
+
+        push-unique-text(imports, aligned.term-module)
+      case none
+        true
+
+task translate-inductive-declaration
+  mark private
+  take environment, like lean-export-env
+  take types, like list, like lean-inductive-value
+  take constructors, like list, like lean-constructor-value
+  take provenance, like lean-provenance
+  take options, like term-translation-options
+  take axiom-table
+    like hash
+      like text
+      like lean-axiom-mask
+  take forms-out, like list, like term-form-output
+  take imports-out, like list, like text
+  like void
+
+  walk types
+    take inductive-value
+
+    firm lean-name, resolve-lean-name-text(environment, inductive-value.name-index)
+
+    case and(options.reject-unsafe, inductive-value.is-unsafe)
+      raise-lean-unsupported-construct
+        bind declaration-name, lean-name
+        bind construct-kind, 'unsafe-inductive'
+        bind detail, 'unsafe inductive types are rejected by policy'
+
+    firm unpeeled, unpeel-forall-binders(environment, inductive-value.type-index)
+    flex dependencies, collect-expr-constants(environment, inductive-value.type-index)
+
+    flex type-parameters, like list, like text
+      make list
+
+    walk unpeeled.type-parameters
+      take type-param
+
+      push-unique-text(type-parameters, type-param)
+
+    flex cases, like list, like term-case-output
+      make list
+
+    walk constructors
+      take ctor-value
+
+      case is-unequal(ctor-value.inductive-name-index, inductive-value.name-index)
+        turn next
+
+      firm ctor-lean-name, resolve-lean-name-text(environment, ctor-value.name-index)
+      firm ctor-mapped, map-lean-symbol(ctor-lean-name)
+      firm ctor-unpeeled, unpeel-forall-binders(environment, ctor-value.type-index)
+      firm ctor-deps, collect-expr-constants(environment, ctor-value.type-index)
+
+      save dependencies, merge-constant-lists(dependencies, ctor-deps)
+
+      # Skip leading inductive type parameters to keep only actual
+      # constructor payload fields.
+      flex fields, like list, like term-parameter-output
+        make list
+
+      firm value-param-skip
+        subtract(ctor-value.parameter-count, ctor-unpeeled.type-parameters.length)
+
+      flex parameter-index, 0
+
+      walk ctor-unpeeled.parameters
+        take parameter
+
+        firm is-payload-field
+          and
+            is-minimum(parameter-index, value-param-skip)
+            not(parameter.is-implicit)
+
+        case is-payload-field
+          fields.push(parameter)
+
+        save parameter-index, add(parameter-index, 1)
+
+      cases.push
+        make term-case-output
+          bind name, ctor-mapped.local-name
+          bind lean-name, ctor-lean-name
+          bind fields, fields
+
+    firm is-structure, is-equal(cases.length, 1)
+
+    flex structure-fields, like list, like term-parameter-output
+      make list
+
+    case is-structure
+      firm sole-case, cases.get(0)
+
+      walk sole-case.fields
+        take field
+
+        structure-fields.push(field)
+
+    firm axioms
+      compute-transitive-axioms
+        bind dependencies, dependencies
+        bind axiom-table, axiom-table
+        bind seed-mask, empty-lean-axiom-mask()
+
+    enforce-axiom-policy
+      bind declaration-name, lean-name
+      bind axioms, axioms
+      bind options, options
+
+    axiom-table.set(lean-name, axioms)
+
+    walk constructors
+      take ctor-value
+
+      case is-equal(ctor-value.inductive-name-index, inductive-value.name-index)
+        firm ctor-lean-name, resolve-lean-name-text(environment, ctor-value.name-index)
+
+        axiom-table.set(ctor-lean-name, axioms)
+
+    collect-aligned-imports(dependencies, imports-out)
+
+    forms-out.push
+      make term-form-output
+        bind name, lean-identifier-to-term-name(lean-name)
+        bind lean-name, lean-name
+        bind type-parameters, type-parameters
+        bind fields, structure-fields
+        bind cases, cases
+        bind is-recursive, inductive-value.is-recursive
+        bind is-structure, is-structure
+        bind dependencies, dependencies
+        bind axioms, axioms
+        bind axioms-label, format-lean-axiom-mask(axioms)
+        bind provenance, provenance
+
+# ---- Public Kernel Environment Translator ----
+
+# Translate a verified `lean-export-env` into a complete
+# `term-module-output` with exact transitive axiom tracking,
+# honest route classification, and verbatim provenance.
+task translate-lean-export-env-with-options
+  take environment, like lean-export-env
+  take options, like term-translation-options
+  like term-module-output
+
+  firm provenance, merge-provenance(environment.provenance, options)
+  firm module-path, lean-module-to-term-path(options.module-name)
+
+  flex imports, like list, like text
+    make list
+
+  flex forms, like list, like term-form-output
+    make list
+
+  flex tasks, like list, like term-task-output
+    make list
+
+  flex rules, like list, like term-rule-output
+    make list
+
+  flex axiom-table
+    like hash
+      like text
+      like lean-axiom-mask
+    make hash
+
+  flex axiom-count, 0
+  flex replayed-count, 0
+  flex reproved-count, 0
+  flex imported-count, 0
+  flex module-axioms, empty-lean-axiom-mask()
+
+  walk environment.decls
+    take declaration
+
+    sift declaration
+      case lean-decl-axiom
+        take name-index
+        take type-index
+        take is-unsafe
+
+        firm lean-name, resolve-lean-name-text(environment, name-index)
+
+        case and(options.reject-unsafe, is-unsafe)
+          raise-lean-unsupported-construct
+            bind declaration-name, lean-name
+            bind construct-kind, 'unsafe-axiom'
+            bind detail, 'unsafe axioms are rejected by policy'
+
+        firm dependencies, collect-expr-constants(environment, type-index)
+        firm self-mask, axiom-mask-from-name(lean-name)
+
+        firm axioms
+          compute-transitive-axioms
+            bind dependencies, dependencies
+            bind axiom-table, axiom-table
+            bind seed-mask, self-mask
+
+        enforce-axiom-policy
+          bind declaration-name, lean-name
+          bind axioms, axioms
+          bind options, options
+
+        axiom-table.set(lean-name, axioms)
+        save module-axioms, axiom-mask-union(module-axioms, axioms)
+        collect-aligned-imports(dependencies, imports)
+
+        firm unpeeled, unpeel-forall-binders(environment, type-index)
+
+        firm conclusion
+          decode-lean-proposition
+            bind environment, environment
+            bind expr-index, unpeeled.conclusion-index
+            bind binder-stack, unpeeled.binder-stack
+
+        flex empty-steps, like list, like text
+          make list
+
+        firm route, make term-port-route.route-replayed
+
+        rules.push
+          make term-rule-output
+            bind name, lean-identifier-to-term-name(lean-name)
+            bind lean-name, lean-name
+            bind type-parameters, unpeeled.type-parameters
+            bind parameters, unpeeled.parameters
+            bind hypotheses, unpeeled.hypotheses
+            bind conclusion, conclusion.text-value
+            bind conclusion-is-math, conclusion.is-math
+            bind proof-steps, empty-steps
+            bind is-axiom, true
+            bind route, route
+            bind route-label, 'axiom'
+            bind dependencies, dependencies
+            bind axioms, axioms
+            bind axioms-label, format-lean-axiom-mask(axioms)
+            bind provenance, provenance
+            bind is-negative-control, false
+            bind perturbation-kind, ''
+
+        save axiom-count, add(axiom-count, 1)
+      case lean-decl-quotient
+        take name-index
+        take type-index
+        take kind
+
+        firm lean-name, resolve-lean-name-text(environment, name-index)
+        firm dependencies, collect-expr-constants(environment, type-index)
+
+        firm seed-mask
+          sift kind
+            case lean-quotient-induction
+              axiom-mask-from-name('Quot.sound')
+            miss
+              empty-lean-axiom-mask()
+
+        firm axioms
+          compute-transitive-axioms
+            bind dependencies, dependencies
+            bind axiom-table, axiom-table
+            bind seed-mask, seed-mask
+
+        axiom-table.set(lean-name, axioms)
+        save module-axioms, axiom-mask-union(module-axioms, axioms)
+        collect-aligned-imports(dependencies, imports)
+
+        firm unpeeled, unpeel-forall-binders(environment, type-index)
+
+        firm conclusion
+          decode-lean-proposition
+            bind environment, environment
+            bind expr-index, unpeeled.conclusion-index
+            bind binder-stack, unpeeled.binder-stack
+
+        flex empty-steps, like list, like text
+          make list
+
+        firm route, make term-port-route.route-replayed
+
+        rules.push
+          make term-rule-output
+            bind name, lean-identifier-to-term-name(lean-name)
+            bind lean-name, lean-name
+            bind type-parameters, unpeeled.type-parameters
+            bind parameters, unpeeled.parameters
+            bind hypotheses, unpeeled.hypotheses
+            bind conclusion, conclusion.text-value
+            bind conclusion-is-math, conclusion.is-math
+            bind proof-steps, empty-steps
+            bind is-axiom, true
+            bind route, route
+            bind route-label, 'axiom'
+            bind dependencies, dependencies
+            bind axioms, axioms
+            bind axioms-label, format-lean-axiom-mask(axioms)
+            bind provenance, provenance
+            bind is-negative-control, false
+            bind perturbation-kind, ''
+
+        save axiom-count, add(axiom-count, 1)
+      case lean-decl-inductive
+        take types
+        take constructors
+
+        translate-inductive-declaration
+          bind environment, environment
+          bind types, types
+          bind constructors, constructors
+          bind provenance, provenance
+          bind options, options
+          bind axiom-table, axiom-table
+          bind forms-out, forms
+          bind imports-out, imports
+      case lean-decl-definition
+        take name-index
+        take type-index
+        take value-index
+        take safety
+
+        firm lean-name, resolve-lean-name-text(environment, name-index)
+
+        sift safety
+          case lean-safety-unsafe
+            case options.reject-unsafe
+              raise-lean-unsupported-construct
+                bind declaration-name, lean-name
+                bind construct-kind, 'unsafe-definition'
+                bind detail, 'unsafe definitions are rejected by policy'
+          miss
+            true
+
+        firm type-deps, collect-expr-constants(environment, type-index)
+        firm value-deps, collect-expr-constants(environment, value-index)
+        firm dependencies, merge-constant-lists(type-deps, value-deps)
+
+        firm axioms
+          compute-transitive-axioms
+            bind dependencies, dependencies
+            bind axiom-table, axiom-table
+            bind seed-mask, empty-lean-axiom-mask()
+
+        enforce-axiom-policy
+          bind declaration-name, lean-name
+          bind axioms, axioms
+          bind options, options
+
+        axiom-table.set(lean-name, axioms)
+        save module-axioms, axiom-mask-union(module-axioms, axioms)
+
+        case and(options.skip-internal-helpers, is-internal-helper-name(lean-name))
+          turn next
+
+        collect-aligned-imports(dependencies, imports)
+
+        firm unpeeled-type, unpeel-forall-binders(environment, type-index)
+        firm unpeeled-value, unpeel-lambda-binders(environment, value-index)
+
+        firm return-type
+          render-lean-type-text
+            bind environment, environment
+            bind expr-index, unpeeled-type.conclusion-index
+            bind binder-stack, unpeeled-type.binder-stack
+
+        firm body-expression
+          render-expr-bounded
+            bind environment, environment
+            bind expr-index, unpeeled-value.body-index
+            bind binder-stack, unpeeled-value.binder-stack
+            bind math-mode, false
+            bind remaining-depth, 64
+
+        flex body-lines, like list, like text
+          make list
+
+        body-lines.push('back {body-expression}')
+
+        tasks.push
+          make term-task-output
+            bind name, lean-identifier-to-term-name(lean-name)
+            bind lean-name, lean-name
+            bind type-parameters, unpeeled-type.type-parameters
+            bind parameters, unpeeled-type.parameters
+            bind return-type, return-type
+            bind body-lines, body-lines
+            bind is-opaque, false
+            bind dependencies, dependencies
+            bind axioms, axioms
+            bind axioms-label, format-lean-axiom-mask(axioms)
+            bind provenance, provenance
+      case lean-decl-opaque
+        take name-index
+        take type-index
+        take value-index
+        take is-unsafe
+
+        firm lean-name, resolve-lean-name-text(environment, name-index)
+
+        case and(options.reject-unsafe, is-unsafe)
+          raise-lean-unsupported-construct
+            bind declaration-name, lean-name
+            bind construct-kind, 'unsafe-opaque'
+            bind detail, 'unsafe opaque declarations are rejected by policy'
+
+        firm type-deps, collect-expr-constants(environment, type-index)
+        firm value-deps, collect-expr-constants(environment, value-index)
+        firm dependencies, merge-constant-lists(type-deps, value-deps)
+
+        firm axioms
+          compute-transitive-axioms
+            bind dependencies, dependencies
+            bind axiom-table, axiom-table
+            bind seed-mask, empty-lean-axiom-mask()
+
+        enforce-axiom-policy
+          bind declaration-name, lean-name
+          bind axioms, axioms
+          bind options, options
+
+        axiom-table.set(lean-name, axioms)
+        save module-axioms, axiom-mask-union(module-axioms, axioms)
+        collect-aligned-imports(dependencies, imports)
+
+        firm unpeeled-type, unpeel-forall-binders(environment, type-index)
+
+        firm return-type
+          render-lean-type-text
+            bind environment, environment
+            bind expr-index, unpeeled-type.conclusion-index
+            bind binder-stack, unpeeled-type.binder-stack
+
+        flex body-lines, like list, like text
+          make list
+
+        body-lines.push('# opaque Lean value omitted')
+
+        tasks.push
+          make term-task-output
+            bind name, lean-identifier-to-term-name(lean-name)
+            bind lean-name, lean-name
+            bind type-parameters, unpeeled-type.type-parameters
+            bind parameters, unpeeled-type.parameters
+            bind return-type, return-type
+            bind body-lines, body-lines
+            bind is-opaque, true
+            bind dependencies, dependencies
+            bind axioms, axioms
+            bind axioms-label, format-lean-axiom-mask(axioms)
+            bind provenance, provenance
+      case lean-decl-theorem
+        take name-index
+        take type-index
+        take value-index
+
+        firm lean-name, resolve-lean-name-text(environment, name-index)
+        firm type-deps, collect-expr-constants(environment, type-index)
+        firm value-deps, collect-expr-constants(environment, value-index)
+        firm dependencies, merge-constant-lists(type-deps, value-deps)
+
+        firm axioms
+          compute-transitive-axioms
+            bind dependencies, dependencies
+            bind axiom-table, axiom-table
+            bind seed-mask, empty-lean-axiom-mask()
+
+        enforce-axiom-policy
+          bind declaration-name, lean-name
+          bind axioms, axioms
+          bind options, options
+
+        axiom-table.set(lean-name, axioms)
+        save module-axioms, axiom-mask-union(module-axioms, axioms)
+        collect-aligned-imports(dependencies, imports)
+
+        firm unpeeled, unpeel-forall-binders(environment, type-index)
+
+        firm conclusion
+          decode-lean-proposition
+            bind environment, environment
+            bind expr-index, unpeeled.conclusion-index
+            bind binder-stack, unpeeled.binder-stack
+
+        firm analyzed
+          analyze-kernel-proof-term
+            bind environment, environment
+            bind value-index, value-index
+            bind axioms, axioms
+
+        sift analyzed.route
+          case route-replayed
+            save replayed-count, add(replayed-count, 1)
+          case route-reproved
+            save reproved-count, add(reproved-count, 1)
+          case route-imported
+            save imported-count, add(imported-count, 1)
+
+        rules.push
+          make term-rule-output
+            bind name, lean-identifier-to-term-name(lean-name)
+            bind lean-name, lean-name
+            bind type-parameters, unpeeled.type-parameters
+            bind parameters, unpeeled.parameters
+            bind hypotheses, unpeeled.hypotheses
+            bind conclusion, conclusion.text-value
+            bind conclusion-is-math, conclusion.is-math
+            bind proof-steps, analyzed.steps
+            bind is-axiom, false
+            bind route, analyzed.route
+            bind route-label, port-route-to-text(analyzed.route)
+            bind dependencies, dependencies
+            bind axioms, axioms
+            bind axioms-label, format-lean-axiom-mask(axioms)
+            bind provenance, provenance
+            bind is-negative-control, false
+            bind perturbation-kind, ''
+      miss
+        true
+
+  firm total-declarations, add(add(forms.length, tasks.length), rules.length)
+
+  back
+    make term-module-output
+      bind module-path, module-path
+      bind provenance, provenance
+      bind imports, imports
+      bind forms, forms
+      bind tasks, tasks
+      bind rules, rules
+      bind total-declarations, total-declarations
+      bind axiom-count, axiom-count
+      bind replayed-count, replayed-count
+      bind reproved-count, reproved-count
+      bind imported-count, imported-count
+      bind module-axioms, module-axioms
+      bind module-axioms-label, format-lean-axiom-mask(module-axioms)
+
+# Translate a verified `lean-export-env` using default options.
+task translate-lean-export-env
+  take environment, like lean-export-env
+  like term-module-output
+
+  back
+    translate-lean-export-env-with-options
+      bind environment, environment
+      bind options, default-term-translation-options()
+
+# ---- Surface Lean Module Translator ----
+
+# Translate a decoupled `lean-surface-module` (for example from
+# a `.lean` surface grammar bridge) into a `term-module-output`.
+task translate-lean-surface-module
+  take surface-module, like lean-surface-module
+  take options, like term-translation-options
+  like term-module-output
+
+  firm provenance, merge-provenance(surface-module.provenance, options)
+  firm module-path, lean-module-to-term-path(surface-module.module-name)
+
+  flex imports, like list, like text
+    make list
+
+  flex forms, like list, like term-form-output
+    make list
+
+  flex tasks, like list, like term-task-output
+    make list
+
+  flex rules, like list, like term-rule-output
+    make list
+
+  flex axiom-count, 0
+  flex replayed-count, 0
+  flex reproved-count, 0
+  flex imported-count, 0
+  flex module-axioms, empty-lean-axiom-mask()
+
+  walk surface-module.declarations
+    take declaration
+
+    enforce-axiom-policy
+      bind declaration-name, declaration.name
+      bind axioms, declaration.axioms
+      bind options, options
+
+    save module-axioms, axiom-mask-union(module-axioms, declaration.axioms)
+    collect-aligned-imports(declaration.dependencies, imports)
+
+    flex value-parameters, like list, like term-parameter-output
+      make list
+
+    flex hypotheses, like list, like term-parameter-output
+      make list
+
+    walk declaration.parameters
+      take surface-param
+
+      firm mapped-param
+        make term-parameter-output
+          bind name, lean-binder-to-term-name(surface-param.name)
+          bind type-text, lean-identifier-to-term-name(surface-param.type-text)
+          bind is-implicit, surface-param.is-implicit
+          bind is-proposition, surface-param.is-proposition
+
+      fork
+        case surface-param.is-proposition
+          hypotheses.push(mapped-param)
+        miss
+          value-parameters.push(mapped-param)
+
+    sift declaration.kind
+      case surface-inductive
+        flex cases, like list, like term-case-output
+          make list
+
+        walk declaration.constructors
+          take ctor
+
+          flex ctor-fields, like list, like term-parameter-output
+            make list
+
+          walk ctor.fields
+            take field
+
+            ctor-fields.push
+              make term-parameter-output
+                bind name, lean-binder-to-term-name(field.name)
+                bind type-text, lean-identifier-to-term-name(field.type-text)
+                bind is-implicit, field.is-implicit
+                bind is-proposition, field.is-proposition
+
+          cases.push
+            make term-case-output
+              bind name, lean-identifier-to-term-name(ctor.name)
+              bind lean-name, ctor.name
+              bind fields, ctor-fields
+
+        flex empty-fields, like list, like term-parameter-output
+          make list
+
+        forms.push
+          make term-form-output
+            bind name, lean-identifier-to-term-name(declaration.name)
+            bind lean-name, declaration.name
+            bind type-parameters, declaration.type-parameters
+            bind fields, empty-fields
+            bind cases, cases
+            bind is-recursive, false
+            bind is-structure, false
+            bind dependencies, declaration.dependencies
+            bind axioms, declaration.axioms
+            bind axioms-label, format-lean-axiom-mask(declaration.axioms)
+            bind provenance, provenance
+      case surface-structure
+        flex empty-cases, like list, like term-case-output
+          make list
+
+        forms.push
+          make term-form-output
+            bind name, lean-identifier-to-term-name(declaration.name)
+            bind lean-name, declaration.name
+            bind type-parameters, declaration.type-parameters
+            bind fields, value-parameters
+            bind cases, empty-cases
+            bind is-recursive, false
+            bind is-structure, true
+            bind dependencies, declaration.dependencies
+            bind axioms, declaration.axioms
+            bind axioms-label, format-lean-axiom-mask(declaration.axioms)
+            bind provenance, provenance
+      case surface-definition
+        flex body-lines, like list, like text
+          make list
+
+        body-lines.push('back {declaration.body-text}')
+
+        tasks.push
+          make term-task-output
+            bind name, lean-identifier-to-term-name(declaration.name)
+            bind lean-name, declaration.name
+            bind type-parameters, declaration.type-parameters
+            bind parameters, value-parameters
+            bind return-type, lean-identifier-to-term-name(declaration.return-type)
+            bind body-lines, body-lines
+            bind is-opaque, false
+            bind dependencies, declaration.dependencies
+            bind axioms, declaration.axioms
+            bind axioms-label, format-lean-axiom-mask(declaration.axioms)
+            bind provenance, provenance
+      case surface-axiom
+        flex empty-steps, like list, like text
+          make list
+
+        firm route, make term-port-route.route-replayed
+
+        rules.push
+          make term-rule-output
+            bind name, lean-identifier-to-term-name(declaration.name)
+            bind lean-name, declaration.name
+            bind type-parameters, declaration.type-parameters
+            bind parameters, value-parameters
+            bind hypotheses, hypotheses
+            bind conclusion, declaration.return-type
+            bind conclusion-is-math, true
+            bind proof-steps, empty-steps
+            bind is-axiom, true
+            bind route, route
+            bind route-label, 'axiom'
+            bind dependencies, declaration.dependencies
+            bind axioms, declaration.axioms
+            bind axioms-label, format-lean-axiom-mask(declaration.axioms)
+            bind provenance, provenance
+            bind is-negative-control, false
+            bind perturbation-kind, ''
+
+        save axiom-count, add(axiom-count, 1)
+      case surface-theorem
+        flex proof-steps, like list, like text
+          make list
+
+        flex route, make term-port-route.route-imported
+
+        case is-equal(declaration.body-text.trim(), 'rfl')
+          proof-steps.push('same')
+          save route, make term-port-route.route-replayed
+          save replayed-count, add(replayed-count, 1)
+
+        case is-unequal(declaration.body-text.trim(), 'rfl')
+          save imported-count, add(imported-count, 1)
+
+        rules.push
+          make term-rule-output
+            bind name, lean-identifier-to-term-name(declaration.name)
+            bind lean-name, declaration.name
+            bind type-parameters, declaration.type-parameters
+            bind parameters, value-parameters
+            bind hypotheses, hypotheses
+            bind conclusion, declaration.return-type
+            bind conclusion-is-math, true
+            bind proof-steps, proof-steps
+            bind is-axiom, false
+            bind route, route
+            bind route-label, port-route-to-text(route)
+            bind dependencies, declaration.dependencies
+            bind axioms, declaration.axioms
+            bind axioms-label, format-lean-axiom-mask(declaration.axioms)
+            bind provenance, provenance
+            bind is-negative-control, false
+            bind perturbation-kind, ''
+
+  firm total-declarations, add(add(forms.length, tasks.length), rules.length)
+
+  back
+    make term-module-output
+      bind module-path, module-path
+      bind provenance, provenance
+      bind imports, imports
+      bind forms, forms
+      bind tasks, tasks
+      bind rules, rules
+      bind total-declarations, total-declarations
+      bind axiom-count, axiom-count
+      bind replayed-count, replayed-count
+      bind reproved-count, reproved-count
+      bind imported-count, imported-count
+      bind module-axioms, module-axioms
+      bind module-axioms-label, format-lean-axiom-mask(module-axioms)

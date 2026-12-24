@@ -1,0 +1,526 @@
+# Dedicated Canvas 2D renderer underneath `@tool/display/view`.
+#
+# Compiles any generic `view-node` tree (via `compile-view-draw-list`) into a
+# typed `canvas-frame` of CanvasRenderingContext2D operations with AntV G-style
+# dirty-rectangle clipping support, plus a declarative `lace` emitter for
+# browser `<canvas>` / OffscreenCanvas execution and deterministic snapshots.
+mark stable
+
+load @fate/base/float
+  find round
+  find to-number
+
+load @fate/base/lace
+  find make-text-sink
+  find text-sink-value
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load ../view/renderer
+  find compile-view-draw-list
+  find draw-command
+
+load ../view/scene
+  find view-box
+  find view-color
+  find view-node
+  find view-paint
+  find view-stroke
+
+# Individual CanvasRenderingContext2D state/draw operations.
+form canvas-op
+  case canvas-save
+  case canvas-restore
+  case canvas-clear-rect
+    link x, like float
+    link y, like float
+    link width, like float
+    link height, like float
+  case canvas-clip-rect
+    link x, like float
+    link y, like float
+    link width, like float
+    link height, like float
+  case canvas-transform
+    link a, like float
+    link b, like float
+    link c, like float
+    link d, like float
+    link tx, like float
+    link ty, like float
+  case canvas-global-alpha
+    link alpha, like float
+  case canvas-fill-style
+    link style, like text
+  case canvas-stroke-style
+    link style, like text
+  case canvas-line-width
+    link width, like float
+  case canvas-line-cap
+    link cap, like text
+  case canvas-line-join
+    link join, like text
+  case canvas-fill-rect
+    link x, like float
+    link y, like float
+    link width, like float
+    link height, like float
+  case canvas-fill-round-rect
+    link x, like float
+    link y, like float
+    link width, like float
+    link height, like float
+    link radius, like float
+  case canvas-stroke-rect
+    link x, like float
+    link y, like float
+    link width, like float
+    link height, like float
+  case canvas-stroke-round-rect
+    link x, like float
+    link y, like float
+    link width, like float
+    link height, like float
+    link radius, like float
+  case canvas-fill-arc
+    link cx, like float
+    link cy, like float
+    link radius, like float
+  case canvas-stroke-arc
+    link cx, like float
+    link cy, like float
+    link radius, like float
+  case canvas-stroke-line
+    link x1, like float
+    link y1, like float
+    link x2, like float
+    link y2, like float
+  case canvas-fill-path
+    link data, like text
+  case canvas-stroke-path
+    link data, like text
+  case canvas-fill-text
+    link content, like text
+    link font, like text
+    link x, like float
+    link y, like float
+  case canvas-draw-image
+    link source, like text
+    link width, like float
+    link height, like float
+
+# Compiled Canvas 2D frame with optional dirty-rectangle clipping region.
+form canvas-frame
+  link width, like float
+  link height, like float
+  link pixel-ratio, like float
+    fall 1.0
+  link dirty-rect, like maybe, like view-box
+    fall make none
+  link ops, like list, like canvas-op
+
+task canvas-color-css, mark private
+  take value, like view-color
+  like text
+
+  firm red-byte, to-number(round(multiply(value.red, 255.0)))
+  firm green-byte, to-number(round(multiply(value.green, 255.0)))
+  firm blue-byte, to-number(round(multiply(value.blue, 255.0)))
+
+  case is-below(value.alpha, 0.999)
+    back 'rgba({red-byte}, {green-byte}, {blue-byte}, {value.alpha})'
+
+  back 'rgb({red-byte}, {green-byte}, {blue-byte})'
+
+task canvas-paint-style, mark private
+  take paint, like view-paint
+  like text
+
+  sift paint
+    case paint-none
+      back 'transparent'
+    case paint-solid
+      take color
+      back canvas-color-css(color)
+    case paint-linear-gradient
+      take angle-degrees
+      take start-color
+      take end-color
+      back canvas-color-css(start-color)
+
+task emit-stroke-setup, mark private
+  take stroke, like view-stroke
+  take ops, like list, like canvas-op
+
+  ops.push(make canvas-op.canvas-stroke-style, bind style, canvas-paint-style(stroke.paint))
+  ops.push(make canvas-op.canvas-line-width, bind width, stroke.width)
+  ops.push(make canvas-op.canvas-line-cap, bind cap, stroke.line-cap)
+  ops.push(make canvas-op.canvas-line-join, bind join, stroke.line-join)
+
+# Compile any generic `view-node` tree into a typed `canvas-frame` with optional dirty-rect clipping.
+task compile-canvas-frame
+  take root, like view-node
+  take width, like float
+  take height, like float
+  take pixel-ratio, like float
+    fall 1.0
+  take dirty-rect, like maybe, like view-box
+    fall make none
+  like canvas-frame
+
+  flex ops, make list
+
+  # Dirty-rectangle clip & clear (repaints only changed box when provided, full canvas otherwise)
+  sift dirty-rect
+    case some
+      take value, name region
+      ops.push(make canvas-op.canvas-save)
+      ops.push
+        make canvas-op.canvas-clip-rect
+          bind x, region.x
+          bind y, region.y
+          bind width, region.width
+          bind height, region.height
+      ops.push
+        make canvas-op.canvas-clear-rect
+          bind x, region.x
+          bind y, region.y
+          bind width, region.width
+          bind height, region.height
+    case none
+      ops.push
+        make canvas-op.canvas-clear-rect
+          bind x, 0.0
+          bind y, 0.0
+          bind width, width
+          bind height, height
+
+  firm draw-list, compile-view-draw-list(root)
+
+  walk draw-list
+    take command
+
+    sift command
+      case cmd-push-transform
+        take transform
+        ops.push(make canvas-op.canvas-save)
+        ops.push
+          make canvas-op.canvas-transform
+            bind a, transform.a
+            bind b, transform.b
+            bind c, transform.c
+            bind d, transform.d
+            bind tx, transform.tx
+            bind ty, transform.ty
+
+        case is-below(transform.opacity, 0.999)
+          ops.push(make canvas-op.canvas-global-alpha, bind alpha, transform.opacity)
+
+      case cmd-pop-transform
+        ops.push(make canvas-op.canvas-restore)
+
+      case cmd-push-clip
+        take box
+        ops.push(make canvas-op.canvas-save)
+        ops.push
+          make canvas-op.canvas-clip-rect
+            bind x, box.x
+            bind y, box.y
+            bind width, box.width
+            bind height, box.height
+
+      case cmd-pop-clip
+        ops.push(make canvas-op.canvas-restore)
+
+      case cmd-fill-rect
+        take x
+        take y
+        take width, name rectangle-width
+        take height, name rectangle-height
+        take radius
+        take paint
+
+        ops.push(make canvas-op.canvas-fill-style, bind style, canvas-paint-style(paint))
+
+        fork
+          case is-above(radius, 0.0)
+            ops.push
+              make canvas-op.canvas-fill-round-rect
+                bind x, x
+                bind y, y
+                bind width, rectangle-width
+                bind height, rectangle-height
+                bind radius, radius
+          miss
+            ops.push
+              make canvas-op.canvas-fill-rect
+                bind x, x
+                bind y, y
+                bind width, rectangle-width
+                bind height, rectangle-height
+
+      case cmd-stroke-rect
+        take x
+        take y
+        take width, name rectangle-width
+        take height, name rectangle-height
+        take radius
+        take stroke
+
+        emit-stroke-setup(stroke, ops)
+
+        fork
+          case is-above(radius, 0.0)
+            ops.push
+              make canvas-op.canvas-stroke-round-rect
+                bind x, x
+                bind y, y
+                bind width, rectangle-width
+                bind height, rectangle-height
+                bind radius, radius
+          miss
+            ops.push
+              make canvas-op.canvas-stroke-rect
+                bind x, x
+                bind y, y
+                bind width, rectangle-width
+                bind height, rectangle-height
+
+      case cmd-fill-circle
+        take cx
+        take cy
+        take radius
+        take paint
+
+        ops.push(make canvas-op.canvas-fill-style, bind style, canvas-paint-style(paint))
+        ops.push
+          make canvas-op.canvas-fill-arc
+            bind cx, cx
+            bind cy, cy
+            bind radius, radius
+
+      case cmd-stroke-circle
+        take cx
+        take cy
+        take radius
+        take stroke
+
+        emit-stroke-setup(stroke, ops)
+        ops.push
+          make canvas-op.canvas-stroke-arc
+            bind cx, cx
+            bind cy, cy
+            bind radius, radius
+
+      case cmd-draw-point
+        take x
+        take y
+        take z
+        take size
+        take paint
+
+        ops.push(make canvas-op.canvas-fill-style, bind style, canvas-paint-style(paint))
+        ops.push
+          make canvas-op.canvas-fill-arc
+            bind cx, x
+            bind cy, y
+            bind radius, size
+
+      case cmd-stroke-line
+        take x1
+        take y1
+        take x2
+        take y2
+        take stroke
+
+        emit-stroke-setup(stroke, ops)
+        ops.push
+          make canvas-op.canvas-stroke-line
+            bind x1, x1
+            bind y1, y1
+            bind x2, x2
+            bind y2, y2
+
+      case cmd-draw-path
+        take data
+        take fill
+        take stroke
+
+        ops.push(make canvas-op.canvas-fill-style, bind style, canvas-paint-style(fill))
+        ops.push(make canvas-op.canvas-fill-path, bind data, data)
+
+        case is-above(stroke.width, 0.0)
+          emit-stroke-setup(stroke, ops)
+          ops.push(make canvas-op.canvas-stroke-path, bind data, data)
+
+      case cmd-draw-text
+        take content
+        take font-family
+        take font-size
+        take font-weight
+        take paint
+
+        ops.push(make canvas-op.canvas-fill-style, bind style, canvas-paint-style(paint))
+        ops.push
+          make canvas-op.canvas-fill-text
+            bind content, content
+            bind font, '{font-weight} {font-size}px {font-family}'
+            bind x, 0.0
+            bind y, font-size
+
+      case cmd-draw-image
+        take source
+        take width, name image-width
+        take height, name image-height
+
+        ops.push
+          make canvas-op.canvas-draw-image
+            bind source, source
+            bind width, image-width
+            bind height, image-height
+
+      miss
+        firm ignored, 0
+
+  sift dirty-rect
+    case some
+      ops.push(make canvas-op.canvas-restore)
+    case none
+      firm nothing, 0
+
+  back
+    make canvas-frame
+      bind width, width
+      bind height, height
+      bind pixel-ratio, pixel-ratio
+      bind dirty-rect, dirty-rect
+      bind ops, ops
+
+# Format one `canvas-op` into its CanvasRenderingContext2D call line.
+task format-canvas-op, mark private
+  take op, like canvas-op
+  like text
+
+  sift op
+    case canvas-save
+      back 'context.save();'
+    case canvas-restore
+      back 'context.restore();'
+    case canvas-clear-rect
+      take x
+      take y
+      take width
+      take height
+      back 'context.clearRect({x}, {y}, {width}, {height});'
+    case canvas-clip-rect
+      take x
+      take y
+      take width
+      take height
+      back 'context.beginPath(); context.rect({x}, {y}, {width}, {height}); context.clip();'
+    case canvas-transform
+      take a
+      take b
+      take c
+      take d
+      take tx
+      take ty
+      back 'context.transform({a}, {b}, {c}, {d}, {tx}, {ty});'
+    case canvas-global-alpha
+      take alpha
+      back 'context.globalAlpha *= {alpha};'
+    case canvas-fill-style
+      take style
+      back 'context.fillStyle = "{style}";'
+    case canvas-stroke-style
+      take style
+      back 'context.strokeStyle = "{style}";'
+    case canvas-line-width
+      take width
+      back 'context.lineWidth = {width};'
+    case canvas-line-cap
+      take cap
+      back 'context.lineCap = "{cap}";'
+    case canvas-line-join
+      take join
+      back 'context.lineJoin = "{join}";'
+    case canvas-fill-rect
+      take x
+      take y
+      take width
+      take height
+      back 'context.fillRect({x}, {y}, {width}, {height});'
+    case canvas-fill-round-rect
+      take x
+      take y
+      take width
+      take height
+      take radius
+      back 'context.beginPath(); context.roundRect({x}, {y}, {width}, {height}, {radius}); context.fill();'
+    case canvas-stroke-rect
+      take x
+      take y
+      take width
+      take height
+      back 'context.strokeRect({x}, {y}, {width}, {height});'
+    case canvas-stroke-round-rect
+      take x
+      take y
+      take width
+      take height
+      take radius
+      back 'context.beginPath(); context.roundRect({x}, {y}, {width}, {height}, {radius}); context.stroke();'
+    case canvas-fill-arc
+      take cx
+      take cy
+      take radius
+      back 'context.beginPath(); context.arc({cx}, {cy}, {radius}, 0, Math.PI * 2); context.fill();'
+    case canvas-stroke-arc
+      take cx
+      take cy
+      take radius
+      back 'context.beginPath(); context.arc({cx}, {cy}, {radius}, 0, Math.PI * 2); context.stroke();'
+    case canvas-stroke-line
+      take x1
+      take y1
+      take x2
+      take y2
+      back 'context.beginPath(); context.moveTo({x1}, {y1}); context.lineTo({x2}, {y2}); context.stroke();'
+    case canvas-fill-path
+      take data
+      back 'context.fill(new Path2D("{data}"));'
+    case canvas-stroke-path
+      take data
+      back 'context.stroke(new Path2D("{data}"));'
+    case canvas-fill-text
+      take content
+      take font
+      take x
+      take y
+      back 'context.font = "{font}"; context.fillText("{content}", {x}, {y});'
+    case canvas-draw-image
+      take source
+      take width
+      take height
+      back 'context.drawImage(images["{source}"], 0, 0, {width}, {height});'
+
+# Declarative `lace` emitter streaming CanvasRenderingContext2D calls from a `canvas-frame`.
+lace canvas-frame-script
+  take frame, like canvas-frame
+
+  walk frame.ops
+    take op
+    firm rendered, format-canvas-op(op)
+    '{rendered}'
+    line
+
+# Serialize a compiled `canvas-frame` into deterministic Canvas 2D commands via `lace`.
+task render-canvas-script
+  take frame, like canvas-frame
+  like text
+
+  back lace canvas-frame-script(frame)

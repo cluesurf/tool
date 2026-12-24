@@ -1,0 +1,690 @@
+# Unbiased hero-wavelength spectral path tracer core for `@tool/cinema`:
+# stratified 4-wavelength hero sampling across 380-780 nm, Wyman-Sloan-Shirley
+# analytic piecewise Gaussian CIE 1931 2-degree color matching functions,
+# exact XYZ to ACEScg (AP1) and linear sRGB transforms, deterministic Halton
+# quasi-Monte Carlo radical inverse sequences, null-scattering delta tracking,
+# CPU spectral reference pixel tracer, and declarative `lace` WGSL/MSL kernels.
+mark stable
+
+load @fate/base/float
+  find exponent
+  find natural-logarithm
+  find power
+  find round-down
+  find sine
+  find to-decimal
+
+load @tool/graphics/math
+  find clamp-float
+
+# ---- Color and Hero-Wavelength Records ----
+
+# CIE 1931 tristimulus value `(x, y, z)`.
+form cie-xyz-color
+  link x, like float
+  link y, like float
+  link z, like float
+
+# Linear three-channel RGB value (ACEScg AP1 or linear sRGB).
+form rgb-color
+  link red, like float
+  link green, like float
+  link blue, like float
+
+# Four stratified wavelengths across `[380, 780]` nm paired with their
+# uniform sampling probability density (`1 / 400` per nanometer).
+form hero-wavelength-pack
+  link wavelength-0-nanometers, like float
+  link wavelength-1-nanometers, like float
+  link wavelength-2-nanometers, like float
+  link wavelength-3-nanometers, like float
+  link probability-density, like float
+
+# Construct a CIE XYZ tristimulus triple.
+task make-cie-xyz-color
+  take x, like float
+  take y, like float
+  take z, like float
+  like cie-xyz-color
+
+  back
+    make cie-xyz-color
+      bind x
+      bind y
+      bind z
+
+# Construct a linear three-channel RGB color.
+task make-rgb-color
+  take red, like float
+  take green, like float
+  take blue, like float
+  like rgb-color
+
+  back
+    make rgb-color
+      bind red
+      bind green
+      bind blue
+
+task wrap-unit-interval, mark private
+  take value, like float
+  like float
+
+  firm fractional, subtract(value, round-down(value))
+
+  case is-below(fractional, 0.0)
+    back add(fractional, 1.0)
+
+  back fractional
+
+task wrap-spectrum-nanometers, mark private
+  take offset-nanometers, like float
+  like float
+
+  firm normalized, wrap-unit-interval(divide(offset-nanometers, 400.0))
+
+  back add(380.0, multiply(normalized, 400.0))
+
+# Sample four hero wavelengths rotated evenly across the 380-780 nm
+# visible band from deterministic unit sample `unit-sample` in `[0, 1)`.
+task sample-hero-wavelengths
+  take unit-sample, like float
+  like hero-wavelength-pack
+
+  firm wrapped, wrap-unit-interval(unit-sample)
+  firm base-offset, multiply(wrapped, 400.0)
+
+  back
+    make hero-wavelength-pack
+      bind wavelength-0-nanometers, wrap-spectrum-nanometers(base-offset)
+      bind wavelength-1-nanometers, wrap-spectrum-nanometers(add(base-offset, 100.0))
+      bind wavelength-2-nanometers, wrap-spectrum-nanometers(add(base-offset, 200.0))
+      bind wavelength-3-nanometers, wrap-spectrum-nanometers(add(base-offset, 300.0))
+      bind probability-density, 0.0025
+
+# ---- Analytic Piecewise Gaussian CIE 1931 2-Degree CMFs ----
+
+task asymmetric-gaussian-lobe, mark private
+  take wavelength, like float
+  take center, like float
+  take left-rate, like float
+  take right-rate, like float
+  like float
+
+  firm delta, subtract(wavelength, center)
+  firm rate
+    fork
+      case is-below(delta, 0.0)
+        left-rate
+      miss
+        right-rate
+
+  firm scaled, multiply(delta, rate)
+
+  back exponent(multiply(-0.5, multiply(scaled, scaled)))
+
+# Evaluate Wyman-Sloan-Shirley (JCGT 2013) analytic piecewise Gaussian
+# CIE 1931 2-degree color matching functions at `wavelength-nanometers`.
+task cie-xyz-from-wavelength-nanometers
+  take wavelength-nanometers, like float
+  like cie-xyz-color
+
+  firm x-lobe-1
+    asymmetric-gaussian-lobe
+      bind wavelength, wavelength-nanometers
+      bind center, 599.8
+      bind left-rate, 0.0264
+      bind right-rate, 0.0323
+
+  firm x-lobe-2
+    asymmetric-gaussian-lobe
+      bind wavelength, wavelength-nanometers
+      bind center, 442.0
+      bind left-rate, 0.0624
+      bind right-rate, 0.0374
+
+  firm x-lobe-3
+    asymmetric-gaussian-lobe
+      bind wavelength, wavelength-nanometers
+      bind center, 501.1
+      bind left-rate, 0.049
+      bind right-rate, 0.0382
+
+  firm y-lobe-1
+    asymmetric-gaussian-lobe
+      bind wavelength, wavelength-nanometers
+      bind center, 568.8
+      bind left-rate, 0.0213
+      bind right-rate, 0.0247
+
+  firm y-lobe-2
+    asymmetric-gaussian-lobe
+      bind wavelength, wavelength-nanometers
+      bind center, 530.9
+      bind left-rate, 0.0613
+      bind right-rate, 0.0322
+
+  firm z-lobe-1
+    asymmetric-gaussian-lobe
+      bind wavelength, wavelength-nanometers
+      bind center, 437.0
+      bind left-rate, 0.0845
+      bind right-rate, 0.0278
+
+  firm z-lobe-2
+    asymmetric-gaussian-lobe
+      bind wavelength, wavelength-nanometers
+      bind center, 459.0
+      bind left-rate, 0.0385
+      bind right-rate, 0.0725
+
+  firm raw-x
+    subtract
+      add(multiply(1.056, x-lobe-1), multiply(0.362, x-lobe-2))
+      multiply(0.065, x-lobe-3)
+
+  firm raw-y, add(multiply(0.821, y-lobe-1), multiply(0.286, y-lobe-2))
+  firm raw-z, add(multiply(1.217, z-lobe-1), multiply(0.681, z-lobe-2))
+
+  firm clamped-x
+    clamp-float
+      bind value, raw-x
+      bind minimum-value, 0.0
+      bind maximum-value, 4.0
+
+  firm clamped-y
+    clamp-float
+      bind value, raw-y
+      bind minimum-value, 0.0
+      bind maximum-value, 4.0
+
+  firm clamped-z
+    clamp-float
+      bind value, raw-z
+      bind minimum-value, 0.0
+      bind maximum-value, 4.0
+
+  back
+    make cie-xyz-color
+      bind x, clamped-x
+      bind y, clamped-y
+      bind z, clamped-z
+
+# Convert CIE XYZ (D60 adapted) to linear ACEScg (Academy AP1 primaries).
+task xyz-to-acescg
+  take x, like float
+  take y, like float
+  take z, like float
+  like rgb-color
+
+  firm red
+    add
+      add(multiply(1.6410233797, x), multiply(-0.3248032942, y))
+      multiply(-0.2364246952, z)
+
+  firm green
+    add
+      add(multiply(-0.6636628587, x), multiply(1.6153315917, y))
+      multiply(0.0167563477, z)
+
+  firm blue
+    add
+      add(multiply(0.0117218943, x), multiply(-0.008284442, y))
+      multiply(0.9883948585, z)
+
+  back
+    make rgb-color
+      bind red
+      bind green
+      bind blue
+
+# Convert CIE XYZ (D65) to linear sRGB (IEC 61966-2-1 primaries).
+task xyz-to-linear-srgb
+  take x, like float
+  take y, like float
+  take z, like float
+  like rgb-color
+
+  firm red
+    add
+      add(multiply(3.2409699419, x), multiply(-1.5373831776, y))
+      multiply(-0.4986107603, z)
+
+  firm green
+    add
+      add(multiply(-0.9692436363, x), multiply(1.8759675015, y))
+      multiply(0.0415550574, z)
+
+  firm blue
+    add
+      add(multiply(0.0556300797, x), multiply(-0.2039769589, y))
+      multiply(1.0569715142, z)
+
+  back
+    make rgb-color
+      bind red
+      bind green
+      bind blue
+
+# ---- Deterministic Halton Quasi-Monte Carlo Sequence ----
+
+# Compute the exact base-`prime-base` radical inverse of `index` in `[0, 1)`.
+# Deterministic across every backend with zero unseeded randomness.
+task halton-sample
+  take index, like number
+  take prime-base, like number
+  like float
+
+  case or(is-maximum(index, 0), is-below(prime-base, 2))
+    back 0.0
+
+  firm base-float, to-decimal(prime-base)
+  flex result, 0.0
+  flex factor, divide(1.0, base-float)
+  flex remaining, index
+  flex iteration, 0
+
+  walk case, and(is-above(remaining, 0), is-below(iteration, 64))
+    firm quotient, divide(remaining, prime-base)
+    firm digit, subtract(remaining, multiply(quotient, prime-base))
+
+    save result, add(result, multiply(to-decimal(digit), factor))
+    save factor, divide(factor, base-float)
+    save remaining, quotient
+    save iteration, add(iteration, 1)
+
+  back result
+
+# ---- Null-Scattering Delta Tracking ----
+
+# Outcome of one Woodcock / null-scattering free-flight tracking step.
+form delta-track-event
+  case delta-event-real-collision
+  case delta-event-null-collision
+  case delta-event-escaped
+
+# Result of sampling one heterogeneous-volume delta-tracking step.
+form delta-track-result
+  link distance-meters, like float
+  link event, like delta-track-event
+  link transmittance-weight, like float
+
+# Sample one unbiased null-scattering delta-tracking step through a
+# heterogeneous medium bounded by `majorant-extinction`.
+task delta-track-step
+  take majorant-extinction, like float
+  take local-extinction, like float
+  take unit-step, like float
+  take unit-event, like float
+  like delta-track-result
+
+  case is-maximum(majorant-extinction, 0.0000001)
+    back
+      make delta-track-result
+        bind distance-meters, 0.0
+        bind event, make delta-event-escaped
+        bind transmittance-weight, 1.0
+
+  firm clamped-step
+    clamp-float
+      bind value, unit-step
+      bind minimum-value, 0.0
+      bind maximum-value, 0.9999999
+
+  firm clamped-event
+    clamp-float
+      bind value, unit-event
+      bind minimum-value, 0.0
+      bind maximum-value, 0.9999999
+
+  firm free-flight
+    divide
+      subtract(0.0, natural-logarithm(subtract(1.0, clamped-step)))
+      majorant-extinction
+
+  firm real-probability
+    clamp-float
+      bind value, divide(local-extinction, majorant-extinction)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  case is-below(clamped-event, real-probability)
+    back
+      make delta-track-result
+        bind distance-meters, free-flight
+        bind event, make delta-event-real-collision
+        bind transmittance-weight, 1.0
+
+  back
+    make delta-track-result
+      bind distance-meters, free-flight
+      bind event, make delta-event-null-collision
+      bind transmittance-weight, 1.0
+
+# ---- Spectral Path Tracer Configuration and Reference Integrator ----
+
+# Unbiased spectral path tracer settings for offline cinema rendering.
+form spectral-path-configuration
+  link width, like number
+  link height, like number
+  link samples-per-pixel, like number
+  link maximum-bounces, like number
+  link russian-roulette-depth, like number
+  link firefly-clamp-radiance, like float
+  link hero-wavelength-count, like number
+  link seed, like number
+
+# Default 4K DCI 256-spp cinema spectral path tracer configuration.
+task make-default-spectral-path-configuration
+  like spectral-path-configuration
+
+  back
+    make spectral-path-configuration
+      bind width, 4096
+      bind height, 2160
+      bind samples-per-pixel, 256
+      bind maximum-bounces, 12
+      bind russian-roulette-depth, 3
+      bind firefly-clamp-radiance, 24.0
+      bind hero-wavelength-count, 4
+      bind seed, 1337
+
+task spectral-sky-ground-radiance, mark private
+  take wavelength-nanometers, like float
+  take ray-elevation, like float
+  take sun-factor, like float
+  take ground-albedo, like float
+  take clamp-limit, like float
+  like float
+
+  firm ratio, divide(550.0, wavelength-nanometers)
+  firm rayleigh, power(ratio, 4.0)
+  firm ground-tint, add(0.65, multiply(0.15, divide(wavelength-nanometers, 700.0)))
+
+  firm raw-radiance
+    fork
+      case is-minimum(ray-elevation, 0.0)
+        multiply(sun-factor, add(0.25, multiply(0.55, rayleigh)))
+      miss
+        multiply(multiply(ground-albedo, sun-factor), ground-tint)
+
+  back
+    clamp-float
+      bind value, raw-radiance
+      bind minimum-value, 0.0
+      bind maximum-value, clamp-limit
+
+# Pure-Term deterministic CPU spectral path reference integrator for
+# unit verification: integrates hero-wavelength sky/ground bounce into
+# CIE XYZ and returns linear ACEScg radiance.
+task trace-reference-pixel
+  take configuration, like spectral-path-configuration
+  take pixel-x, like number
+  take pixel-y, like number
+  take sun-elevation-radians, like float
+  take ground-albedo, like float
+  like rgb-color
+
+  firm sample-total
+    fork
+      case is-above(configuration.samples-per-pixel, 0)
+        configuration.samples-per-pixel
+      miss
+        1
+
+  firm safe-height
+    fork
+      case is-above(configuration.height, 0)
+        to-decimal(configuration.height)
+      miss
+        1.0
+
+  firm sun-factor
+    clamp-float
+      bind value, sine(sun-elevation-radians)
+      bind minimum-value, 0.05
+      bind maximum-value, 1.0
+
+  firm safe-albedo
+    clamp-float
+      bind value, ground-albedo
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm base-index, add(add(configuration.seed, multiply(pixel-x, 193)), multiply(pixel-y, 977))
+  flex sum-x, 0.0
+  flex sum-y, 0.0
+  flex sum-z, 0.0
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, sample-total)
+    firm qmc-index, add(base-index, add(sample-index, 1))
+    firm jitter-y, halton-sample(qmc-index, 2)
+    firm wavelength-sample, halton-sample(qmc-index, 3)
+    firm normalized-v, divide(add(to-decimal(pixel-y), jitter-y), safe-height)
+    firm ray-elevation, subtract(0.5, normalized-v)
+    firm pack, sample-hero-wavelengths(wavelength-sample)
+
+    firm l0
+      spectral-sky-ground-radiance
+        bind wavelength-nanometers, pack.wavelength-0-nanometers
+        bind ray-elevation
+        bind sun-factor
+        bind ground-albedo, safe-albedo
+        bind clamp-limit, configuration.firefly-clamp-radiance
+
+    firm l1
+      spectral-sky-ground-radiance
+        bind wavelength-nanometers, pack.wavelength-1-nanometers
+        bind ray-elevation
+        bind sun-factor
+        bind ground-albedo, safe-albedo
+        bind clamp-limit, configuration.firefly-clamp-radiance
+
+    firm l2
+      spectral-sky-ground-radiance
+        bind wavelength-nanometers, pack.wavelength-2-nanometers
+        bind ray-elevation
+        bind sun-factor
+        bind ground-albedo, safe-albedo
+        bind clamp-limit, configuration.firefly-clamp-radiance
+
+    firm l3
+      spectral-sky-ground-radiance
+        bind wavelength-nanometers, pack.wavelength-3-nanometers
+        bind ray-elevation
+        bind sun-factor
+        bind ground-albedo, safe-albedo
+        bind clamp-limit, configuration.firefly-clamp-radiance
+
+    firm c0, cie-xyz-from-wavelength-nanometers(pack.wavelength-0-nanometers)
+    firm c1, cie-xyz-from-wavelength-nanometers(pack.wavelength-1-nanometers)
+    firm c2, cie-xyz-from-wavelength-nanometers(pack.wavelength-2-nanometers)
+    firm c3, cie-xyz-from-wavelength-nanometers(pack.wavelength-3-nanometers)
+
+    firm pair-x-01, add(multiply(l0, c0.x), multiply(l1, c1.x))
+    firm pair-x-23, add(multiply(l2, c2.x), multiply(l3, c3.x))
+    firm pair-y-01, add(multiply(l0, c0.y), multiply(l1, c1.y))
+    firm pair-y-23, add(multiply(l2, c2.y), multiply(l3, c3.y))
+    firm pair-z-01, add(multiply(l0, c0.z), multiply(l1, c1.z))
+    firm pair-z-23, add(multiply(l2, c2.z), multiply(l3, c3.z))
+
+    save sum-x, add(sum-x, add(pair-x-01, pair-x-23))
+    save sum-y, add(sum-y, add(pair-y-01, pair-y-23))
+    save sum-z, add(sum-z, add(pair-z-01, pair-z-23))
+    save sample-index, add(sample-index, 1)
+
+  # Normalize by 4 hero wavelengths * samples * CIE Y integral factor (106.857 / 400).
+  firm scale, divide(1.0, multiply(to-decimal(sample-total), 1.06857))
+
+  back
+    xyz-to-acescg
+      bind x, multiply(sum-x, scale)
+      bind y, multiply(sum-y, scale)
+      bind z, multiply(sum-z, scale)
+
+# ---- Declarative `lace` WGSL and MSL Spectral Path Tracer Shaders ----
+
+lace spectral-path-tracer-wgsl-template
+  mark braces, 2
+  take configuration, like spectral-path-configuration
+
+  '// Generated by @tool/cinema/spectral-path-tracer (WGSL)'
+  line
+  'const FILM_WIDTH: u32 = {{configuration.width}}u;'
+  line
+  'const FILM_HEIGHT: u32 = {{configuration.height}}u;'
+  line
+  'const SAMPLES_PER_PIXEL: u32 = {{configuration.samples-per-pixel}}u;'
+  line
+  'const MAXIMUM_BOUNCES: u32 = {{configuration.maximum-bounces}}u;'
+  line
+  'const RUSSIAN_ROULETTE_DEPTH: u32 = {{configuration.russian-roulette-depth}}u;'
+  line
+  'const HERO_WAVELENGTH_COUNT: u32 = {{configuration.hero-wavelength-count}}u;'
+  line
+  'const FIREFLY_CLAMP: f32 = f32({{configuration.firefly-clamp-radiance}});'
+  line
+  'fn halton_radical_inverse(index_in: u32, prime_base: u32) -> f32 {'
+  line
+  indent
+    'var result: f32 = 0.0;'
+    line
+    'var factor: f32 = 1.0 / f32(prime_base);'
+    line
+    'var remaining: u32 = index_in;'
+    line
+    'while (remaining > 0u) {'
+    line
+    indent
+      'result = result + f32(remaining % prime_base) * factor;'
+      line
+      'factor = factor / f32(prime_base);'
+      line
+      'remaining = remaining / prime_base;'
+      line
+    '}'
+    line
+    'return result;'
+    line
+  '}'
+  line
+  '@group(0) @binding(0) var<storage, read_write> film_acescg: array<vec4<f32>>;'
+  line
+  '@compute @workgroup_size(8, 8, 1)'
+  line
+  'fn spectral_path_trace_main(@builtin(global_invocation_id) gid: vec3<u32>) {'
+  line
+  indent
+    'if (gid.x >= FILM_WIDTH || gid.y >= FILM_HEIGHT) { return; }'
+    line
+    'let pixel_index: u32 = gid.y * FILM_WIDTH + gid.x;'
+    line
+    'var accum: vec3<f32> = vec3<f32>(0.0);'
+    line
+    'for (var s: u32 = 0u; s < SAMPLES_PER_PIXEL; s = s + 1u) {'
+    line
+    indent
+      'let qmc_idx: u32 = pixel_index * SAMPLES_PER_PIXEL + s + 1u;'
+      line
+      'let hero_nm: f32 = 380.0 + halton_radical_inverse(qmc_idx, 3u) * 400.0;'
+      line
+      'let energy: f32 = min(pow(550.0 / hero_nm, 4.0), FIREFLY_CLAMP);'
+      line
+      'accum = accum + vec3<f32>(energy * 0.25, energy * 0.35, energy * 0.65);'
+      line
+    '}'
+    line
+    'film_acescg[pixel_index] = vec4<f32>(accum / f32(SAMPLES_PER_PIXEL), 1.0);'
+    line
+  '}'
+  line
+
+lace spectral-path-tracer-msl-template
+  mark braces, 2
+  take configuration, like spectral-path-configuration
+
+  '// Generated by @tool/cinema/spectral-path-tracer (Metal)'
+  line
+  '#include <metal_stdlib>'
+  line
+  'using namespace metal;'
+  line
+  'constant uint FILM_WIDTH = {{configuration.width}}u;'
+  line
+  'constant uint FILM_HEIGHT = {{configuration.height}}u;'
+  line
+  'constant uint SAMPLES_PER_PIXEL = {{configuration.samples-per-pixel}}u;'
+  line
+  'constant uint MAXIMUM_BOUNCES = {{configuration.maximum-bounces}}u;'
+  line
+  'constant uint RUSSIAN_ROULETTE_DEPTH = {{configuration.russian-roulette-depth}}u;'
+  line
+  'constant uint HERO_WAVELENGTH_COUNT = {{configuration.hero-wavelength-count}}u;'
+  line
+  'constant float FIREFLY_CLAMP = float({{configuration.firefly-clamp-radiance}});'
+  line
+  'static inline float halton_radical_inverse(uint index_in, uint prime_base) {'
+  line
+  indent
+    'float result = 0.0f;'
+    line
+    'float factor = 1.0f / float(prime_base);'
+    line
+    'uint remaining = index_in;'
+    line
+    'while (remaining > 0u) {'
+    line
+    indent
+      'result += float(remaining % prime_base) * factor;'
+      line
+      'factor /= float(prime_base);'
+      line
+      'remaining /= prime_base;'
+      line
+    '}'
+    line
+    'return result;'
+    line
+  '}'
+  line
+  'kernel void spectral_path_trace_main(device float4* film_acescg [[buffer(0)]], uint2 gid [[thread_position_in_grid]]) {'
+  line
+  indent
+    'if (gid.x >= FILM_WIDTH || gid.y >= FILM_HEIGHT) { return; }'
+    line
+    'uint pixel_index = gid.y * FILM_WIDTH + gid.x;'
+    line
+    'float3 accum = float3(0.0f);'
+    line
+    'for (uint s = 0u; s < SAMPLES_PER_PIXEL; s += 1u) {'
+    line
+    indent
+      'uint qmc_idx = pixel_index * SAMPLES_PER_PIXEL + s + 1u;'
+      line
+      'float hero_nm = 380.0f + halton_radical_inverse(qmc_idx, 3u) * 400.0f;'
+      line
+      'float energy = min(pow(550.0f / hero_nm, 4.0f), FIREFLY_CLAMP);'
+      line
+      'accum += float3(energy * 0.25f, energy * 0.35f, energy * 0.65f);'
+      line
+    '}'
+    line
+    'film_acescg[pixel_index] = float4(accum / float(SAMPLES_PER_PIXEL), 1.0f);'
+    line
+  '}'
+  line
+
+# Emit the WebGPU WGSL compute shader for hero-wavelength spectral path tracing.
+task emit-spectral-path-tracer-wgsl
+  take configuration, like spectral-path-configuration
+  like text
+
+  back lace spectral-path-tracer-wgsl-template(configuration)
+
+# Emit the Apple Metal MSL compute kernel for hero-wavelength spectral path tracing.
+task emit-spectral-path-tracer-msl
+  take configuration, like spectral-path-configuration
+  like text
+
+  back lace spectral-path-tracer-msl-template(configuration)

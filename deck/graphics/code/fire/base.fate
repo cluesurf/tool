@@ -1,0 +1,239 @@
+# Pure-Term Campfire Multiphysics, Wood Combustion & CIE 1931 Soot Emission (`@tool/graphics/fire/base`).
+# Grounded in ohinai/fireplace (LogSystem / blackbody.ts), Leonxlnx/procedural-fire (physics.md Sec. 2.6),
+# FlameForge (SCA 2025), and Weta FX Kora (DigiPro 2026).
+mark stable
+
+load @fate/base/float
+  find exponent
+  find power
+  find square-root
+
+task maximum, mark private
+  take a, like float
+  take b, like float
+  like float
+
+  case is-above(a, b)
+    back a
+
+  back b
+
+task minimum, mark private
+  take a, like float
+  take b, like float
+  like float
+
+  case is-below(a, b)
+    back a
+
+  back b
+
+task clamp, mark private
+  take value, like float
+  take low, like float
+  take high, like float
+  like float
+
+  back minimum(maximum(value, low), high)
+
+form blackbody-sample
+  link red, like float
+  link green, like float
+  link blue, like float
+  link luminance, like float
+
+form wood-cell-state
+  link temperature-kelvin, like float
+  link water-mass, like float
+  link wood-mass, like float
+  link char-mass, like float
+  link ash-mass, like float
+  link volatile-flux, like float
+  link heat-release-watts, like float
+
+task cie-lobe, mark private
+  take wavelength, like float
+  take center, like float
+  take sigma-low, like float
+  take sigma-high, like float
+  like float
+
+  flex sigma, sigma-high
+
+  case is-below(wavelength, center)
+    save sigma, sigma-low
+
+  firm normalized, divide(subtract(wavelength, center), sigma)
+
+  back exponent(multiply(-0.5, multiply(normalized, normalized)))
+
+task cie-x, mark private
+  take wavelength, like float
+  like float
+
+  firm a, multiply(1.056, cie-lobe(wavelength, 599.8, 37.9, 31.0))
+  firm b, multiply(0.362, cie-lobe(wavelength, 442.0, 16.0, 26.7))
+  firm c, multiply(0.065, cie-lobe(wavelength, 501.1, 20.4, 26.2))
+
+  back subtract(add(a, b), c)
+
+task cie-y, mark private
+  take wavelength, like float
+  like float
+
+  firm a, multiply(0.821, cie-lobe(wavelength, 568.8, 46.9, 40.5))
+  firm b, multiply(0.286, cie-lobe(wavelength, 530.9, 16.3, 31.1))
+
+  back add(a, b)
+
+task cie-z, mark private
+  take wavelength, like float
+  like float
+
+  firm a, multiply(1.217, cie-lobe(wavelength, 437.0, 11.8, 36.0))
+  firm b, multiply(0.681, cie-lobe(wavelength, 459.0, 26.0, 13.8))
+
+  back add(a, b)
+
+# Planck spectral radiance B_lambda(T) in micrometer units (zero 1e-32 float underflow!) with Hottel-Broughton soot emissivity (lambda^-1.39)
+task planck-soot-radiance
+  take wavelength-nanometers, like float
+  take temperature-kelvin, like float
+  take soot-exponent, like float
+  like float
+
+  firm micrometers, divide(wavelength-nanometers, 1000.0)
+  firm c2-micrometer-kelvin, 14387.76877
+  firm safe-temp, maximum(temperature-kelvin, 300.0)
+  firm expo-arg, minimum(divide(c2-micrometer-kelvin, multiply(micrometers, safe-temp)), 80.0)
+  firm denom, multiply(power(micrometers, 5.0), subtract(exponent(expo-arg), 1.0))
+  firm blackbody, divide(1.0, maximum(denom, 0.000000000001))
+  firm soot-scale, power(divide(550.0, wavelength-nanometers), soot-exponent)
+
+  back multiply(blackbody, soot-scale)
+
+# Integrates CIE 1931 XYZ across 380..780 nm (step 10 nm) and converts to linear sRGB normalized to 1500 K luminance = 1
+task evaluate-blackbody-soot-rgb
+  take temperature-kelvin, like float
+  take soot-exponent, like float
+  like blackbody-sample
+
+  flex sum-x, 0.0
+  flex sum-y, 0.0
+  flex sum-z, 0.0
+  flex ref-y, 0.0
+  flex wavelength, 380.0
+
+  walk case, is-below(wavelength, 785.0)
+    firm b-val, planck-soot-radiance(wavelength, temperature-kelvin, soot-exponent)
+    firm b-ref, planck-soot-radiance(wavelength, 1500.0, soot-exponent)
+    firm y-weight, cie-y(wavelength)
+
+    save sum-x, add(sum-x, multiply(b-val, cie-x(wavelength)))
+    save sum-y, add(sum-y, multiply(b-val, y-weight))
+    save sum-z, add(sum-z, multiply(b-val, cie-z(wavelength)))
+    save ref-y, add(ref-y, multiply(b-ref, y-weight))
+    save wavelength, add(wavelength, 10.0)
+
+  firm norm, maximum(ref-y, 0.00000000000000000001)
+  firm nx, divide(sum-x, norm)
+  firm ny, divide(sum-y, norm)
+  firm nz, divide(sum-z, norm)
+  firm lin-r, maximum(subtract(subtract(multiply(3.2406, nx), multiply(1.5372, ny)), multiply(0.4986, nz)), 0.0)
+  firm lin-g, maximum(add(add(multiply(-0.9689, nx), multiply(1.8758, ny)), multiply(0.0415, nz)), 0.0)
+  firm lin-b, maximum(add(subtract(multiply(0.0557, nx), multiply(0.2040, ny)), multiply(1.0570, nz)), 0.0)
+
+  back
+    make blackbody-sample
+      bind red, lin-r
+      bind green, lin-g
+      bind blue, lin-b
+      bind luminance, ny
+
+# Advances one lumped wood voxel cell through drying (373 K), pyrolysis (520..680 K -> volatiles + char),
+# and surface char oxidation (850..1250 K -> mineral ash + glowing heat) per FlameForge & ohinai/fireplace!
+task step-wood-combustion-cell
+  take state, like wood-cell-state
+  take external-heat-watts, like float
+  take oxygen-fraction, like float
+  take delta-seconds, like float
+  like wood-cell-state
+
+  firm dt, clamp(delta-seconds, 0.001, 0.5)
+  firm o2, clamp(oxygen-fraction, 0.0, 1.0)
+  firm ambient, 285.0
+  firm total-solid, maximum(add(add(state.wood-mass, state.char-mass), state.ash-mass), 0.01)
+  firm heat-capacity, add(multiply(total-solid, 1600.0), multiply(state.water-mass, 4184.0))
+  # Cooling loss proportional to temperature above ambient
+  firm cooling-watts, multiply(subtract(state.temperature-kelvin, ambient), 0.85)
+  firm net-heat, subtract(external-heat-watts, cooling-watts)
+  flex next-temp, maximum(add(state.temperature-kelvin, divide(multiply(net-heat, dt), heat-capacity)), ambient)
+  flex next-water, state.water-mass
+  flex next-wood, state.wood-mass
+  flex next-char, state.char-mass
+  flex next-ash, state.ash-mass
+  flex volatile-out, 0.0
+  flex char-heat-watts, 0.0
+
+  # Stage 1: Moisture evaporation above 373 K (absorbs latent heat of vaporization)
+  case is-above(next-temp, 373.0)
+    case is-above(next-water, 0.0001)
+      firm dry-rate, minimum(next-water, multiply(multiply(subtract(next-temp, 373.0), 0.0008), dt))
+
+      save next-water, subtract(next-water, dry-rate)
+      save next-temp, maximum(subtract(next-temp, divide(multiply(dry-rate, 2260000.0), heat-capacity)), 373.0)
+
+  # Stage 2: Dry wood pyrolysis above 520 K -> 78% combustible volatile gas + 22% porous solid charcoal
+  case is-above(next-temp, 520.0)
+    case is-above(next-wood, 0.0001)
+      firm dry-gate, divide(1.0, add(1.0, multiply(next-water, 40.0)))
+      firm pyro-rate, minimum(next-wood, multiply(multiply(multiply(subtract(next-temp, 520.0), 0.00045), dry-gate), dt))
+
+      save next-wood, subtract(next-wood, pyro-rate)
+      save volatile-out, divide(multiply(pyro-rate, 0.78), dt)
+      save next-char, add(next-char, multiply(pyro-rate, 0.22))
+
+  # Stage 3: Glowing char oxidation above 820 K (C + O2 -> CO/CO2 + 6% mineral ash + radiant ember heat!)
+  case is-above(next-temp, 820.0)
+    case is-above(next-char, 0.0001)
+      firm ox-rate, minimum(next-char, multiply(multiply(multiply(subtract(next-temp, 820.0), 0.00012), o2), dt))
+
+      save next-char, subtract(next-char, ox-rate)
+      save next-ash, add(next-ash, multiply(ox-rate, 0.06))
+      save char-heat-watts, divide(multiply(ox-rate, 32000000.0), dt)
+      save next-temp, minimum(add(next-temp, divide(multiply(ox-rate, 32000000.0), heat-capacity)), 1450.0)
+
+  back
+    make wood-cell-state
+      bind temperature-kelvin, next-temp
+      bind water-mass, next-water
+      bind wood-mass, next-wood
+      bind char-mass, next-char
+      bind ash-mass, next-ash
+      bind volatile-flux, volatile-out
+      bind heat-release-watts, char-heat-watts
+
+# Exposure-integrated spark streak length L = v_perpendicular * t_exposure (meters)
+task spark-streak-length
+  take transverse-speed-meters-per-second, like float
+  take exposure-seconds, like float
+  like float
+
+  back multiply(maximum(transverse-speed-meters-per-second, 0.0), maximum(exposure-seconds, 0.0))
+
+# Mean campfire flame height via Heskestad correlation L = 0.235 * Q^(2/5) - 1.02 * D
+task heskestad-flame-height
+  take heat-release-kilowatts, like float
+  take fire-diameter-meters, like float
+  like float
+
+  firm safe-q, maximum(heat-release-kilowatts, 0.1)
+
+  back maximum(subtract(multiply(0.235, power(safe-q, 0.4)), multiply(1.02, fire-diameter-meters)), 0.05)
+
+# Campfire puffing frequency f = 0.48 * sqrt(g / D) (Hz, Cetegen & Ahmed 1993)
+task campfire-puffing-frequency
+  take fire-diameter-meters, like float
+  like float
+
+  back multiply(0.48, square-root(divide(9.80665, maximum(fire-diameter-meters, 0.05))))

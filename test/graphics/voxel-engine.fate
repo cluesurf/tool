@@ -1,0 +1,600 @@
+# Comprehensive unit, GPU four-target compilation, register-pressure,
+# physical optics, and three-pass deferred rendering test suite for
+# `@tool/graphics/3d/voxel`.
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/text
+  find contains
+  find rune-code-at
+  find rune-count
+  find split
+
+load ../../deck/graphics/code/math
+  find make-vector-3
+
+load ../../deck/graphics/code/3d/voxel/world-wgsl
+  find build-world-wgsl-bundle
+  find emit-world-deferred-lighting-photo-wgsl
+  find emit-world-gi-bounce-wgsl
+  find emit-world-gi-denoise-wgsl
+  find emit-world-shadow-trans-wgsl
+  find emit-world-understory-wgsl
+
+load ../../deck/graphics/code/3d/voxel/base
+  find aces-filmic-tonemap
+  find bit-test-half-64
+  find build-cone-mip-brick
+  find build-creek-cobble-brick
+  find build-faceted-boulder-brick
+  find build-forest-floor-brick
+  find build-needle-cluster-brick
+  find compile-voxel-gpu-pipeline
+  find count-brick-voxels
+  find evaluate-dual-lobe-ggx
+  find evaluate-physical-sky
+  find evaluate-water-caustics
+  find evaluate-water-shading
+  find insert-grid-brick
+  find linear-to-srgb
+  find make-alpine-conifer-preset
+  find make-backend-pipeline-spec
+  find make-default-voxel-materials
+  find make-empty-brick
+  find make-irradiance-grid
+  find make-sparse-grid
+  find make-voxel-camera
+  find render-voxel-frame
+  find schlick-fresnel
+  find set-brick-voxel
+  find trace-sparse-grid
+  find write-ppm-image
+
+task build-alpine-demo-grid
+  firm materials, make-default-voxel-materials()
+  flex grid, make-sparse-grid(4, 3, 4, 0.25, make-vector-3(-2.0, 0.0, -2.0), materials)
+
+  # Forest floor + shallow creek channel at y = 0.
+  flex gz, 0
+  walk case, is-below(gz, 4)
+    flex gx, 0
+    walk case, is-below(gx, 4)
+      fork
+        case is-equal(gx, 1)
+          firm cobble, build-creek-cobble-brick(add(multiply(gz, 7), gx), 7, 4, 5)
+          save grid, insert-grid-brick(grid, gx, 0, gz, cobble)
+        miss
+          firm floor-brick, build-forest-floor-brick(add(multiply(gz, 13), gx), 0, 3, 4)
+          save grid, insert-grid-brick(grid, gx, 0, gz, floor-brick)
+      save gx, add(gx, 1)
+    save gz, add(gz, 1)
+
+  # Voronoi-fractured volcanic boulder beside the creek.
+  firm boulder, build-faceted-boulder-brick(42, 4, 6, 3)
+  save grid, insert-grid-brick(grid, 2, 1, 2, boulder)
+
+  # Backlit conifer needle-spray canopy clusters casting dappled shadows.
+  firm crown-a, build-needle-cluster-brick(17, 2, 1)
+  firm crown-b, build-needle-cluster-brick(29, 2, 1)
+  save grid, insert-grid-brick(grid, 1, 2, 1, crown-a)
+  save grid, insert-grid-brick(grid, 2, 2, 1, crown-b)
+
+  back grid
+
+test 'BitTestHalf64, brick packing, cone-mip coverage, and procedural builders'
+  firm materials, make-default-voxel-materials()
+  flex brick, make-empty-brick()
+
+  want, is-equal(count-brick-voxels(brick), 0)
+  want, is-equal(bit-test-half-64(brick.occupancy-low, brick.occupancy-high, 0), false)
+
+  # Test both low 32-bit half (bit 5) and high 32-bit half (bit 45).
+  save brick, set-brick-voxel(brick, 1, 1, 0, 4, make-vector-3(0.0, 1.0, 0.0))
+  save brick, set-brick-voxel(brick, 1, 3, 2, 2, make-vector-3(0.0, 1.0, 0.0))
+
+  want, is-equal(count-brick-voxels(brick), 2)
+  want, bit-test-half-64(brick.occupancy-low, brick.occupancy-high, 5)
+  want, bit-test-half-64(brick.occupancy-low, brick.occupancy-high, 45)
+  want, is-equal(bit-test-half-64(brick.occupancy-low, brick.occupancy-high, 6), false)
+
+  firm mipped, build-cone-mip-brick(brick, materials)
+  want, is-above(mipped.coverage, 0.03)
+  want, is-below(mipped.coverage, 0.04)
+  want, is-above(mipped.mean-albedo.y, 0.1)
+
+  # Verify all 4 procedural zero-triangle brick builders.
+  firm needles, build-needle-cluster-brick(11, 2, 1)
+  firm floor-brick, build-forest-floor-brick(19, 0, 3, 4)
+  firm boulder, build-faceted-boulder-brick(23, 4, 6, 3)
+  firm creek, build-creek-cobble-brick(37, 7, 4, 5)
+
+  want, is-above(needles.coverage, 0.20)
+  want, is-below(needles.coverage, 0.70)
+  want, is-above(count-brick-voxels(floor-brick), 24)
+  want, is-above(count-brick-voxels(boulder), 12)
+  want, is-above(count-brick-voxels(creek), 24)
+
+test 'two-level 3D DDA traversal hits solid bricks and skips empty space'
+  firm grid, build-alpine-demo-grid()
+
+  # Ray aimed downward at the faceted volcanic boulder brick.
+  firm hit-boulder
+    trace-sparse-grid
+      bind grid, grid
+      bind ray-origin, make-vector-3(0.5, 4.0, 0.5)
+      bind ray-direction, make-vector-3(0.0, -1.0, 0.0)
+      bind maximum-distance, 32.0
+
+  want, hit-boulder.hit
+  want, is-above(hit-boulder.distance, 1.0)
+  want, is-below(hit-boulder.distance, 4.5)
+  want, is-above(hit-boulder.normal.length(), 0.99)
+
+  # Ray aimed cleanly upward into empty sky misses the grid.
+  firm hit-sky
+    trace-sparse-grid
+      bind grid, grid
+      bind ray-origin, make-vector-3(0.5, 4.0, 0.5)
+      bind ray-direction, make-vector-3(0.0, 1.0, 0.0)
+      bind maximum-distance, 32.0
+
+  want, is-equal(hit-sky.hit, false)
+
+test 'physical optics: IEC sRGB, ACES, Fresnel, dual-lobe GGX, sky, and unified water'
+  firm preset, make-alpine-conifer-preset()
+
+  # Exact IEC 61966-2-1 linear-to-sRGB linear toe and power curve.
+  want, is-below(absolute(subtract(linear-to-srgb(0.0), 0.0)), 0.0001)
+  want, is-below(absolute(subtract(linear-to-srgb(0.002), 0.02584)), 0.0002)
+  want, is-above(linear-to-srgb(0.5), 0.72)
+  want, is-below(linear-to-srgb(0.5), 0.75)
+  want, is-below(aces-filmic-tonemap(10.0), 1.0001)
+
+  # Schlick Fresnel grazing reflectance > normal incidence.
+  want, is-above(schlick-fresnel(0.05, 0.02), schlick-fresnel(0.95, 0.02))
+
+  # Dual-lobe Smith-GGX specular glint responds to aligned sun/view.
+  firm glint
+    evaluate-dual-lobe-ggx
+      bind normal, make-vector-3(0.0, 1.0, 0.0)
+      bind view-direction, make-vector-3(-0.58, 0.56, 0.59).normalize()
+      bind sun-direction, preset.sun-direction
+      bind primary-roughness, 0.14
+      bind glint-roughness, 0.03
+      bind base-reflectance, 0.02
+
+  want, is-above(glint, 0.01)
+
+  # Physical Rayleigh+Mie+cloud sky has zenith blue > red and bright sunward glow.
+  firm zenith-sky, evaluate-physical-sky(make-vector-3(0.0, 1.0, 0.0), preset)
+  firm sun-sky, evaluate-physical-sky(preset.sun-direction, preset)
+  want, is-above(zenith-sky.z, zenith-sky.x)
+  want, is-above(sun-sky.x, zenith-sky.x)
+
+  # Unified water shading works for both shallow creek and deep open ocean.
+  firm caustics, evaluate-water-caustics(make-vector-3(0.4, 0.1, 0.8), preset.sun-direction)
+  want, is-minimum(caustics, 0.0)
+
+  firm creek-color
+    evaluate-water-shading
+      bind world-position, make-vector-3(0.2, 0.25, 0.3)
+      bind normal, make-vector-3(0.0, 1.0, 0.0)
+      bind view-direction, make-vector-3(0.0, 0.6, 0.8).normalize()
+      bind preset, preset
+      bind water-depth, 0.35
+      bind wave-crest-height, 0.05
+      bind jacobian-foam, 0.0
+
+  firm ocean-color
+    evaluate-water-shading
+      bind world-position, make-vector-3(2.4, 0.0, 1.8)
+      bind normal, make-vector-3(0.08, 0.99, -0.06).normalize()
+      bind view-direction, make-vector-3(0.0, 0.35, 0.93).normalize()
+      bind preset, preset
+      bind water-depth, 12.0
+      bind wave-crest-height, 0.85
+      bind jacobian-foam, 0.25
+
+  want, is-above(creek-color.y, 0.02)
+  want, is-above(ocean-color.z, 0.04)
+
+test 'compile-voxel-gpu-pipeline produces valid SPIR-V 1.6, WGSL, MSL 3.0, PTX 8.0 and Pass 1 < 96 regs'
+  firm pipeline, compile-voxel-gpu-pipeline()
+
+  # Pass 1: Primary G-Buffer (geometry ONLY, safely under Metal 128-reg cliff).
+  want, is-equal(pipeline.primary-gbuffer.name, 'voxel_primary_gbuffer')
+  want, pipeline.primary-gbuffer.spirv-validation.ok
+  want, contains(pipeline.primary-gbuffer.wgsl, '@compute')
+  want, contains(pipeline.primary-gbuffer.msl, 'kernel void')
+  want, contains(pipeline.primary-gbuffer.ptx, '.visible .entry')
+  want, is-below(pipeline.primary-gbuffer.estimated-live-registers, 96)
+
+  # Pass 2: Deferred Lighting (dappled shadows, GTAO, backlit SSS, 2-bounce GI).
+  want, is-equal(pipeline.deferred-lighting.name, 'voxel_deferred_lighting')
+  want, pipeline.deferred-lighting.spirv-validation.ok
+  want, contains(pipeline.deferred-lighting.wgsl, '@compute')
+  want, contains(pipeline.deferred-lighting.msl, 'kernel void')
+  want, contains(pipeline.deferred-lighting.ptx, '.visible .entry')
+
+  # Pass 3: Edge-Stopping Denoise + ACES Filmic + sRGB Composite.
+  want, is-equal(pipeline.denoise-composite.name, 'voxel_denoise_composite')
+  want, pipeline.denoise-composite.spirv-validation.ok
+  want, contains(pipeline.denoise-composite.wgsl, '@compute')
+  want, contains(pipeline.denoise-composite.msl, 'kernel void')
+  want, contains(pipeline.denoise-composite.ptx, '.visible .entry')
+
+  # Verify cross-backend runtime pipeline descriptors.
+  firm webgpu-spec, make-backend-pipeline-spec(pipeline, 'webgpu')
+  firm metal-spec, make-backend-pipeline-spec(pipeline, 'metal')
+  firm vulkan-spec, make-backend-pipeline-spec(pipeline, 'vulkan')
+
+  want, is-equal(webgpu-spec.shader-format, 'wgsl')
+  want, is-equal(metal-spec.shader-format, 'msl-3.0')
+  want, is-equal(vulkan-spec.shader-format, 'spirv-1.6')
+
+test 'three-pass CPU deferred render produces non-uniform lit/shadowed HDR frame and writes hero PPM'
+  firm grid, build-alpine-demo-grid()
+  firm preset, make-alpine-conifer-preset()
+  firm irradiance, make-irradiance-grid(8, 4, 8, make-vector-3(-2.0, 0.0, -2.0), 0.5, preset)
+
+  firm small-camera
+    make-voxel-camera
+      bind position, make-vector-3(-2.6, 2.1, 3.2)
+      bind target, make-vector-3(0.0, 0.8, 0.0)
+      bind world-up, make-vector-3(0.0, 1.0, 0.0)
+      bind vertical-fov-radians, 0.95
+      bind width, 32
+      bind height, 24
+      bind stationary-sample-index, 0
+
+  firm frame, render-voxel-frame(grid, small-camera, preset, irradiance)
+  want, is-equal(frame.width, 32)
+  want, is-equal(frame.height, 24)
+  want, is-equal(frame.pixels.length, multiply(multiply(32, 24), 4))
+
+  # Verify non-uniform lit/shadowed/sky luminance and valid byte bounds.
+  flex min-luma, 255
+  flex max-luma, 0
+  flex index, 0
+  firm total-pixels, multiply(32, 24)
+
+  walk case, is-below(index, total-pixels)
+    firm base, multiply(index, 4)
+    firm r, frame.pixels.get(base)
+    firm g, frame.pixels.get(add(base, 1))
+    firm b, frame.pixels.get(add(base, 2))
+    firm a, frame.pixels.get(add(base, 3))
+
+    want, is-minimum(r, 0)
+    want, is-maximum(r, 255)
+    want, is-minimum(g, 0)
+    want, is-maximum(g, 255)
+    want, is-minimum(b, 0)
+    want, is-maximum(b, 255)
+    want, is-equal(a, 255)
+
+    firm luma, divide(add(r, add(g, b)), 3)
+    case is-below(luma, min-luma)
+      save min-luma, luma
+    case is-above(luma, max-luma)
+      save max-luma, luma
+
+    save index, add(index, 1)
+
+  # Strong photographic dynamic range between dark shadow cavities and sunlit sky/foliage.
+  want, is-above(subtract(max-luma, min-luma), 45)
+
+  # Render crisp 128x96 hero preview frame for automated visual inspection.
+  firm hero-camera
+    make-voxel-camera
+      bind position, make-vector-3(-2.6, 2.1, 3.2)
+      bind target, make-vector-3(0.0, 0.8, 0.0)
+      bind world-up, make-vector-3(0.0, 1.0, 0.0)
+      bind vertical-fov-radians, 0.95
+      bind width, 128
+      bind height, 96
+      bind stationary-sample-index, 0
+
+  firm hero-frame, render-voxel-frame(grid, hero-camera, preset, irradiance)
+  firm wrote
+    write-ppm-image
+      bind path, 'tmp/voxel-hero-preview.ppm'
+      bind frame, hero-frame
+
+  want, wrote
+
+task count-wgsl-occurrences, mark private
+  take source, like text
+  take pattern, like text
+  like number
+
+  firm pieces, split(source, pattern)
+
+  back subtract(pieces.length, 1)
+
+task has-balanced-wgsl-delimiters, mark private
+  take source, like text
+  take open-code, like number
+  take close-code, like number
+  take require-non-empty, like boolean
+  like boolean
+
+  firm total, rune-count(source)
+  flex index, 0
+  flex depth, 0
+  flex open-count, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(source, index)
+
+    fork
+      case is-equal(code, open-code)
+        save depth, add(depth, 1)
+        save open-count, add(open-count, 1)
+      miss
+        case is-equal(code, close-code)
+          save depth, subtract(depth, 1)
+
+          case is-below(depth, 0)
+            back false
+
+    save index, add(index, 1)
+
+  case and(require-non-empty, is-equal(open-count, 0))
+    back false
+
+  back is-equal(depth, 0)
+
+task verify-wgsl-invariants, mark private
+  take wgsl, like text
+  take max-storage-buffers, like number
+  take max-storage-textures, like number
+  like boolean
+
+  firm storage-buffers, count-wgsl-occurrences(wgsl, 'var<storage')
+  firm storage-textures, count-wgsl-occurrences(wgsl, 'texture_storage_2d')
+
+  case is-above(storage-buffers, max-storage-buffers)
+    back false
+  case is-above(storage-textures, max-storage-textures)
+    back false
+  case contains(wgsl, 'u64')
+    back false
+  case contains(wgsl, 'array<u32,')
+    back false
+  case contains(wgsl, 'array<i32,')
+    back false
+  case contains(wgsl, 'var stack')
+    back false
+  case contains(wgsl, 'u.time')
+    back false
+  case contains(wgsl, 'u.frameIndex')
+    back false
+  case not(has-balanced-wgsl-delimiters(wgsl, 123, 125, true))
+    back false
+  case not(has-balanced-wgsl-delimiters(wgsl, 40, 41, true))
+    back false
+  case not(has-balanced-wgsl-delimiters(wgsl, 91, 93, false))
+    back false
+
+  back true
+
+test 'world-wgsl Tree64 DAG integration, steep relief, 3D floor litter, Pass 1c/1d/1e spill isolation, binding limits, and static WGSL invariants across all 11 passes'
+  firm preset, make-alpine-conifer-preset()
+  firm bundle, build-world-wgsl-bundle(preset)
+  firm understory, emit-world-understory-wgsl()
+  firm shadow-trans, emit-world-shadow-trans-wgsl()
+  firm gi-bounce, emit-world-gi-bounce-wgsl()
+  firm gi-denoise, emit-world-gi-denoise-wgsl()
+  firm lighting-photo, emit-world-deferred-lighting-photo-wgsl()
+
+  # All 11 WGSL passes stay strictly within WebGPU 1.0 limits (<= 8 storage buffers, <= 4 storage textures),
+  # use zero u64 or dynamic arrays, and have strictly balanced {}, (), [].
+  want, verify-wgsl-invariants(bundle.beam, 8, 4)
+  want, verify-wgsl-invariants(bundle.primary-gbuffer, 8, 4)
+  want, verify-wgsl-invariants(bundle.close-crown-refine, 8, 4)
+  want, verify-wgsl-invariants(understory, 8, 4)
+  want, verify-wgsl-invariants(shadow-trans, 8, 4)
+  want, verify-wgsl-invariants(gi-bounce, 8, 4)
+  want, verify-wgsl-invariants(gi-denoise, 8, 4)
+  want, verify-wgsl-invariants(bundle.deferred-lighting, 8, 4)
+  want, verify-wgsl-invariants(lighting-photo, 8, 4)
+  want, verify-wgsl-invariants(bundle.denoise-taa, 8, 4)
+  want, verify-wgsl-invariants(bundle.composite, 8, 4)
+
+  # Exact binding counts matching host bind groups bit-for-bit across all passes.
+  want, is-equal(count-wgsl-occurrences(bundle.primary-gbuffer, 'var<storage'), 5)
+  want, is-equal(count-wgsl-occurrences(bundle.primary-gbuffer, 'texture_storage_2d'), 4)
+  want, is-equal(count-wgsl-occurrences(bundle.close-crown-refine, 'var<storage'), 3)
+  want, is-equal(count-wgsl-occurrences(bundle.close-crown-refine, 'texture_storage_2d'), 4)
+  want, is-equal(count-wgsl-occurrences(understory, 'var<storage'), 1)
+  want, is-equal(count-wgsl-occurrences(understory, 'texture_storage_2d'), 4)
+  want, is-equal(count-wgsl-occurrences(shadow-trans, 'var<storage'), 5)
+  want, is-equal(count-wgsl-occurrences(shadow-trans, 'texture_storage_2d'), 1)
+  want, is-equal(count-wgsl-occurrences(gi-bounce, 'var<storage'), 5)
+  want, is-equal(count-wgsl-occurrences(gi-bounce, 'texture_storage_2d'), 1)
+  want, is-equal(count-wgsl-occurrences(gi-denoise, 'var<storage'), 0)
+  want, is-equal(count-wgsl-occurrences(gi-denoise, 'texture_storage_2d'), 1)
+  want, is-equal(count-wgsl-occurrences(bundle.deferred-lighting, 'var<storage'), 2)
+  want, is-equal(count-wgsl-occurrences(bundle.deferred-lighting, 'texture_storage_2d'), 1)
+  want, is-equal(count-wgsl-occurrences(lighting-photo, 'var<storage'), 5)
+  want, is-equal(count-wgsl-occurrences(lighting-photo, 'texture_storage_2d'), 1)
+
+  # Pass 1 (mainPrimaryGBuffer): Tree64 bindings 12, 13, 16, 17, 18m forest grid, hoisted Hero #0 14.8m Ponderosa bole with 2 Newton polish steps, calm steep relief parallax + micro self-shadowing, and lean single-call traceTree64Instance.
+  want, contains(bundle.primary-gbuffer, 'struct Tree64Meta')
+  want, contains(bundle.primary-gbuffer, '@group(0) @binding(12) var<uniform> tree64Meta: Tree64Meta;')
+  want, contains(bundle.primary-gbuffer, '@group(0) @binding(13) var<storage, read> tree64Nodes: array<u32>;')
+  want, contains(bundle.primary-gbuffer, '@group(0) @binding(16) var<storage, read> tree64Summaries: array<u32>;')
+  want, contains(bundle.primary-gbuffer, '@group(0) @binding(17) var<storage, read> tree64Voxels: array<u32>;')
+  want, contains(bundle.primary-gbuffer, 'fn applySteepReliefTerrain(')
+  want, contains(bundle.primary-gbuffer, 'let safeVz = max(abs(viewTS.z), 0.48);')
+  want, contains(bundle.primary-gbuffer, 'let linSteps = 10u;')
+  want, contains(bundle.primary-gbuffer, 'for (var b = 0u; b < 3u; b = b + 1u)')
+  want, contains(bundle.primary-gbuffer, 'reliefShadow = clamp(1.0 - occ * 2.4 * reliefFade, 0.28, 1.0);')
+  want, contains(bundle.primary-gbuffer, 'applySteepReliefTerrain(duffUvA, viewTS, sunTS, 2, mipDuffA, bestT, 0.62, 0.018, idMat2)')
+  want, contains(bundle.primary-gbuffer, 'bestCavity = clamp(floorAo * (0.72 + 0.28 * humusCrev) * floorRelSh, 0.20, 1.0);')
+  want, contains(bundle.primary-gbuffer, 'fn selectShastaArchetype(')
+  want, contains(bundle.primary-gbuffer, 'fn traceHero0LowerBole(')
+  want, contains(bundle.primary-gbuffer, 'let taper = pow(yFrac, 0.66);')
+  want, contains(bundle.primary-gbuffer, 'return mix(0.375, 0.036, taper);')
+  want, contains(bundle.primary-gbuffer, 'let topCapY = max(treeH * 0.93, 18.5);')
+  want, contains(bundle.primary-gbuffer, 'basePos + vec3<f32>(1.15, topBoxY, 1.15)')
+  want, contains(bundle.primary-gbuffer, 'for (var s = 0; s < 48; s = s + 1)')
+  want, contains(bundle.primary-gbuffer, 'hero0BoleActive = length(ro - (hero0Rec.posRadius.xyz + vec3<f32>(0.0, 6.0, 0.0))) < 32.0;')
+  want, contains(bundle.primary-gbuffer, 'let joinBlend = smoothstep(5.5, 13.5, yM);')
+  want, contains(bundle.primary-gbuffer, 'let tStartM = max(tNearM - 0.002, 0.0);')
+  want, contains(bundle.primary-gbuffer, 'let maxSteps = select(68u, select(40u, 24u, lodRatio > 6.5), lodRatio > 2.2);')
+  want, not(contains(bundle.primary-gbuffer, 'minCrownStartM'))
+  want, not(contains(bundle.primary-gbuffer, 'inCloseCrown'))
+  want, contains(bundle.primary-gbuffer, 'let totalTreeSteps = heroCount + 8u;')
+  want, contains(bundle.primary-gbuffer, 'if (dem.r > 0.08 && flankW > 0.001)')
+  want, contains(bundle.primary-gbuffer, 'let barkPomScale = 0.0085;')
+  want, contains(bundle.primary-gbuffer, 'let hit = traceTree64Volume(localRoNorm, rdLocal, arch.rootNode, maxDistNorm, minScaleExp, maxSteps, ignSeed, pineClip);')
+  want, contains(bundle.primary-gbuffer, 'fn traceTree64Instance(')
+  want, contains(bundle.primary-gbuffer, 'fn traceTree64Volume(')
+  want, contains(bundle.primary-gbuffer, 'let cellSize = 18.0;')
+  want, not(contains(bundle.primary-gbuffer, 'maxSubIters'))
+  want, not(contains(bundle.primary-gbuffer, 'allowSubCarve'))
+  want, not(contains(bundle.primary-gbuffer, 'tipU'))
+  want, not(contains(bundle.primary-gbuffer, 'treeCrownAtlas'))
+  want, not(contains(bundle.primary-gbuffer, 'pineBrickTex'))
+  want, not(contains(bundle.primary-gbuffer, 'oakBrickTex'))
+  want, not(contains(bundle.primary-gbuffer, 'traceMultiscaleCrown'))
+  want, not(contains(bundle.primary-gbuffer, 'traceTreeWood'))
+
+  # Pass 1b1 (mainCloseCrownRefine): slim hero-shoot-only pass with shoot-local bounds intact, lean per-instance sphere culling & tightened DDA steps.
+  want, contains(bundle.close-crown-refine, '@group(0) @binding(10) var<storage, read> shootCapsules: array<vec4<f32>>;')
+  want, contains(bundle.close-crown-refine, '@group(0) @binding(11) var<storage, read> shootIndexData: array<u32>;')
+  want, contains(bundle.close-crown-refine, '@group(0) @binding(12) var<storage, read> shootInstances: array<vec4<f32>>;')
+  want, contains(bundle.close-crown-refine, 'let bMin = u.shootBoundsMin.xyz;')
+  want, contains(bundle.close-crown-refine, 'select(select(11u, 10u, instIdx > 0u), select(6u, 5u, tSp > 1.8), instIdx > 0u && tSp >= 0.95)')
+  want, not(contains(bundle.close-crown-refine, 'var allMin'))
+  want, not(contains(bundle.close-crown-refine, 'trees: array<TreeRecord>'))
+  want, not(contains(bundle.close-crown-refine, 'treeCrownAtlas'))
+  want, not(contains(bundle.close-crown-refine, 'treeGridData'))
+  want, not(contains(bundle.close-crown-refine, 'woodCapsules'))
+  want, not(contains(bundle.close-crown-refine, 'traceCloseCrownDetail'))
+  want, not(contains(bundle.close-crown-refine, 'traceBotanicalWoodGridClose'))
+
+  # Pass 1b2 (mainUnderstoryRefine): hoisted 2-nearest boulder scan, closest 2x2 Layer B, 3-iter Newton (<3.5m), 7/5 arching rosette fern cap, grounded duff-seated fern bases, 11.5m cap, and post-traceUnderstory 3D volumetric forest-floor litter bed.
+  want, contains(understory, 'let droopScale = 0.122;')
+  want, contains(understory, 'let maxIt = select(1u, 3u, tMid < 3.5);')
+  want, contains(understory, 'var nb0: i32 = -1;')
+  want, contains(understory, 'var nb1: i32 = -1;')
+  want, contains(understory, 'for (var ddaIdx = 0u; ddaIdx < 5u; ddaIdx = ddaIdx + 1u)')
+  want, contains(understory, 'let frondCount = select(5u, min(baseFronds, 7u), plantDist < 3.8);')
+  want, contains(understory, 'let fernSlopeXZ = vec2<f32>(hGradX, hGradZ);')
+  want, contains(understory, 'baseH + 0.008')
+  want, contains(understory, 'max(hTipReal + 0.190, hMidReal + 0.160)')
+  want, contains(understory, 'outDepth < 13.0')
+  want, contains(understory, 'fn hitLitCap(')
+  want, contains(understory, 'fn traceFloorLitter3D(')
+  want, contains(understory, 'if (outAm.w == MAT_TERRAIN && outDepth < 2.05 && outEx.w > 0.06 && rd.y < -0.05)')
+  want, contains(understory, 'let cellSize = 0.145;')
+  want, contains(understory, 'outEx = vec4<f32>(0.0, litHit.ao, 0.0, 0.0);')
+
+  # Pass 1c (mainShadowTransmittance): half-res (640x360) ultra-lean dedicated Tree64 shadow & shaft transmittance storing finite depth in .z (bindings 0..10).
+  want, contains(shadow-trans, 'fn mainShadowTransmittance(')
+  want, contains(shadow-trans, '@group(0) @binding(0) var<uniform> u: WorldUniforms;')
+  want, contains(shadow-trans, '@group(0) @binding(1) var<storage, read> trees: array<TreeRecord>;')
+  want, contains(shadow-trans, '@group(0) @binding(2) var<storage, read> boulders: array<BoulderRecord>;')
+  want, contains(shadow-trans, '@group(0) @binding(3) var gbufNormalRough: texture_2d<f32>;')
+  want, contains(shadow-trans, '@group(0) @binding(4) var gbufDepth: texture_2d<f32>;')
+  want, contains(shadow-trans, '@group(0) @binding(5) var gbufAlbedoMat: texture_2d<f32>;')
+  want, contains(shadow-trans, '@group(0) @binding(6) var shadowTransOut: texture_storage_2d<rgba16float, write>;')
+  want, contains(shadow-trans, '@group(0) @binding(7) var<uniform> tree64Meta: Tree64Meta;')
+  want, contains(shadow-trans, '@group(0) @binding(8) var<storage, read> tree64Nodes: array<u32>;')
+  want, contains(shadow-trans, '@group(0) @binding(9) var<storage, read> tree64Summaries: array<u32>;')
+  want, contains(shadow-trans, '@group(0) @binding(10) var<storage, read> tree64Voxels: array<u32>;')
+  want, contains(shadow-trans, 'let shDims = textureDimensions(shadowTransOut);')
+  want, contains(shadow-trans, 'let fullDims = textureDimensions(gbufDepth);')
+  want, contains(shadow-trans, 'min(pix * 2u, fullDims - vec2<u32>(1u))')
+  want, contains(shadow-trans, 'vec4<f32>(sunTrans, shaftTrans, min(depth, 60000.0), 1.0)')
+  want, contains(shadow-trans, 'fn evalTree64ShadowTrans(')
+  want, contains(shadow-trans, 'fn traceTree64Transmittance(')
+  want, contains(shadow-trans, 'let shCellSize = 18.0;')
+  want, contains(shadow-trans, 'let shDdaSteps = 3u;')
+  want, contains(shadow-trans, '17u, 10u, 1.65')
+  want, contains(shadow-trans, '0.025 * swayFrac')
+  want, contains(shadow-trans, '0.52 * min(depth, 38.0)')
+  want, not(contains(shadow-trans, 'evalPhysicalSky'))
+  want, not(contains(shadow-trans, 'evalDryBarkMacro'))
+  want, not(contains(shadow-trans, 'traceUnderstory'))
+
+  # Pass 1d (mainGiBounce): half-res (640x360) 1-spp VoxelRT demodulated cosine-hemisphere GI bounce (bindings 0..12, <= 8 storage buffers, <= 4 storage textures).
+  want, contains(gi-bounce, 'fn mainGiBounce(')
+  want, contains(gi-bounce, '@group(0) @binding(0) var<uniform> u: WorldUniforms;')
+  want, contains(gi-bounce, '@group(0) @binding(1) var<storage, read> trees: array<TreeRecord>;')
+  want, contains(gi-bounce, '@group(0) @binding(2) var<storage, read> boulders: array<BoulderRecord>;')
+  want, contains(gi-bounce, '@group(0) @binding(3) var gbufNormalRough: texture_2d<f32>;')
+  want, contains(gi-bounce, '@group(0) @binding(4) var gbufDepth: texture_2d<f32>;')
+  want, contains(gi-bounce, '@group(0) @binding(5) var gbufAlbedoMat: texture_2d<f32>;')
+  want, contains(gi-bounce, '@group(0) @binding(6) var giRawOut: texture_storage_2d<rgba16float, write>;')
+  want, contains(gi-bounce, '@group(0) @binding(7) var<uniform> tree64Meta: Tree64Meta;')
+  want, contains(gi-bounce, '@group(0) @binding(8) var<storage, read> tree64Nodes: array<u32>;')
+  want, contains(gi-bounce, '@group(0) @binding(9) var<storage, read> tree64Summaries: array<u32>;')
+  want, contains(gi-bounce, '@group(0) @binding(10) var<storage, read> tree64Voxels: array<u32>;')
+  want, contains(gi-bounce, '@group(0) @binding(11) var skyCloudTex: texture_2d<f32>;')
+  want, contains(gi-bounce, '@group(0) @binding(12) var skyCloudSampler: sampler;')
+  want, contains(gi-bounce, 'vec2<f32>(0.754877666, 0.569840291)')
+  want, contains(gi-bounce, 'traceTree64ReflInstance(origin, bounceDir, tr, isHeroGi, isHeroGi && giIdx == 0u, hitT, 17u, 10u)')
+  want, contains(gi-bounce, 'dirToUpperOctUv(')
+  want, contains(gi-bounce, 'textureStore(giRawOut, coord, vec4<f32>(safeGi, min(depth, 60000.0)));')
+
+  # Pass 1e (mainGiDenoise): half-res (640x360) 5x5 depth/normal a-trous + temporal reprojection GI denoiser (bindings 0..5).
+  want, contains(gi-denoise, 'fn mainGiDenoise(')
+  want, contains(gi-denoise, '@group(0) @binding(0) var<uniform> u: WorldUniforms;')
+  want, contains(gi-denoise, '@group(0) @binding(1) var giRawIn: texture_2d<f32>;')
+  want, contains(gi-denoise, '@group(0) @binding(2) var giHistIn: texture_2d<f32>;')
+  want, contains(gi-denoise, '@group(0) @binding(3) var gbufNormalRough: texture_2d<f32>;')
+  want, contains(gi-denoise, '@group(0) @binding(4) var gbufDepth: texture_2d<f32>;')
+  want, contains(gi-denoise, '@group(0) @binding(5) var giDenoisedOut: texture_storage_2d<rgba16float, write>;')
+  want, contains(gi-denoise, 'let phiDepth = max(0.06 * depth, 0.08);')
+  want, contains(gi-denoise, 'pow(max(dot(currN, sN), 0.0), 32.0)')
+  want, contains(gi-denoise, 'dot(currN, prevN) < 0.72')
+  want, contains(gi-denoise, 'outIrr = mix(histIrr, spatIrr, 0.10);')
+  want, contains(gi-denoise, 'textureStore(giDenoisedOut, coord, vec4<f32>(safeOut, min(depth, 60000.0)));')
+
+  # Pass 2 Realtime (mainDeferredLighting): shared depth-aware bilateral shadow + GI upsample (`0..13`), Lagarde specular occlusion, ZERO Tree64 buffers.
+  want, contains(bundle.deferred-lighting, '@group(0) @binding(12) var shadowTransTex: texture_2d<f32>;')
+  want, contains(bundle.deferred-lighting, '@group(0) @binding(13) var giDenoisedTex: texture_2d<f32>;')
+  want, contains(bundle.deferred-lighting, 'let shDims = textureDimensions(shadowTransTex);')
+  want, contains(bundle.deferred-lighting, 'let giTexDims = textureDimensions(giDenoisedTex);')
+  want, contains(bundle.deferred-lighting, 'let invSigmaD = 1.0 / max(0.35, depth * 0.08);')
+  want, contains(bundle.deferred-lighting, 'envIrrad = mix(analyticalIrrad, giIrradiance, 0.68 * giDistW);')
+  want, contains(bundle.deferred-lighting, 'let specOcc = clamp(pow(max(nDotV + aoScalar, 1e-4), exp2(-16.0 * rough - 1.0)) - 1.0 + aoScalar, 0.05, 1.0);')
+  want, contains(bundle.deferred-lighting, 'depth < 11.0 && matId != MAT_WATER && matId != MAT_GLASS && matId != MAT_NEEDLE && matId != MAT_FOLIAGE')
+  want, contains(bundle.deferred-lighting, 'abs(ro.x) < 20.0 && abs(ro.z) < 26.0')
+  want, contains(bundle.deferred-lighting, 'matId == MAT_TERRAIN && depth < 7.8 && foam > 0.06')
+  want, contains(bundle.deferred-lighting, 'let specDistFade = mix(0.04, 1.0, 1.0 - smoothstep(6.0, 20.0, depth));')
+  want, contains(bundle.deferred-lighting, 'let uMacW = (1.0 - smoothstep(0.45, 1.05, depth)) * macroW;')
+  want, not(contains(bundle.deferred-lighting, 'tree64Meta'))
+  want, not(contains(bundle.deferred-lighting, 'tree64Nodes'))
+  want, not(contains(bundle.deferred-lighting, 'tree64Summaries'))
+  want, not(contains(bundle.deferred-lighting, 'tree64Voxels'))
+  want, not(contains(bundle.deferred-lighting, 'traceTree64Volume'))
+  want, not(contains(bundle.deferred-lighting, 'traceTree64Transmittance'))
+  want, not(contains(bundle.deferred-lighting, 'evalTree64ShadowTrans'))
+  want, not(contains(bundle.deferred-lighting, 'traceTree64ReflInstance'))
+  want, not(contains(bundle.deferred-lighting, 'treeCrownAtlas'))
+  want, not(contains(bundle.deferred-lighting, 'evalTreeCrownRayDensity'))
+
+  # Pass 2 Photo (mainDeferredLighting photo): shadowTransTex at 12 + giDenoisedTex at 13 + Tree64 shifted to 14..17 for multi-bounce GI & reflections.
+  want, contains(lighting-photo, '@group(0) @binding(12) var shadowTransTex: texture_2d<f32>;')
+  want, contains(lighting-photo, '@group(0) @binding(13) var giDenoisedTex: texture_2d<f32>;')
+  want, contains(lighting-photo, '@group(0) @binding(14) var<uniform> tree64Meta: Tree64Meta;')
+  want, contains(lighting-photo, '@group(0) @binding(15) var<storage, read> tree64Nodes: array<u32>;')
+  want, contains(lighting-photo, '@group(0) @binding(16) var<storage, read> tree64Summaries: array<u32>;')
+  want, contains(lighting-photo, '@group(0) @binding(17) var<storage, read> tree64Voxels: array<u32>;')
+  want, contains(lighting-photo, 'fn traceWorldBounceGi(')
+  want, contains(lighting-photo, 'fn evalTree64ShadowTrans(')
+  want, contains(lighting-photo, 'fn traceTree64ReflInstance(')
+  want, not(contains(lighting-photo, 'treeCrownAtlas'))
+  want, not(contains(lighting-photo, 'evalTreeCrownRayDensity'))
+
+  # Pass 4 (mainComposite): single center depthTex tap + triangular-PDF IGN dither.
+  want, contains(bundle.composite, 'let focusD = textureLoad(depthTex, centerPix, 0).x;')
+  want, contains(bundle.composite, 'fn triDither(')
+  want, contains(bundle.composite, '(ign(fc) + ign(fc + vec2<f32>(17.0, 31.0)) - 1.0) * (0.5 / 255.0)')
+  want, not(contains(bundle.composite, 'cLow + vec2<i32>(14, 0)'))

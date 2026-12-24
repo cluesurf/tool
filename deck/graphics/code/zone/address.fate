@@ -1,0 +1,511 @@
+# Pure-Term Earth-to-Micrometer Spatial Addressing System.
+# Combines 64-bit global region keys (21 bits/axis = 63 bits over a
+# 2^44 um = 17,592 km Earth cube) with 69-bit local micrometer positions
+# (23 bits/axis = 8.388608 m per region), exact 3D Morton (Z-order)
+# octree navigation, 3D Skilling Hilbert storage clustering, 8-bit sparse
+# occupancy popcount masks, and order-independent procedural seeds.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find multiply-32
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @tool/graphics/math
+  find make-vector-3
+  find vector-3
+
+# Exact unsigned 64-bit spatial key represented as two unsigned 32-bit
+# halves so all 64 bits remain bit-exact across JavaScript (53-bit
+# Number), Rust, Swift, and Kotlin targets.
+form region-key
+  link high, like number
+  link low, like number
+
+# Earth-to-micrometer hierarchical spatial position:
+#   global region: 21-bit integer axes (region width = 8,388,608 um = 8.388608 m)
+#   local offset:  23-bit integer axes (0 .. 8,388,607 um at 1 um precision)
+#   level:         octree depth (0 .. 21)
+form world-position
+  link region-x, like number
+  link region-y, like number
+  link region-z, like number
+  link local-x, like number
+  link local-y, like number
+  link local-z, like number
+  link level, like number
+
+# Integer 3D grid coordinate decoded from Morton or Hilbert curves.
+form integer-coordinate
+  link x, like number
+  link y, like number
+  link z, like number
+
+task mask-u32, mark private
+  take value, like number
+  like number
+
+  firm masked, bitwise-and(value, 4294967295)
+
+  case is-below(masked, 0)
+    back add(masked, 4294967296)
+
+  back masked
+
+task make-region-key
+  take high, like number
+  take low, like number
+  like region-key
+
+  back
+    make region-key
+      bind high, mask-u32(high)
+      bind low, mask-u32(low)
+
+task region-key-equal
+  take left, like region-key
+  take right, like region-key
+  like boolean
+
+  back and(is-equal(left.high, right.high), is-equal(left.low, right.low))
+
+task region-key-compare
+  take left, like region-key
+  take right, like region-key
+  like number
+
+  case is-below(left.high, right.high)
+    back -1
+
+  case is-above(left.high, right.high)
+    back 1
+
+  case is-below(left.low, right.low)
+    back -1
+
+  case is-above(left.low, right.low)
+    back 1
+
+  back 0
+
+task split-axis-meters, mark private
+  take meters, like float
+  like integer-coordinate
+
+  firm region-width-meters, 8.388608
+  firm region-origin-bias, 1048576
+  firm raw-region, to-number(round-down(divide(meters, region-width-meters)))
+  firm shifted-region, add(raw-region, region-origin-bias)
+  firm remainder-meters, subtract(meters, multiply(to-decimal(raw-region), region-width-meters))
+  firm local-micrometers, to-number(round-down(multiply(remainder-meters, 1000000.0)))
+
+  flex clamped-local, local-micrometers
+
+  case is-below(clamped-local, 0)
+    save clamped-local, 0
+
+  case is-above(clamped-local, 8388607)
+    save clamped-local, 8388607
+
+  back
+    make integer-coordinate
+      bind x, shifted-region
+      bind y, clamped-local
+      bind z, 0
+
+# Construct an exact Earth-scale micrometer position from meter coordinates.
+# Origin (0, 0, 0) sits centered at region (2^20, 2^20, 2^20) so negative
+# and positive Earth coordinates both map into unsigned 21-bit region axes.
+task world-position-from-meters
+  take x-meters, like float
+  take y-meters, like float
+  take z-meters, like float
+  take level, like number
+  like world-position
+
+  firm sx, split-axis-meters(x-meters)
+  firm sy, split-axis-meters(y-meters)
+  firm sz, split-axis-meters(z-meters)
+
+  back
+    make world-position
+      bind region-x, sx.x
+      bind region-y, sy.x
+      bind region-z, sz.x
+      bind local-x, sx.y
+      bind local-y, sy.y
+      bind local-z, sz.y
+      bind level, level
+
+# Compute a camera-relative offset in meters with exact micrometer
+# precision even at planetary distances (6,371 km+ from Earth center).
+task camera-relative-offset
+  take target, like world-position
+  take camera, like world-position
+  like vector-3
+
+  firm region-width-meters, 8.388608
+  firm micrometer-meters, 0.000001
+  firm dx-region, multiply(to-decimal(subtract(target.region-x, camera.region-x)), region-width-meters)
+  firm dy-region, multiply(to-decimal(subtract(target.region-y, camera.region-y)), region-width-meters)
+  firm dz-region, multiply(to-decimal(subtract(target.region-z, camera.region-z)), region-width-meters)
+  firm dx-local, multiply(to-decimal(subtract(target.local-x, camera.local-x)), micrometer-meters)
+  firm dy-local, multiply(to-decimal(subtract(target.local-y, camera.local-y)), micrometer-meters)
+  firm dz-local, multiply(to-decimal(subtract(target.local-z, camera.local-z)), micrometer-meters)
+
+  back make-vector-3(add(dx-region, dx-local), add(dy-region, dy-local), add(dz-region, dz-local))
+
+# Interleave 21-bit integer (x, y, z) coordinates into an exact 63-bit
+# 3D Morton (Z-order) key stored in a 64-bit `region-key`.
+task morton-encode-3d
+  take x, like number
+  take y, like number
+  take z, like number
+  like region-key
+
+  flex high, 0
+  flex low, 0
+  flex bit-index, 0
+
+  walk case, is-below(bit-index, 21)
+    firm bx, bitwise-and(unsigned-shift-right(x, bit-index), 1)
+    firm by, bitwise-and(unsigned-shift-right(y, bit-index), 1)
+    firm bz, bitwise-and(unsigned-shift-right(z, bit-index), 1)
+    firm out-base, multiply(bit-index, 3)
+
+    # Bit 0 -> x at out-base
+    fork
+      case is-below(out-base, 32)
+        save low, bitwise-or(low, shift-left(bx, out-base))
+      miss
+        save high, bitwise-or(high, shift-left(bx, subtract(out-base, 32)))
+
+    # Bit 1 -> y at out-base + 1
+    firm out-y, add(out-base, 1)
+
+    fork
+      case is-below(out-y, 32)
+        save low, bitwise-or(low, shift-left(by, out-y))
+      miss
+        save high, bitwise-or(high, shift-left(by, subtract(out-y, 32)))
+
+    # Bit 2 -> z at out-base + 2
+    firm out-z, add(out-base, 2)
+
+    fork
+      case is-below(out-z, 32)
+        save low, bitwise-or(low, shift-left(bz, out-z))
+      miss
+        save high, bitwise-or(high, shift-left(bz, subtract(out-z, 32)))
+
+    save bit-index, add(bit-index, 1)
+
+  back make-region-key(high, low)
+
+# Extract the 21-bit (x, y, z) coordinates from a 3D Morton `region-key`.
+task morton-decode-3d
+  take key, like region-key
+  like integer-coordinate
+
+  flex x, 0
+  flex y, 0
+  flex z, 0
+  flex bit-index, 0
+
+  walk case, is-below(bit-index, 21)
+    firm out-base, multiply(bit-index, 3)
+    flex bx, 0
+
+    fork
+      case is-below(out-base, 32)
+        save bx, bitwise-and(unsigned-shift-right(key.low, out-base), 1)
+      miss
+        save bx, bitwise-and(unsigned-shift-right(key.high, subtract(out-base, 32)), 1)
+
+    firm out-y, add(out-base, 1)
+    flex by, 0
+
+    fork
+      case is-below(out-y, 32)
+        save by, bitwise-and(unsigned-shift-right(key.low, out-y), 1)
+      miss
+        save by, bitwise-and(unsigned-shift-right(key.high, subtract(out-y, 32)), 1)
+
+    firm out-z, add(out-base, 2)
+    flex bz, 0
+
+    fork
+      case is-below(out-z, 32)
+        save bz, bitwise-and(unsigned-shift-right(key.low, out-z), 1)
+      miss
+        save bz, bitwise-and(unsigned-shift-right(key.high, subtract(out-z, 32)), 1)
+
+    save x, bitwise-or(x, shift-left(bx, bit-index))
+    save y, bitwise-or(y, shift-left(by, bit-index))
+    save z, bitwise-or(z, shift-left(bz, bit-index))
+    save bit-index, add(bit-index, 1)
+
+  back
+    make integer-coordinate
+      bind x, x
+      bind y, y
+      bind z, z
+
+# Ascend one level in the 3D octree in O(1) bit shifts (`address >> 3`).
+task morton-parent
+  take key, like region-key
+  like region-key
+
+  firm carry, shift-left(bitwise-and(key.high, 7), 29)
+  firm new-low, bitwise-or(unsigned-shift-right(key.low, 3), carry)
+  firm new-high, unsigned-shift-right(key.high, 3)
+
+  back make-region-key(new-high, new-low)
+
+# Descend to one of the 8 octree children (0..7) in O(1) bit shifts.
+task morton-child
+  take key, like region-key
+  take octant, like number
+  like region-key
+
+  firm carry, unsigned-shift-right(key.low, 29)
+  firm new-high, bitwise-or(shift-left(key.high, 3), carry)
+  firm new-low, bitwise-or(shift-left(key.low, 3), bitwise-and(octant, 7))
+
+  back make-region-key(new-high, new-low)
+
+# Resolve an immediate 3D face/edge/corner neighbor at the same octree level.
+task morton-neighbor
+  take key, like region-key
+  take delta-x, like number
+  take delta-y, like number
+  take delta-z, like number
+  like region-key
+
+  firm coord, morton-decode-3d(key)
+  firm max-axis, 2097151
+  flex nx, add(coord.x, delta-x)
+  flex ny, add(coord.y, delta-y)
+  flex nz, add(coord.z, delta-z)
+
+  case is-below(nx, 0)
+    save nx, 0
+
+  case is-above(nx, max-axis)
+    save nx, max-axis
+
+  case is-below(ny, 0)
+    save ny, 0
+
+  case is-above(ny, max-axis)
+    save ny, max-axis
+
+  case is-below(nz, 0)
+    save nz, 0
+
+  case is-above(nz, max-axis)
+    save nz, max-axis
+
+  back morton-encode-3d(nx, ny, nz)
+
+# 3D Skilling Hilbert curve encoding (exact bijective transpose-to-Hilbert
+# mapping for 21-bit axes -> 63-bit `region-key`) for maximum disk and
+# HTTP byte-range spatial clustering.
+task hilbert-encode-3d
+  take x-input, like number
+  take y-input, like number
+  take z-input, like number
+  take bits, like number
+  like region-key
+
+  flex x, x-input
+  flex y, y-input
+  flex z, z-input
+  firm m, shift-left(1, subtract(bits, 1))
+  flex q, m
+
+  walk case, is-above(q, 1)
+    firm p, subtract(q, 1)
+
+    # Axis 0 (x)
+    fork
+      case is-above(bitwise-and(x, q), 0)
+        save x, bitwise-exclusive-or(x, p)
+      miss
+        firm t0, bitwise-and(bitwise-exclusive-or(x, x), p)
+
+        save x, bitwise-exclusive-or(x, t0)
+
+    # Axis 1 (y)
+    fork
+      case is-above(bitwise-and(y, q), 0)
+        save x, bitwise-exclusive-or(x, p)
+      miss
+        firm t1, bitwise-and(bitwise-exclusive-or(x, y), p)
+
+        save x, bitwise-exclusive-or(x, t1)
+        save y, bitwise-exclusive-or(y, t1)
+
+    # Axis 2 (z)
+    fork
+      case is-above(bitwise-and(z, q), 0)
+        save x, bitwise-exclusive-or(x, p)
+      miss
+        firm t2, bitwise-and(bitwise-exclusive-or(x, z), p)
+
+        save x, bitwise-exclusive-or(x, t2)
+        save z, bitwise-exclusive-or(z, t2)
+
+    save q, unsigned-shift-right(q, 1)
+
+  # Gray-code inverse transform across the 3 transposed axes
+  save y, bitwise-exclusive-or(y, x)
+  save z, bitwise-exclusive-or(z, y)
+
+  flex t-gray, 0
+  flex gq, m
+
+  walk case, is-above(gq, 1)
+    case is-above(bitwise-and(z, gq), 0)
+      save t-gray, bitwise-exclusive-or(t-gray, subtract(gq, 1))
+
+    save gq, unsigned-shift-right(gq, 1)
+
+  save x, bitwise-exclusive-or(x, t-gray)
+  save y, bitwise-exclusive-or(y, t-gray)
+  save z, bitwise-exclusive-or(z, t-gray)
+
+  # Interleave transposed Hilbert axes (MSB first -> bit-ordered Hilbert key)
+  back morton-encode-3d(z, y, x)
+
+# Exact inverse 3D Skilling Hilbert curve decoder: `hilbert-decode-3d(hilbert-encode-3d(x,y,z,b), b) == (x,y,z)`.
+task hilbert-decode-3d
+  take key, like region-key
+  take bits, like number
+  like integer-coordinate
+
+  firm raw, morton-decode-3d(key)
+  flex x, raw.z
+  flex y, raw.y
+  flex z, raw.x
+  firm n-limit, shift-left(1, bits)
+
+  # Undo Gray-code step
+  firm t-undo, unsigned-shift-right(z, 1)
+
+  save z, bitwise-exclusive-or(z, y)
+  save y, bitwise-exclusive-or(y, x)
+  save x, bitwise-exclusive-or(x, t-undo)
+
+  flex q, 2
+
+  walk case, is-below(q, n-limit)
+    firm p, subtract(q, 1)
+
+    # Reverse axis order: z -> y -> x
+    fork
+      case is-above(bitwise-and(z, q), 0)
+        save x, bitwise-exclusive-or(x, p)
+      miss
+        firm tz, bitwise-and(bitwise-exclusive-or(x, z), p)
+
+        save x, bitwise-exclusive-or(x, tz)
+        save z, bitwise-exclusive-or(z, tz)
+
+    fork
+      case is-above(bitwise-and(y, q), 0)
+        save x, bitwise-exclusive-or(x, p)
+      miss
+        firm ty, bitwise-and(bitwise-exclusive-or(x, y), p)
+
+        save x, bitwise-exclusive-or(x, ty)
+        save y, bitwise-exclusive-or(y, ty)
+
+    fork
+      case is-above(bitwise-and(x, q), 0)
+        save x, bitwise-exclusive-or(x, p)
+      miss
+        firm tx, bitwise-and(bitwise-exclusive-or(x, x), p)
+
+        save x, bitwise-exclusive-or(x, tx)
+
+    save q, shift-left(q, 1)
+
+  back
+    make integer-coordinate
+      bind x, x
+      bind y, y
+      bind z, z
+
+# 8-bit sparse octree occupancy helpers (eliminates empty space & pointers).
+task occupancy-has-child
+  take mask, like number
+  take child-index, like number
+  like boolean
+
+  back is-above(bitwise-and(mask, shift-left(1, bitwise-and(child-index, 7))), 0)
+
+task occupancy-set-child
+  take mask, like number
+  take child-index, like number
+  like number
+
+  back bitwise-or(bitwise-and(mask, 255), shift-left(1, bitwise-and(child-index, 7)))
+
+task occupancy-child-offset
+  take mask, like number
+  take child-index, like number
+  like number
+
+  firm lower-bits, bitwise-and(mask, subtract(shift-left(1, bitwise-and(child-index, 7)), 1))
+  flex count, 0
+  flex bit-idx, 0
+
+  walk case, is-below(bit-idx, 8)
+    case is-above(bitwise-and(unsigned-shift-right(lower-bits, bit-idx), 1), 0)
+      save count, add(count, 1)
+
+    save bit-idx, add(bit-idx, 1)
+
+  back count
+
+# Order-independent counter-based 32-bit procedural hash (Random123 style)
+# so any region / tree / branch / needle derives the exact same deterministic
+# identity regardless of traversal or streaming order.
+task mix-u32, mark private
+  take value, like number
+  like number
+
+  flex h, mask-u32(value)
+
+  save h, mask-u32(bitwise-exclusive-or(h, unsigned-shift-right(h, 16)))
+  save h, mask-u32(multiply-32(h, 2246822519))
+  save h, mask-u32(bitwise-exclusive-or(h, unsigned-shift-right(h, 13)))
+  save h, mask-u32(multiply-32(h, 3266489917))
+  save h, mask-u32(bitwise-exclusive-or(h, unsigned-shift-right(h, 16)))
+
+  back h
+
+task derive-procedural-seed
+  take world-seed, like number
+  take key, like region-key
+  take layer-tag, like number
+  take item-index, like number
+  like number
+
+  flex acc, mix-u32(add(world-seed, 2654435761))
+
+  save acc, mix-u32(bitwise-exclusive-or(acc, key.high))
+  save acc, mix-u32(bitwise-exclusive-or(acc, key.low))
+  save acc, mix-u32(bitwise-exclusive-or(acc, layer-tag))
+  save acc, mix-u32(bitwise-exclusive-or(acc, item-index))
+
+  back acc

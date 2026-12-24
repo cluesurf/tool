@@ -1,0 +1,1031 @@
+# Exhaustive specification verification suite for `term/rack` v1:
+#   - Static declarative `mine.term` + `mint.term` mill validation
+#   - Empty container, 1-level, 2-level, and 3-level B+tree round-trips
+#     in both AoS fixed-stride and SoA columnar (ZigZag64 delta) layouts
+#   - Point lookup `rack-get` hit/miss, Per-Leaf Bloom negative pruning,
+#     and tombstone preservation (tombstones never masked by Bloom)
+#   - `rack-scan-key` and `rack-scan` with exact `is-key-run` clamping
+#   - Bounded coalesced HTTP Range batching (`plan-rack-http-ranges`)
+#   - RFC 9110 strong ETag & HTTP `200`/`206` cold-open & Range guards
+#   - Single-pass Canonical Profile determinism (`bytes-equals(enc1, enc2)`)
+#   - Adversarial fail-closed corruption, tampering, and Zstd skippable tests
+
+load @fate/base/bit
+  find bitwise-exclusive-or
+
+load @fate/base/bytes
+  find allocate
+  find bytes
+  find equals, name bytes-equals
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @fate/base/file/blocking
+  find read, name read-file-text
+
+load @fate/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u32-le
+  find write-u8
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @fate/grammar/mint
+  find parse-mint-module
+  find validate-mint-module
+
+load @fate/test
+  find test
+  find want
+
+load ../../deck/grammar/code/blob/format/common
+  find compute-xxh64
+  find empty-xxh64
+  find encode-be-key-16
+  find encode-be-key-8
+  find make-word-64
+  find word-64-equal
+  find word-64-from-number
+  find word-64-to-safe-number
+
+load ../../deck/grammar/code/blob/rack/base
+  find decode-rack
+  find encode-rack
+  find encode-rack-canonical
+  find is-strong-http-entity-tag
+  find make-default-rack-build-options
+  find make-rack-entry-input
+  find make-rack-key-run-input
+  find make-rack-tombstone-input
+  find make-rack-zstd-raw-entry-input
+  find plan-rack-http-ranges
+  find rack-build-options
+  find rack-cold-open-response
+  find rack-entry-input
+  find rack-get
+  find rack-leaf-entry
+  find rack-scan
+  find rack-scan-key
+  find serialize-rack-spatial-domain-metadata
+  find validate-rack-cold-open
+  find validate-rack-range-response
+
+# ---- Private Test Helpers ----
+
+task make-key-8, mark private
+  take value, like number
+  like bytes
+
+  back encode-be-key-8(word-64-from-number(value))
+
+task make-key-16, mark private
+  take high-value, like number
+  take low-value, like number
+  like bytes
+
+  back encode-be-key-16(word-64-from-number(high-value), word-64-from-number(low-value))
+
+task patch-byte-at, mark private
+  take data, like bytes
+  take offset, like number
+  take next-value, like number
+  like bytes
+
+  flex octets, to-byte-list(data)
+  octets.set(offset, next-value)
+
+  back from-byte-list(octets)
+
+task flip-byte-at, mark private
+  take data, like bytes
+  take offset, like number
+  like bytes
+
+  flex octets, to-byte-list(data)
+  firm current, octets.get(offset)
+  octets.set(offset, bitwise-exclusive-or(current, 255))
+
+  back from-byte-list(octets)
+
+# Re-stamp header bytes 120..128 with valid XXH64(0..120) so adversarial tests
+# can reach deeper structural checks past the header checksum gate.
+task restamp-header-checksum, mark private
+  take data, like bytes
+  like bytes
+
+  firm prefix-120, bytes-slice(data, 0, 120)
+  firm checksum, compute-xxh64(prefix-120)
+  firm rest, bytes-slice(data, 128, bytes-length(data))
+  firm sink, make-byte-sink()
+
+  write-bytes(sink, prefix-120)
+  write-u32-le(sink, checksum.low)
+  write-u32-le(sink, checksum.high)
+  write-bytes(sink, rest)
+
+  back finish-bytes(sink)
+
+# Re-stamp root-directory-xxh64 (112..120) and header-xxh64 (120..128).
+task restamp-root-and-header-checksums, mark private
+  take data, like bytes
+  take root-length, like number
+  like bytes
+
+  firm root-bytes, bytes-slice(data, 128, add(128, root-length))
+  firm root-checksum, compute-xxh64(root-bytes)
+  firm prefix-112, bytes-slice(data, 0, 112)
+  firm rest, bytes-slice(data, 128, bytes-length(data))
+  firm header-120-sink, make-byte-sink()
+
+  write-bytes(header-120-sink, prefix-112)
+  write-u32-le(header-120-sink, root-checksum.low)
+  write-u32-le(header-120-sink, root-checksum.high)
+
+  firm header-120, finish-bytes(header-120-sink)
+  firm header-checksum, compute-xxh64(header-120)
+  firm full-sink, make-byte-sink()
+
+  write-bytes(full-sink, header-120)
+  write-u32-le(full-sink, header-checksum.low)
+  write-u32-le(full-sink, header-checksum.high)
+  write-bytes(full-sink, rest)
+
+  back finish-bytes(full-sink)
+
+# ---- 1. Static `mine.term` + `mint.term` Verification ----
+
+test 'rack declarative mine.term and mint.term pass mint validation and align 1-to-1'
+  firm mine-source, read-file-text('deck/grammar/code/blob/rack/mine.term')
+  firm mint-source, read-file-text('deck/grammar/code/blob/rack/mint.term')
+
+  firm parsed, parse-mint-module(mint-source)
+
+  want parsed.is-okay()
+
+  flex diagnostics-count, -1
+  flex rule-count, 0
+
+  sift parsed.value
+    case some
+      take value, name module
+      firm diagnostics, validate-mint-module(module)
+      save diagnostics-count, diagnostics.length
+      save rule-count, module.rules.length
+
+      walk module.rules
+        take rule
+        want contains(mine-source, 'mine {rule.source-rule}')
+    case none
+      save diagnostics-count, -1
+
+  want is-equal(diagnostics-count, 0)
+  want is-equal(rule-count, 9)
+
+# ---- 2. Empty Container Round-Trip ----
+
+test 'rack empty container encodes to exact 128 bytes with canonical empty invariants'
+  flex empty-entries, like list, like rack-entry-input
+    make list
+
+  firm encoded, encode-rack-canonical(empty-entries, 0, 8, 6, true)
+
+  want encoded.valid
+  want is-equal(bytes-length(encoded.data), 128)
+  want is-equal(encoded.header.directory-levels, 1)
+  want is-equal(encoded.header.root-directory-compressed-length, 0)
+  want is-equal(encoded.header.root-directory-uncompressed-length, 0)
+  want word-64-equal(encoded.header.root-directory-xxh64, empty-xxh64())
+
+  firm decoded, decode-rack(encoded.data)
+
+  want decoded.valid
+  want is-equal(word-64-to-safe-number(decoded.document.header.slot-count), 0)
+
+  firm miss-lookup, rack-get(decoded.document, make-key-8(42), 0)
+
+  want miss-lookup.valid
+  want not(miss-lookup.found)
+
+  firm empty-scan, rack-scan(decoded.document, make-key-8(0), make-key-8(100))
+
+  want empty-scan.valid
+  want is-equal(empty-scan.matches.length, 0)
+
+# ---- 3. Level 1, Level 2, and Level 3 B+Tree Round-Trips (AoS & SoA + ZigZag64 + Zstd) ----
+
+test 'rack 1-level AoS and SoA columnar (with ZigZag64 deltas + spatial metadata + zstd-raw) round-trip'
+  # 1-level AoS with multi-LOD entries sharing a key + zstd-raw payload
+  flex aos-entries, like list, like rack-entry-input
+    make list
+
+  aos-entries.push(make-rack-entry-input(make-key-8(10), 0, 0, from-text('alpha-lod-0')))
+  aos-entries.push(make-rack-entry-input(make-key-8(10), 2, 0, from-text('alpha-lod-2')))
+  aos-entries.push(make-rack-zstd-raw-entry-input(make-key-8(20), 0, from-text('compressible-payload-compressible-payload-compressible-payload-12345')))
+  aos-entries.push(make-rack-entry-input(make-key-8(30), 1, 0, allocate(0)))
+
+  firm aos-options, make-default-rack-build-options(0, 8)
+  firm aos-encoded, encode-rack(aos-entries, aos-options)
+
+  want aos-encoded.valid
+  want is-equal(aos-encoded.header.directory-levels, 1)
+  want not(aos-encoded.header.flags.leaf-columnar-soa)
+
+  firm aos-decoded, decode-rack(aos-encoded.data)
+
+  want aos-decoded.valid
+
+  firm hit-10-0, rack-get(aos-decoded.document, make-key-8(10), 0)
+  firm hit-10-2, rack-get(aos-decoded.document, make-key-8(10), 2)
+  firm hit-20-zstd, rack-get(aos-decoded.document, make-key-8(20), 0)
+  firm hit-30-empty, rack-get(aos-decoded.document, make-key-8(30), 1)
+  firm multi-10, rack-scan-key(aos-decoded.document, make-key-8(10))
+
+  want and(hit-10-0.valid, hit-10-0.found)
+  want bytes-equals(hit-10-0.payload, from-text('alpha-lod-0'))
+  want and(hit-10-2.valid, hit-10-2.found)
+  want bytes-equals(hit-10-2.payload, from-text('alpha-lod-2'))
+  want and(hit-20-zstd.valid, hit-20-zstd.found)
+  want bytes-equals(hit-20-zstd.payload, from-text('compressible-payload-compressible-payload-compressible-payload-12345'))
+  want and(hit-30-empty.valid, hit-30-empty.found)
+  want is-equal(bytes-length(hit-30-empty.payload), 0)
+  want and(multi-10.valid, is-equal(multi-10.matches.length, 2))
+
+  # 1-level SoA columnar with K=16 (`h3_micro_128`), spatial domain metadata, secondary keys, and ZigZag64 deltas
+  flex soa-entries, like list, like rack-entry-input
+    make list
+
+  flex spatial-index, 0
+
+  walk case, is-below(spatial-index, 8)
+    soa-entries.push
+      make rack-entry-input
+        bind key, make-key-16(7, multiply(spatial-index, 100))
+        bind secondary-key, word-64-from-number(add(5000, spatial-index))
+        bind level, 3
+        bind payload-kind, 0
+        bind tombstone, false
+        bind has-checksum, true
+        bind is-key-run, false
+        bind user-flags, spatial-index
+        bind error-or-metadata, add(10, spatial-index)
+        bind payload, from-text('spatial-tile-payload-v1')
+    save spatial-index, add(spatial-index, 1)
+
+  firm base-soa, make-default-rack-build-options(3, 16)
+  firm spatial-metadata, serialize-rack-spatial-domain-metadata(1000, 16, 12, 4326)
+  firm soa-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 3
+      bind key-bytes, 16
+      bind alignment-shift, 8
+      bind root-directory-zstd, false
+      bind has-secondary-key, true
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, true
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 16
+      bind target-internal-entries, 16
+      bind generator-version, 42
+      bind world-seed, word-64-from-number(999)
+      bind schema-hash, word-64-from-number(123456)
+      bind compacted-through-sequence, word-64-from-number(17)
+      bind zstd-dictionary-identifier, base-soa.zstd-dictionary-identifier
+      bind domain-metadata, spatial-metadata
+      bind lineage-root-xxh64, word-64-from-number(7777)
+
+  firm soa-encoded, encode-rack(soa-entries, soa-options)
+
+  want soa-encoded.valid
+  want is-equal(soa-encoded.header.directory-levels, 1)
+  want soa-encoded.header.flags.leaf-columnar-soa
+  want soa-encoded.header.flags.has-secondary-key
+
+  firm soa-decoded, decode-rack(soa-encoded.data)
+
+  want soa-decoded.valid
+  want soa-decoded.document.root-leaf.zigzag-delta-offsets
+
+  firm hit-spatial, rack-get(soa-decoded.document, make-key-16(7, 500), 3)
+
+  want and(hit-spatial.valid, hit-spatial.found)
+  want is-equal(word-64-to-safe-number(hit-spatial.entry.secondary-key), 5005)
+  want is-equal(hit-spatial.entry.user-flags, 5)
+  want bytes-equals(hit-spatial.payload, from-text('spatial-tile-payload-v1'))
+
+test 'rack 2-level and 3-level B+tree round-trips in both AoS and SoA columnar layouts'
+  flex entries-25, like list, like rack-entry-input
+    make list
+
+  flex item-index, 0
+
+  walk case, is-below(item-index, 25)
+    firm key-value, add(100, multiply(item-index, 10))
+    entries-25.push(make-rack-entry-input(make-key-8(key-value), 0, 0, from-text('node-payload-record-0123456789')))
+    save item-index, add(item-index, 1)
+
+  # 2-level AoS (`target-leaf = 5` -> 5 leaves, `target-internal = 8` -> height 2)
+  firm base-options, make-default-rack-build-options(0, 8)
+  firm l2-aos-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, false
+      bind zigzag-delta-offsets, false
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 5
+      bind target-internal-entries, 8
+      bind generator-version, 0
+      bind world-seed, base-options.world-seed
+      bind schema-hash, base-options.schema-hash
+      bind compacted-through-sequence, base-options.compacted-through-sequence
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+      bind domain-metadata, base-options.domain-metadata
+      bind lineage-root-xxh64, base-options.lineage-root-xxh64
+
+  firm l2-aos-encoded, encode-rack(entries-25, l2-aos-options)
+
+  want l2-aos-encoded.valid
+  want is-equal(l2-aos-encoded.header.directory-levels, 2)
+
+  firm l2-aos-decoded, decode-rack(l2-aos-encoded.data)
+
+  want l2-aos-decoded.valid
+  want is-equal(l2-aos-decoded.document.root-pointers.length, 5)
+
+  firm l2-range, rack-scan(l2-aos-decoded.document, make-key-8(130), make-key-8(260))
+
+  want l2-range.valid
+  want is-equal(l2-range.matches.length, 14)
+
+  # 3-level AoS (`target-leaf = 3` -> 9 leaves, `target-internal = 3` -> 3 L2 nodes -> height 3)
+  firm l3-aos-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, false
+      bind zigzag-delta-offsets, false
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 3
+      bind target-internal-entries, 3
+      bind generator-version, 0
+      bind world-seed, base-options.world-seed
+      bind schema-hash, base-options.schema-hash
+      bind compacted-through-sequence, base-options.compacted-through-sequence
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+      bind domain-metadata, base-options.domain-metadata
+      bind lineage-root-xxh64, base-options.lineage-root-xxh64
+
+  firm l3-aos-encoded, encode-rack(entries-25, l3-aos-options)
+
+  want l3-aos-encoded.valid
+  want is-equal(l3-aos-encoded.header.directory-levels, 3)
+
+  firm l3-aos-decoded, decode-rack(l3-aos-encoded.data)
+
+  want l3-aos-decoded.valid
+  want is-equal(l3-aos-decoded.document.root-pointers.length, 3)
+
+  # Verify EVERY SINGLE one of the 25 entries via 3-level traversal
+  flex check-index, 0
+
+  walk case, is-below(check-index, 25)
+    firm probe-key, make-key-8(add(100, multiply(check-index, 10)))
+    firm lookup, rack-get(l3-aos-decoded.document, probe-key, 0)
+
+    want and(lookup.valid, lookup.found)
+    want bytes-equals(lookup.payload, from-text('node-payload-record-0123456789'))
+    save check-index, add(check-index, 1)
+
+  # 3-level SoA columnar (`zigzag-delta-offsets = true`, `has-leaf-blooms = true`, `K = 16`)
+  flex entries-k16, like list, like rack-entry-input
+    make list
+
+  flex k16-index, 0
+
+  walk case, is-below(k16-index, 27)
+    entries-k16.push(make-rack-entry-input(make-key-16(1, add(1000, multiply(k16-index, 20))), 0, 0, from-text('soa-3level-payload')))
+    save k16-index, add(k16-index, 1)
+
+  firm base-k16, make-default-rack-build-options(1, 16)
+  firm l3-soa-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 1
+      bind key-bytes, 16
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, true
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, true
+      bind bloom-blocks-per-leaf, 4
+      bind bloom-hash-count, 6
+      bind target-leaf-entries, 3
+      bind target-internal-entries, 3
+      bind generator-version, 0
+      bind world-seed, base-k16.world-seed
+      bind schema-hash, base-k16.schema-hash
+      bind compacted-through-sequence, base-k16.compacted-through-sequence
+      bind zstd-dictionary-identifier, base-k16.zstd-dictionary-identifier
+      bind domain-metadata, base-k16.domain-metadata
+      bind lineage-root-xxh64, base-k16.lineage-root-xxh64
+
+  firm l3-soa-encoded, encode-rack(entries-k16, l3-soa-options)
+
+  want l3-soa-encoded.valid
+  want is-equal(l3-soa-encoded.header.directory-levels, 3)
+  want l3-soa-encoded.header.flags.leaf-columnar-soa
+  want l3-soa-encoded.header.flags.has-leaf-blooms
+
+  firm l3-soa-decoded, decode-rack(l3-soa-encoded.data)
+
+  want l3-soa-decoded.valid
+  want l3-soa-decoded.document.has-bloom-section
+  want is-equal(l3-soa-decoded.document.bloom-section.descriptors.length, 9)
+
+  firm l3-soa-hit, rack-get(l3-soa-decoded.document, make-key-16(1, 1460), 0)
+
+  want and(l3-soa-hit.valid, l3-soa-hit.found)
+  want not(l3-soa-hit.bloom-rejected)
+  want bytes-equals(l3-soa-hit.payload, from-text('soa-3level-payload'))
+
+  firm l3-soa-scan, rack-scan(l3-soa-decoded.document, make-key-16(1, 1040), make-key-16(1, 1500))
+
+  want l3-soa-scan.valid
+  want is-equal(l3-soa-scan.matches.length, 24)
+
+# ---- 4. Per-Leaf Bloom Negative Pruning & Tombstone Preservation ----
+
+test 'rack Per-Leaf Bloom prunes absent keys without ever masking tombstones'
+  flex entries, like list, like rack-entry-input
+    make list
+
+  entries.push(make-rack-entry-input(make-key-8(10), 0, 0, from-text('live-10')))
+  entries.push(make-rack-tombstone-input(make-key-8(20), 0))
+  entries.push(make-rack-entry-input(make-key-8(30), 0, 0, from-text('live-30')))
+  entries.push(make-rack-entry-input(make-key-8(40), 0, 0, from-text('live-40')))
+  entries.push(make-rack-tombstone-input(make-key-8(50), 0))
+  entries.push(make-rack-entry-input(make-key-8(60), 0, 0, from-text('live-60')))
+
+  firm base-options, make-default-rack-build-options(0, 8)
+  firm bloom-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, true
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, true
+      bind bloom-blocks-per-leaf, 8
+      bind bloom-hash-count, 6
+      bind target-leaf-entries, 3
+      bind target-internal-entries, 8
+      bind generator-version, 0
+      bind world-seed, base-options.world-seed
+      bind schema-hash, base-options.schema-hash
+      bind compacted-through-sequence, base-options.compacted-through-sequence
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+      bind domain-metadata, base-options.domain-metadata
+      bind lineage-root-xxh64, base-options.lineage-root-xxh64
+
+  firm encoded, encode-rack(entries, bloom-options)
+
+  want encoded.valid
+  want is-equal(encoded.header.directory-levels, 2)
+  want encoded.header.flags.has-leaf-blooms
+
+  firm decoded, decode-rack(encoded.data)
+
+  want decoded.valid
+
+  # Tombstoned keys (20 and 50) MUST be present in the leaf Bloom and returned as tombstones.
+  firm tomb-20, rack-get(decoded.document, make-key-8(20), 0)
+  firm tomb-50, rack-get(decoded.document, make-key-8(50), 0)
+
+  want and(tomb-20.valid, tomb-20.found)
+  want tomb-20.entry.tombstone
+  want not(tomb-20.bloom-rejected)
+  want and(tomb-50.valid, tomb-50.found)
+  want tomb-50.entry.tombstone
+  want not(tomb-50.bloom-rejected)
+
+  # Probe 16 absent keys inside the leaf key range; Bloom (256 bytes/leaf, 3 keys) rejects nearly 100%.
+  flex bloom-pruned-count, 0
+  flex probe-step, 0
+
+  walk case, is-below(probe-step, 16)
+    firm absent-key, make-key-8(add(11, probe-step))
+    case is-unequal(add(11, probe-step), 20)
+      firm miss-result, rack-get(decoded.document, absent-key, 0)
+      want and(miss-result.valid, not(miss-result.found))
+
+      case miss-result.bloom-rejected
+        save bloom-pruned-count, add(bloom-pruned-count, 1)
+
+    save probe-step, add(probe-step, 1)
+
+  want is-minimum(bloom-pruned-count, 14)
+
+# ---- 5. `rack-scan-key` & `rack-scan` with Exact `is-key-run` Clamping ----
+
+test 'rack-scan-key and rack-scan clamp is-key-run intervals strictly to query bounds'
+  flex entries, like list, like rack-entry-input
+    make list
+
+  entries.push(make-rack-entry-input(make-key-8(50), 0, 0, from-text('before-run')))
+  # Contiguous key run covering [100 ..= 104] at level 2
+  entries.push(make-rack-key-run-input(make-key-8(100), 2, 5, 0, from-text('shared-run-tile')))
+  entries.push(make-rack-entry-input(make-key-8(110), 1, 0, from-text('key-110-lod-1')))
+  entries.push(make-rack-entry-input(make-key-8(110), 2, 0, from-text('key-110-lod-2')))
+  entries.push(make-rack-entry-input(make-key-8(120), 0, 0, from-text('after-range')))
+
+  firm base-options, make-default-rack-build-options(0, 8)
+  firm run-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, false
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, false
+      bind zigzag-delta-offsets, false
+      bind has-leaf-blooms, true
+      bind bloom-blocks-per-leaf, 4
+      bind bloom-hash-count, 6
+      bind target-leaf-entries, 3
+      bind target-internal-entries, 8
+      bind generator-version, 0
+      bind world-seed, base-options.world-seed
+      bind schema-hash, base-options.schema-hash
+      bind compacted-through-sequence, base-options.compacted-through-sequence
+      bind zstd-dictionary-identifier, base-options.zstd-dictionary-identifier
+      bind domain-metadata, base-options.domain-metadata
+      bind lineage-root-xxh64, base-options.lineage-root-xxh64
+
+  firm encoded, encode-rack(entries, run-options)
+
+  want encoded.valid
+
+  firm decoded, decode-rack(encoded.data)
+
+  want decoded.valid
+  # Leaf 0 contains the `is-key-run` slot -> MUST carry the normative disabled-leaf Bloom sentinel.
+  want decoded.document.bloom-section.descriptors.get(0).disabled
+  want not(decoded.document.bloom-section.descriptors.get(1).disabled)
+
+  # Exact point lookup inside the key run [100..=104]
+  firm inside-hit, rack-get(decoded.document, make-key-8(102), 2)
+  firm wrong-level-miss, rack-get(decoded.document, make-key-8(102), 1)
+  firm past-run-miss, rack-get(decoded.document, make-key-8(105), 2)
+
+  want and(inside-hit.valid, inside-hit.found)
+  want bytes-equals(inside-hit.payload, from-text('shared-run-tile'))
+  want and(wrong-level-miss.valid, not(wrong-level-miss.found))
+  want and(past-run-miss.valid, not(past-run-miss.found))
+
+  # `rack-scan-key(103)` clamps the run match strictly to [103 ..= 103]
+  firm key-scan, rack-scan-key(decoded.document, make-key-8(103))
+
+  want key-scan.valid
+  want is-equal(key-scan.matches.length, 1)
+  want bytes-equals(key-scan.matches.get(0).matched-key-start, make-key-8(103))
+  want bytes-equals(key-scan.matches.get(0).matched-key-end, make-key-8(103))
+
+  # `rack-scan(102, 103)` clamps BOTH ends of the run [100..=104] to [102..=103]
+  firm tight-scan, rack-scan(decoded.document, make-key-8(102), make-key-8(103))
+
+  want tight-scan.valid
+  want is-equal(tight-scan.matches.length, 1)
+  want bytes-equals(tight-scan.matches.get(0).matched-key-start, make-key-8(102))
+  want bytes-equals(tight-scan.matches.get(0).matched-key-end, make-key-8(103))
+
+  # `rack-scan(103, 115)` clamps run start to 103..=104, includes both 110 levels, stops before 120
+  firm cross-scan, rack-scan(decoded.document, make-key-8(103), make-key-8(115))
+
+  want cross-scan.valid
+  want is-equal(cross-scan.matches.length, 3)
+  want bytes-equals(cross-scan.matches.get(0).matched-key-start, make-key-8(103))
+  want bytes-equals(cross-scan.matches.get(0).matched-key-end, make-key-8(104))
+  want bytes-equals(cross-scan.matches.get(1).matched-key-start, make-key-8(110))
+  want bytes-equals(cross-scan.matches.get(2).matched-key-start, make-key-8(110))
+
+  # `rack-scan(90, 101)` clamps run end to [100..=101]
+  firm right-clamp-scan, rack-scan(decoded.document, make-key-8(90), make-key-8(101))
+
+  want right-clamp-scan.valid
+  want is-equal(right-clamp-scan.matches.length, 1)
+  want bytes-equals(right-clamp-scan.matches.get(0).matched-key-start, make-key-8(100))
+  want bytes-equals(right-clamp-scan.matches.get(0).matched-key-end, make-key-8(101))
+
+# ---- 6. Coalesced HTTP Range Batching & RFC 9110 Strong ETag / Cold-Open Validation ----
+
+test 'rack HTTP Range batch planner coalesces gaps, drops tombstones, and preserves oversized payloads'
+  flex slots, like list, like rack-leaf-entry
+    make list
+
+  firm zero-word, make-word-64(0, 0)
+
+  # Unsorted inputs: [2000..2200), [1000..1500), duplicate [1000..1500), tombstone, zero-len,
+  # far span [50000..50500), and single oversized payload [100000..105000) (> max-range 4096)
+  slots.push
+    make rack-leaf-entry
+      bind key, make-key-8(2)
+      bind secondary-key, zero-word
+      bind level, 0
+      bind payload-kind, 0
+      bind flags-raw, 0
+      bind tombstone, false
+      bind has-checksum, false
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload-offset, word-64-from-number(2000)
+      bind payload-length, word-64-from-number(200)
+      bind payload-xxh64, zero-word
+
+  slots.push
+    make rack-leaf-entry
+      bind key, make-key-8(1)
+      bind secondary-key, zero-word
+      bind level, 0
+      bind payload-kind, 0
+      bind flags-raw, 0
+      bind tombstone, false
+      bind has-checksum, false
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload-offset, word-64-from-number(1000)
+      bind payload-length, word-64-from-number(500)
+      bind payload-xxh64, zero-word
+
+  slots.push
+    make rack-leaf-entry
+      bind key, make-key-8(1)
+      bind secondary-key, zero-word
+      bind level, 1
+      bind payload-kind, 0
+      bind flags-raw, 0
+      bind tombstone, false
+      bind has-checksum, false
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload-offset, word-64-from-number(1000)
+      bind payload-length, word-64-from-number(500)
+      bind payload-xxh64, zero-word
+
+  slots.push
+    make rack-leaf-entry
+      bind key, make-key-8(3)
+      bind secondary-key, zero-word
+      bind level, 0
+      bind payload-kind, 0
+      bind flags-raw, 1
+      bind tombstone, true
+      bind has-checksum, false
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload-offset, zero-word
+      bind payload-length, zero-word
+      bind payload-xxh64, zero-word
+
+  slots.push
+    make rack-leaf-entry
+      bind key, make-key-8(4)
+      bind secondary-key, zero-word
+      bind level, 0
+      bind payload-kind, 0
+      bind flags-raw, 0
+      bind tombstone, false
+      bind has-checksum, false
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload-offset, word-64-from-number(50000)
+      bind payload-length, word-64-from-number(500)
+      bind payload-xxh64, zero-word
+
+  slots.push
+    make rack-leaf-entry
+      bind key, make-key-8(5)
+      bind secondary-key, zero-word
+      bind level, 0
+      bind payload-kind, 0
+      bind flags-raw, 0
+      bind tombstone, false
+      bind has-checksum, false
+      bind is-key-run, false
+      bind user-flags, 0
+      bind error-or-metadata, 0
+      bind payload-offset, word-64-from-number(100000)
+      bind payload-length, word-64-from-number(5000)
+      bind payload-xxh64, zero-word
+
+  # Gap cap = 1024 merges [1000..1500) + [2000..2200) -> [1000..2199] (len 1200)
+  firm ranges, plan-rack-http-ranges(slots, 1024, 4096)
+
+  want is-equal(ranges.length, 3)
+  want is-equal(ranges.get(0).start, 1000)
+  want is-equal(ranges.get(0).end-inclusive, 2199)
+  want is-equal(ranges.get(0).byte-length, 1200)
+  want is-equal(ranges.get(1).start, 50000)
+  want is-equal(ranges.get(1).end-inclusive, 50499)
+  want is-equal(ranges.get(2).start, 100000)
+  want is-equal(ranges.get(2).end-inclusive, 104999)
+  want is-equal(ranges.get(2).byte-length, 5000)
+
+test 'rack RFC 9110 strong ETag and HTTP 200/206 cold-open guards reject weak ETags and bad ranges'
+  want is-strong-http-entity-tag('"rack-sha256-001"')
+  want not(is-strong-http-entity-tag('W/"rack-sha256-001"'))
+  want not(is-strong-http-entity-tag('""'))
+  want not(is-strong-http-entity-tag('unquoted-etag'))
+
+  flex entries, like list, like rack-entry-input
+    make list
+
+  entries.push(make-rack-entry-input(make-key-8(1), 0, 0, from-text('cold-open-payload')))
+
+  firm encoded, encode-rack-canonical(entries, 0, 8, 6, true)
+  firm total-length, bytes-length(encoded.data)
+
+  # Valid 200 OK within 16 KiB window
+  firm response-200
+    make rack-cold-open-response
+      bind status-code, 200
+      bind entity-tag, '"rack-etag-v1"'
+      bind content-encoding, ''
+      bind content-length, total-length
+      bind content-range, ''
+      bind body, encoded.data
+
+  firm ok-200, validate-rack-cold-open(response-200, '"rack-etag-v1"')
+
+  want ok-200.valid
+  want not(ok-200.needs-followup-range)
+  want is-equal(ok-200.total-file-length, total-length)
+
+  # Valid 206 Partial Content matching exact 0..(total-1)/total
+  firm response-206
+    make rack-cold-open-response
+      bind status-code, 206
+      bind entity-tag, '"rack-etag-v1"'
+      bind content-encoding, 'identity'
+      bind content-length, total-length
+      bind content-range, 'bytes 0-208/209'
+      bind body, encoded.data
+
+  firm ok-206, validate-rack-cold-open(response-206, '"rack-etag-v1"')
+
+  want is-equal(total-length, 209)
+  want ok-206.valid
+  want not(ok-206.needs-followup-range)
+
+  # Reject weak W/ ETag
+  firm response-weak
+    make rack-cold-open-response
+      bind status-code, 200
+      bind entity-tag, 'W/"rack-etag-v1"'
+      bind content-encoding, ''
+      bind content-length, total-length
+      bind content-range, ''
+      bind body, encoded.data
+
+  firm weak-etag, validate-rack-cold-open(response-weak, '')
+
+  want not(weak-etag.valid)
+
+  # Reject mismatched pinned ETag
+  firm response-wrong-etag
+    make rack-cold-open-response
+      bind status-code, 200
+      bind entity-tag, '"rack-etag-v2"'
+      bind content-encoding, ''
+      bind content-length, total-length
+      bind content-range, ''
+      bind body, encoded.data
+
+  firm wrong-etag, validate-rack-cold-open(response-wrong-etag, '"rack-etag-v1"')
+
+  want not(wrong-etag.valid)
+
+  # Reject transparent Content-Encoding: gzip
+  firm response-gzip
+    make rack-cold-open-response
+      bind status-code, 200
+      bind entity-tag, '"rack-etag-v1"'
+      bind content-encoding, 'gzip'
+      bind content-length, total-length
+      bind content-range, ''
+      bind body, encoded.data
+
+  firm gzip-encoded, validate-rack-cold-open(response-gzip, '"rack-etag-v1"')
+
+  want not(gzip-encoded.valid)
+
+  # Reject invalid Content-Range on 206 (wrong start / end)
+  firm response-bad-range
+    make rack-cold-open-response
+      bind status-code, 206
+      bind entity-tag, '"rack-etag-v1"'
+      bind content-encoding, ''
+      bind content-length, total-length
+      bind content-range, 'bytes 10-208/209'
+      bind body, encoded.data
+
+  firm bad-range, validate-rack-cold-open(response-bad-range, '"rack-etag-v1"')
+
+  want not(bad-range.valid)
+
+  # Non-zero follow-up Range rejects 200 OK and accepts exact 206 Partial Content
+  firm slice-body, bytes-slice(encoded.data, 128, 176)
+  firm response-range-200
+    make rack-cold-open-response
+      bind status-code, 200
+      bind entity-tag, '"rack-etag-v1"'
+      bind content-encoding, ''
+      bind content-length, 48
+      bind content-range, ''
+      bind body, slice-body
+
+  firm range-200-rejected
+    validate-rack-range-response
+      bind response, response-range-200
+      bind requested-start, 128
+      bind requested-end-inclusive, 175
+      bind expected-entity-tag, '"rack-etag-v1"'
+      bind expected-total-length, total-length
+
+  want not(range-200-rejected.valid)
+
+  firm response-range-206
+    make rack-cold-open-response
+      bind status-code, 206
+      bind entity-tag, '"rack-etag-v1"'
+      bind content-encoding, ''
+      bind content-length, 48
+      bind content-range, 'bytes 128-175/209'
+      bind body, slice-body
+
+  firm range-206-ok
+    validate-rack-range-response
+      bind response, response-range-206
+      bind requested-start, 128
+      bind requested-end-inclusive, 175
+      bind expected-entity-tag, '"rack-etag-v1"'
+      bind expected-total-length, total-length
+
+  want range-206-ok.valid
+
+# ---- 7. Single-Pass Canonical Profile Determinism ----
+
+test 'rack canonical single-pass encoder is bit-identical and keeps Root <= 16 KiB'
+  # 260 entries triggers Canonical 2-level SoA (`zigzag-delta-offsets = 1`, Zstd leaf, uncompressed Root <= 16 KiB)
+  flex entries-260, like list, like rack-entry-input
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 260)
+    entries-260.push(make-rack-entry-input(make-key-8(add(1000, index)), 0, 0, from-text('canonical-item-payload')))
+    save index, add(index, 1)
+
+  firm first-encode, encode-rack-canonical(entries-260, 0, 8, 6, true)
+  firm second-encode, encode-rack-canonical(entries-260, 0, 8, 6, true)
+
+  want first-encode.valid
+  want second-encode.valid
+  want bytes-equals(first-encode.data, second-encode.data)
+  want first-encode.header.flags.canonical
+  want not(first-encode.header.flags.root-directory-zstd)
+  want not(first-encode.header.flags.has-leaf-blooms)
+  want first-encode.header.flags.leaf-columnar-soa
+  want is-equal(first-encode.header.directory-levels, 2)
+  want is-maximum(add(128, first-encode.header.root-directory-uncompressed-length), 16384)
+
+  firm decoded, decode-rack(first-encode.data)
+
+  want decoded.valid
+
+  firm spot-first, rack-get(decoded.document, make-key-8(1000), 0)
+  firm spot-last, rack-get(decoded.document, make-key-8(1259), 0)
+
+  want and(spot-first.valid, spot-first.found)
+  want and(spot-last.valid, spot-last.found)
+
+# ---- 8. Adversarial Fail-Closed Tests ----
+
+test 'rack fails closed on corrupt magic, bad key-kind pairing, corrupt header/payload XXH64, truncation, reserved bytes, unsorted keys, and Zstd skippable frames'
+  flex base-entries, like list, like rack-entry-input
+    make list
+
+  base-entries.push(make-rack-entry-input(make-key-8(10), 0, 0, from-text('payload-ten')))
+  base-entries.push(make-rack-entry-input(make-key-8(20), 0, 0, from-text('payload-twenty')))
+
+  firm encoded, encode-rack-canonical(base-entries, 0, 8, 6, true)
+
+  want encoded.valid
+
+  # (a) Corrupt magic
+  firm bad-magic, patch-byte-at(encoded.data, 3, 77)
+  want not(decode-rack(bad-magic).valid)
+
+  # (b) Bad (key-kind, key-bytes) pairing on both encode and decode (u64_id=0 with key_bytes=16)
+  want not(encode-rack-canonical(base-entries, 0, 16, 6, true).valid)
+  firm bad-pairing-wire, restamp-header-checksum(patch-byte-at(encoded.data, 9, 16))
+  want not(decode-rack(bad-pairing-wire).valid)
+
+  # (c) Corrupt header XXH64 (flip a byte in 0..120 without restamping)
+  firm bad-header-checksum, flip-byte-at(encoded.data, 12)
+  want not(decode-rack(bad-header-checksum).valid)
+
+  # (d) Corrupt payload XXH64 (flip last byte of payload) -> rack-get fails closed
+  firm bad-payload-wire, flip-byte-at(encoded.data, subtract(bytes-length(encoded.data), 1))
+  firm bad-payload-document, decode-rack(bad-payload-wire)
+
+  want bad-payload-document.valid
+
+  firm corrupt-get, rack-get(bad-payload-document.document, make-key-8(20), 0)
+
+  want not(corrupt-get.valid)
+
+  # (e) Truncated bytes (< 128 and missing 1 trailing byte)
+  want not(decode-rack(bytes-slice(encoded.data, 0, 64)).valid)
+  want not(decode-rack(bytes-slice(encoded.data, 0, subtract(bytes-length(encoded.data), 1))).valid)
+
+  # (f) Non-zero reserved bit in header flags (bit 6 = 64) and non-zero non-spatial domain-metadata byte 72
+  firm bad-reserved-flag, restamp-header-checksum(patch-byte-at(encoded.data, 6, 73))
+  want not(decode-rack(bad-reserved-flag).valid)
+
+  firm bad-domain-metadata, restamp-header-checksum(patch-byte-at(encoded.data, 72, 1))
+  want not(decode-rack(bad-domain-metadata).valid)
+
+  # (g) Out-of-order keys in root directory (patch entry 0 key from 10 to 99 > entry 1 key 20, restamp root+header)
+  # AoS entry 0 key lives at bytes 128..136 (big-endian u64 -> low byte at offset 135).
+  firm unsorted-wire, restamp-root-and-header-checksums(patch-byte-at(encoded.data, 135, 99), encoded.header.root-directory-compressed-length)
+  want not(decode-rack(unsorted-wire).valid)
+
+  # Also reject unsorted keys on encode
+  flex unsorted-inputs, like list, like rack-entry-input
+    make list
+
+  unsorted-inputs.push(make-rack-entry-input(make-key-8(20), 0, 0, from-text('b')))
+  unsorted-inputs.push(make-rack-entry-input(make-key-8(10), 0, 0, from-text('a')))
+  want not(encode-rack-canonical(unsorted-inputs, 0, 8, 6, true).valid)
+
+  # (h) Zstd skippable frame (`0x184D2A50` LE = [80, 42, 77, 24]) inside a `zstd-raw` slot
+  firm skippable-sink, make-byte-sink()
+  write-u32-le(skippable-sink, 4)
+  write-u32-le(skippable-sink, 0)
+  # Skippable Zstd magic 0x184D2A50 LE
+  write-u8(skippable-sink, 80)
+  write-u8(skippable-sink, 42)
+  write-u8(skippable-sink, 77)
+  write-u8(skippable-sink, 24)
+  write-u32-le(skippable-sink, 0)
+
+  flex skippable-entries, like list, like rack-entry-input
+    make list
+
+  skippable-entries.push(make-rack-entry-input(make-key-8(1), 0, 3, finish-bytes(skippable-sink)))
+
+  firm skippable-encoded, encode-rack(skippable-entries, make-default-rack-build-options(0, 8))
+
+  want skippable-encoded.valid
+  # Decoder MUST fail closed when encountering a Zstd skippable frame magic!
+  want not(decode-rack(skippable-encoded.data).valid)

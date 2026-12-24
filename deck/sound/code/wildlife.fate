@@ -1,0 +1,908 @@
+# Physical bioacoustic wildlife synthesizers in pure Term:
+# bandlimited glottal/vocal-sac frogs (Pacific chorus frog,
+# American bullfrog, spring peeper), stridulation insects with
+# Dolbear's Law (field cricket, snowy tree cricket, cicada,
+# katydid, bumblebee), syrinx-and-formant birds (hermit thrush,
+# mountain chickadee, western meadowlark, mallard duck), and a
+# two-mass vocal-fold / tracheal formant exciter.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find pi
+  find power
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load ./signal
+  find clamp-float
+  find make-noise-state
+  find make-sound-buffer
+  find make-state-variable-filter
+  find next-pink-noise
+  find next-uniform
+  find next-white-noise
+  find process-state-variable-sample
+  find soft-clip-sample
+  find sound-buffer
+
+# ---- Bandlimited Glottal & Two-Mass Vocal-Fold Exciter ----
+
+# Smooth bandlimited Rosenberg-LF glottal flow pulse in [-1, 1]
+# with zero discontinuous edges (eliminates sawtooth buzz).
+task glottal-pulse-sample
+  take phase-fraction, like float
+  take open-quotient, like float
+    fall 0.62
+  like float
+
+  firm safe-oq
+    clamp-float
+      bind value, open-quotient
+      bind minimum, 0.25
+      bind maximum, 0.9
+  firm wrapped, subtract(phase-fraction, to-decimal(to-number(phase-fraction)))
+  flex u, wrapped
+
+  case is-below(u, 0.0)
+    save u, add(u, 1.0)
+
+  case is-minimum(u, safe-oq)
+    back -0.18
+
+  firm opening-end, multiply(safe-oq, 0.72)
+
+  fork
+    case is-below(u, opening-end)
+      firm ratio, divide(u, opening-end)
+      # Smooth raised-cosine opening slope (C1 continuous).
+      back subtract(multiply(0.5, subtract(1.0, cosine(multiply(pi(), ratio)))), 0.18)
+    miss
+      firm close-ratio, divide(subtract(u, opening-end), subtract(safe-oq, opening-end))
+      # Smooth cosine closing return without harsh discontinuity.
+      back subtract(cosine(multiply(multiply(0.5, pi()), close-ratio)), 0.18)
+
+# Simplified Ishizaka-Flanagan two-mass vocal-fold physical state
+# (CGS units) for self-oscillating bioacoustic and vocal synthesis.
+form vocal-fold-state, mark shared
+  link sample-rate, like float
+  link lower-displacement, like float
+  link upper-displacement, like float
+  link lower-velocity, like float
+  link upper-velocity, like float
+  link stiffness-scale, like float
+  link target-frequency, like float
+
+# Construct a two-mass vocal-fold oscillator tuned to `frequency-hertz`.
+task make-vocal-fold-state
+  take sample-rate, like number
+  take frequency-hertz, like float
+    fall 125.0
+  like vocal-fold-state
+
+  firm safe-frequency
+    clamp-float
+      bind value, frequency-hertz
+      bind minimum, 45.0
+      bind maximum, 1200.0
+  firm ratio, divide(safe-frequency, 125.0)
+
+  back
+    make vocal-fold-state
+      bind sample-rate, to-decimal(sample-rate)
+      bind lower-displacement, 0.002
+      bind upper-displacement, 0.001
+      bind lower-velocity, 0.0
+      bind upper-velocity, 0.0
+      bind stiffness-scale, multiply(ratio, ratio)
+      bind target-frequency, safe-frequency
+
+# Advance the two-mass vocal-fold oscillator by one audio sample
+# driven by `subglottal-pressure` (dyn/cm^2, ~8000 dyn/cm^2 = 8 cm H2O)
+# and return normalized glottal airflow.
+task step-vocal-fold
+  take state, like vocal-fold-state
+  take subglottal-pressure, like float
+    fall 8000.0
+  like float
+
+  firm mass-1, 0.125
+  firm mass-2, 0.025
+  firm spring-1, multiply(80000.0, state.stiffness-scale)
+  firm spring-2, multiply(8000.0, state.stiffness-scale)
+  firm coupling, multiply(25000.0, state.stiffness-scale)
+  firm length-g, 1.4
+  firm rest-opening, 0.005
+  firm air-density, 0.00114
+  firm sub-step, divide(1.0, multiply(state.sample-rate, 4.0))
+
+  flex flow, 0.0
+  flex step, 0
+
+  walk case, is-below(step, 4)
+    firm area-1
+      clamp-float
+        bind value, multiply(multiply(2.0, length-g), add(rest-opening, state.lower-displacement))
+        bind minimum, 0.0
+        bind maximum, 1.5
+    firm area-2
+      clamp-float
+        bind value, multiply(multiply(2.0, length-g), add(rest-opening, state.upper-displacement))
+        bind minimum, 0.0
+        bind maximum, 1.5
+    flex area-minimum, area-1
+
+    case is-below(area-2, area-minimum)
+      save area-minimum, area-2
+
+    fork
+      case is-above(area-minimum, 0.000001)
+        save flow, multiply(square-root(divide(multiply(2.0, absolute(subglottal-pressure)), air-density)), area-minimum)
+      miss
+        save flow, 0.0
+
+    flex pressure-1, 0.0
+    flex pressure-2, 0.0
+
+    fork
+      case is-maximum(area-minimum, 0.000001)
+        save pressure-1, subglottal-pressure
+        save pressure-2, 0.0
+      case is-above(area-1, area-2)
+        firm dynamic-head, divide(multiply(air-density, multiply(flow, flow)), 2.0)
+        save pressure-1, subtract(subglottal-pressure, divide(dynamic-head, multiply(area-1, area-1)))
+        save pressure-2, 0.0
+      miss
+        save pressure-1, 0.0
+        save pressure-2, 0.0
+
+    firm force-1, multiply(multiply(pressure-1, length-g), 0.25)
+    firm force-2, multiply(multiply(pressure-2, length-g), 0.05)
+    firm closed-1, is-below(state.lower-displacement, multiply(-1.0, rest-opening))
+    firm closed-2, is-below(state.upper-displacement, multiply(-1.0, rest-opening))
+
+    flex contact-1, 0.0
+    flex contact-2, 0.0
+    flex damp-mult-1, 1.0
+    flex damp-mult-2, 1.0
+
+    case closed-1
+      save contact-1, multiply(multiply(3.0, spring-1), add(state.lower-displacement, rest-opening))
+      save damp-mult-1, 2.0
+
+    case closed-2
+      save contact-2, multiply(multiply(3.0, spring-2), add(state.upper-displacement, rest-opening))
+      save damp-mult-2, 2.0
+
+    firm damp-1, multiply(multiply(0.2, square-root(multiply(mass-1, spring-1))), damp-mult-1)
+    firm damp-2, multiply(multiply(1.2, square-root(multiply(mass-2, spring-2))), damp-mult-2)
+    firm cubic-1, multiply(20000000.0, multiply(state.lower-displacement, multiply(state.lower-displacement, state.lower-displacement)))
+    firm cubic-2, multiply(20000000.0, multiply(state.upper-displacement, multiply(state.upper-displacement, state.upper-displacement)))
+    firm diff, subtract(state.lower-displacement, state.upper-displacement)
+
+    firm acc-1
+      divide
+        subtract
+          subtract
+            subtract(subtract(force-1, multiply(damp-1, state.lower-velocity)), multiply(spring-1, state.lower-displacement))
+            add(contact-1, cubic-1)
+          multiply(coupling, diff)
+        mass-1
+    firm acc-2
+      divide
+        add
+          subtract
+            subtract(subtract(force-2, multiply(damp-2, state.upper-velocity)), multiply(spring-2, state.upper-displacement))
+            add(contact-2, cubic-2)
+          multiply(coupling, diff)
+        mass-2
+
+    save state.lower-velocity, add(state.lower-velocity, multiply(acc-1, sub-step))
+    save state.upper-velocity, add(state.upper-velocity, multiply(acc-2, sub-step))
+    save state.lower-displacement
+      clamp-float
+        bind value, add(state.lower-displacement, multiply(state.lower-velocity, sub-step))
+        bind minimum, -0.35
+        bind maximum, 0.35
+    save state.upper-displacement
+      clamp-float
+        bind value, add(state.upper-displacement, multiply(state.upper-velocity, sub-step))
+        bind minimum, -0.35
+        bind maximum, 0.35
+    save step, add(step, 1)
+
+  back soft-clip-sample(divide(flow, 350.0), 0.98)
+
+# ---- Frogs (Vocal-Sac Dual-Formant Glottal Synthesis) ----
+
+# Frog species acoustic presets.
+form frog-species
+  case pacific-chorus-frog
+  case american-bullfrog
+  case spring-peeper
+
+# Parameter configuration for deterministic frog vocalization.
+form frog-parameters
+  link species, like frog-species
+  link detune-ratio, like float
+  link amplitude, like float
+  link seed, like number
+
+# Construct frog synthesis parameters.
+task make-frog-parameters
+  take species, like frog-species
+  take detune-ratio, like float
+    fall 1.0
+  take amplitude, like float
+    fall 0.85
+  take seed, like number
+    fall 77
+  like frog-parameters
+
+  back
+    make frog-parameters
+      bind species, species
+      bind detune-ratio
+        clamp-float
+          bind value, detune-ratio
+          bind minimum, 0.7
+          bind maximum, 1.4
+      bind amplitude
+        clamp-float
+          bind value, amplitude
+          bind minimum, 0.05
+          bind maximum, 1.0
+      bind seed, seed
+
+# Synthesize one natural frog call with bandlimited glottal
+# excitation, dual vocal-sac resonant bandpass formants, raised-cosine
+# pulse envelopes, and a soft breathy air-release tail.
+task synthesize-frog-call
+  take sample-rate, like number
+  take parameters, like frog-parameters
+  like sound-buffer
+
+  firm rate-float, to-decimal(sample-rate)
+  firm sample-period, divide(1.0, rate-float)
+  firm detune, parameters.detune-ratio
+  firm noise, make-noise-state(parameters.seed)
+  firm sac-formant-1, make-state-variable-filter(sample-rate)
+  firm sac-formant-2, make-state-variable-filter(sample-rate)
+  firm air-filter, make-state-variable-filter(sample-rate)
+
+  flex duration-seconds, 0.34
+
+  sift parameters.species
+    case pacific-chorus-frog
+      save duration-seconds, 0.34
+    case american-bullfrog
+      save duration-seconds, 0.56
+    case spring-peeper
+      save duration-seconds, 0.19
+
+  firm frame-count, to-number(multiply(duration-seconds, rate-float))
+  flex samples, make list
+  flex phase, 0.0
+  flex frame, 0
+
+  walk case, is-below(frame, frame-count)
+    firm elapsed, multiply(to-decimal(frame), sample-period)
+    firm progress, divide(elapsed, duration-seconds)
+    firm white, next-white-noise(noise)
+    firm pink, next-pink-noise(noise)
+
+    flex out-sample, 0.0
+
+    sift parameters.species
+      case pacific-chorus-frog
+        # Authentic two-part rising "krek-ek" (Pseudacris regilla):
+        # syllable 1 in [0.0, 0.36], dip in (0.36, 0.50), syllable 2 in [0.50, 0.92],
+        # soft breathy release tail in (0.92, 1.0].
+        flex syllable-env, 0.0
+        flex fundamental, multiply(155.0, detune)
+        flex sac-1-frequency, multiply(1480.0, detune)
+        flex sac-2-frequency, multiply(2520.0, detune)
+        flex pulse-rate, multiply(52.0, detune)
+
+        fork
+          case is-below(progress, 0.36)
+            firm local, divide(progress, 0.36)
+            save syllable-env, multiply(0.5, subtract(1.0, cosine(multiply(multiply(2.0, pi()), local))))
+            save fundamental, multiply(add(150.0, multiply(local, 45.0)), detune)
+            save sac-1-frequency, multiply(add(1380.0, multiply(local, 480.0)), detune)
+            save sac-2-frequency, multiply(add(2280.0, multiply(local, 520.0)), detune)
+          case and(is-minimum(progress, 0.5), is-below(progress, 0.92))
+            firm local, divide(subtract(progress, 0.5), 0.42)
+            save syllable-env, multiply(0.5, subtract(1.0, cosine(multiply(multiply(2.0, pi()), local))))
+            save fundamental, multiply(add(185.0, multiply(local, 75.0)), detune)
+            save sac-1-frequency, multiply(add(1750.0, multiply(local, 780.0)), detune)
+            save sac-2-frequency, multiply(add(2750.0, multiply(local, 680.0)), detune)
+            save pulse-rate, multiply(62.0, detune)
+          miss
+            save syllable-env, 0.0
+
+        save phase, add(phase, multiply(fundamental, sample-period))
+        firm glottal, glottal-pulse-sample(phase, 0.58)
+        firm pulse-mod, add(0.25, multiply(0.75, multiply(0.5, add(1.0, cosine(multiply(multiply(2.0, pi()), multiply(pulse-rate, elapsed)))))))
+        firm breath
+          process-state-variable-sample
+            bind filter, air-filter
+            bind input-sample, pink
+            bind cutoff-frequency, multiply(2400.0, detune)
+            bind quality-factor, 1.4
+        firm excitation, multiply(add(glottal, multiply(breath.band-pass, 0.12)), multiply(syllable-env, pulse-mod))
+        firm formant-1
+          process-state-variable-sample
+            bind filter, sac-formant-1
+            bind input-sample, excitation
+            bind cutoff-frequency, sac-1-frequency
+            bind quality-factor, 4.8
+        firm formant-2
+          process-state-variable-sample
+            bind filter, sac-formant-2
+            bind input-sample, excitation
+            bind cutoff-frequency, sac-2-frequency
+            bind quality-factor, 5.5
+        firm release-air
+          multiply(breath.band-pass, multiply(0.06, exponent(multiply(-14.0, absolute(subtract(progress, 0.92))))))
+        save out-sample
+          add(add(multiply(formant-1.band-pass, 1.4), multiply(formant-2.band-pass, 0.9)), release-air)
+
+      case american-bullfrog
+        # Deep resonant Rana catesbeiana vocal-sac croak (120-260 Hz
+        # primary chest resonance + 540-680 Hz body formant).
+        firm env, power(sine(multiply(pi(), progress)), 0.85)
+        firm fundamental, multiply(subtract(118.0, multiply(progress, 22.0)), detune)
+        save phase, add(phase, multiply(fundamental, sample-period))
+        firm glottal, glottal-pulse-sample(phase, 0.66)
+        firm pulse-rate, multiply(28.0, detune)
+        firm pulse-mod, add(0.45, multiply(0.55, multiply(0.5, add(1.0, cosine(multiply(multiply(2.0, pi()), multiply(pulse-rate, elapsed)))))))
+        firm breath
+          process-state-variable-sample
+            bind filter, air-filter
+            bind input-sample, pink
+            bind cutoff-frequency, 650.0
+            bind quality-factor, 1.2
+        firm excitation, multiply(add(glottal, multiply(breath.band-pass, 0.08)), multiply(env, pulse-mod))
+        firm formant-1
+          process-state-variable-sample
+            bind filter, sac-formant-1
+            bind input-sample, excitation
+            bind cutoff-frequency, multiply(subtract(220.0, multiply(progress, 48.0)), detune)
+            bind quality-factor, 3.6
+        firm formant-2
+          process-state-variable-sample
+            bind filter, sac-formant-2
+            bind input-sample, excitation
+            bind cutoff-frequency, multiply(subtract(610.0, multiply(progress, 90.0)), detune)
+            bind quality-factor, 4.2
+        save out-sample
+          add(multiply(formant-1.band-pass, 1.55), multiply(formant-2.band-pass, 0.65))
+
+      case spring-peeper
+        # Pure rising resonant vocal-sac whistle (2.6 -> 3.1 kHz).
+        firm env, multiply(0.5, subtract(1.0, cosine(multiply(multiply(2.0, pi()), progress))))
+        firm pitch, multiply(add(2580.0, multiply(520.0, power(progress, 0.7))), detune)
+        save phase, add(phase, multiply(multiply(2.0, pi()), multiply(pitch, sample-period)))
+        firm raw-whistle, add(sine(phase), multiply(0.12, sine(multiply(2.0, phase))))
+        firm breath
+          process-state-variable-sample
+            bind filter, air-filter
+            bind input-sample, white
+            bind cutoff-frequency, pitch
+            bind quality-factor, 3.0
+        firm filtered
+          process-state-variable-sample
+            bind filter, sac-formant-1
+            bind input-sample, multiply(add(raw-whistle, multiply(breath.band-pass, 0.05)), env)
+            bind cutoff-frequency, pitch
+            bind quality-factor, 2.2
+        save out-sample, multiply(filtered.band-pass, 0.85)
+
+    samples.push(soft-clip-sample(multiply(out-sample, parameters.amplitude), 0.96))
+    save frame, add(frame, 1)
+
+  back
+    make-sound-buffer
+      bind sample-rate, sample-rate
+      bind channel-count, 1
+      bind samples, samples
+
+# ---- Crickets, Cicadas, Katydids & Bumblebees (Stridulation + Dolbear's Law) ----
+
+# Exact Dolbear's Law chirp rate (chirps per second) from ambient
+# temperature in degrees Celsius:
+# T_F = 1.8 * T_C + 32; chirps per 15 s = T_F - 40.
+task dolbear-chirp-rate
+  take temperature-celsius, like float
+  like float
+
+  firm temperature-fahrenheit, add(multiply(1.8, temperature-celsius), 32.0)
+  firm chirps-per-15-seconds, subtract(temperature-fahrenheit, 40.0)
+  firm chirps-per-second, divide(chirps-per-15-seconds, 15.0)
+
+  back
+    clamp-float
+      bind value, chirps-per-second
+      bind minimum, 0.25
+      bind maximum, 6.0
+
+# Insect species physical stridulation / flight presets.
+form insect-species
+  case field-cricket
+  case snowy-tree-cricket
+  case cicada
+  case katydid
+  case bumblebee
+
+# Parameter configuration for deterministic insect synthesis.
+form insect-parameters
+  link species, like insect-species
+  link temperature-celsius, like float
+  link detune-ratio, like float
+  link amplitude, like float
+  link phase-offset-seconds, like float
+  link seed, like number
+
+# Construct insect synthesis parameters.
+task make-insect-parameters
+  take species, like insect-species
+  take temperature-celsius, like float
+    fall 22.0
+  take detune-ratio, like float
+    fall 1.0
+  take amplitude, like float
+    fall 0.65
+  take phase-offset-seconds, like float
+    fall 0.0
+  take seed, like number
+    fall 303
+  like insect-parameters
+
+  back
+    make insect-parameters
+      bind species, species
+      bind temperature-celsius
+        clamp-float
+          bind value, temperature-celsius
+          bind minimum, 5.0
+          bind maximum, 42.0
+      bind detune-ratio
+        clamp-float
+          bind value, detune-ratio
+          bind minimum, 0.8
+          bind maximum, 1.25
+      bind amplitude
+        clamp-float
+          bind value, amplitude
+          bind minimum, 0.05
+          bind maximum, 1.0
+      bind phase-offset-seconds, phase-offset-seconds
+      bind seed, seed
+
+# Synthesize a mono insect audio block using smooth physical wing
+# stridulation (zero click truncation, Dolbear's Law temperature
+# scaling, narrowband wing-harp resonance, and harmonic warmth).
+task synthesize-insect-block
+  take sample-rate, like number
+  take frame-count, like number
+  take parameters, like insect-parameters
+  like sound-buffer
+
+  firm rate-float, to-decimal(sample-rate)
+  firm sample-period, divide(1.0, rate-float)
+  firm detune, parameters.detune-ratio
+  firm chirp-rate, dolbear-chirp-rate(parameters.temperature-celsius)
+  firm chirp-period, divide(1.0, chirp-rate)
+  firm noise, make-noise-state(parameters.seed)
+  firm resonator-1, make-state-variable-filter(sample-rate)
+  firm resonator-2, make-state-variable-filter(sample-rate)
+  firm two-pi, multiply(2.0, pi())
+
+  flex samples, make list
+  flex carrier-phase, 0.0
+  flex frame, 0
+
+  walk case, is-below(frame, frame-count)
+    firm elapsed, add(multiply(to-decimal(frame), sample-period), parameters.phase-offset-seconds)
+    firm white, next-white-noise(noise)
+    firm pink, next-pink-noise(noise)
+
+    flex out-sample, 0.0
+
+    sift parameters.species
+      case field-cricket
+        # 4-pulse physical tegmen tooth-strike chirp at ~4.45 kHz.
+        firm cycle-index, to-decimal(to-number(divide(elapsed, chirp-period)))
+        firm cycle-time, subtract(elapsed, multiply(cycle-index, chirp-period))
+        firm pulse-duration, 0.022
+        firm pulse-stride, 0.032
+        firm chirp-active-span, multiply(4.0, pulse-stride)
+
+        case is-below(cycle-time, chirp-active-span)
+          firm pulse-num, to-decimal(to-number(divide(cycle-time, pulse-stride)))
+          firm local-time, subtract(cycle-time, multiply(pulse-num, pulse-stride))
+
+          case is-below(local-time, pulse-duration)
+            firm u, divide(local-time, pulse-duration)
+            # Zero-click smooth raised-cosine syllable envelope.
+            firm env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            # Subtle downward micro-FM from wing deceleration across file.
+            firm carrier-hz, multiply(subtract(4480.0, multiply(140.0, u)), detune)
+            save carrier-phase, add(carrier-phase, multiply(two-pi, multiply(carrier-hz, sample-period)))
+            firm raw, add(sine(carrier-phase), multiply(0.11, sine(multiply(2.0, carrier-phase))))
+            firm shaped
+              process-state-variable-sample
+                bind filter, resonator-1
+                bind input-sample, multiply(raw, env)
+                bind cutoff-frequency, multiply(4450.0, detune)
+                bind quality-factor, 7.5
+            save out-sample, multiply(shaped.band-pass, 0.65)
+
+      case snowy-tree-cricket
+        # Pure musical ~2.85 kHz Dolbear's Law trilled 3-pulse chirp.
+        firm cycle-index, to-decimal(to-number(divide(elapsed, chirp-period)))
+        firm cycle-time, subtract(elapsed, multiply(cycle-index, chirp-period))
+        firm pulse-duration, 0.034
+        firm pulse-stride, 0.044
+        firm chirp-active-span, multiply(3.0, pulse-stride)
+
+        case is-below(cycle-time, chirp-active-span)
+          firm pulse-num, to-decimal(to-number(divide(cycle-time, pulse-stride)))
+          firm local-time, subtract(cycle-time, multiply(pulse-num, pulse-stride))
+
+          case is-below(local-time, pulse-duration)
+            firm u, divide(local-time, pulse-duration)
+            firm env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            firm carrier-hz, multiply(subtract(2860.0, multiply(60.0, u)), detune)
+            save carrier-phase, add(carrier-phase, multiply(two-pi, multiply(carrier-hz, sample-period)))
+            firm raw, add(sine(carrier-phase), multiply(0.06, sine(multiply(2.0, carrier-phase))))
+            firm shaped
+              process-state-variable-sample
+                bind filter, resonator-1
+                bind input-sample, multiply(raw, env)
+                bind cutoff-frequency, multiply(2840.0, detune)
+                bind quality-factor, 9.0
+            save out-sample, multiply(shaped.band-pass, 0.6)
+
+      case cicada
+        # Tymbal buckling pulse train (~135 Hz) through dual abdominal
+        # air-sac resonances (3.8 kHz and 6.1 kHz) with slow thermal swell.
+        firm swell, add(0.45, multiply(0.55, multiply(0.5, add(1.0, sine(multiply(two-pi, multiply(0.35, elapsed)))))))
+        firm tymbal-rate, multiply(add(130.0, multiply(parameters.temperature-celsius, 0.9)), detune)
+        firm tymbal, add(0.35, multiply(0.65, multiply(0.5, add(1.0, cosine(multiply(two-pi, multiply(tymbal-rate, elapsed)))))))
+        firm carrier-hz, multiply(4100.0, detune)
+        save carrier-phase, add(carrier-phase, multiply(two-pi, multiply(carrier-hz, sample-period)))
+        firm drive, multiply(add(multiply(white, 0.65), multiply(sine(carrier-phase), 0.35)), multiply(tymbal, swell))
+        firm sac-low
+          process-state-variable-sample
+            bind filter, resonator-1
+            bind input-sample, drive
+            bind cutoff-frequency, multiply(3850.0, detune)
+            bind quality-factor, 4.5
+        firm sac-high
+          process-state-variable-sample
+            bind filter, resonator-2
+            bind input-sample, drive
+            bind cutoff-frequency, multiply(6150.0, detune)
+            bind quality-factor, 5.2
+        save out-sample, add(multiply(sac-low.band-pass, 0.45), multiply(sac-high.band-pass, 0.35))
+
+      case katydid
+        # Crisp 3-syllable broadband stridulation ("ka-ty-did").
+        firm call-period, clamp-float(multiply(chirp-period, 2.2), 0.8, 3.0)
+        firm cycle-index, to-decimal(to-number(divide(elapsed, call-period)))
+        firm cycle-time, subtract(elapsed, multiply(cycle-index, call-period))
+        firm syllable-stride, 0.11
+        firm syllable-length, 0.055
+
+        case is-below(cycle-time, multiply(3.0, syllable-stride))
+          firm syl-num, to-decimal(to-number(divide(cycle-time, syllable-stride)))
+          firm local-time, subtract(cycle-time, multiply(syl-num, syllable-stride))
+
+          case is-below(local-time, syllable-length)
+            firm u, divide(local-time, syllable-length)
+            firm env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            firm scrape, add(0.4, multiply(0.6, multiply(0.5, add(1.0, cosine(multiply(two-pi, multiply(140.0, local-time)))))))
+            firm drive, multiply(add(multiply(white, 0.7), multiply(pink, 0.3)), multiply(env, scrape))
+            firm band-1
+              process-state-variable-sample
+                bind filter, resonator-1
+                bind input-sample, drive
+                bind cutoff-frequency, multiply(3600.0, detune)
+                bind quality-factor, 3.0
+            firm band-2
+              process-state-variable-sample
+                bind filter, resonator-2
+                bind input-sample, drive
+                bind cutoff-frequency, multiply(6400.0, detune)
+                bind quality-factor, 2.6
+            save out-sample, add(multiply(band-1.band-pass, 0.5), multiply(band-2.band-pass, 0.38))
+
+      case bumblebee
+        # Bandlimited 210 Hz wingbeat with 1/n^1.5 tapered harmonics
+        # and subtle wing-vortex air turbulence.
+        firm wander, multiply(0.035, sine(multiply(two-pi, multiply(1.8, elapsed))))
+        firm wing-hz, multiply(multiply(210.0, add(1.0, wander)), detune)
+        save carrier-phase, add(carrier-phase, multiply(two-pi, multiply(wing-hz, sample-period)))
+        firm h1, sine(carrier-phase)
+        firm h2, multiply(0.35, sine(add(multiply(2.0, carrier-phase), 0.7)))
+        firm h3, multiply(0.19, sine(add(multiply(3.0, carrier-phase), 1.4)))
+        firm h4, multiply(0.12, sine(add(multiply(4.0, carrier-phase), 2.1)))
+        firm h5, multiply(0.08, sine(add(multiply(5.0, carrier-phase), 2.8)))
+        firm tremor, add(0.78, multiply(0.22, sine(multiply(two-pi, multiply(4.5, elapsed)))))
+        firm air
+          process-state-variable-sample
+            bind filter, resonator-1
+            bind input-sample, white
+            bind cutoff-frequency, 2600.0
+            bind quality-factor, 1.2
+        save out-sample
+          add(multiply(add(add(add(h1, h2), add(h3, h4)), h5), multiply(0.28, tremor)), multiply(air.band-pass, 0.04))
+
+    samples.push(soft-clip-sample(multiply(out-sample, parameters.amplitude), 0.95))
+    save frame, add(frame, 1)
+
+  back
+    make-sound-buffer
+      bind sample-rate, sample-rate
+      bind channel-count, 1
+      bind samples, samples
+
+# ---- Birds (Syrinx FM + Tracheal Formant Phrasing) ----
+
+# Bird species bioacoustic presets.
+form bird-species
+  case hermit-thrush
+  case mountain-chickadee
+  case western-meadowlark
+  case mallard-duck
+
+# Parameter configuration for deterministic bird phrase synthesis.
+form bird-parameters
+  link species, like bird-species
+  link detune-ratio, like float
+  link amplitude, like float
+  link seed, like number
+
+# Construct bird synthesis parameters.
+task make-bird-parameters
+  take species, like bird-species
+  take detune-ratio, like float
+    fall 1.0
+  take amplitude, like float
+    fall 0.8
+  take seed, like number
+    fall 505
+  like bird-parameters
+
+  back
+    make bird-parameters
+      bind species, species
+      bind detune-ratio
+        clamp-float
+          bind value, detune-ratio
+          bind minimum, 0.75
+          bind maximum, 1.35
+      bind amplitude
+        clamp-float
+          bind value, amplitude
+          bind minimum, 0.05
+          bind maximum, 1.0
+      bind seed, seed
+
+# Synthesize one musical bird phrase with bounded syrinx FM,
+# onset-delayed vibrato, tracheal bandpass formant shaping, and
+# natural inter-syllable silence gaps.
+task synthesize-bird-phrase
+  take sample-rate, like number
+  take parameters, like bird-parameters
+  like sound-buffer
+
+  firm rate-float, to-decimal(sample-rate)
+  firm sample-period, divide(1.0, rate-float)
+  firm detune, parameters.detune-ratio
+  firm noise, make-noise-state(parameters.seed)
+  firm tract-1, make-state-variable-filter(sample-rate)
+  firm tract-2, make-state-variable-filter(sample-rate)
+  firm tract-3, make-state-variable-filter(sample-rate)
+  firm breath-filter, make-state-variable-filter(sample-rate)
+  firm two-pi, multiply(2.0, pi())
+
+  flex duration-seconds, 0.85
+
+  sift parameters.species
+    case hermit-thrush
+      save duration-seconds, 0.95
+    case mountain-chickadee
+      save duration-seconds, 0.78
+    case western-meadowlark
+      save duration-seconds, 0.9
+    case mallard-duck
+      save duration-seconds, 0.52
+
+  firm frame-count, to-number(multiply(duration-seconds, rate-float))
+  flex samples, make list
+  flex phase, 0.0
+  flex frame, 0
+
+  walk case, is-below(frame, frame-count)
+    firm elapsed, multiply(to-decimal(frame), sample-period)
+    firm white, next-white-noise(noise)
+    firm pink, next-pink-noise(noise)
+
+    flex out-sample, 0.0
+
+    sift parameters.species
+      case hermit-thrush
+        # Pure introductory flute tone [0.02..0.32], silence gap,
+        # shimmering harmonic cascade [0.42..0.62] and [0.68..0.88].
+        flex env, 0.0
+        flex pitch, multiply(2350.0, detune)
+        flex vibrato-depth, 0.0
+
+        fork
+          case and(is-minimum(elapsed, 0.02), is-below(elapsed, 0.32))
+            firm u, divide(subtract(elapsed, 0.02), 0.3)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(add(2280.0, multiply(65.0, sine(multiply(pi(), u)))), detune)
+            save vibrato-depth, multiply(22.0, u)
+          case and(is-minimum(elapsed, 0.42), is-below(elapsed, 0.62))
+            firm u, divide(subtract(elapsed, 0.42), 0.2)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(add(3150.0, multiply(420.0, cosine(multiply(pi(), u)))), detune)
+            save vibrato-depth, multiply(55.0, u)
+          case and(is-minimum(elapsed, 0.68), is-below(elapsed, 0.88))
+            firm u, divide(subtract(elapsed, 0.68), 0.2)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(subtract(3680.0, multiply(540.0, u)), detune)
+            save vibrato-depth, multiply(48.0, u)
+
+        case is-above(env, 0.0001)
+          firm vibrato, multiply(vibrato-depth, sine(multiply(two-pi, multiply(24.0, elapsed))))
+          firm hz
+            clamp-float
+              bind value, add(pitch, vibrato)
+              bind minimum, 800.0
+              bind maximum, 7200.0
+          save phase, add(phase, multiply(two-pi, multiply(hz, sample-period)))
+          firm breath
+            process-state-variable-sample
+              bind filter, breath-filter
+              bind input-sample, pink
+              bind cutoff-frequency, hz
+              bind quality-factor, 3.0
+          firm syrinx, add(add(sine(phase), multiply(0.14, sine(multiply(2.0, phase)))), multiply(breath.band-pass, 0.06))
+          firm shaped
+            process-state-variable-sample
+              bind filter, tract-1
+              bind input-sample, multiply(syrinx, env)
+              bind cutoff-frequency, hz
+              bind quality-factor, 2.0
+          save out-sample, multiply(shaped.band-pass, 0.8)
+
+      case mountain-chickadee
+        # Iconic descending minor-third "fee-bee-bee" whistle.
+        flex env, 0.0
+        flex pitch, multiply(3720.0, detune)
+
+        fork
+          case and(is-minimum(elapsed, 0.02), is-below(elapsed, 0.26))
+            firm u, divide(subtract(elapsed, 0.02), 0.24)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(subtract(3740.0, multiply(40.0, u)), detune)
+          case and(is-minimum(elapsed, 0.34), is-below(elapsed, 0.5))
+            firm u, divide(subtract(elapsed, 0.34), 0.16)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(subtract(3140.0, multiply(35.0, u)), detune)
+          case and(is-minimum(elapsed, 0.56), is-below(elapsed, 0.72))
+            firm u, divide(subtract(elapsed, 0.56), 0.16)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(subtract(3120.0, multiply(45.0, u)), detune)
+
+        case is-above(env, 0.0001)
+          save phase, add(phase, multiply(two-pi, multiply(pitch, sample-period)))
+          firm syrinx, add(sine(phase), multiply(0.08, sine(multiply(2.0, phase))))
+          firm shaped
+            process-state-variable-sample
+              bind filter, tract-1
+              bind input-sample, multiply(syrinx, env)
+              bind cutoff-frequency, pitch
+              bind quality-factor, 2.4
+          save out-sample, multiply(shaped.band-pass, 0.78)
+
+      case western-meadowlark
+        # Liquid warbling melodic whistle across 4 phrasing syllables.
+        flex env, 0.0
+        flex pitch, multiply(2600.0, detune)
+
+        fork
+          case and(is-minimum(elapsed, 0.02), is-below(elapsed, 0.2))
+            firm u, divide(subtract(elapsed, 0.02), 0.18)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(add(2450.0, multiply(780.0, sine(multiply(pi(), u)))), detune)
+          case and(is-minimum(elapsed, 0.25), is-below(elapsed, 0.44))
+            firm u, divide(subtract(elapsed, 0.25), 0.19)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(subtract(3420.0, multiply(680.0, u)), detune)
+          case and(is-minimum(elapsed, 0.5), is-below(elapsed, 0.66))
+            firm u, divide(subtract(elapsed, 0.5), 0.16)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(add(2850.0, multiply(520.0, u)), detune)
+          case and(is-minimum(elapsed, 0.7), is-below(elapsed, 0.86))
+            firm u, divide(subtract(elapsed, 0.7), 0.16)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, u))))
+            save pitch, multiply(subtract(3080.0, multiply(750.0, u)), detune)
+
+        case is-above(env, 0.0001)
+          firm vibrato, multiply(65.0, sine(multiply(two-pi, multiply(28.0, elapsed))))
+          firm hz
+            clamp-float
+              bind value, add(pitch, vibrato)
+              bind minimum, 900.0
+              bind maximum, 6800.0
+          save phase, add(phase, multiply(two-pi, multiply(hz, sample-period)))
+          firm syrinx, add(sine(phase), multiply(0.18, sine(multiply(2.0, phase))))
+          firm shaped
+            process-state-variable-sample
+              bind filter, tract-1
+              bind input-sample, multiply(syrinx, env)
+              bind cutoff-frequency, hz
+              bind quality-factor, 1.9
+          save out-sample, multiply(shaped.band-pass, 0.78)
+
+      case mallard-duck
+        # Two nasal bill-formant quacks (920, 1750, 2850 Hz) excited by
+        # smooth bandlimited glottal pulse + aspiration noise.
+        flex env, 0.0
+        flex local-u, 0.0
+
+        fork
+          case and(is-minimum(elapsed, 0.02), is-below(elapsed, 0.18))
+            save local-u, divide(subtract(elapsed, 0.02), 0.16)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, local-u))))
+          case and(is-minimum(elapsed, 0.28), is-below(elapsed, 0.46))
+            save local-u, divide(subtract(elapsed, 0.28), 0.18)
+            save env, multiply(0.5, subtract(1.0, cosine(multiply(two-pi, local-u))))
+
+        case is-above(env, 0.0001)
+          firm fundamental, multiply(multiply(305.0, subtract(1.18, multiply(0.42, local-u))), detune)
+          save phase, add(phase, multiply(fundamental, sample-period))
+          firm glottal, glottal-pulse-sample(phase, 0.48)
+          firm drive, multiply(add(glottal, multiply(white, 0.24)), env)
+          firm f1
+            process-state-variable-sample
+              bind filter, tract-1
+              bind input-sample, drive
+              bind cutoff-frequency, multiply(920.0, detune)
+              bind quality-factor, 4.2
+          firm f2
+            process-state-variable-sample
+              bind filter, tract-2
+              bind input-sample, drive
+              bind cutoff-frequency, multiply(1750.0, detune)
+              bind quality-factor, 5.0
+          firm f3
+            process-state-variable-sample
+              bind filter, tract-3
+              bind input-sample, drive
+              bind cutoff-frequency, multiply(2850.0, detune)
+              bind quality-factor, 5.5
+          save out-sample
+            add(add(multiply(f1.band-pass, 1.25), multiply(f2.band-pass, 1.0)), multiply(f3.band-pass, 0.55))
+
+    samples.push(soft-clip-sample(multiply(out-sample, parameters.amplitude), 0.96))
+    save frame, add(frame, 1)
+
+  back
+    make-sound-buffer
+      bind sample-rate, sample-rate
+      bind channel-count, 1
+      bind samples, samples

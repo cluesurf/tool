@@ -1,0 +1,739 @@
+# 2D mathematical expression box renderer for native PDF 2.0 content
+# streams. Handles display equations with stacked fractions,
+# superscripts, subscripts, big operators (`\sum`, `\prod`, `\int`),
+# square roots, Greek symbols, and right-aligned equation numbers `(n)`
+# using declarative streaming `lace`.
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text, name bytes-to-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find replace-all
+  find trim
+
+load @tool/book/form
+  find book-color
+
+load @tool/book/layout
+  find measure-text-width
+
+load ./pdf-font
+  find format-pdf-channel
+  find format-pdf-number
+  find pdf-literal
+
+# ---- 2D math box atoms ----
+
+form pdf-math-atom
+  case text-atom
+    link content, like text
+    link italic, like boolean
+    link size-scale, like float
+  case script-atom
+    link base, like text
+    link subscript, like text
+    link superscript, like text
+  case fraction-atom
+    link numerator, like text
+    link denominator, like text
+  case radical-atom
+    link radicand, like text
+
+# Clean common LaTeX control sequences into crisp readable tokens for
+# Type 1 PDF rendering.
+task clean-math-symbols
+  take raw, like text
+  like text
+
+  flex cleaned, trim(raw)
+
+  save cleaned, replace-all(cleaned, '\\sum', 'SUM')
+  save cleaned, replace-all(cleaned, '\\prod', 'PROD')
+  save cleaned, replace-all(cleaned, '\\int', 'INT')
+  save cleaned, replace-all(cleaned, '\\infty', 'inf')
+  save cleaned, replace-all(cleaned, '\\in', 'in')
+  save cleaned, replace-all(cleaned, '\\cdot', '*')
+  save cleaned, replace-all(cleaned, '\\times', 'x')
+  save cleaned, replace-all(cleaned, '\\leq', '<=')
+  save cleaned, replace-all(cleaned, '\\geq', '>=')
+  save cleaned, replace-all(cleaned, '\\neq', '!=')
+  save cleaned, replace-all(cleaned, '\\approx', '~=')
+  save cleaned, replace-all(cleaned, '\\to', '->')
+  save cleaned, replace-all(cleaned, '\\rightarrow', '->')
+  save cleaned, replace-all(cleaned, '\\partial', 'd')
+  save cleaned, replace-all(cleaned, '\\nabla', 'grad')
+  save cleaned, replace-all(cleaned, '\\alpha', 'alpha')
+  save cleaned, replace-all(cleaned, '\\beta', 'beta')
+  save cleaned, replace-all(cleaned, '\\gamma', 'gamma')
+  save cleaned, replace-all(cleaned, '\\delta', 'delta')
+  save cleaned, replace-all(cleaned, '\\epsilon', 'eps')
+  save cleaned, replace-all(cleaned, '\\zeta', 'zeta')
+  save cleaned, replace-all(cleaned, '\\theta', 'theta')
+  save cleaned, replace-all(cleaned, '\\lambda', 'lambda')
+  save cleaned, replace-all(cleaned, '\\mu', 'mu')
+  save cleaned, replace-all(cleaned, '\\pi', 'pi')
+  save cleaned, replace-all(cleaned, '\\rho', 'rho')
+  save cleaned, replace-all(cleaned, '\\sigma', 'sigma')
+  save cleaned, replace-all(cleaned, '\\tau', 'tau')
+  save cleaned, replace-all(cleaned, '\\phi', 'phi')
+  save cleaned, replace-all(cleaned, '\\psi', 'psi')
+  save cleaned, replace-all(cleaned, '\\omega', 'omega')
+  save cleaned, replace-all(cleaned, '\\Delta', 'Delta')
+  save cleaned, replace-all(cleaned, '\\Sigma', 'Sigma')
+  save cleaned, replace-all(cleaned, '\\Omega', 'Omega')
+  save cleaned, replace-all(cleaned, '\\mathbb\{Z\}', 'Z')
+  save cleaned, replace-all(cleaned, '\\mathbb\{R\}', 'R')
+  save cleaned, replace-all(cleaned, '\\mathbb\{C\}', 'C')
+  save cleaned, replace-all(cleaned, '\\mathbb\{N\}', 'N')
+  save cleaned, replace-all(cleaned, '\\left', '')
+  save cleaned, replace-all(cleaned, '\\right', '')
+  save cleaned, replace-all(cleaned, '\\,', ' ')
+  save cleaned, replace-all(cleaned, '\\;', ' ')
+  save cleaned, replace-all(cleaned, '\\!', '')
+  save cleaned, replace-all(cleaned, '\{', '')
+  save cleaned, replace-all(cleaned, '\}', '')
+  back cleaned
+
+# Extract a balanced `{...}` group starting at `start` (pointing at `{`)
+# over UTF-8 bytes in linear time via zero-copy byte slicing.
+form group-extract-result, mark hide
+  link inner, like text
+  link next-index, like number
+
+task extract-braced-group, mark private
+  take octets, like bytes
+  take total, like number
+  take start, like number
+  like group-extract-result
+
+  case is-minimum(start, total)
+    back
+      make group-extract-result
+        bind inner, ''
+        bind next-index, total
+
+  firm first, byte-at-or(octets, start, 0)
+
+  case is-unequal(first, 123)
+    firm single-text, bytes-to-text(bytes-slice(octets, start, add(start, 1)))
+    back
+      make group-extract-result
+        bind inner, single-text
+        bind next-index, add(start, 1)
+
+  firm inner-start, add(start, 1)
+  flex depth, 1
+  flex index, inner-start
+
+  walk case, and(is-below(index, total), is-above(depth, 0))
+    firm octet, byte-at-or(octets, index, 0)
+
+    fork
+      case is-equal(octet, 123)
+        save depth, add(depth, 1)
+      case is-equal(octet, 125)
+        save depth, subtract(depth, 1)
+      miss
+        save depth, depth
+
+    save index, add(index, 1)
+
+  firm inner-end
+    fork
+      case is-equal(depth, 0)
+        subtract(index, 1)
+      miss index
+
+  firm inner-text, bytes-to-text(bytes-slice(octets, inner-start, inner-end))
+
+  back
+    make group-extract-result
+      bind inner, inner-text
+      bind next-index, index
+
+# Lower a LaTeX math string into a linear sequence of 2D `pdf-math-atom`
+# boxes (recognizing `\frac{a}{b}`, `\sqrt{x}`, and `base_{sub}^{sup}`).
+task lower-math-atoms, mark private
+  take raw, like text
+  like list, like pdf-math-atom
+
+  firm octets, bytes-from-text(trim(raw))
+  firm total, bytes-length(octets)
+  flex atoms
+    like list, like pdf-math-atom
+    make list
+
+  flex span-start, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+
+    # Check for `\frac` or `\sqrt`.
+    firm is-fraction
+      and
+        is-equal(octet, 92)
+        is-below(add(index, 4), total)
+        is-equal(byte-at-or(octets, add(index, 1), 0), 102)
+        is-equal(byte-at-or(octets, add(index, 2), 0), 114)
+        is-equal(byte-at-or(octets, add(index, 3), 0), 97)
+        is-equal(byte-at-or(octets, add(index, 4), 0), 99)
+
+    firm is-radical
+      and
+        is-equal(octet, 92)
+        is-below(add(index, 4), total)
+        is-equal(byte-at-or(octets, add(index, 1), 0), 115)
+        is-equal(byte-at-or(octets, add(index, 2), 0), 113)
+        is-equal(byte-at-or(octets, add(index, 3), 0), 114)
+        is-equal(byte-at-or(octets, add(index, 4), 0), 116)
+
+    fork
+      case is-fraction
+        firm pending-raw, bytes-to-text(bytes-slice(octets, span-start, index))
+        firm pending, clean-math-symbols(pending-raw)
+
+        case is-present(pending)
+          atoms.push
+            make pdf-math-atom.text-atom
+              bind content, pending
+              bind italic, true
+              bind size-scale, 1.0
+
+        firm numerator-group
+          extract-braced-group
+            bind octets, octets
+            bind total, total
+            bind start, add(index, 5)
+        firm denominator-group
+          extract-braced-group
+            bind octets, octets
+            bind total, total
+            bind start, numerator-group.next-index
+
+        atoms.push
+          make pdf-math-atom.fraction-atom
+            bind numerator, clean-math-symbols(numerator-group.inner)
+            bind denominator, clean-math-symbols(denominator-group.inner)
+
+        save index, denominator-group.next-index
+        save span-start, index
+      case is-radical
+        firm pending-raw, bytes-to-text(bytes-slice(octets, span-start, index))
+        firm pending, clean-math-symbols(pending-raw)
+
+        case is-present(pending)
+          atoms.push
+            make pdf-math-atom.text-atom
+              bind content, pending
+              bind italic, true
+              bind size-scale, 1.0
+
+        firm radicand-group
+          extract-braced-group
+            bind octets, octets
+            bind total, total
+            bind start, add(index, 5)
+
+        atoms.push
+          make pdf-math-atom.radical-atom
+            bind radicand, clean-math-symbols(radicand-group.inner)
+
+        save index, radicand-group.next-index
+        save span-start, index
+      case or(is-equal(octet, 95), is-equal(octet, 94))
+        firm raw-base, bytes-to-text(bytes-slice(octets, span-start, index))
+        firm base-text, clean-math-symbols(raw-base)
+
+        flex subscript-text, ''
+        flex superscript-text, ''
+        flex cursor, index
+        flex scanning-scripts, true
+
+        walk case, and(scanning-scripts, is-below(cursor, total))
+          firm script-octet, byte-at-or(octets, cursor, 0)
+
+          fork
+            case is-equal(script-octet, 95)
+              firm subscript-group
+                extract-braced-group
+                  bind octets, octets
+                  bind total, total
+                  bind start, add(cursor, 1)
+              save subscript-text, clean-math-symbols(subscript-group.inner)
+              save cursor, subscript-group.next-index
+            case is-equal(script-octet, 94)
+              firm superscript-group
+                extract-braced-group
+                  bind octets, octets
+                  bind total, total
+                  bind start, add(cursor, 1)
+              save superscript-text, clean-math-symbols(superscript-group.inner)
+              save cursor, superscript-group.next-index
+            miss
+              save scanning-scripts, false
+
+        atoms.push
+          make pdf-math-atom.script-atom
+            bind base, base-text
+            bind subscript, subscript-text
+            bind superscript, superscript-text
+
+        save index, cursor
+        save span-start, index
+      miss
+        save index, add(index, 1)
+
+  firm tail-raw, bytes-to-text(bytes-slice(octets, span-start, total))
+  firm tail, clean-math-symbols(tail-raw)
+
+  case is-present(tail)
+    atoms.push
+      make pdf-math-atom.text-atom
+        bind content, tail
+        bind italic, true
+        bind size-scale, 1.0
+
+  back atoms
+
+# Measure width of a single 2D `pdf-math-atom` in points.
+task measure-math-atom, mark private
+  take atom, like pdf-math-atom
+  take font-size, like float
+  like float
+
+  firm script-size, multiply(font-size, 0.72)
+
+  sift atom
+    case text-atom
+      take content
+      take size-scale
+      firm measured
+        measure-text-width
+          bind content, content
+          bind font-family, 'Times'
+          bind font-size, multiply(font-size, size-scale)
+          bind bold, false
+      back add(measured, 2.5)
+    case script-atom
+      take base
+      take subscript
+      take superscript
+      firm base-width
+        measure-text-width
+          bind content, base
+          bind font-family, 'Times'
+          bind font-size, font-size
+          bind bold, false
+      firm subscript-width
+        measure-text-width
+          bind content, subscript
+          bind font-family, 'Times'
+          bind font-size, script-size
+          bind bold, false
+      firm superscript-width
+        measure-text-width
+          bind content, superscript
+          bind font-family, 'Times'
+          bind font-size, script-size
+          bind bold, false
+      firm script-width
+        fork
+          case is-above(subscript-width, superscript-width)
+            subscript-width
+          miss superscript-width
+
+      back add(base-width, add(script-width, 4.0))
+    case fraction-atom
+      take numerator
+      take denominator
+      firm numerator-width
+        measure-text-width
+          bind content, numerator
+          bind font-family, 'Times'
+          bind font-size, script-size
+          bind bold, false
+      firm denominator-width
+        measure-text-width
+          bind content, denominator
+          bind font-family, 'Times'
+          bind font-size, script-size
+          bind bold, false
+      firm body-width
+        fork
+          case is-above(numerator-width, denominator-width)
+            numerator-width
+          miss denominator-width
+
+      back add(body-width, 8.0)
+    case radical-atom
+      take radicand
+      firm body-width
+        measure-text-width
+          bind content, radicand
+          bind font-family, 'Times'
+          bind font-size, font-size
+          bind bold, false
+      back add(body-width, 12.0)
+
+# ---- Pre-measured 2D box plan for declarative `lace pdf-math-box` ----
+
+form pdf-math-draw-item, mark hide
+  link kind, like text
+  link font-key, like text
+  link size-text, like text
+  link script-size-text, like text
+  link x-text, like text
+  link y-text, like text
+  link has-primary, like boolean
+  link primary-text, like text
+  link primary-x-text, like text
+  link primary-y-text, like text
+  link has-secondary, like boolean
+  link secondary-text, like text
+  link secondary-x-text, like text
+  link secondary-y-text, like text
+  link has-tertiary, like boolean
+  link tertiary-text, like text
+  link tertiary-y-text, like text
+  link bar-start-x-text, like text
+  link bar-end-x-text, like text
+  link bar-y-text, like text
+  link radical-x0-text, like text
+  link radical-y0-text, like text
+  link radical-x1-text, like text
+  link radical-y1-text, like text
+  link radical-x2-text, like text
+  link radical-x3-text, like text
+  link radical-top-y-text, like text
+
+form pdf-math-box-plan, mark hide
+  link red-text, like text
+  link green-text, like text
+  link blue-text, like text
+  link font-size-text, like text
+  link baseline-y-text, like text
+  link items
+    like list, like pdf-math-draw-item
+  link has-tag, like boolean
+  link tag-text, like text
+  link tag-x-text, like text
+
+task prepare-pdf-math-box-plan, mark private
+  take x, like float
+  take pdf-baseline-y, like float
+  take box-width, like float
+  take latex, like text
+  take equation-number, like text
+  take font-size, like float
+  take color, like book-color
+  like pdf-math-box-plan
+
+  firm atoms, lower-math-atoms(latex)
+  flex total-math-width, 0.0
+
+  walk atoms
+    take atom
+
+    save total-math-width, add(total-math-width, measure-math-atom(atom, font-size))
+
+  firm script-size, multiply(font-size, 0.72)
+  firm font-size-text, format-pdf-number(font-size)
+  firm script-size-text, format-pdf-number(script-size)
+  firm baseline-y-text, format-pdf-number(pdf-baseline-y)
+
+  flex cursor-x, add(x, divide(subtract(box-width, total-math-width), 2.0))
+
+  case is-below(cursor-x, x)
+    save cursor-x, x
+
+  flex items
+    like list, like pdf-math-draw-item
+    make list
+
+  walk atoms
+    take atom
+
+    firm atom-width, measure-math-atom(atom, font-size)
+
+    sift atom
+      case text-atom
+        take content
+        take italic
+        take size-scale
+        firm font-key
+          fork
+            case italic
+              '/F6'
+            miss '/F4'
+        firm effective-size, multiply(font-size, size-scale)
+
+        items.push
+          make pdf-math-draw-item
+            bind kind, 'text'
+            bind font-key, font-key
+            bind size-text, format-pdf-number(effective-size)
+            bind script-size-text, script-size-text
+            bind x-text, format-pdf-number(cursor-x)
+            bind y-text, baseline-y-text
+            bind has-primary, true
+            bind primary-text, content
+            bind primary-x-text, ''
+            bind primary-y-text, ''
+            bind has-secondary, false
+            bind secondary-text, ''
+            bind secondary-x-text, ''
+            bind secondary-y-text, ''
+            bind has-tertiary, false
+            bind tertiary-text, ''
+            bind tertiary-y-text, ''
+            bind bar-start-x-text, ''
+            bind bar-end-x-text, ''
+            bind bar-y-text, ''
+            bind radical-x0-text, ''
+            bind radical-y0-text, ''
+            bind radical-x1-text, ''
+            bind radical-y1-text, ''
+            bind radical-x2-text, ''
+            bind radical-x3-text, ''
+            bind radical-top-y-text, ''
+      case script-atom
+        take base
+        take subscript
+        take superscript
+        firm base-width
+          measure-text-width
+            bind content, base
+            bind font-family, 'Times'
+            bind font-size, font-size
+            bind bold, false
+        firm script-x, add(cursor-x, add(base-width, 1.0))
+        firm subscript-y, subtract(pdf-baseline-y, multiply(font-size, 0.28))
+        firm superscript-y, add(pdf-baseline-y, multiply(font-size, 0.42))
+
+        items.push
+          make pdf-math-draw-item
+            bind kind, 'script'
+            bind font-key, '/F6'
+            bind size-text, font-size-text
+            bind script-size-text, script-size-text
+            bind x-text, format-pdf-number(cursor-x)
+            bind y-text, baseline-y-text
+            bind has-primary, is-present(base)
+            bind primary-text, base
+            bind primary-x-text, ''
+            bind primary-y-text, ''
+            bind has-secondary, is-present(subscript)
+            bind secondary-text, subscript
+            bind secondary-x-text, format-pdf-number(script-x)
+            bind secondary-y-text, format-pdf-number(subscript-y)
+            bind has-tertiary, is-present(superscript)
+            bind tertiary-text, superscript
+            bind tertiary-y-text, format-pdf-number(superscript-y)
+            bind bar-start-x-text, ''
+            bind bar-end-x-text, ''
+            bind bar-y-text, ''
+            bind radical-x0-text, ''
+            bind radical-y0-text, ''
+            bind radical-x1-text, ''
+            bind radical-y1-text, ''
+            bind radical-x2-text, ''
+            bind radical-x3-text, ''
+            bind radical-top-y-text, ''
+      case fraction-atom
+        take numerator
+        take denominator
+        firm numerator-width
+          measure-text-width
+            bind content, numerator
+            bind font-family, 'Times'
+            bind font-size, script-size
+            bind bold, false
+        firm denominator-width
+          measure-text-width
+            bind content, denominator
+            bind font-family, 'Times'
+            bind font-size, script-size
+            bind bold, false
+        firm bar-y, add(pdf-baseline-y, multiply(font-size, 0.30))
+        firm bar-start-x, add(cursor-x, 2.0)
+        firm bar-end-x, subtract(add(cursor-x, atom-width), 2.0)
+        firm numerator-x, add(cursor-x, divide(subtract(atom-width, numerator-width), 2.0))
+        firm denominator-x, add(cursor-x, divide(subtract(atom-width, denominator-width), 2.0))
+
+        items.push
+          make pdf-math-draw-item
+            bind kind, 'fraction'
+            bind font-key, '/F6'
+            bind size-text, font-size-text
+            bind script-size-text, script-size-text
+            bind x-text, format-pdf-number(cursor-x)
+            bind y-text, baseline-y-text
+            bind has-primary, true
+            bind primary-text, numerator
+            bind primary-x-text, format-pdf-number(numerator-x)
+            bind primary-y-text, format-pdf-number(add(bar-y, 3.0))
+            bind has-secondary, true
+            bind secondary-text, denominator
+            bind secondary-x-text, format-pdf-number(denominator-x)
+            bind secondary-y-text, format-pdf-number(subtract(bar-y, add(script-size, 1.5)))
+            bind has-tertiary, false
+            bind tertiary-text, ''
+            bind tertiary-y-text, ''
+            bind bar-start-x-text, format-pdf-number(bar-start-x)
+            bind bar-end-x-text, format-pdf-number(bar-end-x)
+            bind bar-y-text, format-pdf-number(bar-y)
+            bind radical-x0-text, ''
+            bind radical-y0-text, ''
+            bind radical-x1-text, ''
+            bind radical-y1-text, ''
+            bind radical-x2-text, ''
+            bind radical-x3-text, ''
+            bind radical-top-y-text, ''
+      case radical-atom
+        take radicand
+        firm top-y, add(pdf-baseline-y, multiply(font-size, 0.95))
+        firm point-x0, add(cursor-x, 1.0)
+        firm point-x1, add(cursor-x, 4.0)
+        firm point-x2, add(cursor-x, 7.0)
+        firm point-x3, subtract(add(cursor-x, atom-width), 1.0)
+
+        items.push
+          make pdf-math-draw-item
+            bind kind, 'radical'
+            bind font-key, '/F6'
+            bind size-text, font-size-text
+            bind script-size-text, script-size-text
+            bind x-text, format-pdf-number(cursor-x)
+            bind y-text, baseline-y-text
+            bind has-primary, true
+            bind primary-text, radicand
+            bind primary-x-text, format-pdf-number(add(cursor-x, 9.0))
+            bind primary-y-text, baseline-y-text
+            bind has-secondary, false
+            bind secondary-text, ''
+            bind secondary-x-text, ''
+            bind secondary-y-text, ''
+            bind has-tertiary, false
+            bind tertiary-text, ''
+            bind tertiary-y-text, ''
+            bind bar-start-x-text, ''
+            bind bar-end-x-text, ''
+            bind bar-y-text, ''
+            bind radical-x0-text, format-pdf-number(point-x0)
+            bind radical-y0-text, format-pdf-number(add(pdf-baseline-y, 3.0))
+            bind radical-x1-text, format-pdf-number(point-x1)
+            bind radical-y1-text, format-pdf-number(subtract(pdf-baseline-y, 1.0))
+            bind radical-x2-text, format-pdf-number(point-x2)
+            bind radical-x3-text, format-pdf-number(point-x3)
+            bind radical-top-y-text, format-pdf-number(top-y)
+
+    save cursor-x, add(cursor-x, atom-width)
+
+  flex has-tag, false
+  flex tag-text, ''
+  flex tag-x-text, ''
+
+  case is-present(equation-number)
+    save has-tag, true
+    save tag-text, '({equation-number})'
+    firm tag-width
+      measure-text-width
+        bind content, tag-text
+        bind font-family, 'Times'
+        bind font-size, font-size
+        bind bold, false
+    firm tag-x, subtract(add(x, box-width), tag-width)
+    save tag-x-text, format-pdf-number(tag-x)
+
+  back
+    make pdf-math-box-plan
+      bind red-text, format-pdf-channel(color.red)
+      bind green-text, format-pdf-channel(color.green)
+      bind blue-text, format-pdf-channel(color.blue)
+      bind font-size-text, font-size-text
+      bind baseline-y-text, baseline-y-text
+      bind items, items
+      bind has-tag, has-tag
+      bind tag-text, tag-text
+      bind tag-x-text, tag-x-text
+
+# ---- Declarative streaming `lace` PDF 2D math box emitter ----
+
+# Stream a centered 2D display math box (with optional right-aligned
+# equation number `(n)`) directly into the active PDF page content stream.
+lace pdf-math-box
+  take x, like float
+  take pdf-baseline-y, like float
+  take box-width, like float
+  take latex, like text
+  take equation-number, like text
+  take font-size, like float
+  take color, like book-color
+
+  firm plan, prepare-pdf-math-box-plan(x, pdf-baseline-y, box-width, latex, equation-number, font-size, color)
+  '{plan.red-text} {plan.green-text} {plan.blue-text} rg '
+  '{plan.red-text} {plan.green-text} {plan.blue-text} RG'
+  line
+
+  walk plan.items
+    take item
+
+    fork
+      case is-equal(item.kind, 'text')
+        'BT {item.font-key} {item.size-text} Tf {item.x-text} {item.y-text} Td '
+        lace pdf-literal(item.primary-text)
+        ' Tj ET'
+        line
+      case is-equal(item.kind, 'script')
+        case item.has-primary
+          'BT /F6 {item.size-text} Tf {item.x-text} {item.y-text} Td '
+          lace pdf-literal(item.primary-text)
+          ' Tj ET'
+          line
+
+        case item.has-secondary
+          'BT /F6 {item.script-size-text} Tf {item.secondary-x-text} {item.secondary-y-text} Td '
+          lace pdf-literal(item.secondary-text)
+          ' Tj ET'
+          line
+
+        case item.has-tertiary
+          'BT /F6 {item.script-size-text} Tf {item.secondary-x-text} {item.tertiary-y-text} Td '
+          lace pdf-literal(item.tertiary-text)
+          ' Tj ET'
+          line
+      case is-equal(item.kind, 'fraction')
+        '0.6 w {item.bar-start-x-text} {item.bar-y-text} m {item.bar-end-x-text} {item.bar-y-text} l S'
+        line
+        'BT /F6 {item.script-size-text} Tf {item.primary-x-text} {item.primary-y-text} Td '
+        lace pdf-literal(item.primary-text)
+        ' Tj ET'
+        line
+        'BT /F6 {item.script-size-text} Tf {item.secondary-x-text} {item.secondary-y-text} Td '
+        lace pdf-literal(item.secondary-text)
+        ' Tj ET'
+        line
+      case is-equal(item.kind, 'radical')
+        '0.65 w {item.radical-x0-text} {item.radical-y0-text} m '
+        '{item.radical-x1-text} {item.radical-y1-text} l '
+        '{item.radical-x2-text} {item.radical-top-y-text} l '
+        '{item.radical-x3-text} {item.radical-top-y-text} l S'
+        line
+        'BT /F6 {item.size-text} Tf {item.primary-x-text} {item.y-text} Td '
+        lace pdf-literal(item.primary-text)
+        ' Tj ET'
+        line
+
+  case plan.has-tag
+    'BT /F4 {plan.font-size-text} Tf {plan.tag-x-text} {plan.baseline-y-text} Td '
+    lace pdf-literal(plan.tag-text)
+    ' Tj ET'
+    line

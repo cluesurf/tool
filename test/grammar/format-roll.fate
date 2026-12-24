@@ -1,0 +1,905 @@
+# Exhaustive verification suite for `term/roll` v1 (`ROLL` / `RFRM` / `MRFR` / `SIDX`):
+#
+# - Static validation of declarative `mine.term` + `mint.term` (`parse-mint-module`
+#   and `validate-mint-module` with 0 diagnostics, every mint rule matches a mine rule).
+# - Empty 64-byte segment, multi-frame append, hash chaining, Zstd compression,
+#   `[minimum-key, maximum-key]` + Split-Block Bloom summaries, all 5 record types
+#   (`put`, `remove`, `patch-beam`, `event-beam`, `checkpoint`), `MRFR` backward seek,
+#   and closed-segment `SIDX` footer index + `O(log F)` sequence lookup.
+# - Backward point-lookup overlay (`put`, `remove`, `patch-beam` stack ordering,
+#   key-range/Bloom frame skipping, `compacted-through-sequence` cutoff, `event-beam` rejection).
+# - Unified torn-tail vs `MID_LOG_CORRUPTION` recovery classifier (clean, truncated tail,
+#   all-zero tail, corrupted middle frame, complete checksum-valid frame with sequence gap
+#   or broken hash chain, sparse zero hole before non-zero bytes, immutable SIDX rejection).
+# - Multi-segment manifest contiguity validator (pre/post compaction, hash-chained vs unchained,
+#   segment verification against manifest entry).
+# - Deterministic `O(N log N)` compaction (`put` overwrite + `remove` tombstone folding).
+# - Adversarial fail-closed tests (bad `ROLL`/`RFRM`/`MRFR`/`SIDX` magic, invalid
+#   `(key-kind, key-bytes)`, Zstd skippable frame, corrupted `SIDX` checksum, reserved bits).
+
+load @fate/base/bytes
+  find allocate
+  find bytes
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+  find to-text
+
+load @fate/base/file/blocking
+  find read, name read-file-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find none
+  find some
+
+load @fate/base/text
+  find contains
+
+load @fate/grammar/mint
+  find parse-mint-module
+  find validate-mint-module
+
+load ../../deck/grammar/code/blob/format/common
+  find compare-bytes-lex
+  find compute-xxh64
+  find encode-be-key-8
+  find make-word-64
+  find word-64
+  find word-64-equal
+  find word-64-from-number
+
+load ../../deck/grammar/code/blob/roll/base
+  find append-roll-frame
+  find build-roll-segment
+  find compact-roll-segment
+  find decode-roll-segment
+  find decode-roll-stream-header
+  find default-roll-frame-write-options
+  find encode-empty-roll-segment
+  find encode-roll-frame
+  find find-segment-index-entry-for-sequence
+  find make-roll-frame-batch
+  find make-roll-record-checkpoint
+  find make-roll-record-event-beam
+  find make-roll-record-patch-beam
+  find make-roll-record-put
+  find make-roll-record-remove
+  find make-roll-stream-header
+  find recover-roll-segment
+  find roll-frame-batch
+  find roll-frame-flags
+  find roll-frame-header
+  find roll-frame-write-options
+  find roll-lookup-backward
+  find roll-manifest
+  find roll-manifest-entry
+  find roll-record
+  find roll-stream-flags
+  find roll-stream-header
+  find serialize-roll-frame-checksum-input
+  find serialize-roll-frame-envelope
+  find serialize-roll-frame-header
+  find serialize-roll-pair
+  find validate-roll-manifest
+  find verify-segment-matches-manifest-entry
+
+# ---- Local Test Helpers ----
+
+task key-u64, mark private
+  take value, like number
+  like bytes
+
+  back encode-be-key-8(word-64-from-number(value))
+
+task mutate-byte-at, mark private
+  take source, like bytes
+  take index, like number
+  take next-value, like number
+  like bytes
+
+  flex octets, to-byte-list(source)
+  octets.set(index, next-value)
+
+  back from-byte-list(octets)
+
+task make-standard-header, mark private
+  take hash-chained, like boolean
+  take canonical, like boolean
+  take segment-index, like number
+  take start-sequence, like number
+  take schema-hash-low, like number
+  take previous-tail, like word-64
+  like roll-stream-header
+
+  firm flags
+    make roll-stream-flags
+      bind hash-chained, hash-chained
+      bind has-lineage-root, true
+      bind canonical, canonical
+      bind has-segment-index, false
+
+  back
+    make-roll-stream-header
+      flags
+      0
+      8
+      segment-index
+      make-word-64(11, 22)
+      word-64-from-number(start-sequence)
+      make-word-64(0, schema-hash-low)
+      make-word-64(0, 0)
+      previous-tail
+
+task validate-mint-file-clean, mark private
+  take path, like text
+  like boolean
+
+  firm source, read-file-text(path)
+  firm parsed, parse-mint-module(source)
+
+  case not(parsed.is-okay())
+    back false
+
+  sift parsed.value
+    case some
+      take value, name module
+      firm diagnostics, validate-mint-module(module)
+      back is-equal(diagnostics.length, 0)
+    case none
+      back false
+
+# ---- 1. Static Declarative `mine.term` + `mint.term` Verification ----
+
+test 'roll mine.term and mint.term pass static validation with 1-to-1 rule parity'
+  firm mine-source, read-file-text('deck/grammar/code/blob/roll/mine.term')
+  firm mint-source, read-file-text('deck/grammar/code/blob/roll/mint.term')
+
+  want contains(mine-source, 'mark stream')
+  want contains(mine-source, 'mark emit')
+  want contains(mine-source, 'mark seek')
+  want contains(mine-source, 'tree unsigned-little-16')
+  want contains(mine-source, 'tree unsigned-little-32')
+  want contains(mine-source, 'tree unsigned-little-64-pair')
+  want contains(mine-source, 'fuse unsigned-little-64-pair')
+  want contains(mine-source, 'mine bits')
+  want contains(mine-source, 'mine case, operation-kind')
+  want contains(mine-source, 'mine at,')
+  want contains(mine-source, 'mine maybe')
+  want contains(mine-source, 'mine check')
+  want contains(mine-source, 'mine list')
+  want not(contains(mine-source, 'mark draft'))
+
+  want contains(mine-source, 'mine roll-stream-header')
+  want contains(mine-source, 'mine roll-frame-header')
+  want contains(mine-source, 'mine roll-frame-summary')
+  want contains(mine-source, 'mine roll-record')
+  want contains(mine-source, 'mine roll-frame-trailer')
+  want contains(mine-source, 'mine roll-frame')
+  want contains(mine-source, 'mine roll-segment-index-entry')
+  want contains(mine-source, 'mine roll-segment-index-footer')
+  want contains(mine-source, 'mine roll-segment')
+
+  want contains(mint-source, 'mint roll-stream-header, like roll-stream-header')
+  want contains(mint-source, 'mint roll-frame-header, like roll-frame-header')
+  want contains(mint-source, 'mint roll-frame-summary, like roll-frame-summary')
+  want contains(mint-source, 'mint roll-record, like roll-record')
+  want contains(mint-source, 'mint roll-frame-trailer, like roll-frame-trailer')
+  want contains(mint-source, 'mint roll-frame, like roll-frame')
+  want contains(mint-source, 'mint roll-segment-index-entry, like roll-segment-index-entry')
+  want contains(mint-source, 'mint roll-segment-index-footer, like roll-segment-index-footer')
+  want contains(mint-source, 'mint roll-segment, like roll-segment')
+
+  want validate-mint-file-clean('deck/grammar/code/blob/roll/mint.term')
+
+# ---- 2. Empty Segment, Multi-Frame Append, Hash-Chain, Zstd, All 5 Record Types & SIDX ----
+
+test 'empty segment, multi-frame hash-chained append, Zstd frames, all 5 record types, and SIDX round-trip'
+  firm header, make-standard-header(true, true, 0, 1, 777, make-word-64(0, 0))
+  firm empty-bytes, encode-empty-roll-segment(header)
+
+  want is-equal(bytes-length(empty-bytes), 64)
+
+  firm empty-decoded, decode-roll-segment(empty-bytes)
+
+  want empty-decoded.valid
+  want is-equal(empty-decoded.frames.length, 0)
+  want is-equal(empty-decoded.frames-end, 64)
+  want not(empty-decoded.has-segment-index)
+
+  # Frame 1 (uncompressed): put + event-beam.
+  flex batch-1, like list, like roll-record
+    make list
+
+  batch-1.push(make-roll-record-put(0, 0, 3, key-u64(100), make-word-64(0, 5), 12, from-text('alpha-value')))
+  batch-1.push(make-roll-record-event-beam(0, 0, key-u64(110), make-word-64(0, 0), 0, from-text('event-payload')))
+
+  firm uncompressed-options, default-roll-frame-write-options()
+  firm step-1, append-roll-frame(empty-bytes, batch-1, uncompressed-options)
+
+  want step-1.valid
+  want is-equal(step-1.frame-count, 1)
+
+  # Frame 2 (Zstd compressed): remove + patch-beam.
+  flex batch-2, like list, like roll-record
+    make list
+
+  batch-2.push(make-roll-record-remove(0, key-u64(100)))
+  batch-2.push(make-roll-record-patch-beam(0, 1, key-u64(200), make-word-64(0, 9), 4, from-text('patch-delta-payload-repeated-repeated-repeated')))
+
+  firm zstd-options
+    make roll-frame-write-options
+      bind outer-codec, 1
+      bind include-key-range, true
+      bind include-bloom, true
+      bind bloom-block-count, 2
+      bind bloom-hash-count, 6
+
+  firm step-2, append-roll-frame(step-1.segment-bytes, batch-2, zstd-options)
+
+  want step-2.valid
+  want is-equal(step-2.frame-count, 2)
+
+  # Frame 3 (checkpoint-only): summary MUST be automatically omitted, is-checkpoint == true.
+  flex batch-3, like list, like roll-record
+    make list
+
+  batch-3.push(make-roll-record-checkpoint(8, from-text('checkpoint-beam-map')))
+
+  firm step-3, append-roll-frame(step-2.segment-bytes, batch-3, uncompressed-options)
+
+  want step-3.valid
+  want is-equal(step-3.frame-count, 3)
+
+  firm decoded-open, decode-roll-segment(step-3.segment-bytes)
+
+  want decoded-open.valid
+  want is-equal(decoded-open.frames.length, 3)
+  want word-64-equal(decoded-open.frames.get(0).header.previous-frame-xxh64, decoded-open.header.header-xxh64)
+  want word-64-equal(decoded-open.frames.get(1).header.previous-frame-xxh64, decoded-open.frames.get(0).trailer.frame-xxh64)
+  want word-64-equal(decoded-open.frames.get(2).header.previous-frame-xxh64, decoded-open.frames.get(1).trailer.frame-xxh64)
+  want is-equal(decoded-open.frames.get(1).header.outer-codec, 1)
+  want is-equal(decoded-open.frames.get(1).summary.bloom-hash-count, 4)
+  want decoded-open.frames.get(2).header.frame-flags.is-checkpoint
+  want not(decoded-open.frames.get(2).header.frame-flags.has-key-range)
+  want not(decoded-open.frames.get(2).header.frame-flags.has-bloom)
+  want is-equal(decoded-open.frames.get(2).header.summary-length, 0)
+  want is-equal(to-text(decoded-open.frames.get(0).records.get(0).payload), 'alpha-value')
+  want is-equal(decoded-open.frames.get(1).records.get(0).operation-kind, 2)
+  want is-equal(decoded-open.frames.get(1).records.get(1).operation-kind, 3)
+  want is-equal(decoded-open.frames.get(0).records.get(1).operation-kind, 4)
+  want is-equal(decoded-open.frames.get(2).records.get(0).operation-kind, 5)
+
+  # Build closed immutable segment with SIDX footer index and verify O(log F) seek.
+  flex batches, like list, like roll-frame-batch
+    make list
+
+  batches.push(make-roll-frame-batch(batch-1))
+  batches.push(make-roll-frame-batch(batch-2))
+  batches.push(make-roll-frame-batch(batch-3))
+
+  firm closed-build, build-roll-segment(header, batches, zstd-options, true)
+
+  want closed-build.valid
+  want is-equal(closed-build.frame-count, 3)
+
+  firm decoded-closed, decode-roll-segment(closed-build.segment-bytes)
+
+  want decoded-closed.valid
+  want decoded-closed.has-segment-index
+  want is-equal(decoded-closed.segment-index.frame-count, 3)
+  want is-below(decoded-closed.frames-end, bytes-length(closed-build.segment-bytes))
+
+  firm segment-index-hit-2, find-segment-index-entry-for-sequence(decoded-closed.segment-index, word-64-from-number(2))
+
+  want segment-index-hit-2.found
+  want word-64-equal(segment-index-hit-2.entry.sequence-number, word-64-from-number(2))
+  want word-64-equal(segment-index-hit-2.entry.frame-offset, word-64-from-number(decoded-closed.frames.get(1).frame-offset))
+  want is-equal(segment-index-hit-2.entry.frame-total-length, decoded-closed.frames.get(1).trailer.frame-total-length)
+
+  firm segment-index-miss, find-segment-index-entry-for-sequence(decoded-closed.segment-index, word-64-from-number(99))
+
+  want not(segment-index-miss.found)
+
+  # Appending to a closed SIDX segment MUST fail closed.
+  firm illegal-append, append-roll-frame(closed-build.segment-bytes, batch-1, uncompressed-options)
+
+  want not(illegal-append.valid)
+
+# ---- 3. Backward Point-Lookup Overlay (`MRFR`, Summary/Bloom Skip, Patch Stack, Cutoff) ----
+
+test 'backward point-lookup resolves latest put, remove tombstone, patch stack, Bloom skip, and cutoff'
+  firm header, make-standard-header(true, false, 0, 10, 4242, make-word-64(0, 0))
+  firm options, default-roll-frame-write-options()
+
+  # Frame sequence 10: key 10 (put v1), key 20 (put b1), key 30 (put c1), key 40 (put d1).
+  flex batch-10, like list, like roll-record
+    make list
+
+  batch-10.push(make-roll-record-put(0, 0, 1, key-u64(10), make-word-64(0, 0), 0, from-text('v1')))
+  batch-10.push(make-roll-record-put(0, 0, 1, key-u64(20), make-word-64(0, 0), 0, from-text('b1')))
+  batch-10.push(make-roll-record-put(0, 0, 1, key-u64(30), make-word-64(0, 0), 0, from-text('c1')))
+  batch-10.push(make-roll-record-put(0, 0, 1, key-u64(40), make-word-64(0, 0), 0, from-text('d1')))
+
+  # Frame sequence 11: key 20 (remove), key 30 (patch p1). Key range is [20, 30] -> skips key 10 and key 40.
+  flex batch-11, like list, like roll-record
+    make list
+
+  batch-11.push(make-roll-record-remove(0, key-u64(20)))
+  batch-11.push(make-roll-record-patch-beam(0, 0, key-u64(30), make-word-64(0, 0), 0, from-text('p1')))
+
+  # Frame sequence 12: key 10 (put v2), key 30 (patch p2). Key range is [10, 30] -> skips key 40.
+  flex batch-12, like list, like roll-record
+    make list
+
+  batch-12.push(make-roll-record-put(0, 0, 2, key-u64(10), make-word-64(0, 0), 0, from-text('v2')))
+  batch-12.push(make-roll-record-patch-beam(0, 0, key-u64(30), make-word-64(0, 0), 0, from-text('p2')))
+
+  flex batches, like list, like roll-frame-batch
+    make list
+
+  batches.push(make-roll-frame-batch(batch-10))
+  batches.push(make-roll-frame-batch(batch-11))
+  batches.push(make-roll-frame-batch(batch-12))
+
+  firm built, build-roll-segment(header, batches, options, true)
+
+  want built.valid
+
+  # Latest put wins for key 10 (sequence 12, 'v2').
+  firm lookup-10, roll-lookup-backward(built.segment-bytes, key-u64(10), 0, make-word-64(0, 0), make-word-64(0, 4242))
+
+  want is-equal(lookup-10.status-code, 'put')
+  want lookup-10.found
+  want word-64-equal(lookup-10.frame-sequence, word-64-from-number(12))
+  want is-equal(to-text(lookup-10.record.payload), 'v2')
+  want is-equal(lookup-10.frames-inspected, 1)
+
+  # Remove tombstone in sequence 11 shadows put in sequence 10 for key 20.
+  firm lookup-20, roll-lookup-backward(built.segment-bytes, key-u64(20), 0, make-word-64(0, 0), make-word-64(0, 4242))
+
+  want is-equal(lookup-20.status-code, 'remove')
+  want lookup-20.found
+  want word-64-equal(lookup-20.frame-sequence, word-64-from-number(11))
+
+  # Stacked patch-beam records for key 30 returned in forward chronological order [p1, p2] over put c1.
+  firm lookup-30, roll-lookup-backward(built.segment-bytes, key-u64(30), 0, make-word-64(0, 0), make-word-64(0, 4242))
+
+  want is-equal(lookup-30.status-code, 'put')
+  want word-64-equal(lookup-30.frame-sequence, word-64-from-number(10))
+  want is-equal(to-text(lookup-30.record.payload), 'c1')
+  want is-equal(lookup-30.patches.length, 2)
+  want is-equal(to-text(lookup-30.patches.get(0).payload), 'p1')
+  want is-equal(to-text(lookup-30.patches.get(1).payload), 'p2')
+
+  # Mismatched schema-hash on patch-beam fails closed.
+  firm bad-schema-lookup, roll-lookup-backward(built.segment-bytes, key-u64(30), 0, make-word-64(0, 0), make-word-64(0, 9999))
+
+  want is-equal(bad-schema-lookup.status-code, 'error')
+
+  # Key 40 skips frames 12 and 11 via summary [minimum-key, maximum-key] + Bloom, inspecting ONLY frame 10.
+  firm lookup-40, roll-lookup-backward(built.segment-bytes, key-u64(40), 0, make-word-64(0, 0), make-word-64(0, 4242))
+
+  want is-equal(lookup-40.status-code, 'put')
+  want is-equal(to-text(lookup-40.record.payload), 'd1')
+  want is-equal(lookup-40.frames-skipped, 2)
+  want is-equal(lookup-40.frames-inspected, 1)
+
+  # compacted-through-sequence = 10 stops immediately at sequence 10 without returning sequence 10 put.
+  firm lookup-cutoff, roll-lookup-backward(built.segment-bytes, key-u64(40), 0, word-64-from-number(10), make-word-64(0, 4242))
+
+  want is-equal(lookup-cutoff.status-code, 'missing')
+  want not(lookup-cutoff.found)
+
+  # event-beam fails closed in key-value overlay lookup.
+  flex event-batch, like list, like roll-record
+    make list
+
+  event-batch.push(make-roll-record-event-beam(0, 0, key-u64(50), make-word-64(0, 0), 0, from-text('event-body')))
+
+  flex event-batches, like list, like roll-frame-batch
+    make list
+
+  event-batches.push(make-roll-frame-batch(event-batch))
+  firm event-segment, build-roll-segment(header, event-batches, options, false)
+  firm event-lookup, roll-lookup-backward(event-segment.segment-bytes, key-u64(50), 0, make-word-64(0, 0), make-word-64(0, 4242))
+
+  want is-equal(event-lookup.status-code, 'error')
+
+# ---- 4. Unified Torn-Tail vs `MID_LOG_CORRUPTION` Recovery Classifier ----
+
+test 'recovery classifier strictly separates clean, torn-tail, and all mid-log-corruption cases'
+  firm header, make-standard-header(true, false, 0, 1, 0, make-word-64(0, 0))
+  firm options, default-roll-frame-write-options()
+
+  flex batch-1, like list, like roll-record
+    make list
+
+  batch-1.push(make-roll-record-put(0, 0, 0, key-u64(1), make-word-64(0, 0), 0, from-text('frame-one-data')))
+
+  flex batch-2, like list, like roll-record
+    make list
+
+  batch-2.push(make-roll-record-put(0, 0, 0, key-u64(2), make-word-64(0, 0), 0, from-text('frame-two-data')))
+
+  flex batch-3, like list, like roll-record
+    make list
+
+  batch-3.push(make-roll-record-put(0, 0, 0, key-u64(3), make-word-64(0, 0), 0, from-text('frame-three-data')))
+
+  firm segment-0, encode-empty-roll-segment(header)
+  firm segment-1, append-roll-frame(segment-0, batch-1, options)
+  firm segment-2, append-roll-frame(segment-1.segment-bytes, batch-2, options)
+  firm segment-3, append-roll-frame(segment-2.segment-bytes, batch-3, options)
+
+  want segment-3.valid
+
+  firm prefix-1-length, bytes-length(segment-1.segment-bytes)
+  firm prefix-2-length, bytes-length(segment-2.segment-bytes)
+  firm full-3-length, bytes-length(segment-3.segment-bytes)
+
+  # Clean 3-frame log -> clean.
+  firm clean-result, recover-roll-segment(segment-3.segment-bytes)
+
+  want is-equal(clean-result.status-code, 'clean')
+  want is-equal(clean-result.valid-prefix-bytes, full-3-length)
+  want is-equal(clean-result.torn-tail-bytes, 0)
+  want is-equal(clean-result.valid-frame-count, 3)
+
+  # Truncated final frame (mid-body torn write at EOF) -> torn-tail with exact valid-prefix-bytes.
+  firm truncated-tail, bytes-slice(segment-3.segment-bytes, 0, subtract(full-3-length, 19))
+  firm torn-result, recover-roll-segment(truncated-tail)
+
+  want is-equal(torn-result.status-code, 'torn-tail')
+  want is-equal(torn-result.valid-prefix-bytes, prefix-2-length)
+  want is-equal(torn-result.torn-tail-bytes, subtract(bytes-length(truncated-tail), prefix-2-length))
+  want is-equal(torn-result.valid-frame-count, 2)
+
+  # All-zero unwritten preallocated tail at EOF -> torn-tail.
+  firm zero-tail, serialize-roll-pair(segment-2.segment-bytes, allocate(24))
+  firm zero-tail-result, recover-roll-segment(zero-tail)
+
+  want is-equal(zero-tail-result.status-code, 'torn-tail')
+  want is-equal(zero-tail-result.valid-prefix-bytes, prefix-2-length)
+  want is-equal(zero-tail-result.torn-tail-bytes, 24)
+
+  # Corrupted middle frame (frame 2 body flipped) followed by valid frame 3 -> mid-log-corruption.
+  firm corrupted-middle, mutate-byte-at(segment-3.segment-bytes, add(prefix-1-length, 52), 255)
+  firm middle-result, recover-roll-segment(corrupted-middle)
+
+  want is-equal(middle-result.status-code, 'mid-log-corruption')
+
+  # Complete checksum-valid frame with sequence-number gap (sequence 1 -> sequence 3) -> mid-log-corruption.
+  firm gap-frame, encode-roll-frame(header, word-64-from-number(3), segment-1.tail-frame-xxh64, batch-3, options)
+
+  want gap-frame.valid
+
+  firm gap-log, serialize-roll-pair(segment-1.segment-bytes, gap-frame.frame-bytes)
+  firm gap-result, recover-roll-segment(gap-log)
+
+  want is-equal(gap-result.status-code, 'mid-log-corruption')
+
+  # Complete checksum-valid frame with broken previous-frame-xxh64 -> mid-log-corruption.
+  firm broken-chain-frame, encode-roll-frame(header, word-64-from-number(2), make-word-64(999, 888), batch-2, options)
+
+  want broken-chain-frame.valid
+
+  firm broken-chain-log, serialize-roll-pair(segment-1.segment-bytes, broken-chain-frame.frame-bytes)
+  firm broken-chain-result, recover-roll-segment(broken-chain-log)
+
+  want is-equal(broken-chain-result.status-code, 'mid-log-corruption')
+
+  # Sparse zero hole followed by non-zero trailing bytes -> mid-log-corruption.
+  firm hole-prefix, serialize-roll-pair(segment-1.segment-bytes, allocate(32))
+  firm sparse-hole-log, serialize-roll-pair(hole-prefix, from-text('non-zero-after-hole'))
+  firm sparse-hole-result, recover-roll-segment(sparse-hole-log)
+
+  want is-equal(sparse-hole-result.status-code, 'mid-log-corruption')
+
+  # Closed SIDX segment rejected for tail recovery -> mid-log-corruption.
+  flex closed-batches, like list, like roll-frame-batch
+    make list
+
+  closed-batches.push(make-roll-frame-batch(batch-1))
+  firm closed-segment, build-roll-segment(header, closed-batches, options, true)
+  firm closed-recover, recover-roll-segment(closed-segment.segment-bytes)
+
+  want is-equal(closed-recover.status-code, 'mid-log-corruption')
+
+# ---- 5. Multi-Segment Manifest Contiguity Validator ----
+
+test 'manifest validator enforces segment-index, sequence, compaction, and hash-chain contiguity'
+  firm options, default-roll-frame-write-options()
+
+  # Build real Segment 0 (sequence 1..2) and Segment 1 (sequence 3..3) chained together.
+  firm header-0, make-standard-header(true, false, 0, 1, 101, make-word-64(0, 0))
+
+  flex segment-0-batch-1, like list, like roll-record
+    make list
+
+  segment-0-batch-1.push(make-roll-record-put(0, 0, 0, key-u64(10), make-word-64(0, 0), 0, from-text('a')))
+
+  flex segment-0-batch-2, like list, like roll-record
+    make list
+
+  segment-0-batch-2.push(make-roll-record-put(0, 0, 0, key-u64(20), make-word-64(0, 0), 0, from-text('b')))
+
+  flex segment-0-batches, like list, like roll-frame-batch
+    make list
+
+  segment-0-batches.push(make-roll-frame-batch(segment-0-batch-1))
+  segment-0-batches.push(make-roll-frame-batch(segment-0-batch-2))
+
+  firm segment-0, build-roll-segment(header-0, segment-0-batches, options, true)
+
+  want segment-0.valid
+
+  firm header-1, make-standard-header(true, false, 1, 3, 101, segment-0.tail-frame-xxh64)
+
+  flex segment-1-batch-1, like list, like roll-record
+    make list
+
+  segment-1-batch-1.push(make-roll-record-put(0, 0, 0, key-u64(30), make-word-64(0, 0), 0, from-text('c')))
+
+  flex segment-1-batches, like list, like roll-frame-batch
+    make list
+
+  segment-1-batches.push(make-roll-frame-batch(segment-1-batch-1))
+
+  firm segment-1, build-roll-segment(header-1, segment-1-batches, options, true)
+
+  want segment-1.valid
+
+  firm entry-0
+    make roll-manifest-entry
+      bind segment-index, 0
+      bind url, 's3://bucket/roll/00000000-u0.roll'
+      bind start-sequence, word-64-from-number(1)
+      bind end-sequence, word-64-from-number(2)
+      bind byte-length, bytes-length(segment-0.segment-bytes)
+      bind header-xxh64, segment-0.header-xxh64
+      bind previous-segment-tail-xxh64, make-word-64(0, 0)
+      bind tail-frame-xxh64, segment-0.tail-frame-xxh64
+      bind has-key-range, true
+      bind minimum-key, key-u64(10)
+      bind maximum-key, key-u64(20)
+
+  firm entry-1
+    make roll-manifest-entry
+      bind segment-index, 1
+      bind url, 's3://bucket/roll/00000001-u1.roll'
+      bind start-sequence, word-64-from-number(3)
+      bind end-sequence, word-64-from-number(3)
+      bind byte-length, bytes-length(segment-1.segment-bytes)
+      bind header-xxh64, segment-1.header-xxh64
+      bind previous-segment-tail-xxh64, segment-0.tail-frame-xxh64
+      bind tail-frame-xxh64, segment-1.tail-frame-xxh64
+      bind has-key-range, true
+      bind minimum-key, key-u64(30)
+      bind maximum-key, key-u64(30)
+
+  flex valid-segments, like list, like roll-manifest-entry
+    make list
+
+  valid-segments.push(entry-0)
+  valid-segments.push(entry-1)
+
+  firm valid-manifest
+    make roll-manifest
+      bind lineage-root-xxh64, make-word-64(11, 22)
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind hash-chained, true
+      bind schema-hash, make-word-64(0, 101)
+      bind current-rack-url, 's3://bucket/rack/v1.rack'
+      bind current-rack-xxh64, make-word-64(33, 44)
+      bind compacted-through-sequence, make-word-64(0, 0)
+      bind compacted-tail-xxh64, make-word-64(0, 0)
+      bind next-segment-index, 2
+      bind segments, valid-segments
+
+  want validate-roll-manifest(valid-manifest).valid
+  want verify-segment-matches-manifest-entry(segment-0.segment-bytes, valid-manifest, entry-0).valid
+  want verify-segment-matches-manifest-entry(segment-1.segment-bytes, valid-manifest, entry-1).valid
+
+  # Post-compaction manifest retaining only segment 1 (`compacted-through-sequence = 2`).
+  flex post-compact-segments, like list, like roll-manifest-entry
+    make list
+
+  post-compact-segments.push(entry-1)
+
+  firm post-compact-manifest
+    make roll-manifest
+      bind lineage-root-xxh64, make-word-64(11, 22)
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind hash-chained, true
+      bind schema-hash, make-word-64(0, 101)
+      bind current-rack-url, 's3://bucket/rack/v2.rack'
+      bind current-rack-xxh64, make-word-64(55, 66)
+      bind compacted-through-sequence, word-64-from-number(2)
+      bind compacted-tail-xxh64, segment-0.tail-frame-xxh64
+      bind next-segment-index, 2
+      bind segments, post-compact-segments
+
+  want validate-roll-manifest(post-compact-manifest).valid
+
+  # Broken next-segment-index fails closed.
+  firm bad-next-index
+    make roll-manifest
+      bind lineage-root-xxh64, make-word-64(11, 22)
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind hash-chained, true
+      bind schema-hash, make-word-64(0, 101)
+      bind current-rack-url, 's3://bucket/rack/v1.rack'
+      bind current-rack-xxh64, make-word-64(33, 44)
+      bind compacted-through-sequence, make-word-64(0, 0)
+      bind compacted-tail-xxh64, make-word-64(0, 0)
+      bind next-segment-index, 5
+      bind segments, valid-segments
+
+  want not(validate-roll-manifest(bad-next-index).valid)
+
+  # Broken previous-segment-tail-xxh64 with hash-chained == true fails closed.
+  firm bad-entry-1
+    make roll-manifest-entry
+      bind segment-index, 1
+      bind url, 's3://bucket/roll/00000001-u1.roll'
+      bind start-sequence, word-64-from-number(3)
+      bind end-sequence, word-64-from-number(3)
+      bind byte-length, bytes-length(segment-1.segment-bytes)
+      bind header-xxh64, segment-1.header-xxh64
+      bind previous-segment-tail-xxh64, make-word-64(1, 2)
+      bind tail-frame-xxh64, segment-1.tail-frame-xxh64
+      bind has-key-range, false
+      bind minimum-key, allocate(0)
+      bind maximum-key, allocate(0)
+
+  flex broken-chain-segments, like list, like roll-manifest-entry
+    make list
+
+  broken-chain-segments.push(entry-0)
+  broken-chain-segments.push(bad-entry-1)
+
+  firm broken-chain-manifest
+    make roll-manifest
+      bind lineage-root-xxh64, make-word-64(11, 22)
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind hash-chained, true
+      bind schema-hash, make-word-64(0, 101)
+      bind current-rack-url, 's3://bucket/rack/v1.rack'
+      bind current-rack-xxh64, make-word-64(33, 44)
+      bind compacted-through-sequence, make-word-64(0, 0)
+      bind compacted-tail-xxh64, make-word-64(0, 0)
+      bind next-segment-index, 2
+      bind segments, broken-chain-segments
+
+  want not(validate-roll-manifest(broken-chain-manifest).valid)
+
+  # Unchained manifest (hash-chained == false) requires all previous-segment-tail-xxh64 == 0.
+  firm unchained-entry-1
+    make roll-manifest-entry
+      bind segment-index, 1
+      bind url, 's3://bucket/roll/00000001-u1.roll'
+      bind start-sequence, word-64-from-number(3)
+      bind end-sequence, word-64-from-number(3)
+      bind byte-length, bytes-length(segment-1.segment-bytes)
+      bind header-xxh64, segment-1.header-xxh64
+      bind previous-segment-tail-xxh64, make-word-64(0, 0)
+      bind tail-frame-xxh64, segment-1.tail-frame-xxh64
+      bind has-key-range, false
+      bind minimum-key, allocate(0)
+      bind maximum-key, allocate(0)
+
+  flex unchained-segments, like list, like roll-manifest-entry
+    make list
+
+  unchained-segments.push(entry-0)
+  unchained-segments.push(unchained-entry-1)
+
+  firm valid-unchained-manifest
+    make roll-manifest
+      bind lineage-root-xxh64, make-word-64(11, 22)
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind hash-chained, false
+      bind schema-hash, make-word-64(0, 101)
+      bind current-rack-url, 's3://bucket/rack/v1.rack'
+      bind current-rack-xxh64, make-word-64(33, 44)
+      bind compacted-through-sequence, make-word-64(0, 0)
+      bind compacted-tail-xxh64, make-word-64(0, 0)
+      bind next-segment-index, 2
+      bind segments, unchained-segments
+
+  want validate-roll-manifest(valid-unchained-manifest).valid
+
+  firm invalid-unchained-nonzero-previous
+    make roll-manifest
+      bind lineage-root-xxh64, make-word-64(11, 22)
+      bind key-kind, 0
+      bind key-bytes, 8
+      bind hash-chained, false
+      bind schema-hash, make-word-64(0, 101)
+      bind current-rack-url, 's3://bucket/rack/v1.rack'
+      bind current-rack-xxh64, make-word-64(33, 44)
+      bind compacted-through-sequence, make-word-64(0, 0)
+      bind compacted-tail-xxh64, make-word-64(0, 0)
+      bind next-segment-index, 2
+      bind segments, valid-segments
+
+  want not(validate-roll-manifest(invalid-unchained-nonzero-previous).valid)
+
+# ---- 6. Deterministic `O(N log N)` Compaction ----
+
+test 'deterministic compaction folds put overwrites and remove tombstones into sorted keys'
+  firm header, make-standard-header(false, false, 0, 1, 0, make-word-64(0, 0))
+  firm options, default-roll-frame-write-options()
+
+  flex batch-1, like list, like roll-record
+    make list
+
+  batch-1.push(make-roll-record-put(0, 0, 1, key-u64(300), make-word-64(0, 0), 0, from-text('three-old')))
+  batch-1.push(make-roll-record-put(0, 0, 1, key-u64(100), make-word-64(0, 0), 0, from-text('one-v1')))
+  batch-1.push(make-roll-record-put(0, 0, 1, key-u64(200), make-word-64(0, 0), 0, from-text('two-v1')))
+
+  flex batch-2, like list, like roll-record
+    make list
+
+  batch-2.push(make-roll-record-remove(0, key-u64(200)))
+  batch-2.push(make-roll-record-put(0, 0, 2, key-u64(300), make-word-64(0, 0), 0, from-text('three-new')))
+  batch-2.push(make-roll-record-put(0, 0, 1, key-u64(50), make-word-64(0, 0), 0, from-text('fifty')))
+  batch-2.push(make-roll-record-checkpoint(8, from-text('checkpoint-payload')))
+
+  flex batches, like list, like roll-frame-batch
+    make list
+
+  batches.push(make-roll-frame-batch(batch-1))
+  batches.push(make-roll-frame-batch(batch-2))
+
+  firm built, build-roll-segment(header, batches, options, false)
+
+  want built.valid
+
+  firm live-only, compact-roll-segment(built.segment-bytes, false)
+
+  want live-only.valid
+  want word-64-equal(live-only.compacted-through-sequence, word-64-from-number(2))
+  want is-equal(live-only.entries.length, 3)
+  want is-equal(compare-bytes-lex(live-only.entries.get(0).key, key-u64(50)), 0)
+  want is-equal(to-text(live-only.entries.get(0).payload), 'fifty')
+  want is-equal(compare-bytes-lex(live-only.entries.get(1).key, key-u64(100)), 0)
+  want is-equal(to-text(live-only.entries.get(1).payload), 'one-v1')
+  want is-equal(compare-bytes-lex(live-only.entries.get(2).key, key-u64(300)), 0)
+  want is-equal(to-text(live-only.entries.get(2).payload), 'three-new')
+
+  firm with-tombstones, compact-roll-segment(built.segment-bytes, true)
+
+  want with-tombstones.valid
+  want is-equal(with-tombstones.entries.length, 4)
+  want is-equal(compare-bytes-lex(with-tombstones.entries.get(2).key, key-u64(200)), 0)
+  want not(with-tombstones.entries.get(2).alive)
+
+# ---- 7. Adversarial Fail-Closed Wire Tests ----
+
+test 'adversarial wire mutations fail closed across magic, key-kind, SIDX checksum, and Zstd skippable frame'
+  firm header, make-standard-header(true, false, 0, 1, 0, make-word-64(0, 0))
+  firm options, default-roll-frame-write-options()
+
+  flex batch-1, like list, like roll-record
+    make list
+
+  batch-1.push(make-roll-record-put(0, 0, 0, key-u64(7), make-word-64(0, 0), 0, from-text('safe')))
+
+  flex batches, like list, like roll-frame-batch
+    make list
+
+  batches.push(make-roll-frame-batch(batch-1))
+
+  firm closed, build-roll-segment(header, batches, options, true)
+
+  want closed.valid
+
+  firm closed-length, bytes-length(closed.segment-bytes)
+
+  # Bad ROLL magic.
+  want not(decode-roll-segment(mutate-byte-at(closed.segment-bytes, 0, 88)).valid)
+
+  # Bad RFRM magic (at offset 64).
+  want not(decode-roll-segment(mutate-byte-at(closed.segment-bytes, 64, 88)).valid)
+
+  # Bad MRFR magic (at frames-end - 1).
+  firm decoded-closed, decode-roll-segment(closed.segment-bytes)
+  want not(decode-roll-segment(mutate-byte-at(closed.segment-bytes, subtract(decoded-closed.frames-end, 1), 88)).valid)
+
+  # Bad SIDX magic (at EOF - 1: mutate 'X' (88) to 'Z' (90)).
+  want not(decode-roll-segment(mutate-byte-at(closed.segment-bytes, subtract(closed-length, 1), 90)).valid)
+
+  # Corrupted SIDX checksum (at EOF - 10).
+  want not(decode-roll-segment(mutate-byte-at(closed.segment-bytes, subtract(closed-length, 10), 255)).valid)
+
+  # Invalid (key-kind=0, key-bytes=16) pairing rejected by header decoder.
+  firm plain-flags
+    make roll-stream-flags
+      bind hash-chained, false
+      bind has-lineage-root, false
+      bind canonical, false
+      bind has-segment-index, false
+
+  firm bad-pairing-header
+    make-roll-stream-header
+      plain-flags
+      0
+      16
+      0
+      make-word-64(0, 0)
+      word-64-from-number(1)
+      make-word-64(0, 0)
+      make-word-64(0, 0)
+      make-word-64(0, 0)
+
+  want not(decode-roll-stream-header(encode-empty-roll-segment(bad-pairing-header)).valid)
+
+  # start-sequence == 0 rejected by header decoder.
+  firm zero-start-header
+    make-roll-stream-header
+      plain-flags
+      0
+      8
+      0
+      make-word-64(0, 0)
+      make-word-64(0, 0)
+      make-word-64(0, 0)
+      make-word-64(0, 0)
+      make-word-64(0, 0)
+
+  want not(decode-roll-stream-header(encode-empty-roll-segment(zero-start-header)).valid)
+
+  # Zstd skippable frame (`0x184D2A50` LE = [80, 42, 77, 24]) wrapped in a checksum-valid RFRM..MRFR frame MUST fail closed.
+  flex skippable-octets, like list, like number
+    make list
+
+  skippable-octets.push(80)
+  skippable-octets.push(42)
+  skippable-octets.push(77)
+  skippable-octets.push(24)
+  skippable-octets.push(0)
+  skippable-octets.push(0)
+  skippable-octets.push(0)
+  skippable-octets.push(0)
+
+  firm skippable-body, from-byte-list(skippable-octets)
+  firm open-header, make-standard-header(false, false, 0, 1, 0, make-word-64(0, 0))
+  firm open-header-bytes, encode-empty-roll-segment(open-header)
+
+  firm empty-frame-flags
+    make roll-frame-flags
+      bind has-key-range, false
+      bind has-bloom, false
+      bind is-checkpoint, false
+
+  firm skippable-frame-header
+    make roll-frame-header
+      bind record-count, 1
+      bind sequence-number, word-64-from-number(1)
+      bind previous-frame-xxh64, make-word-64(0, 0)
+      bind outer-codec, 1
+      bind frame-flags, empty-frame-flags
+      bind summary-length, 0
+      bind body-compressed-length, bytes-length(skippable-body)
+      bind body-uncompressed-length, 32
+      bind frame-header-xxh64, make-word-64(0, 0)
+
+  firm skippable-header-bytes, serialize-roll-frame-header(skippable-frame-header)
+  firm skippable-total, add(64, bytes-length(skippable-body))
+  firm skippable-checksum-input, serialize-roll-frame-checksum-input(skippable-header-bytes, allocate(0), skippable-body, skippable-total)
+  firm skippable-xxh64, compute-xxh64(skippable-checksum-input)
+  firm skippable-frame, serialize-roll-frame-envelope(skippable-checksum-input, skippable-xxh64)
+  firm skippable-segment, serialize-roll-pair(open-header-bytes, skippable-frame)
+
+  want not(decode-roll-segment(skippable-segment).valid)

@@ -1,0 +1,559 @@
+# Hierarchical Euler-Bernoulli / Cosserat Elastic-Rod Wind
+# Solver (`@tool/graphics/life/elastic-wind`):
+#   - Driven directly by wood density (`kilograms-per-cubic-meter`) with
+#     empirical Niklas/wood Young's modulus scaling `E ~ density^1.25`
+#   - Computes exact circular cross-section second moment `I = pi * r^4 / 4`,
+#     polar moment `J = pi * r^4 / 2`, flexural rigidity `E * I`, and
+#     cantilever fundamental frequency `f_1 = (1.875^2 / (2*pi*L^2))*sqrt(EI/rhoA)`
+#   - Evaluates aerodynamic drag deflection and Cosserat torsional twist
+#     under gust vector `(wind-x, wind-z)` propagated hierarchically down
+#     parent-to-child branch chains
+#   - Evaluates phase-offset high-frequency leaf and floret flutter
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-tangent
+  find cosine
+  find pi
+  find power
+  find sine
+  find square-root
+  find tau
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+# First cantilever beam eigenvalue beta_1 * L (root of cos(x) *
+# cosh(x) + 1 = 0).
+firm cantilever-mode-1-eigenvalue, 1.87510407
+
+# Reference wood density (kg/m^3) and calibrated longitudinal
+# modulus (Pa).
+firm reference-wood-density-kilograms-per-cubic-meter, 500.0
+
+firm reference-youngs-modulus-pascals, 9500000000.0
+
+firm standard-air-density-kilograms-per-cubic-meter, 1.225
+
+# Mechanical wood/stem material parameters driving elastic-rod
+# dynamics.
+form wood-material-properties
+  link species-label, like text
+  link wood-density-kilograms-per-cubic-meter, like float
+  link reference-modulus-pascals, like float
+  link damping-ratio, like float
+  link drag-coefficient, like float
+  link shear-modulus-ratio, like float
+
+# One structural branch rod segment in a wind-deforming tree
+# hierarchy.
+form branch-rod-segment
+  link segment-identifier, like number
+  link parent-index, like number
+  link length-meters, like float
+  link radius-meters, like float
+  link projected-foliage-area-square-meters, like float
+  link rest-direction, like vector-3
+  link attachment-t, like float
+
+# Derived Euler-Bernoulli and Cosserat rod mechanical metrics.
+form rod-mechanical-metrics
+  link youngs-modulus-pascals, like float
+  link second-moment-of-area-meters-fourth, like float
+  link polar-moment-of-area-meters-fourth, like float
+  link cross-sectional-area-square-meters, like float
+  link flexural-rigidity-newton-square-meters, like float
+  link torsional-rigidity-newton-square-meters, like float
+  link fundamental-frequency-hertz, like float
+  link angular-frequency-radians-per-second, like float
+
+# Ambient wind vector and harmonic gust excitation field.
+form wind-gust-field
+  link wind-x-meters-per-second, like float
+  link wind-z-meters-per-second, like float
+  link gust-amplitude-meters-per-second, like float
+  link gust-frequency-hertz, like float
+  link turbulence-scale, like float
+  link air-density-kilograms-per-cubic-meter, like float
+
+# Solved hierarchical elastic-rod deflection for one branch
+# segment.
+form branch-wind-response
+  link segment-identifier, like number
+  link parent-index, like number
+  link mechanical-metrics, like rod-mechanical-metrics
+  link drag-force-newtons, like float
+  link bending-angle-radians, like float
+  link torsional-twist-radians, like float
+  link tip-displacement, like vector-3
+  link bent-direction, like vector-3
+
+# High-frequency phase-offset leaf or floret flutter response.
+form foliage-flutter-state
+  link organ-identifier, like number
+  link flutter-frequency-hertz, like float
+  link phase-offset-radians, like float
+  link pitch-oscillation-radians, like float
+  link roll-oscillation-radians, like float
+  link displacement, like vector-3
+
+# Construct calibrated wood mechanical properties from wood
+# density (kg/m^3).
+task make-wood-material
+  take species-label, like text
+  take wood-density-kilograms-per-cubic-meter, like float
+  like wood-material-properties
+
+  flex safe-density, wood-density-kilograms-per-cubic-meter
+
+  case is-below(safe-density, 80.0)
+    save safe-density, 80.0
+
+  back
+    make wood-material-properties
+      bind species-label, species-label
+      bind wood-density-kilograms-per-cubic-meter, safe-density
+      bind reference-modulus-pascals, reference-youngs-modulus-pascals
+      bind damping-ratio, 0.085
+      bind drag-coefficient, 1.05
+      bind shear-modulus-ratio, 0.075
+
+# Construct a steady-plus-gust horizontal wind field.
+task make-wind-gust-field
+  take wind-x-meters-per-second, like float
+  take wind-z-meters-per-second, like float
+  take gust-amplitude-meters-per-second, like float
+  take gust-frequency-hertz, like float
+  like wind-gust-field
+
+  back
+    make wind-gust-field
+      bind wind-x-meters-per-second, wind-x-meters-per-second
+      bind wind-z-meters-per-second, wind-z-meters-per-second
+      bind gust-amplitude-meters-per-second, gust-amplitude-meters-per-second
+      bind gust-frequency-hertz, gust-frequency-hertz
+      bind turbulence-scale, 0.35
+      bind air-density-kilograms-per-cubic-meter
+        standard-air-density-kilograms-per-cubic-meter
+
+# Compute longitudinal Young's modulus scaling
+# `E = E_ref * (rho / 500)^1.25`.
+task compute-youngs-modulus-pascals
+  take wood-density-kilograms-per-cubic-meter, like float
+  take reference-modulus-pascals, like float
+  like float
+
+  firm density-ratio
+    divide wood-density-kilograms-per-cubic-meter
+      reference-wood-density-kilograms-per-cubic-meter
+
+  back multiply(reference-modulus-pascals, power(density-ratio, 1.25))
+
+# Compute second moment of area `I = pi * r^4 / 4` for a
+# circular branch rod.
+task compute-second-moment-of-area
+  take radius-meters, like float
+  like float
+
+  firm radius-squared, multiply(radius-meters, radius-meters)
+  firm radius-fourth, multiply(radius-squared, radius-squared)
+
+  back divide(multiply(pi(), radius-fourth), 4.0)
+
+# Compute complete Euler-Bernoulli and Cosserat mechanical
+# metrics for a branch rod.
+task compute-rod-mechanical-metrics
+  take length-meters, like float
+  take radius-meters, like float
+  take material, like wood-material-properties
+  like rod-mechanical-metrics
+
+  flex safe-length, length-meters
+
+  case is-below(safe-length, 0.001)
+    save safe-length, 0.001
+
+  flex safe-radius, radius-meters
+
+  case is-below(safe-radius, 0.0001)
+    save safe-radius, 0.0001
+
+  firm youngs-modulus
+    compute-youngs-modulus-pascals
+      bind wood-density-kilograms-per-cubic-meter
+        material.wood-density-kilograms-per-cubic-meter
+      bind reference-modulus-pascals, material.reference-modulus-pascals
+
+  firm second-moment, compute-second-moment-of-area(safe-radius)
+  firm polar-moment, multiply(second-moment, 2.0)
+
+  firm cross-section-area
+    multiply(pi(), multiply(safe-radius, safe-radius))
+
+  firm flexural-rigidity, multiply(youngs-modulus, second-moment)
+
+  firm shear-modulus
+    multiply(youngs-modulus, material.shear-modulus-ratio)
+
+  firm torsional-rigidity, multiply(shear-modulus, polar-moment)
+
+  # Cantilever fundamental frequency: f_1 = (1.87510407^2 / (2 *
+  # pi * L^2)) * sqrt((E * I) / (rho * A))
+  firm eigenvalue-squared
+    multiply(cantilever-mode-1-eigenvalue, cantilever-mode-1-eigenvalue)
+
+  firm linear-mass-density
+    multiply material.wood-density-kilograms-per-cubic-meter
+      cross-section-area
+
+  firm wave-speed-factor
+    square-root(divide(flexural-rigidity, linear-mass-density))
+
+  firm fundamental-frequency
+    multiply
+      divide(eigenvalue-squared, multiply(tau(), multiply(safe-length, safe-length)))
+      wave-speed-factor
+
+  firm angular-frequency, multiply(tau(), fundamental-frequency)
+
+  back
+    make rod-mechanical-metrics
+      bind youngs-modulus-pascals, youngs-modulus
+      bind second-moment-of-area-meters-fourth, second-moment
+      bind polar-moment-of-area-meters-fourth, polar-moment
+      bind cross-sectional-area-square-meters, cross-section-area
+      bind flexural-rigidity-newton-square-meters, flexural-rigidity
+      bind torsional-rigidity-newton-square-meters, torsional-rigidity
+      bind fundamental-frequency-hertz, fundamental-frequency
+      bind angular-frequency-radians-per-second, angular-frequency
+
+# Compute quadratic aerodynamic drag force
+# `F_d = 0.5 * rho_air * C_d * A * v^2`.
+task compute-aerodynamic-drag-force
+  take wind-speed-meters-per-second, like float
+  take projected-area-square-meters, like float
+  take drag-coefficient, like float
+  take air-density-kilograms-per-cubic-meter, like float
+  like float
+
+  firm dynamic-pressure
+    multiply 0.5
+      multiply air-density-kilograms-per-cubic-meter
+        multiply(wind-speed-meters-per-second, wind-speed-meters-per-second)
+
+  back
+    multiply dynamic-pressure
+      multiply(drag-coefficient, projected-area-square-meters)
+
+# Solve harmonic transfer amplification factor for a damped
+# cantilever oscillator.
+task damped-harmonic-gain, mark private
+  take driving-frequency-hertz, like float
+  take natural-frequency-hertz, like float
+  take damping-ratio, like float
+  like float
+
+  case is-maximum(natural-frequency-hertz, 0.0001)
+    back 1.0
+
+  firm ratio, divide(driving-frequency-hertz, natural-frequency-hertz)
+  firm real-part, subtract(1.0, multiply(ratio, ratio))
+  firm imaginary-part, multiply(2.0, multiply(damping-ratio, ratio))
+
+  firm denominator
+    square-root
+      add(multiply(real-part, real-part), multiply(imaginary-part, imaginary-part))
+
+  case is-below(denominator, 0.15)
+    back 6.6
+
+  back
+    clamp-float
+      bind value, divide(1.0, denominator)
+      bind minimum-value, 0.15
+      bind maximum-value, 4.5
+
+# Solve hierarchical Euler-Bernoulli / Cosserat elastic-rod
+# branch bending across a parent-ordered branch segment list at
+# `time-seconds`.
+task solve-hierarchical-branch-wind
+  take segments, like list, like branch-rod-segment
+  take material, like wood-material-properties
+  take wind, like wind-gust-field
+  take time-seconds, like float
+  like list, like branch-wind-response
+
+  firm base-wind-vector
+    make vector-3
+      bind x, wind.wind-x-meters-per-second
+      bind y, 0.0
+      bind z, wind.wind-z-meters-per-second
+
+  firm base-wind-speed, base-wind-vector.length()
+
+  flex wind-unit-direction
+    make vector-3
+      bind x, 1.0
+      bind y, 0.0
+      bind z, 0.0
+
+  case is-above(base-wind-speed, 0.0001)
+    save wind-unit-direction
+      base-wind-vector.scale(divide(1.0, base-wind-speed))
+
+  flex responses, like list, like branch-wind-response
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, segments.length)
+    firm segment, segments.get(index)
+
+    firm metrics
+      compute-rod-mechanical-metrics
+        bind length-meters, segment.length-meters
+        bind radius-meters, segment.radius-meters
+        bind material, material
+
+    firm phase-shift, multiply(to-decimal(segment.segment-identifier), 0.73)
+
+    firm gust-angle
+      multiply(tau(), multiply(wind.gust-frequency-hertz, time-seconds))
+
+    firm gust-wave, sine(add(gust-angle, phase-shift))
+
+    firm instantaneous-speed
+      clamp-float
+        bind value
+          add base-wind-speed
+            multiply(wind.gust-amplitude-meters-per-second, gust-wave)
+        bind minimum-value, 0.0
+        bind maximum-value, 120.0
+
+    # Projected cross-wind area combines cylinder silhouette +
+    # attached foliage sail.
+    firm unit-rest, segment.rest-direction.normalize()
+    firm alignment, absolute(unit-rest.dot(wind-unit-direction))
+
+    firm clamped-sine-squared
+      clamp-float
+        bind value, subtract(1.0, multiply(alignment, alignment))
+        bind minimum-value, 0.04
+        bind maximum-value, 1.0
+
+    firm cross-wind-sine, square-root(clamped-sine-squared)
+
+    firm cylinder-area
+      multiply multiply(2.0, segment.radius-meters)
+        multiply(segment.length-meters, cross-wind-sine)
+
+    firm total-projected-area
+      add(cylinder-area, segment.projected-foliage-area-square-meters)
+
+    firm drag-force
+      compute-aerodynamic-drag-force
+        bind wind-speed-meters-per-second, instantaneous-speed
+        bind projected-area-square-meters, total-projected-area
+        bind drag-coefficient, material.drag-coefficient
+        bind air-density-kilograms-per-cubic-meter
+          wind.air-density-kilograms-per-cubic-meter
+
+    firm dynamic-gain
+      damped-harmonic-gain
+        bind driving-frequency-hertz, wind.gust-frequency-hertz
+        bind natural-frequency-hertz, metrics.fundamental-frequency-hertz
+        bind damping-ratio, material.damping-ratio
+
+    # Effective cantilever bending moment modulated by damped
+    # harmonic response.
+    firm modal-phase
+      add multiply(metrics.angular-frequency-radians-per-second, time-seconds)
+        phase-shift
+
+    firm oscillator-modulation
+      add 1.0
+        multiply multiply(wind.turbulence-scale, dynamic-gain)
+          sine(modal-phase)
+
+    firm clamped-modulation
+      clamp-float
+        bind value, oscillator-modulation
+        bind minimum-value, 0.25
+        bind maximum-value, 2.5
+
+    firm effective-force, multiply(drag-force, clamped-modulation)
+
+    firm length-squared
+      multiply(segment.length-meters, segment.length-meters)
+
+    # Euler-Bernoulli small-angle tip slope: theta_lin = F * L^2
+    # / (2 * E * I), passed through arctan for nonlinear
+    # Cosserat elastica saturation (< pi/2).
+    firm linear-slope
+      divide multiply(effective-force, length-squared)
+        multiply(2.0, metrics.flexural-rigidity-newton-square-meters)
+
+    firm bending-angle, arc-tangent(linear-slope)
+
+    # Cosserat torsional twist driven by asymmetric foliage
+    # torque around rod axis.
+    firm lever-arm, multiply(segment.radius-meters, 2.5)
+    firm torque, multiply(effective-force, multiply(lever-arm, 0.18))
+
+    firm twist-ratio
+      divide multiply(torque, segment.length-meters)
+        metrics.torsional-rigidity-newton-square-meters
+
+    firm torsional-twist, arc-tangent(twist-ratio)
+
+    # Project wind force orthogonal to the rest tangent to form
+    # the bending plane.
+    firm lateral-wind
+      wind-unit-direction.subtract-vector
+        unit-rest.scale(unit-rest.dot(wind-unit-direction))
+
+    flex bend-axis-direction, wind-unit-direction
+
+    case is-above(lateral-wind.length(), 0.0001)
+      save bend-axis-direction, lateral-wind.normalize()
+
+    firm rest-part, unit-rest.scale(cosine(bending-angle))
+    firm wind-part, bend-axis-direction.scale(sine(bending-angle))
+    firm raw-bent, rest-part.add-vector(wind-part)
+    firm bent-direction, raw-bent.normalize()
+
+    # Local tip displacement from rest endpoint to bent
+    # endpoint.
+    firm rest-tip, unit-rest.scale(segment.length-meters)
+    firm bent-tip, bent-direction.scale(segment.length-meters)
+    firm local-displacement, bent-tip.subtract-vector(rest-tip)
+
+    # Inherit parent displacement scaled at `attachment-t` so
+    # child stays attached.
+    flex inherited-displacement
+      make vector-3
+        bind x, 0.0
+        bind y, 0.0
+        bind z, 0.0
+
+    case
+      and
+        is-minimum(segment.parent-index, 0)
+        is-below(segment.parent-index, responses.length)
+
+      firm parent-response, responses.get(segment.parent-index)
+
+      firm clamped-attachment
+        clamp-float
+          bind value, segment.attachment-t
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      save inherited-displacement
+        parent-response.tip-displacement.scale(clamped-attachment)
+
+    firm total-displacement
+      inherited-displacement.add-vector(local-displacement)
+
+    responses.push
+      make branch-wind-response
+        bind segment-identifier, segment.segment-identifier
+        bind parent-index, segment.parent-index
+        bind mechanical-metrics, metrics
+        bind drag-force-newtons, drag-force
+        bind bending-angle-radians, bending-angle
+        bind torsional-twist-radians, torsional-twist
+        bind tip-displacement, total-displacement
+        bind bent-direction, bent-direction
+
+    save index, add(index, 1)
+
+  back responses
+
+# Evaluate phase-offset high-frequency leaf or floret flutter
+# under ambient wind.
+task evaluate-foliage-flutter
+  take organ-identifier, like number
+  take leaf-length-meters, like float
+  take petiole-radius-meters, like float
+  take material, like wood-material-properties
+  take wind, like wind-gust-field
+  take time-seconds, like float
+  take phase-seed, like number
+  like foliage-flutter-state
+
+  firm wind-speed
+    square-root
+      add
+        multiply(wind.wind-x-meters-per-second, wind.wind-x-meters-per-second)
+        multiply(wind.wind-z-meters-per-second, wind.wind-z-meters-per-second)
+
+  firm metrics
+    compute-rod-mechanical-metrics
+      bind length-meters, leaf-length-meters
+      bind radius-meters, petiole-radius-meters
+      bind material, material
+
+  # Vortex-shedding Strouhal excitation (St ~ 0.20) blends with
+  # petiole mode.
+  flex safe-length, leaf-length-meters
+
+  case is-below(safe-length, 0.005)
+    save safe-length, 0.005
+
+  firm strouhal-frequency, divide(multiply(0.20, wind-speed), safe-length)
+
+  firm flutter-frequency
+    clamp-float
+      bind value
+        add multiply(metrics.fundamental-frequency-hertz, 0.35)
+          multiply(strouhal-frequency, 0.65)
+      bind minimum-value, 1.2
+      bind maximum-value, 32.0
+
+  # Deterministic golden-angle phase offset prevents synchronous
+  # rigid flutter.
+  firm phase-offset
+    multiply to-decimal(add(organ-identifier, multiply(phase-seed, 7)))
+      2.399963229728653
+
+  firm amplitude-scale
+    clamp-float
+      bind value, divide(wind-speed, 12.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm omega-t
+    add multiply(tau(), multiply(flutter-frequency, time-seconds))
+      phase-offset
+
+  firm pitch-oscillation
+    multiply(multiply(0.42, amplitude-scale), sine(omega-t))
+
+  firm roll-oscillation
+    multiply multiply(0.58, amplitude-scale)
+      cosine(add(multiply(omega-t, 1.37), 0.8))
+
+  firm stroke, multiply(safe-length, multiply(0.22, amplitude-scale))
+
+  firm displacement
+    make vector-3
+      bind x, multiply(stroke, sine(omega-t))
+      bind y
+        multiply(multiply(stroke, 0.65), cosine(multiply(omega-t, 1.37)))
+      bind z, multiply(stroke, sine(add(omega-t, 1.1)))
+
+  back
+    make foliage-flutter-state
+      bind organ-identifier, organ-identifier
+      bind flutter-frequency-hertz, flutter-frequency
+      bind phase-offset-radians, phase-offset
+      bind pitch-oscillation-radians, pitch-oscillation
+      bind roll-oscillation-radians, roll-oscillation
+      bind displacement, displacement

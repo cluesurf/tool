@@ -1,0 +1,845 @@
+# Biome Wildlife Ecosystems, Spatial-Hash 3D Flocking, Analytical 2-Bone
+# Terrain Foot IK, and Bio-Acoustics (`@tool/graphics/life/wildlife`).
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-cosine
+  find pi
+  find round-down
+  find square-root
+  find tau
+  find to-decimal
+  find to-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+# Maximum neighbor samples inspected per agent inside the 3x3x3 cell window
+# so flocking stays strictly O(N) even when agents cluster densely.
+firm maximum-neighbor-samples, 32
+
+# Taxonomic wildlife clade grouping terrestrial, aerial, and aquatic fauna.
+form wildlife-clade
+  case clade-bird
+  case clade-ungulate
+  case clade-carnivore
+  case clade-fish
+  case clade-pollinator
+  case clade-amphibian
+  case clade-rodent
+  case clade-cetacean
+
+# Species-level physiological, locomotion, habitat, and bio-acoustic traits.
+form wildlife-archetype
+  link identifier, like text
+  link name, like text
+  link clade, like wildlife-clade
+  link body-mass-kilograms, like float
+  link cruise-speed-meters-per-second, like float
+  link maximum-speed-meters-per-second, like float
+  link limb-count, like number
+  link wingspan-meters, like float
+  link preferred-altitude-min-meters, like float
+  link preferred-altitude-max-meters, like float
+  link aquatic, like boolean
+  link nocturnal, like boolean
+  link vocalization-frequency-hz, like float
+
+# Individual simulated wildlife agent with kinematic, metabolic, and vocal state.
+# Activity states: 'foraging', 'flocking', 'fleeing', 'resting', 'migrating'.
+form wildlife-agent
+  link agent-id, like number
+  link archetype-id, like text
+  link position, like vector-3
+  link velocity, like vector-3
+  link energy, like float
+  link activity, like text
+  link wing-phase-radians, like float
+  link vocalization-cooldown-seconds, like float
+
+# Analytical 2-bone terrain foot inverse kinematics solution.
+form foot-ik-solution
+  link hip-position, like vector-3
+  link knee-position, like vector-3
+  link foot-target, like vector-3
+  link knee-bend-radians, like float
+  link grounded, like boolean
+
+# Emitted spatial bio-acoustic vocalization or alarm call event.
+form bio-acoustic-event
+  link agent-id, like number
+  link archetype-id, like text
+  link position, like vector-3
+  link frequency-hz, like float
+  link amplitude, like float
+
+# Aggregated output from one flock simulation tick.
+form wildlife-step-result
+  link agents, like list wildlife-agent
+  link acoustic-events, like list bio-acoustic-event
+  link mean-speed-mps, like float
+  link active-count, like number
+
+# Directed trophic predation link in a biome food web.
+form trophic-link
+  link predator-clade, like wildlife-clade
+  link prey-clade, like wildlife-clade
+  link predation-strength, like float
+
+# Internal neighbor steering accumulators gathered from the spatial hash grid.
+form boid-neighborhood
+  link separation, like vector-3
+  link alignment, like vector-3
+  link cohesion-center, like vector-3
+  link neighbor-count, like number
+
+task make-zero-vector, mark private
+  like vector-3
+
+  back
+    make vector-3
+      bind x, 0.0
+      bind y, 0.0
+      bind z, 0.0
+
+task clamp-cosine, mark private
+  take value, like float
+  like float
+
+  case is-below(value, -1.0)
+    back -1.0
+  case is-above(value, 1.0)
+    back 1.0
+  back value
+
+task clamp-unit, mark private
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+  case is-above(value, 1.0)
+    back 1.0
+  back value
+
+task clamp-positive, mark private
+  take value, like float
+  like float
+
+  case is-below(value, 0.0001)
+    back 0.0001
+  back value
+
+task triangular-band-score, mark private
+  take value, like float
+  take optimum, like float
+  take half-width, like float
+  like float
+
+  back clamp-unit(subtract(1.0, divide(absolute(subtract(value, optimum)), half-width)))
+
+# Return canonical representative wildlife archetypes spanning all eight clades.
+task all-wildlife-archetypes
+  like list wildlife-archetype
+
+  flex archetypes, like list wildlife-archetype
+    make list
+
+  archetypes.push
+    make wildlife-archetype
+      bind identifier, 'golden-eagle'
+      bind name, 'Golden Eagle'
+      bind clade, make clade-bird
+      bind body-mass-kilograms, 4.5
+      bind cruise-speed-meters-per-second, 14.0
+      bind maximum-speed-meters-per-second, 35.0
+      bind limb-count, 2
+      bind wingspan-meters, 2.1
+      bind preferred-altitude-min-meters, 150.0
+      bind preferred-altitude-max-meters, 3800.0
+      bind aquatic, false
+      bind nocturnal, false
+      bind vocalization-frequency-hz, 2400.0
+    make wildlife-archetype
+      bind identifier, 'mule-deer'
+      bind name, 'Mule Deer'
+      bind clade, make clade-ungulate
+      bind body-mass-kilograms, 75.0
+      bind cruise-speed-meters-per-second, 2.2
+      bind maximum-speed-meters-per-second, 16.0
+      bind limb-count, 4
+      bind wingspan-meters, 0.0
+      bind preferred-altitude-min-meters, 0.0
+      bind preferred-altitude-max-meters, 2800.0
+      bind aquatic, false
+      bind nocturnal, false
+      bind vocalization-frequency-hz, 420.0
+    make wildlife-archetype
+      bind identifier, 'gray-wolf'
+      bind name, 'Gray Wolf'
+      bind clade, make clade-carnivore
+      bind body-mass-kilograms, 42.0
+      bind cruise-speed-meters-per-second, 2.8
+      bind maximum-speed-meters-per-second, 17.5
+      bind limb-count, 4
+      bind wingspan-meters, 0.0
+      bind preferred-altitude-min-meters, 0.0
+      bind preferred-altitude-max-meters, 3200.0
+      bind aquatic, false
+      bind nocturnal, true
+      bind vocalization-frequency-hz, 380.0
+    make wildlife-archetype
+      bind identifier, 'rainbow-trout'
+      bind name, 'Rainbow Trout'
+      bind clade, make clade-fish
+      bind body-mass-kilograms, 1.6
+      bind cruise-speed-meters-per-second, 1.2
+      bind maximum-speed-meters-per-second, 5.5
+      bind limb-count, 0
+      bind wingspan-meters, 0.0
+      bind preferred-altitude-min-meters, -50.0
+      bind preferred-altitude-max-meters, 2400.0
+      bind aquatic, true
+      bind nocturnal, false
+      bind vocalization-frequency-hz, 180.0
+    make wildlife-archetype
+      bind identifier, 'western-bumblebee'
+      bind name, 'Western Bumblebee'
+      bind clade, make clade-pollinator
+      bind body-mass-kilograms, 0.00025
+      bind cruise-speed-meters-per-second, 3.5
+      bind maximum-speed-meters-per-second, 7.0
+      bind limb-count, 6
+      bind wingspan-meters, 0.032
+      bind preferred-altitude-min-meters, 0.0
+      bind preferred-altitude-max-meters, 2600.0
+      bind aquatic, false
+      bind nocturnal, false
+      bind vocalization-frequency-hz, 210.0
+    make wildlife-archetype
+      bind identifier, 'pacific-tree-frog'
+      bind name, 'Pacific Tree Frog'
+      bind clade, make clade-amphibian
+      bind body-mass-kilograms, 0.008
+      bind cruise-speed-meters-per-second, 0.6
+      bind maximum-speed-meters-per-second, 2.4
+      bind limb-count, 4
+      bind wingspan-meters, 0.0
+      bind preferred-altitude-min-meters, 0.0
+      bind preferred-altitude-max-meters, 2200.0
+      bind aquatic, false
+      bind nocturnal, true
+      bind vocalization-frequency-hz, 1950.0
+    make wildlife-archetype
+      bind identifier, 'douglas-squirrel'
+      bind name, 'Douglas Squirrel'
+      bind clade, make clade-rodent
+      bind body-mass-kilograms, 0.24
+      bind cruise-speed-meters-per-second, 1.8
+      bind maximum-speed-meters-per-second, 6.5
+      bind limb-count, 4
+      bind wingspan-meters, 0.0
+      bind preferred-altitude-min-meters, 100.0
+      bind preferred-altitude-max-meters, 2700.0
+      bind aquatic, false
+      bind nocturnal, false
+      bind vocalization-frequency-hz, 3400.0
+    make wildlife-archetype
+      bind identifier, 'humpback-whale'
+      bind name, 'Humpback Whale'
+      bind clade, make clade-cetacean
+      bind body-mass-kilograms, 30000.0
+      bind cruise-speed-meters-per-second, 2.5
+      bind maximum-speed-meters-per-second, 7.5
+      bind limb-count, 2
+      bind wingspan-meters, 0.0
+      bind preferred-altitude-min-meters, -200.0
+      bind preferred-altitude-max-meters, 0.0
+      bind aquatic, true
+      bind nocturnal, false
+      bind vocalization-frequency-hz, 85.0
+
+  back archetypes
+
+# Return the canonical biome food-web predation links across clades.
+task biome-food-web-links
+  like list trophic-link
+
+  flex links, like list trophic-link
+    make list
+
+  links.push
+    make trophic-link
+      bind predator-clade, make clade-carnivore
+      bind prey-clade, make clade-ungulate
+      bind predation-strength, 0.85
+    make trophic-link
+      bind predator-clade, make clade-carnivore
+      bind prey-clade, make clade-rodent
+      bind predation-strength, 0.65
+    make trophic-link
+      bind predator-clade, make clade-bird
+      bind prey-clade, make clade-rodent
+      bind predation-strength, 0.80
+    make trophic-link
+      bind predator-clade, make clade-bird
+      bind prey-clade, make clade-fish
+      bind predation-strength, 0.55
+    make trophic-link
+      bind predator-clade, make clade-amphibian
+      bind prey-clade, make clade-pollinator
+      bind predation-strength, 0.70
+    make trophic-link
+      bind predator-clade, make clade-cetacean
+      bind prey-clade, make clade-fish
+      bind predation-strength, 0.90
+
+  back links
+
+task water-suitability-factor, mark private
+  take archetype, like wildlife-archetype
+  take water-depth-meters, like float
+  like float
+
+  case archetype.aquatic
+    case is-maximum(water-depth-meters, 0.0)
+      back 0.0
+    sift archetype.clade
+      case clade-cetacean
+        back clamp-unit(divide(water-depth-meters, 10.0))
+      miss
+        back clamp-unit(divide(water-depth-meters, 0.8))
+  sift archetype.clade
+    case clade-amphibian
+      case is-above(water-depth-meters, 1.5)
+        back 0.0
+      back subtract(1.0, multiply(0.25, divide(water-depth-meters, 1.5)))
+    miss
+      case is-above(water-depth-meters, 0.25)
+        back 0.0
+      back subtract(1.0, multiply(2.0, clamp-unit(water-depth-meters)))
+
+task canopy-suitability-factor, mark private
+  take clade, like wildlife-clade
+  take canopy-density, like float
+  like float
+
+  firm clamped-canopy, clamp-unit(canopy-density)
+  flex optimum, 0.50
+  flex half-width, 1.0
+
+  sift clade
+    case clade-fish
+    case clade-cetacean
+      back 1.0
+    case clade-rodent
+      save optimum, 0.75
+      save half-width, 0.85
+    case clade-amphibian
+      save optimum, 0.60
+      save half-width, 0.85
+    case clade-pollinator
+      save optimum, 0.25
+      save half-width, 0.85
+    case clade-bird
+      save optimum, 0.45
+      save half-width, 0.90
+    case clade-ungulate
+      save optimum, 0.40
+      save half-width, 0.90
+    miss
+      save optimum, 0.50
+
+  back
+    triangular-band-score
+      bind value, clamped-canopy
+      bind optimum
+      bind half-width
+
+task temperature-suitability-factor, mark private
+  take clade, like wildlife-clade
+  take temperature-celsius, like float
+  like float
+
+  flex optimum, 14.0
+  flex half-width, 34.0
+
+  sift clade
+    case clade-fish
+      save optimum, 11.0
+      save half-width, 16.0
+    case clade-cetacean
+      save optimum, 10.0
+      save half-width, 22.0
+    case clade-pollinator
+      save optimum, 20.0
+      save half-width, 15.0
+    case clade-amphibian
+      save optimum, 16.0
+      save half-width, 15.0
+    miss
+      save optimum, 14.0
+
+  back
+    triangular-band-score
+      bind value, temperature-celsius
+      bind optimum
+      bind half-width
+
+task diel-suitability-factor, mark private
+  take archetype, like wildlife-archetype
+  take is-night, like boolean
+  like float
+
+  case is-equal(archetype.nocturnal, is-night)
+    back 1.0
+  sift archetype.clade
+    case clade-pollinator
+      back 0.10
+    case clade-fish
+    case clade-cetacean
+      back 0.85
+    miss
+      back 0.35
+
+# Evaluate multi-factor habitat suitability in [0.0, 1.0] for an archetype.
+# Aquatic clades require water-depth-meters > 0; terrestrial clades require land.
+task habitat-suitability-score
+  take archetype, like wildlife-archetype
+  take elevation-meters, like float
+  take water-depth-meters, like float
+  take canopy-density, like float
+  take temperature-celsius, like float
+  take is-night, like boolean
+  like float
+
+  firm water-score, water-suitability-factor(archetype, water-depth-meters)
+  case is-maximum(water-score, 0.0)
+    back 0.0
+
+  flex elevation-score, 1.0
+  case is-below(elevation-meters, archetype.preferred-altitude-min-meters)
+    firm deficit, subtract(archetype.preferred-altitude-min-meters, elevation-meters)
+    save elevation-score, clamp-unit(subtract(1.0, divide(deficit, 1000.0)))
+  case is-above(elevation-meters, archetype.preferred-altitude-max-meters)
+    firm excess, subtract(elevation-meters, archetype.preferred-altitude-max-meters)
+    save elevation-score, clamp-unit(subtract(1.0, divide(excess, 1000.0)))
+
+  firm canopy-score, canopy-suitability-factor(archetype.clade, canopy-density)
+  firm thermal-score, temperature-suitability-factor(archetype.clade, temperature-celsius)
+  firm diel-score, diel-suitability-factor(archetype, is-night)
+  firm spatial-score, multiply(multiply(water-score, elevation-score), canopy-score)
+  back clamp-unit(multiply(spatial-score, multiply(thermal-score, diel-score)))
+
+task orthonormal-bend-direction, mark private
+  take leg-axis, like vector-3
+  take bend-forward, like vector-3
+  like vector-3
+
+  firm projected, bend-forward.subtract-vector(leg-axis.scale(bend-forward.dot(leg-axis)))
+  case is-above(projected.length(), 0.000001)
+    back projected.normalize()
+
+  firm fallback-z
+    make vector-3
+      bind x, 0.0
+      bind y, 0.0
+      bind z, 1.0
+  firm projected-z, fallback-z.subtract-vector(leg-axis.scale(fallback-z.dot(leg-axis)))
+  case is-above(projected-z.length(), 0.000001)
+    back projected-z.normalize()
+
+  firm fallback-x
+    make vector-3
+      bind x, 1.0
+      bind y, 0.0
+      bind z, 0.0
+  back fallback-x.subtract-vector(leg-axis.scale(fallback-x.dot(leg-axis))).normalize()
+
+# Exact analytical law-of-cosines 2-bone terrain foot inverse kinematics.
+task solve-two-bone-foot-ik
+  take hip-position, like vector-3
+  take foot-target, like vector-3
+  take upper-length-meters, like float
+  take lower-length-meters, like float
+  take bend-forward, like vector-3
+  like foot-ik-solution
+
+  firm upper, clamp-positive(upper-length-meters)
+  firm lower, clamp-positive(lower-length-meters)
+  firm maximum-reach, add(upper, lower)
+  firm minimum-reach, absolute(subtract(upper, lower))
+  firm raw-offset, foot-target.subtract-vector(hip-position)
+  firm raw-distance, raw-offset.length()
+  firm reachable-upper, is-maximum(raw-distance, add(maximum-reach, 0.0001))
+  firm reachable-lower, is-minimum(raw-distance, subtract(minimum-reach, 0.0001))
+  firm is-grounded, and(reachable-upper, reachable-lower)
+
+  flex leg-axis
+    make vector-3
+      bind x, 0.0
+      bind y, -1.0
+      bind z, 0.0
+  case is-above(raw-distance, 0.000001)
+    save leg-axis, raw-offset.scale(divide(1.0, raw-distance))
+
+  firm clamped-distance
+    clamp-float
+      bind value, raw-distance
+      bind minimum-value, add(minimum-reach, 0.000001)
+      bind maximum-value, subtract(maximum-reach, 0.000001)
+
+  firm upper-squared, multiply(upper, upper)
+  firm lower-squared, multiply(lower, lower)
+  firm distance-squared, multiply(clamped-distance, clamped-distance)
+  firm cosine-hip-numerator, subtract(add(upper-squared, distance-squared), lower-squared)
+  firm cosine-hip, clamp-cosine(divide(cosine-hip-numerator, multiply(multiply(2.0, upper), clamped-distance)))
+  firm sine-hip, square-root(clamp-unit(subtract(1.0, multiply(cosine-hip, cosine-hip))))
+  firm bend-axis, orthonormal-bend-direction(leg-axis, bend-forward)
+  firm along-leg, leg-axis.scale(multiply(upper, cosine-hip))
+  firm outward-bend, bend-axis.scale(multiply(upper, sine-hip))
+  firm knee-position, hip-position.add-vector(along-leg).add-vector(outward-bend)
+
+  firm cosine-knee-numerator, subtract(add(upper-squared, lower-squared), distance-squared)
+  firm cosine-knee, clamp-cosine(divide(cosine-knee-numerator, multiply(multiply(2.0, upper), lower)))
+  firm knee-bend-radians, subtract(pi, arc-cosine(cosine-knee))
+  flex resolved-foot, foot-target
+  case not(is-grounded)
+    save resolved-foot, hip-position.add-vector(leg-axis.scale(clamped-distance))
+
+  back
+    make foot-ik-solution
+      bind hip-position
+      bind knee-position
+      bind foot-target, resolved-foot
+      bind knee-bend-radians
+      bind grounded, is-grounded
+
+task cell-coordinate, mark private
+  take coordinate, like float
+  take cell-size, like float
+  like number
+
+  back to-number(round-down(divide(coordinate, cell-size)))
+
+# Build an O(N) uniform spatial hash grid mapping 3D cell keys to agent indices.
+task build-spatial-hash-grid, mark private
+  take agents, like list wildlife-agent
+  take cell-size, like float
+  like hash
+    like text
+    like list number
+
+  flex grid
+    like hash
+      like text
+      like list number
+    make hash
+  flex agent-index, 0
+
+  walk case, is-below(agent-index, agents.length)
+    firm agent, agents.get(agent-index)
+    firm cell-x, cell-coordinate(agent.position.x, cell-size)
+    firm cell-y, cell-coordinate(agent.position.y, cell-size)
+    firm cell-z, cell-coordinate(agent.position.z, cell-size)
+    firm cell-key, '{cell-x}:{cell-y}:{cell-z}'
+    flex empty-bucket, like list number
+      make list
+    flex bucket, grid.get-or(cell-key, empty-bucket)
+    bucket.push(agent-index)
+    grid.set(cell-key, bucket)
+    save agent-index, add(agent-index, 1)
+
+  back grid
+
+# Query the 3x3x3 cell neighborhood around one agent in O(1) average time.
+task accumulate-boid-neighborhood, mark private
+  take agent-index, like number
+  take agents, like list wildlife-agent
+  take grid
+    like hash
+      like text
+      like list number
+  take cell-size, like float
+  take perception-radius, like float
+  take separation-radius, like float
+  like boid-neighborhood
+
+  firm self-agent, agents.get(agent-index)
+  firm origin-x, cell-coordinate(self-agent.position.x, cell-size)
+  firm origin-y, cell-coordinate(self-agent.position.y, cell-size)
+  firm origin-z, cell-coordinate(self-agent.position.z, cell-size)
+  firm perception-squared, multiply(perception-radius, perception-radius)
+  firm separation-squared, multiply(separation-radius, separation-radius)
+  flex separation-sum, make-zero-vector()
+  flex alignment-sum, make-zero-vector()
+  flex position-sum, make-zero-vector()
+  flex neighbor-count, 0
+  flex inspected-count, 0
+  flex empty-bucket, like list number
+    make list
+  flex offset-x, -1
+
+  walk case, and(is-maximum(offset-x, 1), is-below(inspected-count, maximum-neighbor-samples))
+    firm probe-x, add(origin-x, offset-x)
+    flex offset-y, -1
+    walk case, and(is-maximum(offset-y, 1), is-below(inspected-count, maximum-neighbor-samples))
+      firm probe-y, add(origin-y, offset-y)
+      flex offset-z, -1
+      walk case, and(is-maximum(offset-z, 1), is-below(inspected-count, maximum-neighbor-samples))
+        firm probe-z, add(origin-z, offset-z)
+        firm lookup-key, '{probe-x}:{probe-y}:{probe-z}'
+        case grid.has(lookup-key)
+          firm bucket, grid.get-or(lookup-key, empty-bucket)
+          flex slot-index, 0
+          walk case, and(is-below(slot-index, bucket.length), is-below(inspected-count, maximum-neighbor-samples))
+            firm other-index, bucket.get(slot-index)
+            case is-unequal(other-index, agent-index)
+              firm other, agents.get(other-index)
+              firm difference, self-agent.position.subtract-vector(other.position)
+              firm distance-squared, difference.length-squared()
+              save inspected-count, add(inspected-count, 1)
+              case and(is-above(distance-squared, 0.000001), is-below(distance-squared, perception-squared))
+                save alignment-sum, alignment-sum.add-vector(other.velocity)
+                save position-sum, position-sum.add-vector(other.position)
+                save neighbor-count, add(neighbor-count, 1)
+                case is-below(distance-squared, separation-squared)
+                  firm distance, square-root(distance-squared)
+                  firm weight, divide(subtract(separation-radius, distance), separation-radius)
+                  save separation-sum, separation-sum.add-vector(difference.scale(divide(weight, distance)))
+            save slot-index, add(slot-index, 1)
+        save offset-z, add(offset-z, 1)
+      save offset-y, add(offset-y, 1)
+    save offset-x, add(offset-x, 1)
+
+  case is-equal(neighbor-count, 0)
+    back
+      make boid-neighborhood
+        bind separation, separation-sum
+        bind alignment, alignment-sum
+        bind cohesion-center, self-agent.position
+        bind neighbor-count, 0
+
+  firm inverse-neighbors, divide(1.0, to-decimal(neighbor-count))
+  back
+    make boid-neighborhood
+      bind separation, separation-sum
+      bind alignment, alignment-sum.scale(inverse-neighbors)
+      bind cohesion-center, position-sum.scale(inverse-neighbors)
+      bind neighbor-count
+
+# Advance one simulation tick for a wildlife flock, herd, or school using a
+# spatial-hash grid for O(N) average separation, alignment, and cohesion,
+# plus predator flee steering, wingbeat phase, and bio-acoustic emission.
+task step-wildlife-flock
+  take agents, like list wildlife-agent
+  take archetype, like wildlife-archetype
+  take delta-seconds, like float
+  take wind-velocity, like vector-3
+  take predator-position, like vector-3
+  take has-predator, like boolean
+  take target-altitude-meters, like float
+  like wildlife-step-result
+
+  flex next-agents, like list wildlife-agent
+    make list
+  flex acoustic-events, like list bio-acoustic-event
+    make list
+
+  case is-equal(agents.length, 0)
+    back
+      make wildlife-step-result
+        bind agents, next-agents
+        bind acoustic-events
+        bind mean-speed-mps, 0.0
+        bind active-count, 0
+
+  firm clamped-delta
+    clamp-float
+      bind value, delta-seconds
+      bind minimum-value, 0.001
+      bind maximum-value, 0.5
+  flex perception-radius, 14.0
+  case is-above(archetype.wingspan-meters, 0.0)
+    firm aerial-radius, multiply(archetype.wingspan-meters, 8.0)
+    case is-above(aerial-radius, 12.0)
+      save perception-radius, aerial-radius
+
+  firm separation-radius, multiply(perception-radius, 0.30)
+  firm flee-radius, multiply(perception-radius, 2.2)
+  firm grid, build-spatial-hash-grid(agents, perception-radius)
+  firm is-terrestrial-walker, and(not(archetype.aquatic), is-maximum(archetype.wingspan-meters, 0.0))
+  flex wind-coupling, 0.05
+  flex wingbeat-frequency-hz, 0.0
+  case is-above(archetype.wingspan-meters, 0.0)
+    save wind-coupling, 0.35
+    save wingbeat-frequency-hz
+      clamp-float
+        bind value, divide(3.5, square-root(archetype.wingspan-meters))
+        bind minimum-value, 1.5
+        bind maximum-value, 45.0
+  case archetype.aquatic
+    save wind-coupling, 0.25
+
+  firm wind-force, wind-velocity.scale(wind-coupling)
+  flex total-speed, 0.0
+  flex active-count, 0
+  flex agent-index, 0
+
+  walk case, is-below(agent-index, agents.length)
+    firm agent, agents.get(agent-index)
+    firm neighborhood
+      accumulate-boid-neighborhood
+        bind agent-index
+        bind agents
+        bind grid
+        bind cell-size, perception-radius
+        bind perception-radius
+        bind separation-radius
+    flex steering, make-zero-vector()
+    case is-above(neighborhood.neighbor-count, 0)
+      firm separation-force, neighborhood.separation.scale(4.0)
+      firm alignment-force, neighborhood.alignment.subtract-vector(agent.velocity).scale(1.1)
+      firm cohesion-force, neighborhood.cohesion-center.subtract-vector(agent.position).scale(1.2)
+      save steering, steering.add-vector(separation-force).add-vector(alignment-force).add-vector(cohesion-force)
+
+    firm vertical-restore
+      clamp-float
+        bind value, multiply(subtract(target-altitude-meters, agent.position.y), 0.85)
+        bind minimum-value, -8.0
+        bind maximum-value, 8.0
+    firm altitude-force
+      make vector-3
+        bind x, 0.0
+        bind y, vertical-restore
+        bind z, 0.0
+    save steering, steering.add-vector(altitude-force).add-vector(wind-force)
+
+    flex fleeing-now, false
+    case has-predator
+      firm away-from-predator, agent.position.subtract-vector(predator-position)
+      firm predator-distance, away-from-predator.length()
+      case is-below(predator-distance, flee-radius)
+        save fleeing-now, true
+        flex flee-direction
+          make vector-3
+            bind x, 1.0
+            bind y, 0.0
+            bind z, 0.0
+        case is-above(predator-distance, 0.0001)
+          save flee-direction, away-from-predator.scale(divide(1.0, predator-distance))
+        firm urgency, subtract(1.0, divide(predator-distance, flee-radius))
+        firm flee-magnitude, multiply(archetype.maximum-speed-meters-per-second, add(2.5, multiply(4.0, urgency)))
+        save steering, steering.add-vector(flee-direction.scale(flee-magnitude))
+
+    flex next-activity, agent.activity
+    fork
+      case fleeing-now
+        save next-activity, 'fleeing'
+      case is-below(agent.energy, 0.12)
+        save next-activity, 'resting'
+      case is-minimum(neighborhood.neighbor-count, 1)
+        save next-activity, 'flocking'
+      case is-equal(agent.activity, 'fleeing')
+        save next-activity, 'foraging'
+      miss
+        save next-activity, agent.activity
+
+    flex raw-velocity, agent.velocity.add-vector(steering.scale(clamped-delta))
+    case is-terrestrial-walker
+      save raw-velocity
+        make vector-3
+          bind x, raw-velocity.x
+          bind y, multiply(raw-velocity.y, 0.25)
+          bind z, raw-velocity.z
+
+    flex minimum-speed, multiply(archetype.cruise-speed-meters-per-second, 0.35)
+    flex speed-cap, multiply(archetype.cruise-speed-meters-per-second, 1.35)
+    case is-above(speed-cap, archetype.maximum-speed-meters-per-second)
+      save speed-cap, archetype.maximum-speed-meters-per-second
+    case fleeing-now
+      save speed-cap, archetype.maximum-speed-meters-per-second
+    case is-equal(next-activity, 'resting')
+      save minimum-speed, 0.0
+      save speed-cap, multiply(archetype.cruise-speed-meters-per-second, 0.2)
+
+    firm raw-speed, raw-velocity.length()
+    flex final-velocity, raw-velocity
+    fork
+      case is-above(raw-speed, speed-cap)
+        save final-velocity, raw-velocity.scale(divide(speed-cap, raw-speed))
+      case and(is-below(raw-speed, minimum-speed), is-above(raw-speed, 0.0001))
+        save final-velocity, raw-velocity.scale(divide(minimum-speed, raw-speed))
+      case and(is-maximum(raw-speed, 0.0001), is-above(minimum-speed, 0.0))
+        save final-velocity
+          make vector-3
+            bind x, minimum-speed
+            bind y, 0.0
+            bind z, 0.0
+      miss
+        save final-velocity, raw-velocity
+
+    firm final-speed, final-velocity.length()
+    firm next-position, agent.position.add-vector(final-velocity.scale(clamped-delta))
+    firm speed-ratio, divide(final-speed, clamp-positive(archetype.maximum-speed-meters-per-second))
+    firm burn-rate, multiply(multiply(speed-ratio, speed-ratio), multiply(clamped-delta, 0.04))
+    flex next-energy, subtract(agent.energy, burn-rate)
+    case is-equal(next-activity, 'resting')
+      save next-energy, add(agent.energy, multiply(0.05, clamped-delta))
+    save next-energy, clamp-unit(next-energy)
+
+    firm raw-wing-phase, add(agent.wing-phase-radians, multiply(multiply(tau, wingbeat-frequency-hz), clamped-delta))
+    firm next-wing-phase, subtract(raw-wing-phase, multiply(round-down(divide(raw-wing-phase, tau)), tau))
+    flex next-cooldown, subtract(agent.vocalization-cooldown-seconds, clamped-delta)
+    case and(is-maximum(next-cooldown, 0.0), is-above(archetype.vocalization-frequency-hz, 0.0))
+      flex call-frequency, archetype.vocalization-frequency-hz
+      flex call-amplitude, 0.35
+      fork
+        case fleeing-now
+          save call-frequency, multiply(archetype.vocalization-frequency-hz, 1.18)
+          save call-amplitude, 0.95
+          save next-cooldown, 2.5
+        case is-equal(next-activity, 'flocking')
+          save call-amplitude, 0.55
+          save next-cooldown, 5.0
+        miss
+          save next-cooldown, 6.0
+
+      acoustic-events.push
+        make bio-acoustic-event
+          bind agent-id, agent.agent-id
+          bind archetype-id, agent.archetype-id
+          bind position, next-position
+          bind frequency-hz, call-frequency
+          bind amplitude, call-amplitude
+
+    save total-speed, add(total-speed, final-speed)
+    case is-unequal(next-activity, 'resting')
+      save active-count, add(active-count, 1)
+
+    next-agents.push
+      make wildlife-agent
+        bind agent-id, agent.agent-id
+        bind archetype-id, agent.archetype-id
+        bind position, next-position
+        bind velocity, final-velocity
+        bind energy, next-energy
+        bind activity, next-activity
+        bind wing-phase-radians, next-wing-phase
+        bind vocalization-cooldown-seconds, next-cooldown
+    save agent-index, add(agent-index, 1)
+
+  back
+    make wildlife-step-result
+      bind agents, next-agents
+      bind acoustic-events
+      bind mean-speed-mps, divide(total-speed, to-decimal(agents.length))
+      bind active-count

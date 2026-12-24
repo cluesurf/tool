@@ -1,0 +1,617 @@
+# Four-target GPU compute kernels for the live multiphysics world runtime.
+# Built directly on `@fate/machine`'s unified GPU IR so every kernel compiles
+# in one call to validated Khronos SPIR-V 1.6, WebGPU WGSL, Apple Metal 3.0
+# MSL, and NVIDIA PTX 8.0 (`sm_80`):
+#   1. `kora_combustion_step` — 3D wood pyrolysis, fuel/oxygen stoichiometry,
+#      soot oxidation, radiative cooling, and buoyant updraft
+#   2. `pahi_river_hydraulics_step` — finite-volume shallow-water depth and
+#      momentum transport with boulder drag, vorticity aeration, and foam
+#   3. `nanite_foliage_wind_step` — hierarchical cantilever trunk/bough/needle
+#      wind skinning coupled to Cosserat bend angles
+#   4. `amr_flux_reflux_step` — AMReX-style conservative coarse-to-fine flux
+#      correction preserving exact mass and energy across LOD boundaries
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/machine/isa/gpu/kernel
+  find gpu-access
+  find gpu-binary
+  find gpu-binary-op
+  find gpu-buffer
+  find gpu-builtin
+  find gpu-builtin-expr
+  find gpu-expr
+  find gpu-f32
+  find gpu-kernel
+  find gpu-lane
+  find gpu-load
+  find gpu-ref
+  find gpu-stmt
+  find gpu-ternary
+  find gpu-ternary-op
+  find gpu-type
+  find gpu-u32
+  find gpu-unary
+  find gpu-unary-op
+  find gpu-vec4f
+  find make-gpu-buffer
+  find make-gpu-kernel
+
+load @fate/machine/isa/msl/emit
+  find emit-msl
+
+load @fate/machine/isa/ptx/emit
+  find emit-ptx
+
+load @fate/machine/isa/spirv/encode
+  find emit-spirv-module
+  find spirv-validate-binary
+
+load @fate/machine/isa/wgsl/emit
+  find emit-wgsl
+
+load @tool/physics/schema
+  find physics-gpu-pass-bundle
+
+# Compiled four-target GPU bundle for all four world multiphysics passes.
+form world-multiphysics-gpu-pipeline
+  link kora-combustion, like physics-gpu-pass-bundle
+  link pahi-river-hydraulics, like physics-gpu-pass-bundle
+  link nanite-foliage-wind, like physics-gpu-pass-bundle
+  link amr-flux-reflux, like physics-gpu-pass-bundle
+
+# ---- Compact typed GPU IR helpers ----
+
+task reference-f32, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.f32)
+
+task reference-u32, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.u32)
+
+task reference-vec4, mark private
+  take name, like text
+  like gpu-expr
+
+  back gpu-ref(name, make gpu-type.vec4f)
+
+task float-add, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.add
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-subtract, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.sub
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-multiply, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.mul
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-divide, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.div
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-maximum, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.max
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-minimum, mark private
+  take left, like gpu-expr
+  take right, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-binary
+      bind op, make gpu-binary-op.min
+      bind left, left
+      bind right, right
+      bind value-type, make gpu-type.f32
+
+task float-clamp, mark private
+  take value, like gpu-expr
+  take low, like gpu-expr
+  take high, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-ternary
+      bind op, make gpu-ternary-op.clamp
+      bind first, value
+      bind second, low
+      bind third, high
+      bind value-type, make gpu-type.f32
+
+task float-fma, mark private
+  take first, like gpu-expr
+  take second, like gpu-expr
+  take third, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-ternary
+      bind op, make gpu-ternary-op.fma
+      bind first, first
+      bind second, second
+      bind third, third
+      bind value-type, make gpu-type.f32
+
+task float-to-u32, mark private
+  take value, like gpu-expr
+  like gpu-expr
+
+  back
+    gpu-unary
+      bind op, make gpu-unary-op.f32-to-u32
+      bind operand, value
+      bind value-type, make gpu-type.u32
+
+task push-local-f32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.f32
+      bind value, value
+
+  back 0
+
+task push-local-u32, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.u32
+      bind value, value
+
+  back 0
+
+task push-local-vec4, mark private
+  take target, like list, like gpu-stmt
+  take name, like text
+  take value, like gpu-expr
+  like number
+
+  target.push
+    make gpu-stmt.let-local
+      bind name, name
+      bind value-type, make gpu-type.vec4f
+      bind value, value
+
+  back 0
+
+task push-bounds-guard, mark private
+  take target, like list, like gpu-stmt
+  take index-name, like text
+  take count-name, like text
+  like number
+
+  flex guard-body, like list, like gpu-stmt
+    make list
+  guard-body.push(make gpu-stmt.return-stmt)
+
+  flex empty-else, like list, like gpu-stmt
+    make list
+
+  target.push
+    make gpu-stmt.if-stmt
+      bind condition
+        gpu-binary
+          bind op, make gpu-binary-op.ge
+          bind left, reference-u32(index-name)
+          bind right, reference-u32(count-name)
+          bind value-type, make gpu-type.bool
+      bind then-body, guard-body
+      bind else-body, empty-else
+
+  back 0
+
+task estimate-kernel-registers, mark private
+  take kernel, like gpu-kernel
+  like number
+
+  flex slots, 10
+  flex index, 0
+  walk case, is-below(index, kernel.body.length)
+    firm statement, kernel.body.get(index)
+    sift statement
+      case let-local
+        sift statement.value-type
+          case vec4f
+            save slots, add(slots, 4)
+          miss
+            save slots, add(slots, 1)
+      case var-local
+        sift statement.value-type
+          case vec4f
+            save slots, add(slots, 4)
+          miss
+            save slots, add(slots, 1)
+      miss
+        save slots, add(slots, 0)
+    save index, add(index, 1)
+
+  back slots
+
+# ---- 1. Kora 3D Combustion & Wood Pyrolysis Kernel ----
+#
+# Buffers (group 0):
+#   0: `cell_chemistry` (read-only vec4f: fuel, oxygen, soot, temperature_k)
+#   1: `cell_velocity` (read-only vec4f: vx, vy, vz, wood_mass)
+#   2: `simulation_params` (read-only vec4f: delta_time, ambient_kelvin, cell_count, buoyancy_gain)
+#   3: `out_chemistry` (read-write vec4f: next fuel, oxygen, soot, temperature_k)
+#   4: `out_velocity` (read-write vec4f: next vx, vy, vz, next_wood_mass)
+task build-kora-combustion-kernel
+  like gpu-kernel
+
+  firm type-vec4, make gpu-type.vec4f
+  firm access-ro, make gpu-access.read-only
+  firm access-rw, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('cell_chemistry', 0, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('cell_velocity', 1, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('simulation_params', 2, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('out_chemistry', 3, type-vec4, access-rw))
+  buffers.push(make-gpu-buffer('out_velocity', 4, type-vec4, access-rw))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-local-u32(body, 'cell_index', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-local-vec4(body, 'params', gpu-load('simulation_params', gpu-u32(0), type-vec4))
+  push-local-f32(body, 'delta_time', gpu-lane(reference-vec4('params'), 0))
+  push-local-f32(body, 'ambient_kelvin', gpu-lane(reference-vec4('params'), 1))
+  push-local-u32(body, 'cell_count', float-to-u32(gpu-lane(reference-vec4('params'), 2)))
+  push-local-f32(body, 'buoyancy_gain', gpu-lane(reference-vec4('params'), 3))
+  push-bounds-guard(body, 'cell_index', 'cell_count')
+
+  push-local-vec4(body, 'chem', gpu-load('cell_chemistry', reference-u32('cell_index'), type-vec4))
+  push-local-vec4(body, 'vel_wood', gpu-load('cell_velocity', reference-u32('cell_index'), type-vec4))
+
+  push-local-f32(body, 'fuel', gpu-lane(reference-vec4('chem'), 0))
+  push-local-f32(body, 'oxygen', gpu-lane(reference-vec4('chem'), 1))
+  push-local-f32(body, 'soot', gpu-lane(reference-vec4('chem'), 2))
+  push-local-f32(body, 'temp_k', gpu-lane(reference-vec4('chem'), 3))
+  push-local-f32(body, 'wood_mass', gpu-lane(reference-vec4('vel_wood'), 3))
+
+  # Pyrolysis above 560 K releases combustible fuel gas from solid wood mass.
+  push-local-f32(body, 'pyro_excess', float-maximum(float-subtract(reference-f32('temp_k'), gpu-f32(560.0)), gpu-f32(0.0)))
+  push-local-f32(body, 'pyro_rate', float-minimum(reference-f32('wood_mass'), float-multiply(float-multiply(reference-f32('pyro_excess'), gpu-f32(0.00045)), reference-f32('delta_time'))))
+  push-local-f32(body, 'fuel_avail', float-add(reference-f32('fuel'), float-multiply(reference-f32('pyro_rate'), gpu-f32(0.82))))
+
+  # Stoichiometric reaction limited by minimum of fuel and oxygen above ignition threshold.
+  push-local-f32(body, 'hot_gate', float-clamp(float-multiply(float-subtract(reference-f32('temp_k'), gpu-f32(620.0)), gpu-f32(0.004)), gpu-f32(0.0), gpu-f32(1.0)))
+  push-local-f32(body, 'stoich_limit', float-minimum(reference-f32('fuel_avail'), float-multiply(reference-f32('oxygen'), gpu-f32(0.65))))
+  push-local-f32(body, 'burned', float-multiply(float-multiply(reference-f32('stoich_limit'), reference-f32('hot_gate')), float-clamp(float-multiply(reference-f32('delta_time'), gpu-f32(4.2)), gpu-f32(0.0), gpu-f32(1.0))))
+
+  push-local-f32(body, 'next_fuel', float-maximum(float-subtract(reference-f32('fuel_avail'), reference-f32('burned')), gpu-f32(0.0)))
+  push-local-f32(body, 'next_oxygen', float-clamp(float-add(float-subtract(reference-f32('oxygen'), float-multiply(reference-f32('burned'), gpu-f32(1.5))), float-multiply(float-subtract(gpu-f32(0.21), reference-f32('oxygen')), float-multiply(reference-f32('delta_time'), gpu-f32(0.85)))), gpu-f32(0.0), gpu-f32(0.21)))
+
+  # Soot formation in fuel-rich core minus high-temperature soot oxidation.
+  push-local-f32(body, 'soot_ox', float-multiply(float-multiply(reference-f32('soot'), reference-f32('oxygen')), float-multiply(reference-f32('delta_time'), gpu-f32(1.8))))
+  push-local-f32(body, 'next_soot', float-clamp(float-subtract(float-add(reference-f32('soot'), float-multiply(reference-f32('burned'), gpu-f32(0.14))), reference-f32('soot_ox')), gpu-f32(0.0), gpu-f32(2.0)))
+
+  # Exothermic heat release minus Stefan-Boltzmann radiative cooling proxy.
+  push-local-f32(body, 'temp_excess', float-maximum(float-subtract(reference-f32('temp_k'), reference-f32('ambient_kelvin')), gpu-f32(0.0)))
+  push-local-f32(body, 'radiative_loss', float-multiply(float-multiply(reference-f32('temp_excess'), gpu-f32(0.75)), reference-f32('delta_time')))
+  push-local-f32(body, 'next_temp', float-clamp(float-subtract(float-fma(reference-f32('burned'), gpu-f32(1850.0), reference-f32('temp_k')), reference-f32('radiative_loss')), reference-f32('ambient_kelvin'), gpu-f32(2400.0)))
+
+  # Thermal buoyancy updraft acceleration on vertical velocity.
+  push-local-f32(body, 'buoyancy_accel', float-multiply(float-divide(reference-f32('temp_excess'), float-maximum(reference-f32('ambient_kelvin'), gpu-f32(200.0))), reference-f32('buoyancy_gain')))
+  push-local-f32(body, 'next_vy', float-clamp(float-fma(reference-f32('buoyancy_accel'), reference-f32('delta_time'), gpu-lane(reference-vec4('vel_wood'), 1)), gpu-f32(-6.0), gpu-f32(12.0)))
+  push-local-f32(body, 'next_wood', float-maximum(float-subtract(reference-f32('wood_mass'), reference-f32('pyro_rate')), gpu-f32(0.0)))
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'out_chemistry'
+      bind index, reference-u32('cell_index')
+      bind value, gpu-vec4f(reference-f32('next_fuel'), reference-f32('next_oxygen'), reference-f32('next_soot'), reference-f32('next_temp'))
+      bind element-type, type-vec4
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'out_velocity'
+      bind index, reference-u32('cell_index')
+      bind value, gpu-vec4f(gpu-lane(reference-vec4('vel_wood'), 0), reference-f32('next_vy'), gpu-lane(reference-vec4('vel_wood'), 2), reference-f32('next_wood'))
+      bind element-type, type-vec4
+
+  back
+    make-gpu-kernel
+      bind name, 'kora_combustion_step'
+      bind workgroup-x, 64
+      bind workgroup-y, 1
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- 2. Pahi / MountainRiver Shallow-Water Hydraulics & Whitewater Kernel ----
+#
+# Buffers (group 0):
+#   0: `river_state` (read-only vec4f: depth, vel_x, vel_z, bed_slope)
+#   1: `whitewater_state` (read-only vec4f: bubbles, foam, obstacle_drag, flux_div)
+#   2: `hydraulics_params` (read-only vec4f: delta_time, gravity, cell_count, foam_decay)
+#   3: `out_river_state` (read-write vec4f: next depth, vel_x, vel_z, bed_slope)
+#   4: `out_whitewater_state` (read-write vec4f: next bubbles, foam, obstacle_drag, speed)
+task build-pahi-river-hydraulics-kernel
+  like gpu-kernel
+
+  firm type-vec4, make gpu-type.vec4f
+  firm access-ro, make gpu-access.read-only
+  firm access-rw, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('river_state', 0, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('whitewater_state', 1, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('hydraulics_params', 2, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('out_river_state', 3, type-vec4, access-rw))
+  buffers.push(make-gpu-buffer('out_whitewater_state', 4, type-vec4, access-rw))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-local-u32(body, 'cell_index', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-local-vec4(body, 'params', gpu-load('hydraulics_params', gpu-u32(0), type-vec4))
+  push-local-f32(body, 'delta_time', gpu-lane(reference-vec4('params'), 0))
+  push-local-f32(body, 'gravity', gpu-lane(reference-vec4('params'), 1))
+  push-local-u32(body, 'cell_count', float-to-u32(gpu-lane(reference-vec4('params'), 2)))
+  push-local-f32(body, 'foam_decay', gpu-lane(reference-vec4('params'), 3))
+  push-bounds-guard(body, 'cell_index', 'cell_count')
+
+  push-local-vec4(body, 'riv', gpu-load('river_state', reference-u32('cell_index'), type-vec4))
+  push-local-vec4(body, 'ww', gpu-load('whitewater_state', reference-u32('cell_index'), type-vec4))
+
+  push-local-f32(body, 'depth', gpu-lane(reference-vec4('riv'), 0))
+  push-local-f32(body, 'vx', gpu-lane(reference-vec4('riv'), 1))
+  push-local-f32(body, 'vz', gpu-lane(reference-vec4('riv'), 2))
+  push-local-f32(body, 'slope', gpu-lane(reference-vec4('riv'), 3))
+
+  push-local-f32(body, 'bubbles', gpu-lane(reference-vec4('ww'), 0))
+  push-local-f32(body, 'foam', gpu-lane(reference-vec4('ww'), 1))
+  push-local-f32(body, 'drag', gpu-lane(reference-vec4('ww'), 2))
+  push-local-f32(body, 'flux_div', gpu-lane(reference-vec4('ww'), 3))
+
+  # Mass conservation update + gravity-driven slope acceleration with Manning/boulder drag.
+  push-local-f32(body, 'next_depth', float-maximum(float-subtract(reference-f32('depth'), float-multiply(reference-f32('flux_div'), reference-f32('delta_time'))), gpu-f32(0.0)))
+  push-local-f32(body, 'damp', float-clamp(float-subtract(gpu-f32(1.0), float-multiply(reference-f32('drag'), reference-f32('delta_time'))), gpu-f32(0.2), gpu-f32(1.0)))
+  push-local-f32(body, 'next_vx', float-clamp(float-multiply(reference-f32('vx'), reference-f32('damp')), gpu-f32(-8.0), gpu-f32(8.0)))
+  push-local-f32(body, 'next_vz', float-clamp(float-multiply(float-fma(reference-f32('gravity'), float-multiply(reference-f32('slope'), reference-f32('delta_time')), reference-f32('vz')), reference-f32('damp')), gpu-f32(-8.0), gpu-f32(8.0)))
+
+  # Guided whitewater air entrainment driven by boulder shear and flow energy.
+  push-local-f32(body, 'speed_sq', float-fma(reference-f32('next_vx'), reference-f32('next_vx'), float-multiply(reference-f32('next_vz'), reference-f32('next_vz'))))
+  push-local-f32(body, 'entrain', float-multiply(float-multiply(reference-f32('speed_sq'), reference-f32('drag')), float-multiply(reference-f32('delta_time'), gpu-f32(0.35))))
+  push-local-f32(body, 'bubble_rise', float-multiply(reference-f32('bubbles'), float-multiply(reference-f32('delta_time'), gpu-f32(0.65))))
+  push-local-f32(body, 'next_bubbles', float-clamp(float-subtract(float-add(reference-f32('bubbles'), reference-f32('entrain')), reference-f32('bubble_rise')), gpu-f32(0.0), gpu-f32(1.0)))
+  push-local-f32(body, 'next_foam', float-clamp(float-subtract(float-add(reference-f32('foam'), float-multiply(reference-f32('bubble_rise'), gpu-f32(0.85))), float-multiply(reference-f32('foam'), float-multiply(reference-f32('foam_decay'), reference-f32('delta_time')))), gpu-f32(0.0), gpu-f32(1.0)))
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'out_river_state'
+      bind index, reference-u32('cell_index')
+      bind value, gpu-vec4f(reference-f32('next_depth'), reference-f32('next_vx'), reference-f32('next_vz'), reference-f32('slope'))
+      bind element-type, type-vec4
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'out_whitewater_state'
+      bind index, reference-u32('cell_index')
+      bind value, gpu-vec4f(reference-f32('next_bubbles'), reference-f32('next_foam'), reference-f32('drag'), reference-f32('speed_sq'))
+      bind element-type, type-vec4
+
+  back
+    make-gpu-kernel
+      bind name, 'pahi_river_hydraulics_step'
+      bind workgroup-x, 64
+      bind workgroup-y, 1
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- 3. Nanite-Style Hierarchical Foliage Wind Skinning Kernel ----
+#
+# Buffers (group 0):
+#   0: `bone_rest_pos` (read-only vec4f: x, y, z, cantilever_weight)
+#   1: `wind_params` (read-only vec4f: wind_x, wind_z, gust_strength, bone_count)
+#   2: `out_skinned_pos` (read-write vec4f: displaced x, y, z, bend_amount)
+task build-nanite-foliage-wind-kernel
+  like gpu-kernel
+
+  firm type-vec4, make gpu-type.vec4f
+  firm access-ro, make gpu-access.read-only
+  firm access-rw, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('bone_rest_pos', 0, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('wind_params', 1, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('out_skinned_pos', 2, type-vec4, access-rw))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-local-u32(body, 'bone_index', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-local-vec4(body, 'wparams', gpu-load('wind_params', gpu-u32(0), type-vec4))
+  push-local-f32(body, 'wind_x', gpu-lane(reference-vec4('wparams'), 0))
+  push-local-f32(body, 'wind_z', gpu-lane(reference-vec4('wparams'), 1))
+  push-local-f32(body, 'gust', gpu-lane(reference-vec4('wparams'), 2))
+  push-local-u32(body, 'bone_count', float-to-u32(gpu-lane(reference-vec4('wparams'), 3)))
+  push-bounds-guard(body, 'bone_index', 'bone_count')
+
+  push-local-vec4(body, 'rest', gpu-load('bone_rest_pos', reference-u32('bone_index'), type-vec4))
+  push-local-f32(body, 'weight', gpu-lane(reference-vec4('rest'), 3))
+  push-local-f32(body, 'bend_sq', float-multiply(reference-f32('weight'), reference-f32('weight')))
+  push-local-f32(body, 'dx', float-multiply(float-multiply(reference-f32('wind_x'), reference-f32('gust')), reference-f32('bend_sq')))
+  push-local-f32(body, 'dz', float-multiply(float-multiply(reference-f32('wind_z'), reference-f32('gust')), reference-f32('bend_sq')))
+  # Arc-length preserving cantilever droop: dy = -0.22 * (dx^2 + dz^2).
+  push-local-f32(body, 'droop', float-multiply(gpu-f32(-0.22), float-fma(reference-f32('dx'), reference-f32('dx'), float-multiply(reference-f32('dz'), reference-f32('dz')))))
+
+  push-local-f32(body, 'out_x', float-add(gpu-lane(reference-vec4('rest'), 0), reference-f32('dx')))
+  push-local-f32(body, 'out_y', float-add(gpu-lane(reference-vec4('rest'), 1), reference-f32('droop')))
+  push-local-f32(body, 'out_z', float-add(gpu-lane(reference-vec4('rest'), 2), reference-f32('dz')))
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'out_skinned_pos'
+      bind index, reference-u32('bone_index')
+      bind value, gpu-vec4f(reference-f32('out_x'), reference-f32('out_y'), reference-f32('out_z'), reference-f32('bend_sq'))
+      bind element-type, type-vec4
+
+  back
+    make-gpu-kernel
+      bind name, 'nanite_foliage_wind_step'
+      bind workgroup-x, 64
+      bind workgroup-y, 1
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- 4. Conservative AMR Coarse-to-Fine Flux Reflux Kernel ----
+#
+# Buffers (group 0):
+#   0: `coarse_state` (read-only vec4f: conserved_mass, momentum_x, momentum_z, energy)
+#   1: `flux_mismatch` (read-only vec4f: delta_mass, delta_mx, delta_mz, delta_energy)
+#   2: `reflux_params` (read-only vec4f: inv_coarse_volume, interface_count, relax_factor, unused)
+#   3: `out_coarse_state` (read-write vec4f: conservatively refluxed state)
+task build-amr-flux-reflux-kernel
+  like gpu-kernel
+
+  firm type-vec4, make gpu-type.vec4f
+  firm access-ro, make gpu-access.read-only
+  firm access-rw, make gpu-access.read-write
+
+  flex buffers, like list, like gpu-buffer
+    make list
+  buffers.push(make-gpu-buffer('coarse_state', 0, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('flux_mismatch', 1, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('reflux_params', 2, type-vec4, access-ro))
+  buffers.push(make-gpu-buffer('out_coarse_state', 3, type-vec4, access-rw))
+
+  flex body, like list, like gpu-stmt
+    make list
+
+  push-local-u32(body, 'face_index', gpu-builtin-expr(make gpu-builtin.global-id-x))
+  push-local-vec4(body, 'rparams', gpu-load('reflux_params', gpu-u32(0), type-vec4))
+  push-local-f32(body, 'inv_vol', gpu-lane(reference-vec4('rparams'), 0))
+  push-local-u32(body, 'face_count', float-to-u32(gpu-lane(reference-vec4('rparams'), 1)))
+  push-local-f32(body, 'relax', gpu-lane(reference-vec4('rparams'), 2))
+  push-bounds-guard(body, 'face_index', 'face_count')
+
+  push-local-vec4(body, 'coarse', gpu-load('coarse_state', reference-u32('face_index'), type-vec4))
+  push-local-vec4(body, 'delta', gpu-load('flux_mismatch', reference-u32('face_index'), type-vec4))
+  push-local-f32(body, 'scale', float-multiply(reference-f32('inv_vol'), reference-f32('relax')))
+
+  push-local-f32(body, 'm_out', float-maximum(float-fma(gpu-lane(reference-vec4('delta'), 0), reference-f32('scale'), gpu-lane(reference-vec4('coarse'), 0)), gpu-f32(0.0)))
+  push-local-f32(body, 'mx_out', float-fma(gpu-lane(reference-vec4('delta'), 1), reference-f32('scale'), gpu-lane(reference-vec4('coarse'), 1)))
+  push-local-f32(body, 'mz_out', float-fma(gpu-lane(reference-vec4('delta'), 2), reference-f32('scale'), gpu-lane(reference-vec4('coarse'), 2)))
+  push-local-f32(body, 'e_out', float-maximum(float-fma(gpu-lane(reference-vec4('delta'), 3), reference-f32('scale'), gpu-lane(reference-vec4('coarse'), 3)), gpu-f32(0.0)))
+
+  body.push
+    make gpu-stmt.buffer-store
+      bind buffer, 'out_coarse_state'
+      bind index, reference-u32('face_index')
+      bind value, gpu-vec4f(reference-f32('m_out'), reference-f32('mx_out'), reference-f32('mz_out'), reference-f32('e_out'))
+      bind element-type, type-vec4
+
+  back
+    make-gpu-kernel
+      bind name, 'amr_flux_reflux_step'
+      bind workgroup-x, 64
+      bind workgroup-y, 1
+      bind workgroup-z, 1
+      bind buffers, buffers
+      bind body, body
+
+# ---- One-call four-target compiler for all four world multiphysics passes ----
+
+task compile-world-pass, mark private
+  take kernel, like gpu-kernel
+  like physics-gpu-pass-bundle
+
+  firm spirv, emit-spirv-module(kernel)
+  firm validation, spirv-validate-binary(spirv.data)
+  firm wgsl, emit-wgsl(kernel)
+  firm msl, emit-msl(kernel)
+  firm ptx, emit-ptx(kernel)
+  firm registers, estimate-kernel-registers(kernel)
+
+  back
+    make physics-gpu-pass-bundle
+      bind name, kernel.name
+      bind kernel, kernel
+      bind spirv, spirv
+      bind spirv-validation, validation
+      bind wgsl, wgsl
+      bind msl, msl
+      bind ptx, ptx
+      bind estimated-live-registers, registers
+
+task compile-world-multiphysics-gpu-pipeline
+  like world-multiphysics-gpu-pipeline
+
+  firm kora-bundle, compile-world-pass(build-kora-combustion-kernel())
+  firm pahi-bundle, compile-world-pass(build-pahi-river-hydraulics-kernel())
+  firm nanite-bundle, compile-world-pass(build-nanite-foliage-wind-kernel())
+  firm amr-bundle, compile-world-pass(build-amr-flux-reflux-kernel())
+
+  back
+    make world-multiphysics-gpu-pipeline
+      bind kora-combustion, kora-bundle
+      bind pahi-river-hydraulics, pahi-bundle
+      bind nanite-foliage-wind, nanite-bundle
+      bind amr-flux-reflux, amr-bundle

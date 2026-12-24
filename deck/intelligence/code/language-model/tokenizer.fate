@@ -1,0 +1,582 @@
+# LLM tokenizer trainer and chat template engine for
+# `@tool/intelligence`:
+#
+# - Deterministic BPE merge trainer learning subword vocabularies
+#   directly from raw text corpora
+# - Lossless BPE encode/decode with special-token support
+# - ChatML (`<|im_start|>`) and Llama-3 (`<|start_header_id|>`)
+#   chat prompt template rendering
+# - Stop-sequence detection and response trimming
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/text
+  find index-of
+  find substring
+
+load @fate/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load @tool/intelligence/language/nlp
+  find bpe-merge
+  find bpe-tokenizer
+  find decode-bpe
+  find encode-bpe
+  find make-bpe-tokenizer
+
+load ./inference
+  find chat-message
+  find message-role
+
+# Standard chat prompt serialization templates used by frontier
+# LLMs.
+form chat-template-kind
+  case chatml
+  case llama-3
+  case plain
+
+# Max-heap entry tracking a candidate BPE pair frequency with
+# deterministic first-seen tie-breaking.
+form bpe-heap-entry, mark hide
+  link pair-key, like text
+  link count, like number
+  link order, like number
+
+# Return `true` when `left` ranks ahead of `right` in the BPE
+# frequency max-heap (higher count, tie-broken by earlier order).
+task bpe-entry-beats, mark private
+  take left, like bpe-heap-entry
+  take right, like bpe-heap-entry
+  like boolean
+
+  case is-above(left.count, right.count)
+    back true
+  case is-below(left.count, right.count)
+    back false
+
+  back is-below(left.order, right.order)
+
+# Push one candidate pair entry into the BPE binary max-heap.
+task push-bpe-heap, mark private
+  take heap, like list, like bpe-heap-entry
+  take entry, like bpe-heap-entry
+  like void
+
+  heap.push(entry)
+
+  flex index, subtract(heap.length, 1)
+
+  walk case, is-above(index, 0)
+    firm parent, divide(subtract(index, 1), 2)
+    firm current, get(heap, index)
+    firm parent-entry, get(heap, parent)
+
+    fork
+      case bpe-entry-beats(current, parent-entry)
+        heap.set(index, parent-entry)
+        heap.set(parent, current)
+        save index, parent
+      miss
+        save index, 0
+
+# Pop the highest-frequency pair entry from a non-empty BPE
+# binary max-heap.
+task pop-bpe-heap, mark private
+  take heap, like list, like bpe-heap-entry
+  like bpe-heap-entry
+
+  firm top, get(heap, 0)
+  firm last, heap.pop()
+  firm total, heap.length
+
+  case is-equal(total, 0)
+    back top
+
+  heap.set(0, last)
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm left, add(multiply(index, 2), 1)
+    firm right, add(left, 1)
+    flex best, index
+
+    case
+      and
+        is-below(left, total)
+        bpe-entry-beats(get(heap, left), get(heap, best))
+
+      save best, left
+
+    case
+      and
+        is-below(right, total)
+        bpe-entry-beats(get(heap, right), get(heap, best))
+
+      save best, right
+
+    fork
+      case is-equal(best, index)
+        save index, total
+      miss
+        firm current, get(heap, index)
+        heap.set(index, get(heap, best))
+        heap.set(best, current)
+        save index, best
+
+  back top
+
+# Record one adjacent pair occurrence `(left-tok, right-tok)` at
+# left node `node-index` and update incremental counts + heap.
+task add-bpe-pair-occurrence, mark private
+  take left-token, like text
+  take right-token, like text
+  take node-index, like number
+  take pair-counts
+    like hash
+      like text
+      like number
+  take pair-left
+    like hash
+      like text
+      like text
+  take pair-right
+    like hash
+      like text
+      like text
+  take pair-order
+    like hash
+      like text
+      like number
+  take pair-occurrences
+    like hash
+      like text
+      like list, like number
+  take heap, like list, like bpe-heap-entry
+  take next-order, like number
+  like number
+
+  firm pair-key, '{left-token}\u001f{right-token}'
+  firm updated-count, add(pair-counts.get-or(pair-key, 0), 1)
+
+  pair-counts.set(pair-key, updated-count)
+  pair-left.set(pair-key, left-token)
+  pair-right.set(pair-key, right-token)
+
+  flex order-out, next-order
+  flex entry-order, 0
+
+  fork
+    case pair-order.has(pair-key)
+      save entry-order, pair-order.get(pair-key)
+    miss
+      save entry-order, next-order
+      pair-order.set(pair-key, entry-order)
+      save order-out, add(next-order, 1)
+
+  fork
+    case pair-occurrences.has(pair-key)
+      firm positions, pair-occurrences.get(pair-key)
+      positions.push(node-index)
+    miss
+      flex positions, like list, like number
+        make list
+      positions.push(node-index)
+      pair-occurrences.set(pair-key, positions)
+
+  case is-above(updated-count, 1)
+    push-bpe-heap heap
+      make bpe-heap-entry
+        bind pair-key, pair-key
+        bind count, updated-count
+        bind order, entry-order
+
+  back order-out
+
+# Decrement one adjacent pair count when a neighbor changes,
+# pushing the updated count to the max-heap if still > 1.
+task decrement-bpe-pair, mark private
+  take left-token, like text
+  take right-token, like text
+  take pair-counts
+    like hash
+      like text
+      like number
+  take pair-order
+    like hash
+      like text
+      like number
+  take heap, like list, like bpe-heap-entry
+  like void
+
+  firm pair-key, '{left-token}\u001f{right-token}'
+  firm current, pair-counts.get-or(pair-key, 0)
+
+  case is-above(current, 0)
+    firm next-count, subtract(current, 1)
+
+    pair-counts.set(pair-key, next-count)
+
+    case is-above(next-count, 1)
+      push-bpe-heap heap
+        make bpe-heap-entry
+          bind pair-key, pair-key
+          bind count, next-count
+          bind order, pair-order.get-or(pair-key, 0)
+
+# Train a Byte-Pair Encoding (BPE) tokenizer from scratch on
+# `corpus` for up to `merge-count` greedy frequency merges in
+# O(C + M log V) time using an incremental pair index + max-heap.
+task train-bpe
+  take corpus, like list, like text
+  take merge-count, like number
+  like bpe-tokenizer
+
+  flex vocabulary, like list, like text
+    make list
+
+  vocabulary.push('<unk>')
+
+  flex seen-vocab
+    like hash
+      like text
+      like boolean
+    make hash
+
+  seen-vocab.set('<unk>', true)
+
+  # Flat doubly-linked token pool across all corpus documents.
+  flex node-token, like list, like text
+    make list
+  flex node-prev, like list, like number
+    make list
+  flex node-next, like list, like number
+    make list
+  flex node-alive, like list, like boolean
+    make list
+  flex pair-counts
+    like hash
+      like text
+      like number
+    make hash
+  flex pair-left
+    like hash
+      like text
+      like text
+    make hash
+  flex pair-right
+    like hash
+      like text
+      like text
+    make hash
+  flex pair-order
+    like hash
+      like text
+      like number
+    make hash
+  flex pair-occurrences
+    like hash
+      like text
+      like list, like number
+    make hash
+  flex pair-heap, like list, like bpe-heap-entry
+    make list
+  flex next-pair-order, 0
+
+  firm doc-count, corpus.length
+  flex doc-idx, 0
+
+  walk case, is-below(doc-idx, doc-count)
+    firm text-val, get(corpus, doc-idx)
+    firm runes, to-runes(text-val)
+    firm rune-total, runes.length
+    flex prev-node, subtract(0, 1)
+    flex r-idx, 0
+
+    walk case, is-below(r-idx, rune-total)
+      firm ch, rune-to-text(get(runes, r-idx))
+      firm current-node, node-token.length
+
+      node-token.push(ch)
+      node-prev.push(prev-node)
+      node-next.push(subtract(0, 1))
+      node-alive.push(true)
+
+      case not(seen-vocab.has(ch))
+        seen-vocab.set(ch, true)
+        vocabulary.push(ch)
+
+      case is-minimum(prev-node, 0)
+        node-next.set(prev-node, current-node)
+        save next-pair-order
+          add-bpe-pair-occurrence
+            bind left-token, get(node-token, prev-node)
+            bind right-token, ch
+            bind node-index, prev-node
+            bind pair-counts, pair-counts
+            bind pair-left, pair-left
+            bind pair-right, pair-right
+            bind pair-order, pair-order
+            bind pair-occurrences, pair-occurrences
+            bind heap, pair-heap
+            bind next-order, next-pair-order
+
+      save prev-node, current-node
+      save r-idx, add(r-idx, 1)
+
+    save doc-idx, add(doc-idx, 1)
+
+  flex merges, like list, like bpe-merge
+    make list
+  flex round, 0
+  flex exhausted, false
+
+  walk case, and(not(exhausted), is-below(round, merge-count))
+    flex best-key, ''
+    flex found-best, false
+
+    walk case, and(not(found-best), is-above(pair-heap.length, 0))
+      firm top, pop-bpe-heap(pair-heap)
+      firm live-count, pair-counts.get-or(top.pair-key, 0)
+
+      case
+        and
+          is-equal(live-count, top.count)
+          is-above(live-count, 1)
+
+        save best-key, top.pair-key
+        save found-best, true
+
+    fork
+      case not(found-best)
+        save exhausted, true
+      miss
+        firm win-left, pair-left.get(best-key)
+        firm win-right, pair-right.get(best-key)
+        firm combined, '{win-left}{win-right}'
+        firm same-token, is-equal(win-left, win-right)
+
+        merges.push
+          make bpe-merge
+            bind left, win-left
+            bind right, win-right
+
+        case not(seen-vocab.has(combined))
+          seen-vocab.set(combined, true)
+          vocabulary.push(combined)
+
+        case pair-occurrences.has(best-key)
+          firm occurrences, pair-occurrences.get(best-key)
+
+          pair-occurrences.remove(best-key)
+
+          firm occ-total, occurrences.length
+          flex occ-idx, 0
+
+          walk case, is-below(occ-idx, occ-total)
+            flex left-node, get(occurrences, occ-idx)
+
+            # For identical adjacent pairs (e.g. "aaaa"), walk back to
+            # the start of the active run to preserve strict left-to-right
+            # merging order.
+            case
+              and
+                same-token
+                get(node-alive, left-node)
+                is-equal(get(node-token, left-node), win-left)
+
+              flex walking-back, true
+
+              walk case, walking-back
+                firm back-node, get(node-prev, left-node)
+
+                fork
+                  case
+                    and
+                      is-minimum(back-node, 0)
+                      get(node-alive, back-node)
+                      is-equal(get(node-token, back-node), win-left)
+
+                    save left-node, back-node
+                  miss
+                    save walking-back, false
+
+            case get(node-alive, left-node)
+              firm right-node, get(node-next, left-node)
+
+              case
+                and
+                  is-minimum(right-node, 0)
+                  get(node-alive, right-node)
+                  is-equal(get(node-token, left-node), win-left)
+                  is-equal(get(node-token, right-node), win-right)
+
+                firm before-node, get(node-prev, left-node)
+                firm after-node, get(node-next, right-node)
+
+                decrement-bpe-pair
+                  bind left-token, win-left
+                  bind right-token, win-right
+                  bind pair-counts, pair-counts
+                  bind pair-order, pair-order
+                  bind heap, pair-heap
+
+                case is-minimum(before-node, 0)
+                  decrement-bpe-pair
+                    bind left-token, get(node-token, before-node)
+                    bind right-token, win-left
+                    bind pair-counts, pair-counts
+                    bind pair-order, pair-order
+                    bind heap, pair-heap
+
+                case is-minimum(after-node, 0)
+                  decrement-bpe-pair
+                    bind left-token, win-right
+                    bind right-token, get(node-token, after-node)
+                    bind pair-counts, pair-counts
+                    bind pair-order, pair-order
+                    bind heap, pair-heap
+
+                node-token.set(left-node, combined)
+                node-alive.set(right-node, false)
+                node-next.set(left-node, after-node)
+
+                case is-minimum(after-node, 0)
+                  node-prev.set(after-node, left-node)
+
+                case is-minimum(before-node, 0)
+                  save next-pair-order
+                    add-bpe-pair-occurrence
+                      bind left-token, get(node-token, before-node)
+                      bind right-token, combined
+                      bind node-index, before-node
+                      bind pair-counts, pair-counts
+                      bind pair-left, pair-left
+                      bind pair-right, pair-right
+                      bind pair-order, pair-order
+                      bind pair-occurrences, pair-occurrences
+                      bind heap, pair-heap
+                      bind next-order, next-pair-order
+
+                case is-minimum(after-node, 0)
+                  save next-pair-order
+                    add-bpe-pair-occurrence
+                      bind left-token, combined
+                      bind right-token, get(node-token, after-node)
+                      bind node-index, left-node
+                      bind pair-counts, pair-counts
+                      bind pair-left, pair-left
+                      bind pair-right, pair-right
+                      bind pair-order, pair-order
+                      bind pair-occurrences, pair-occurrences
+                      bind heap, pair-heap
+                      bind next-order, next-pair-order
+
+            save occ-idx, add(occ-idx, 1)
+
+        save round, add(round, 1)
+
+  back make-bpe-tokenizer(vocabulary, merges, 0)
+
+# Convert a `message-role` into its canonical template string.
+task role-label, mark private
+  take role, like message-role
+  like text
+
+  sift role
+    case system
+      back 'system'
+    case user
+      back 'user'
+    case assistant
+      back 'assistant'
+    case tool
+      back 'tool'
+
+# Render a conversation into a formatted LLM prompt string using
+# ChatML, Llama-3, or plain role markers, optionally appending
+# the open assistant generation header.
+task render-chat-prompt
+  take messages, like list, like chat-message
+  take template, like chat-template-kind
+  take add-generation-prompt, like boolean
+    fall true
+  like text
+
+  flex parts, like list, like text
+    make list
+
+  sift template
+    case chatml
+      code 0
+    case llama-3
+      parts.push('<|begin_of_text|>')
+    case plain
+      code 0
+
+  firm count, messages.length
+  flex idx, 0
+
+  walk case, is-below(idx, count)
+    firm msg, get(messages, idx)
+    firm role, role-label(msg.role)
+
+    sift template
+      case chatml
+        parts.push('<|im_start|>{role}\n{msg.content}<|im_end|>\n')
+      case llama-3
+        parts.push('<|start_header_id|>{role}<|end_header_id|>\n\n{msg.content}<|eot_id|>')
+      case plain
+        parts.push('{role}: {msg.content}\n')
+
+    save idx, add(idx, 1)
+
+  case add-generation-prompt
+    sift template
+      case chatml
+        parts.push('<|im_start|>assistant\n')
+      case llama-3
+        parts.push('<|start_header_id|>assistant<|end_header_id|>\n\n')
+      case plain
+        parts.push('assistant: ')
+
+  back parts.join('')
+
+# Truncate generated text at the earliest occurrence of any stop
+# sequence in `stop-sequences`.
+task trim-at-stop
+  take generated, like text
+  take stop-sequences, like list, like text
+  like text
+
+  flex best-pos, -1
+  firm count, stop-sequences.length
+  flex idx, 0
+
+  walk case, is-below(idx, count)
+    firm stop, get(stop-sequences, idx)
+
+    case is-present(stop)
+      firm found, index-of(generated, stop)
+
+      case is-minimum(found, 0)
+        case
+          or
+            is-equal(best-pos, -1)
+            is-below(found, best-pos)
+
+          save best-pos, found
+
+    save idx, add(idx, 1)
+
+  case is-equal(best-pos, -1)
+    back generated
+
+  back substring(generated, 0, best-pos)

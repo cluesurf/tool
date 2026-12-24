@@ -1,0 +1,2526 @@
+# Streaming line-by-line `lean4export` NDJSON 3.1.0 (and 3.0.0
+# compatible) kernel reader built on `@fate/base/json`.
+#
+# Decodes the initial `meta` provenance record, hash-consed
+# `Name` (`in`), `Level` (`il`), and `Expr` (`ie`) tables, and
+# all eight kernel declaration forms (`axiom`, `def`, `opaque`,
+# `thm`, `quot`, `inductive`, `ctor`, `rec`) while validating
+# every identifier reference fail-closed.
+mark stable
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find format, name format-json
+  find get-field
+  find is-array
+  find is-boolean
+  find is-object
+  find is-text
+  find json-kind
+  find object-keys
+  find parse, name parse-json
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find lines
+
+load ./exception
+  find raise-lean-ndjson-invalid
+  find raise-lean-reference-missing
+
+load ./ir
+  find empty-lean-provenance
+  find lean-binder-kind
+  find lean-constructor-value
+  find lean-decl
+  find lean-definition-safety
+  find lean-export-env
+  find lean-expr
+  find lean-inductive-value
+  find lean-level
+  find lean-metadata-entry
+  find lean-name
+  find lean-provenance
+  find lean-quotient-kind
+  find lean-recursor-rule
+  find lean-recursor-value
+  find lean-reducibility-hint
+
+# ---- Streaming Reader State ----
+
+# Incremental line-by-line decoder state for `lean4export`
+# NDJSON streams. Pre-seeded with anonymous Name `0` and
+# universe Level.zero `0`.
+form lean-ndjson-reader
+  link provenance, like lean-provenance
+  link names
+    like hash
+      like text
+      like lean-name
+  link levels
+    like hash
+      like text
+      like lean-level
+  link exprs
+    like hash
+      like text
+      like lean-expr
+  link decls, like list, like lean-decl
+  link name-count, like number
+  link level-count, like number
+  link expr-count, like number
+  link line-count, like number
+
+# Construct a fresh `lean-ndjson-reader` pre-populated with
+# Lean's implicit Name `0` (`Name.anonymous`) and Level `0`
+# (`Level.zero`).
+task make-lean-ndjson-reader
+  take provenance, like lean-provenance
+  like lean-ndjson-reader
+
+  flex names
+    like hash
+      like text
+      like lean-name
+    make hash
+
+  names.set('0', make lean-name.lean-name-anonymous)
+
+  flex levels
+    like hash
+      like text
+      like lean-level
+    make hash
+
+  levels.set('0', make lean-level.lean-level-zero)
+
+  flex exprs
+    like hash
+      like text
+      like lean-expr
+    make hash
+
+  flex decls, like list, like lean-decl
+    make list
+
+  back
+    make lean-ndjson-reader
+      bind provenance, provenance
+      bind names, names
+      bind levels, levels
+      bind exprs, exprs
+      bind decls, decls
+      bind name-count, 1
+      bind level-count, 1
+      bind expr-count, 0
+      bind line-count, 0
+
+# ---- Strict JSON Accessor Helpers ----
+
+task json-has-key
+  mark private
+  take object-value, like dynamic
+  take key, like text
+  like boolean
+
+  firm keys, object-keys(object-value)
+
+  walk keys
+    take existing
+
+    case is-equal(existing, key)
+      back true
+
+  back false
+
+task read-required-object
+  mark private
+  take parent, like dynamic
+  take field-name, like text
+  take line-number, like number
+  like dynamic
+
+  case not(json-has-key(parent, field-name))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'missing required object field'
+
+  firm child, get-field(parent, field-name)
+
+  case not(is-object(child))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'expected JSON object'
+
+  back child
+
+task read-required-array
+  mark private
+  take parent, like dynamic
+  take field-name, like text
+  take line-number, like number
+  like dynamic
+
+  case not(json-has-key(parent, field-name))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'missing required array field'
+
+  firm child, get-field(parent, field-name)
+
+  case not(is-array(child))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'expected JSON array'
+
+  back child
+
+task read-non-negative-integer-value
+  mark private
+  take raw-value, like dynamic
+  take field-name, like text
+  take line-number, like number
+  like number
+
+  case is-unequal(json-kind(raw-value), 'number')
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'expected non-negative integer'
+
+  firm decimal, as-number(raw-value)
+  firm whole, to-number(decimal)
+
+  case or(is-below(whole, 0), is-unequal(to-decimal(whole), decimal))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'expected non-negative whole integer'
+
+  back whole
+
+task read-required-integer
+  mark private
+  take parent, like dynamic
+  take field-name, like text
+  take line-number, like number
+  like number
+
+  case not(json-has-key(parent, field-name))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'missing required integer field'
+
+  firm child, get-field(parent, field-name)
+
+  back
+    read-non-negative-integer-value
+      bind raw-value, child
+      bind field-name, field-name
+      bind line-number, line-number
+
+task read-required-text
+  mark private
+  take parent, like dynamic
+  take field-name, like text
+  take line-number, like number
+  like text
+
+  case not(json-has-key(parent, field-name))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'missing required text field'
+
+  firm child, get-field(parent, field-name)
+
+  case not(is-text(child))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'expected JSON string'
+
+  back as-text(child)
+
+task read-optional-text
+  mark private
+  take parent, like dynamic
+  take field-name, like text
+  take fallback, like text
+  like text
+
+  case not(json-has-key(parent, field-name))
+    back fallback
+
+  firm child, get-field(parent, field-name)
+
+  case not(is-text(child))
+    back fallback
+
+  back as-text(child)
+
+task read-required-boolean
+  mark private
+  take parent, like dynamic
+  take field-name, like text
+  take line-number, like number
+  like boolean
+
+  case not(json-has-key(parent, field-name))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'missing required boolean field'
+
+  firm child, get-field(parent, field-name)
+
+  case not(is-boolean(child))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'expected JSON boolean'
+
+  back as-boolean(child)
+
+task read-integer-list
+  mark private
+  take parent, like dynamic
+  take field-name, like text
+  take line-number, like number
+  like list, like number
+
+  firm items-array
+    read-required-array
+      bind parent, parent
+      bind field-name, field-name
+      bind line-number, line-number
+
+  firm total, array-size(items-array)
+
+  flex numbers, like list, like number
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm entry, array-item(items-array, index)
+
+    firm parsed
+      read-non-negative-integer-value
+        bind raw-value, entry
+        bind field-name, field-name
+        bind line-number, line-number
+
+    numbers.push(parsed)
+    save index, add(index, 1)
+
+  back numbers
+
+# ---- Reference Validation Helpers ----
+
+task require-name-reference
+  mark private
+  take reader, like lean-ndjson-reader
+  take line-number, like number
+  take identifier, like number
+  like void
+
+  case not(reader.names.has('{identifier}'))
+    raise-lean-reference-missing
+      bind line-number, line-number
+      bind table-kind, 'name'
+      bind identifier, identifier
+
+task require-level-reference
+  mark private
+  take reader, like lean-ndjson-reader
+  take line-number, like number
+  take identifier, like number
+  like void
+
+  case not(reader.levels.has('{identifier}'))
+    raise-lean-reference-missing
+      bind line-number, line-number
+      bind table-kind, 'level'
+      bind identifier, identifier
+
+task require-expr-reference
+  mark private
+  take reader, like lean-ndjson-reader
+  take line-number, like number
+  take identifier, like number
+  like void
+
+  case not(reader.exprs.has('{identifier}'))
+    raise-lean-reference-missing
+      bind line-number, line-number
+      bind table-kind, 'expr'
+      bind identifier, identifier
+
+task require-name-references
+  mark private
+  take reader, like lean-ndjson-reader
+  take line-number, like number
+  take identifiers, like list, like number
+  like void
+
+  walk identifiers
+    take identifier
+
+    require-name-reference
+      bind reader, reader
+      bind line-number, line-number
+      bind identifier, identifier
+
+task require-level-references
+  mark private
+  take reader, like lean-ndjson-reader
+  take line-number, like number
+  take identifiers, like list, like number
+  like void
+
+  walk identifiers
+    take identifier
+
+    require-level-reference
+      bind reader, reader
+      bind line-number, line-number
+      bind identifier, identifier
+
+# ---- Enum & Sub-Record Decoders ----
+
+task decode-binder-kind
+  mark private
+  take raw-text, like text
+  take line-number, like number
+  like lean-binder-kind
+
+  sift raw-text
+    case 'default'
+      back make lean-binder-kind.lean-binder-default
+    case 'implicit'
+      back make lean-binder-kind.lean-binder-implicit
+    case 'strictImplicit'
+      back make lean-binder-kind.lean-binder-strict-implicit
+    case 'instImplicit'
+      back make lean-binder-kind.lean-binder-instance-implicit
+    miss
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, 'binderInfo'
+        bind reason, 'unknown Lean binder visibility'
+
+      back make lean-binder-kind.lean-binder-default
+
+task decode-definition-safety
+  mark private
+  take raw-text, like text
+  take line-number, like number
+  like lean-definition-safety
+
+  sift raw-text
+    case 'safe'
+      back make lean-definition-safety.lean-safety-safe
+    case 'unsafe'
+      back make lean-definition-safety.lean-safety-unsafe
+    case 'partial'
+      back make lean-definition-safety.lean-safety-partial
+    miss
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, 'safety'
+        bind reason, 'unknown Lean definition safety'
+
+      back make lean-definition-safety.lean-safety-safe
+
+task decode-reducibility-hint
+  mark private
+  take parent, like dynamic
+  take line-number, like number
+  like lean-reducibility-hint
+
+  case not(json-has-key(parent, 'hints'))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, 'hints'
+      bind reason, 'missing required hints field'
+
+  firm hint-value, get-field(parent, 'hints')
+
+  case is-text(hint-value)
+    firm tag, as-text(hint-value)
+
+    sift tag
+      case 'opaque'
+        back make lean-reducibility-hint.lean-hint-opaque
+      case 'abbrev'
+        back make lean-reducibility-hint.lean-hint-abbreviation
+      miss
+        raise-lean-ndjson-invalid
+          bind line-number, line-number
+          bind field-name, 'hints'
+          bind reason, 'unknown reducibility hint tag'
+
+        back make lean-reducibility-hint.lean-hint-opaque
+
+  case is-object(hint-value)
+    firm height
+      read-required-integer
+        bind parent, hint-value
+        bind field-name, 'regular'
+        bind line-number, line-number
+
+    back make lean-reducibility-hint.lean-hint-regular, bind height, height
+
+  raise-lean-ndjson-invalid
+    bind line-number, line-number
+    bind field-name, 'hints'
+    bind reason, 'expected hints string or regular object'
+
+  back make lean-reducibility-hint.lean-hint-opaque
+
+task decode-quotient-kind
+  mark private
+  take raw-text, like text
+  take line-number, like number
+  like lean-quotient-kind
+
+  sift raw-text
+    case 'type'
+      back make lean-quotient-kind.lean-quotient-type
+    case 'ctor'
+      back make lean-quotient-kind.lean-quotient-constructor
+    case 'lift'
+      back make lean-quotient-kind.lean-quotient-lift
+    case 'ind'
+      back make lean-quotient-kind.lean-quotient-induction
+    miss
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, 'kind'
+        bind reason, 'unknown Lean quotient kind'
+
+      back make lean-quotient-kind.lean-quotient-type
+
+# ---- Record Decoders (Meta, Name, Level, Expr, Decl) ----
+
+task decode-meta-record
+  mark private
+  take current, like lean-provenance
+  take meta-object, like dynamic
+  like lean-provenance
+
+  flex exporter-name, current.exporter-name
+  flex exporter-version, current.exporter-version
+  flex format-version, current.format-version
+  flex lean-version, current.lean-version
+  flex lean-git-hash, current.lean-git-hash
+
+  case json-has-key(meta-object, 'exporter')
+    firm exporter-object, get-field(meta-object, 'exporter')
+
+    case is-object(exporter-object)
+      save exporter-name
+        read-optional-text
+          bind parent, exporter-object
+          bind field-name, 'name'
+          bind fallback, exporter-name
+      save exporter-version
+        read-optional-text
+          bind parent, exporter-object
+          bind field-name, 'version'
+          bind fallback, exporter-version
+
+  case json-has-key(meta-object, 'format')
+    firm format-object, get-field(meta-object, 'format')
+
+    case is-object(format-object)
+      save format-version
+        read-optional-text
+          bind parent, format-object
+          bind field-name, 'version'
+          bind fallback, format-version
+
+  case json-has-key(meta-object, 'lean')
+    firm lean-object, get-field(meta-object, 'lean')
+
+    case is-object(lean-object)
+      save lean-version
+        read-optional-text
+          bind parent, lean-object
+          bind field-name, 'version'
+          bind fallback, lean-version
+      save lean-git-hash
+        read-optional-text
+          bind parent, lean-object
+          bind field-name, 'githash'
+          bind fallback, lean-git-hash
+
+  back
+    make lean-provenance
+      bind exporter-name, exporter-name
+      bind exporter-version, exporter-version
+      bind format-version, format-version
+      bind lean-version, lean-version
+      bind lean-git-hash, lean-git-hash
+      bind source-locus, current.source-locus
+      bind source-commit, current.source-commit
+      bind source-license, current.source-license
+
+task decode-name-record
+  mark private
+  take reader, like lean-ndjson-reader
+  take record, like dynamic
+  take line-number, like number
+  like lean-ndjson-reader
+
+  firm identifier
+    read-required-integer
+      bind parent, record
+      bind field-name, 'in'
+      bind line-number, line-number
+
+  fork
+    case json-has-key(record, 'str')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'str'
+          bind line-number, line-number
+
+      firm prefix-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'pre'
+          bind line-number, line-number
+
+      firm label
+        read-required-text
+          bind parent, payload
+          bind field-name, 'str'
+          bind line-number, line-number
+
+      require-name-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, prefix-index
+
+      firm node
+        make lean-name.lean-name-string
+          bind prefix-index, prefix-index
+          bind label, label
+
+      firm key, '{identifier}'
+      firm is-new, not(reader.names.has(key))
+
+      reader.names.set(key, node)
+
+      firm next-count
+        fork
+          case is-new
+            add(reader.name-count, 1)
+          miss
+            reader.name-count
+
+      back
+        make lean-ndjson-reader
+          bind provenance, reader.provenance
+          bind names, reader.names
+          bind levels, reader.levels
+          bind exprs, reader.exprs
+          bind decls, reader.decls
+          bind name-count, next-count
+          bind level-count, reader.level-count
+          bind expr-count, reader.expr-count
+          bind line-count, line-number
+    case json-has-key(record, 'num')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'num'
+          bind line-number, line-number
+
+      firm prefix-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'pre'
+          bind line-number, line-number
+
+      firm ordinal
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'i'
+          bind line-number, line-number
+
+      require-name-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, prefix-index
+
+      firm node
+        make lean-name.lean-name-number
+          bind prefix-index, prefix-index
+          bind ordinal, ordinal
+
+      firm key, '{identifier}'
+      firm is-new, not(reader.names.has(key))
+
+      reader.names.set(key, node)
+
+      firm next-count
+        fork
+          case is-new
+            add(reader.name-count, 1)
+          miss
+            reader.name-count
+
+      back
+        make lean-ndjson-reader
+          bind provenance, reader.provenance
+          bind names, reader.names
+          bind levels, reader.levels
+          bind exprs, reader.exprs
+          bind decls, reader.decls
+          bind name-count, next-count
+          bind level-count, reader.level-count
+          bind expr-count, reader.expr-count
+          bind line-count, line-number
+    miss
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, 'in'
+        bind reason, 'Name record must specify str or num'
+
+      back reader
+
+task decode-level-pair
+  mark private
+  take reader, like lean-ndjson-reader
+  take record, like dynamic
+  take field-name, like text
+  take line-number, like number
+  like list, like number
+
+  firm pair-list
+    read-integer-list
+      bind parent, record
+      bind field-name, field-name
+      bind line-number, line-number
+
+  case is-unequal(pair-list.length, 2)
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, field-name
+      bind reason, 'Level pair must contain exactly two level indices'
+
+  require-level-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, pair-list
+
+  back pair-list
+
+task decode-level-record
+  mark private
+  take reader, like lean-ndjson-reader
+  take record, like dynamic
+  take line-number, like number
+  like lean-ndjson-reader
+
+  firm identifier
+    read-required-integer
+      bind parent, record
+      bind field-name, 'il'
+      bind line-number, line-number
+
+  flex decoded, make lean-level.lean-level-zero
+
+  fork
+    case json-has-key(record, 'succ')
+      firm inner-index
+        read-required-integer
+          bind parent, record
+          bind field-name, 'succ'
+          bind line-number, line-number
+
+      require-level-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, inner-index
+
+      save decoded
+        make lean-level.lean-level-successor
+          bind inner-index, inner-index
+    case json-has-key(record, 'max')
+      firm pair-indices
+        decode-level-pair
+          bind reader, reader
+          bind record, record
+          bind field-name, 'max'
+          bind line-number, line-number
+
+      save decoded
+        make lean-level.lean-level-maximum
+          bind left-index, pair-indices.get(0)
+          bind right-index, pair-indices.get(1)
+    case json-has-key(record, 'imax')
+      firm pair-indices
+        decode-level-pair
+          bind reader, reader
+          bind record, record
+          bind field-name, 'imax'
+          bind line-number, line-number
+
+      save decoded
+        make lean-level.lean-level-impredicative-maximum
+          bind left-index, pair-indices.get(0)
+          bind right-index, pair-indices.get(1)
+    case json-has-key(record, 'param')
+      firm name-index
+        read-required-integer
+          bind parent, record
+          bind field-name, 'param'
+          bind line-number, line-number
+
+      require-name-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, name-index
+
+      save decoded
+        make lean-level.lean-level-parameter
+          bind name-index, name-index
+    miss
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, 'il'
+        bind reason, 'Level record must specify succ, max, imax, or param'
+
+  firm key, '{identifier}'
+  firm is-new, not(reader.levels.has(key))
+
+  reader.levels.set(key, decoded)
+
+  firm next-count
+    fork
+      case is-new
+        add(reader.level-count, 1)
+      miss
+        reader.level-count
+
+  back
+    make lean-ndjson-reader
+      bind provenance, reader.provenance
+      bind names, reader.names
+      bind levels, reader.levels
+      bind exprs, reader.exprs
+      bind decls, reader.decls
+      bind name-count, reader.name-count
+      bind level-count, next-count
+      bind expr-count, reader.expr-count
+      bind line-count, line-number
+
+task decode-expr-record
+  mark private
+  take reader, like lean-ndjson-reader
+  take record, like dynamic
+  take line-number, like number
+  like lean-ndjson-reader
+
+  firm identifier
+    read-required-integer
+      bind parent, record
+      bind field-name, 'ie'
+      bind line-number, line-number
+
+  flex decoded
+    make lean-expr.lean-expr-bound-variable
+      bind index, 0
+
+  fork
+    case json-has-key(record, 'bvar')
+      firm bound-index
+        read-required-integer
+          bind parent, record
+          bind field-name, 'bvar'
+          bind line-number, line-number
+
+      save decoded
+        make lean-expr.lean-expr-bound-variable
+          bind index, bound-index
+    case json-has-key(record, 'sort')
+      firm level-index
+        read-required-integer
+          bind parent, record
+          bind field-name, 'sort'
+          bind line-number, line-number
+
+      require-level-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, level-index
+
+      save decoded
+        make lean-expr.lean-expr-sort
+          bind level-index, level-index
+    case json-has-key(record, 'const')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'const'
+          bind line-number, line-number
+
+      firm name-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'name'
+          bind line-number, line-number
+
+      firm level-indices
+        read-integer-list
+          bind parent, payload
+          bind field-name, 'us'
+          bind line-number, line-number
+
+      require-name-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, name-index
+
+      require-level-references
+        bind reader, reader
+        bind line-number, line-number
+        bind identifiers, level-indices
+
+      save decoded
+        make lean-expr.lean-expr-constant
+          bind name-index, name-index
+          bind level-indices, level-indices
+    case json-has-key(record, 'app')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'app'
+          bind line-number, line-number
+
+      firm function-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'fn'
+          bind line-number, line-number
+
+      firm argument-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'arg'
+          bind line-number, line-number
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, function-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, argument-index
+
+      save decoded
+        make lean-expr.lean-expr-application
+          bind function-index, function-index
+          bind argument-index, argument-index
+    case json-has-key(record, 'lam')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'lam'
+          bind line-number, line-number
+
+      firm binder-name-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'name'
+          bind line-number, line-number
+
+      firm binder-type-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'type'
+          bind line-number, line-number
+
+      firm body-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'body'
+          bind line-number, line-number
+
+      firm binder-text
+        read-required-text
+          bind parent, payload
+          bind field-name, 'binderInfo'
+          bind line-number, line-number
+
+      require-name-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, binder-name-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, binder-type-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, body-index
+
+      save decoded
+        make lean-expr.lean-expr-lambda
+          bind binder-name-index, binder-name-index
+          bind binder-type-index, binder-type-index
+          bind body-index, body-index
+          bind binder-kind, decode-binder-kind(binder-text, line-number)
+    case json-has-key(record, 'forallE')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'forallE'
+          bind line-number, line-number
+
+      firm binder-name-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'name'
+          bind line-number, line-number
+
+      firm binder-type-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'type'
+          bind line-number, line-number
+
+      firm body-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'body'
+          bind line-number, line-number
+
+      firm binder-text
+        read-required-text
+          bind parent, payload
+          bind field-name, 'binderInfo'
+          bind line-number, line-number
+
+      require-name-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, binder-name-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, binder-type-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, body-index
+
+      save decoded
+        make lean-expr.lean-expr-forall
+          bind binder-name-index, binder-name-index
+          bind binder-type-index, binder-type-index
+          bind body-index, body-index
+          bind binder-kind, decode-binder-kind(binder-text, line-number)
+    case json-has-key(record, 'letE')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'letE'
+          bind line-number, line-number
+
+      firm binder-name-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'name'
+          bind line-number, line-number
+
+      firm binder-type-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'type'
+          bind line-number, line-number
+
+      firm value-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'value'
+          bind line-number, line-number
+
+      firm body-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'body'
+          bind line-number, line-number
+
+      firm non-dependent
+        read-required-boolean
+          bind parent, payload
+          bind field-name, 'nondep'
+          bind line-number, line-number
+
+      require-name-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, binder-name-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, binder-type-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, value-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, body-index
+
+      save decoded
+        make lean-expr.lean-expr-let
+          bind binder-name-index, binder-name-index
+          bind binder-type-index, binder-type-index
+          bind value-index, value-index
+          bind body-index, body-index
+          bind non-dependent, non-dependent
+    case json-has-key(record, 'proj')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'proj'
+          bind line-number, line-number
+
+      firm type-name-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'typeName'
+          bind line-number, line-number
+
+      firm field-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'idx'
+          bind line-number, line-number
+
+      firm structure-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'struct'
+          bind line-number, line-number
+
+      require-name-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, type-name-index
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, structure-index
+
+      save decoded
+        make lean-expr.lean-expr-projection
+          bind type-name-index, type-name-index
+          bind field-index, field-index
+          bind structure-index, structure-index
+    case json-has-key(record, 'natVal')
+      firm digits
+        read-required-text
+          bind parent, record
+          bind field-name, 'natVal'
+          bind line-number, line-number
+
+      case is-equal(digits, '')
+        raise-lean-ndjson-invalid
+          bind line-number, line-number
+          bind field-name, 'natVal'
+          bind reason, 'natural literal cannot be empty'
+
+      save decoded
+        make lean-expr.lean-expr-natural-literal
+          bind digits, digits
+    case json-has-key(record, 'strVal')
+      firm text-value
+        read-required-text
+          bind parent, record
+          bind field-name, 'strVal'
+          bind line-number, line-number
+
+      save decoded
+        make lean-expr.lean-expr-string-literal
+          bind text-value, text-value
+    case json-has-key(record, 'mdata')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'mdata'
+          bind line-number, line-number
+
+      firm expression-index
+        read-required-integer
+          bind parent, payload
+          bind field-name, 'expr'
+          bind line-number, line-number
+
+      firm data-object
+        read-required-object
+          bind parent, payload
+          bind field-name, 'data'
+          bind line-number, line-number
+
+      require-expr-reference
+        bind reader, reader
+        bind line-number, line-number
+        bind identifier, expression-index
+
+      flex entries, like list, like lean-metadata-entry
+        make list
+
+      walk object-keys(data-object)
+        take entry-key
+
+        firm raw-entry, get-field(data-object, entry-key)
+
+        firm entry-text
+          fork
+            case is-text(raw-entry)
+              as-text(raw-entry)
+            miss
+              format-json(raw-entry)
+
+        entries.push
+          make lean-metadata-entry
+            bind key, entry-key
+            bind value, entry-text
+
+      save decoded
+        make lean-expr.lean-expr-metadata
+          bind expression-index, expression-index
+          bind entries, entries
+    miss
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, 'ie'
+        bind reason, 'unrecognized Lean Expr record tag'
+
+  firm key, '{identifier}'
+  firm is-new, not(reader.exprs.has(key))
+
+  reader.exprs.set(key, decoded)
+
+  firm next-count
+    fork
+      case is-new
+        add(reader.expr-count, 1)
+      miss
+        reader.expr-count
+
+  back
+    make lean-ndjson-reader
+      bind provenance, reader.provenance
+      bind names, reader.names
+      bind levels, reader.levels
+      bind exprs, reader.exprs
+      bind decls, reader.decls
+      bind name-count, reader.name-count
+      bind level-count, reader.level-count
+      bind expr-count, next-count
+      bind line-count, line-number
+
+# ---- Declaration Item Decoders ----
+
+task decode-axiom-item
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-decl
+
+  firm name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'name'
+      bind line-number, line-number
+
+  firm level-parameter-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'levelParams'
+      bind line-number, line-number
+
+  firm type-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'type'
+      bind line-number, line-number
+
+  firm is-unsafe
+    read-required-boolean
+      bind parent, payload
+      bind field-name, 'isUnsafe'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, name-index
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, level-parameter-indices
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, type-index
+
+  back
+    make lean-decl.lean-decl-axiom
+      bind name-index, name-index
+      bind level-parameter-indices, level-parameter-indices
+      bind type-index, type-index
+      bind is-unsafe, is-unsafe
+
+task decode-definition-item
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-decl
+
+  firm name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'name'
+      bind line-number, line-number
+
+  firm level-parameter-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'levelParams'
+      bind line-number, line-number
+
+  firm type-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'type'
+      bind line-number, line-number
+
+  firm value-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'value'
+      bind line-number, line-number
+
+  firm hint, decode-reducibility-hint(payload, line-number)
+
+  firm safety-text
+    read-required-text
+      bind parent, payload
+      bind field-name, 'safety'
+      bind line-number, line-number
+
+  firm mutual-name-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'all'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, name-index
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, level-parameter-indices
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, mutual-name-indices
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, type-index
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, value-index
+
+  back
+    make lean-decl.lean-decl-definition
+      bind name-index, name-index
+      bind level-parameter-indices, level-parameter-indices
+      bind type-index, type-index
+      bind value-index, value-index
+      bind hint, hint
+      bind safety, decode-definition-safety(safety-text, line-number)
+      bind mutual-name-indices, mutual-name-indices
+
+task decode-opaque-item
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-decl
+
+  firm name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'name'
+      bind line-number, line-number
+
+  firm level-parameter-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'levelParams'
+      bind line-number, line-number
+
+  firm type-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'type'
+      bind line-number, line-number
+
+  firm value-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'value'
+      bind line-number, line-number
+
+  firm is-unsafe
+    read-required-boolean
+      bind parent, payload
+      bind field-name, 'isUnsafe'
+      bind line-number, line-number
+
+  firm mutual-name-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'all'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, name-index
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, level-parameter-indices
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, mutual-name-indices
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, type-index
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, value-index
+
+  back
+    make lean-decl.lean-decl-opaque
+      bind name-index, name-index
+      bind level-parameter-indices, level-parameter-indices
+      bind type-index, type-index
+      bind value-index, value-index
+      bind is-unsafe, is-unsafe
+      bind mutual-name-indices, mutual-name-indices
+
+task decode-theorem-item
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-decl
+
+  firm name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'name'
+      bind line-number, line-number
+
+  firm level-parameter-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'levelParams'
+      bind line-number, line-number
+
+  firm type-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'type'
+      bind line-number, line-number
+
+  firm value-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'value'
+      bind line-number, line-number
+
+  firm mutual-name-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'all'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, name-index
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, level-parameter-indices
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, mutual-name-indices
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, type-index
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, value-index
+
+  back
+    make lean-decl.lean-decl-theorem
+      bind name-index, name-index
+      bind level-parameter-indices, level-parameter-indices
+      bind type-index, type-index
+      bind value-index, value-index
+      bind mutual-name-indices, mutual-name-indices
+
+task decode-quotient-item
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-decl
+
+  firm name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'name'
+      bind line-number, line-number
+
+  firm level-parameter-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'levelParams'
+      bind line-number, line-number
+
+  firm type-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'type'
+      bind line-number, line-number
+
+  firm kind-text
+    read-required-text
+      bind parent, payload
+      bind field-name, 'kind'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, name-index
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, level-parameter-indices
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, type-index
+
+  back
+    make lean-decl.lean-decl-quotient
+      bind name-index, name-index
+      bind level-parameter-indices, level-parameter-indices
+      bind type-index, type-index
+      bind kind, decode-quotient-kind(kind-text, line-number)
+
+task decode-inductive-value
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-inductive-value
+
+  firm name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'name'
+      bind line-number, line-number
+
+  firm level-parameter-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'levelParams'
+      bind line-number, line-number
+
+  firm type-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'type'
+      bind line-number, line-number
+
+  firm parameter-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numParams'
+      bind line-number, line-number
+
+  firm index-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numIndices'
+      bind line-number, line-number
+
+  firm mutual-name-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'all'
+      bind line-number, line-number
+
+  firm constructor-name-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'ctors'
+      bind line-number, line-number
+
+  firm nested-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numNested'
+      bind line-number, line-number
+
+  firm is-recursive
+    read-required-boolean
+      bind parent, payload
+      bind field-name, 'isRec'
+      bind line-number, line-number
+
+  firm is-unsafe
+    read-required-boolean
+      bind parent, payload
+      bind field-name, 'isUnsafe'
+      bind line-number, line-number
+
+  firm is-reflexive
+    read-required-boolean
+      bind parent, payload
+      bind field-name, 'isReflexive'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, name-index
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, level-parameter-indices
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, mutual-name-indices
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, constructor-name-indices
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, type-index
+
+  back
+    make lean-inductive-value
+      bind name-index, name-index
+      bind level-parameter-indices, level-parameter-indices
+      bind type-index, type-index
+      bind parameter-count, parameter-count
+      bind index-count, index-count
+      bind mutual-name-indices, mutual-name-indices
+      bind constructor-name-indices, constructor-name-indices
+      bind nested-count, nested-count
+      bind is-recursive, is-recursive
+      bind is-unsafe, is-unsafe
+      bind is-reflexive, is-reflexive
+
+task decode-constructor-value
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-constructor-value
+
+  firm name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'name'
+      bind line-number, line-number
+
+  firm level-parameter-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'levelParams'
+      bind line-number, line-number
+
+  firm type-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'type'
+      bind line-number, line-number
+
+  firm inductive-name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'induct'
+      bind line-number, line-number
+
+  firm constructor-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'cidx'
+      bind line-number, line-number
+
+  firm parameter-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numParams'
+      bind line-number, line-number
+
+  firm field-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numFields'
+      bind line-number, line-number
+
+  firm is-unsafe
+    read-required-boolean
+      bind parent, payload
+      bind field-name, 'isUnsafe'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, name-index
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, inductive-name-index
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, level-parameter-indices
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, type-index
+
+  back
+    make lean-constructor-value
+      bind name-index, name-index
+      bind level-parameter-indices, level-parameter-indices
+      bind type-index, type-index
+      bind inductive-name-index, inductive-name-index
+      bind constructor-index, constructor-index
+      bind parameter-count, parameter-count
+      bind field-count, field-count
+      bind is-unsafe, is-unsafe
+
+task decode-recursor-rule
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-recursor-rule
+
+  firm constructor-name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'ctor'
+      bind line-number, line-number
+
+  firm field-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'nfields'
+      bind line-number, line-number
+
+  firm right-hand-side-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'rhs'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, constructor-name-index
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, right-hand-side-index
+
+  back
+    make lean-recursor-rule
+      bind constructor-name-index, constructor-name-index
+      bind field-count, field-count
+      bind right-hand-side-index, right-hand-side-index
+
+task decode-recursor-value
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-recursor-value
+
+  firm name-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'name'
+      bind line-number, line-number
+
+  firm level-parameter-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'levelParams'
+      bind line-number, line-number
+
+  firm type-index
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'type'
+      bind line-number, line-number
+
+  firm mutual-name-indices
+    read-integer-list
+      bind parent, payload
+      bind field-name, 'all'
+      bind line-number, line-number
+
+  firm parameter-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numParams'
+      bind line-number, line-number
+
+  firm index-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numIndices'
+      bind line-number, line-number
+
+  firm motive-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numMotives'
+      bind line-number, line-number
+
+  firm minor-count
+    read-required-integer
+      bind parent, payload
+      bind field-name, 'numMinors'
+      bind line-number, line-number
+
+  firm rules-array
+    read-required-array
+      bind parent, payload
+      bind field-name, 'rules'
+      bind line-number, line-number
+
+  firm supports-k
+    read-required-boolean
+      bind parent, payload
+      bind field-name, 'k'
+      bind line-number, line-number
+
+  firm is-unsafe
+    read-required-boolean
+      bind parent, payload
+      bind field-name, 'isUnsafe'
+      bind line-number, line-number
+
+  require-name-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, name-index
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, level-parameter-indices
+
+  require-name-references
+    bind reader, reader
+    bind line-number, line-number
+    bind identifiers, mutual-name-indices
+
+  require-expr-reference
+    bind reader, reader
+    bind line-number, line-number
+    bind identifier, type-index
+
+  flex rules, like list, like lean-recursor-rule
+    make list
+
+  flex index, 0
+  firm total-rules, array-size(rules-array)
+
+  walk case, is-below(index, total-rules)
+    firm rule-object, array-item(rules-array, index)
+
+    case not(is-object(rule-object))
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, 'rules'
+        bind reason, 'expected RecursorRule object'
+
+    rules.push
+      decode-recursor-rule
+        bind reader, reader
+        bind payload, rule-object
+        bind line-number, line-number
+
+    save index, add(index, 1)
+
+  back
+    make lean-recursor-value
+      bind name-index, name-index
+      bind level-parameter-indices, level-parameter-indices
+      bind type-index, type-index
+      bind mutual-name-indices, mutual-name-indices
+      bind parameter-count, parameter-count
+      bind index-count, index-count
+      bind motive-count, motive-count
+      bind minor-count, minor-count
+      bind rules, rules
+      bind supports-k, supports-k
+      bind is-unsafe, is-unsafe
+
+task decode-inductive-record
+  mark private
+  take reader, like lean-ndjson-reader
+  take payload, like dynamic
+  take line-number, like number
+  like lean-decl
+
+  # Support both canonical 3.1.0 keys (`types`, `ctors`, `recs`)
+  # and 3.0.0 keys (`inductiveVals`, `constructorVals`,
+  # `recursorVals`).
+  firm types-key
+    fork
+      case json-has-key(payload, 'types')
+        'types'
+      miss
+        'inductiveVals'
+
+  firm ctors-key
+    fork
+      case json-has-key(payload, 'ctors')
+        'ctors'
+      miss
+        'constructorVals'
+
+  firm recs-key
+    fork
+      case json-has-key(payload, 'recs')
+        'recs'
+      miss
+        'recursorVals'
+
+  firm types-array
+    read-required-array
+      bind parent, payload
+      bind field-name, types-key
+      bind line-number, line-number
+
+  firm ctors-array
+    read-required-array
+      bind parent, payload
+      bind field-name, ctors-key
+      bind line-number, line-number
+
+  firm recs-array
+    read-required-array
+      bind parent, payload
+      bind field-name, recs-key
+      bind line-number, line-number
+
+  flex types, like list, like lean-inductive-value
+    make list
+
+  flex type-index, 0
+  firm total-types, array-size(types-array)
+
+  walk case, is-below(type-index, total-types)
+    firm entry, array-item(types-array, type-index)
+
+    case not(is-object(entry))
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, types-key
+        bind reason, 'expected InductiveVal object'
+
+    types.push
+      decode-inductive-value
+        bind reader, reader
+        bind payload, entry
+        bind line-number, line-number
+
+    save type-index, add(type-index, 1)
+
+  flex constructors, like list, like lean-constructor-value
+    make list
+
+  flex ctor-index, 0
+  firm total-ctors, array-size(ctors-array)
+
+  walk case, is-below(ctor-index, total-ctors)
+    firm entry, array-item(ctors-array, ctor-index)
+
+    case not(is-object(entry))
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, ctors-key
+        bind reason, 'expected ConstructorVal object'
+
+    constructors.push
+      decode-constructor-value
+        bind reader, reader
+        bind payload, entry
+        bind line-number, line-number
+
+    save ctor-index, add(ctor-index, 1)
+
+  flex recursors, like list, like lean-recursor-value
+    make list
+
+  flex rec-index, 0
+  firm total-recs, array-size(recs-array)
+
+  walk case, is-below(rec-index, total-recs)
+    firm entry, array-item(recs-array, rec-index)
+
+    case not(is-object(entry))
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, recs-key
+        bind reason, 'expected RecursorVal object'
+
+    recursors.push
+      decode-recursor-value
+        bind reader, reader
+        bind payload, entry
+        bind line-number, line-number
+
+    save rec-index, add(rec-index, 1)
+
+  back
+    make lean-decl.lean-decl-inductive
+      bind types, types
+      bind constructors, constructors
+      bind recursors, recursors
+
+task append-declaration-group
+  mark private
+  take reader, like lean-ndjson-reader
+  take kind-tag, like text
+  take raw-payload, like dynamic
+  take line-number, like number
+  like void
+
+  fork
+    case is-object(raw-payload)
+      sift kind-tag
+        case 'axiom'
+          reader.decls.push
+            decode-axiom-item
+              bind reader, reader
+              bind payload, raw-payload
+              bind line-number, line-number
+        case 'def'
+          reader.decls.push
+            decode-definition-item
+              bind reader, reader
+              bind payload, raw-payload
+              bind line-number, line-number
+        case 'opaque'
+          reader.decls.push
+            decode-opaque-item
+              bind reader, reader
+              bind payload, raw-payload
+              bind line-number, line-number
+        case 'thm'
+          reader.decls.push
+            decode-theorem-item
+              bind reader, reader
+              bind payload, raw-payload
+              bind line-number, line-number
+        case 'quot'
+          reader.decls.push
+            decode-quotient-item
+              bind reader, reader
+              bind payload, raw-payload
+              bind line-number, line-number
+        case 'ctor'
+          firm constructor-value
+            decode-constructor-value
+              bind reader, reader
+              bind payload, raw-payload
+              bind line-number, line-number
+
+          reader.decls.push
+            make lean-decl.lean-decl-constructor
+              bind value, constructor-value
+        case 'rec'
+          firm recursor-value
+            decode-recursor-value
+              bind reader, reader
+              bind payload, raw-payload
+              bind line-number, line-number
+
+          reader.decls.push
+            make lean-decl.lean-decl-recursor
+              bind value, recursor-value
+        miss
+          raise-lean-ndjson-invalid
+            bind line-number, line-number
+            bind field-name, kind-tag
+            bind reason, 'unrecognized declaration kind'
+    case is-array(raw-payload)
+      flex index, 0
+      firm total, array-size(raw-payload)
+
+      walk case, is-below(index, total)
+        firm item, array-item(raw-payload, index)
+
+        case not(is-object(item))
+          raise-lean-ndjson-invalid
+            bind line-number, line-number
+            bind field-name, kind-tag
+            bind reason, 'expected declaration object inside array'
+
+        append-declaration-group
+          bind reader, reader
+          bind kind-tag, kind-tag
+          bind raw-payload, item
+          bind line-number, line-number
+
+        save index, add(index, 1)
+    miss
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, kind-tag
+        bind reason, 'expected declaration object or array'
+
+# ---- Public Streaming and Batch Entrypoints ----
+
+# Feed one NDJSON line into `reader`, validating JSON syntax and
+# every table identifier reference fail-closed. Blank lines are
+# skipped cleanly.
+task feed-lean-ndjson-line
+  take reader, like lean-ndjson-reader
+  take raw-line, like text
+  like lean-ndjson-reader
+
+  firm line-number, add(reader.line-count, 1)
+  firm trimmed, raw-line.trim()
+
+  case is-equal(trimmed, '')
+    back
+      make lean-ndjson-reader
+        bind provenance, reader.provenance
+        bind names, reader.names
+        bind levels, reader.levels
+        bind exprs, reader.exprs
+        bind decls, reader.decls
+        bind name-count, reader.name-count
+        bind level-count, reader.level-count
+        bind expr-count, reader.expr-count
+        bind line-count, line-number
+
+  flex parsed-ok, false
+  flex record, parse-json('\{\}')
+
+  fork
+    mark unsafe
+    save record, parse-json(trimmed)
+    save parsed-ok, true
+  halt take
+    take problem
+    save parsed-ok, false
+
+  case not(parsed-ok)
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, 'line'
+      bind reason, 'malformed JSON object in NDJSON stream'
+
+  case not(is-object(record))
+    raise-lean-ndjson-invalid
+      bind line-number, line-number
+      bind field-name, 'line'
+      bind reason, 'NDJSON record must be a JSON object'
+
+  fork
+    case json-has-key(record, 'meta')
+      firm meta-object
+        read-required-object
+          bind parent, record
+          bind field-name, 'meta'
+          bind line-number, line-number
+
+      firm next-provenance, decode-meta-record(reader.provenance, meta-object)
+
+      back
+        make lean-ndjson-reader
+          bind provenance, next-provenance
+          bind names, reader.names
+          bind levels, reader.levels
+          bind exprs, reader.exprs
+          bind decls, reader.decls
+          bind name-count, reader.name-count
+          bind level-count, reader.level-count
+          bind expr-count, reader.expr-count
+          bind line-count, line-number
+    case json-has-key(record, 'in')
+      back
+        decode-name-record
+          bind reader, reader
+          bind record, record
+          bind line-number, line-number
+    case json-has-key(record, 'il')
+      back
+        decode-level-record
+          bind reader, reader
+          bind record, record
+          bind line-number, line-number
+    case json-has-key(record, 'ie')
+      back
+        decode-expr-record
+          bind reader, reader
+          bind record, record
+          bind line-number, line-number
+    case json-has-key(record, 'axiom')
+      append-declaration-group
+        bind reader, reader
+        bind kind-tag, 'axiom'
+        bind raw-payload, get-field(record, 'axiom')
+        bind line-number, line-number
+    case json-has-key(record, 'def')
+      append-declaration-group
+        bind reader, reader
+        bind kind-tag, 'def'
+        bind raw-payload, get-field(record, 'def')
+        bind line-number, line-number
+    case json-has-key(record, 'opaque')
+      append-declaration-group
+        bind reader, reader
+        bind kind-tag, 'opaque'
+        bind raw-payload, get-field(record, 'opaque')
+        bind line-number, line-number
+    case json-has-key(record, 'thm')
+      append-declaration-group
+        bind reader, reader
+        bind kind-tag, 'thm'
+        bind raw-payload, get-field(record, 'thm')
+        bind line-number, line-number
+    case json-has-key(record, 'quot')
+      append-declaration-group
+        bind reader, reader
+        bind kind-tag, 'quot'
+        bind raw-payload, get-field(record, 'quot')
+        bind line-number, line-number
+    case json-has-key(record, 'inductive')
+      firm payload
+        read-required-object
+          bind parent, record
+          bind field-name, 'inductive'
+          bind line-number, line-number
+
+      reader.decls.push
+        decode-inductive-record
+          bind reader, reader
+          bind payload, payload
+          bind line-number, line-number
+    case json-has-key(record, 'ctor')
+      append-declaration-group
+        bind reader, reader
+        bind kind-tag, 'ctor'
+        bind raw-payload, get-field(record, 'ctor')
+        bind line-number, line-number
+    case json-has-key(record, 'rec')
+      append-declaration-group
+        bind reader, reader
+        bind kind-tag, 'rec'
+        bind raw-payload, get-field(record, 'rec')
+        bind line-number, line-number
+    miss
+      raise-lean-ndjson-invalid
+        bind line-number, line-number
+        bind field-name, 'record'
+        bind reason, 'unrecognized lean4export NDJSON record type'
+
+  back
+    make lean-ndjson-reader
+      bind provenance, reader.provenance
+      bind names, reader.names
+      bind levels, reader.levels
+      bind exprs, reader.exprs
+      bind decls, reader.decls
+      bind name-count, reader.name-count
+      bind level-count, reader.level-count
+      bind expr-count, reader.expr-count
+      bind line-count, line-number
+
+# Finalize a `lean-ndjson-reader` into an immutable
+# `lean-export-env`.
+task finish-lean-ndjson-reader
+  take reader, like lean-ndjson-reader
+  like lean-export-env
+
+  back
+    make lean-export-env
+      bind provenance, reader.provenance
+      bind names, reader.names
+      bind levels, reader.levels
+      bind exprs, reader.exprs
+      bind decls, reader.decls
+      bind name-count, reader.name-count
+      bind level-count, reader.level-count
+      bind expr-count, reader.expr-count
+
+# Read a complete `lean4export` NDJSON string with explicit
+# starting provenance metadata.
+task read-lean-ndjson-with-provenance
+  take ndjson-source, like text
+  take initial-provenance, like lean-provenance
+  like lean-export-env
+
+  flex reader, make-lean-ndjson-reader(initial-provenance)
+  firm source-lines, lines(ndjson-source)
+
+  walk source-lines
+    take line-text
+
+    save reader, feed-lean-ndjson-line(reader, line-text)
+
+  back finish-lean-ndjson-reader(reader)
+
+# Read a complete `lean4export` NDJSON string into a verified
+# `lean-export-env`.
+task read-lean-ndjson
+  take ndjson-source, like text
+  like lean-export-env
+
+  back read-lean-ndjson-with-provenance(ndjson-source, empty-lean-provenance())
+
+# ---- Table Resolution Helpers ----
+
+# Resolve a hash-consed Lean Name identifier to its verbatim
+# dotted string (for example `'Nat.add_succ'` or `''` for
+# anonymous). Uses an explicit depth bound to stay O(depth).
+task resolve-lean-name-text
+  take environment, like lean-export-env
+  take name-index, like number
+  like text
+
+  flex segments, like list, like text
+    make list
+
+  flex cursor, name-index
+  flex steps, 0
+  flex reached-anonymous, false
+
+  walk case, and(not(reached-anonymous), is-below(steps, 128))
+    fork
+      case environment.names.has('{cursor}')
+        firm node, environment.names.get('{cursor}')
+
+        sift node
+          case lean-name-anonymous
+            save reached-anonymous, true
+          case lean-name-string
+            take prefix-index
+            take label
+
+            segments.push(label)
+            save cursor, prefix-index
+          case lean-name-number
+            take prefix-index
+            take ordinal
+
+            segments.push('{ordinal}')
+            save cursor, prefix-index
+      miss
+        save reached-anonymous, true
+
+    save steps, add(steps, 1)
+
+  case is-equal(segments.length, 0)
+    back ''
+
+  flex ordered, like list, like text
+    make list
+
+  flex reverse-index, subtract(segments.length, 1)
+
+  walk case, is-minimum(reverse-index, 0)
+    ordered.push(segments.get(reverse-index))
+    save reverse-index, subtract(reverse-index, 1)
+
+  back ordered.join('.')
+
+# Resolve a hash-consed Lean universe level identifier to a
+# human-readable string (`'0'`, `'u'`, `'u + 1'`, `'max u v'`).
+task resolve-lean-level-text-bounded
+  mark private
+  take environment, like lean-export-env
+  take level-index, like number
+  take remaining-depth, like number
+  like text
+
+  case is-maximum(remaining-depth, 0)
+    back 'u'
+
+  case not(environment.levels.has('{level-index}'))
+    back 'u'
+
+  firm level-node, environment.levels.get('{level-index}')
+  firm next-depth, subtract(remaining-depth, 1)
+
+  sift level-node
+    case lean-level-zero
+      back '0'
+    case lean-level-parameter
+      take name-index
+
+      back resolve-lean-name-text(environment, name-index)
+    case lean-level-successor
+      take inner-index
+
+      firm inner
+        resolve-lean-level-text-bounded
+          bind environment, environment
+          bind level-index, inner-index
+          bind remaining-depth, next-depth
+
+      case is-equal(inner, '0')
+        back '1'
+
+      case is-equal(inner, '1')
+        back '2'
+
+      back '({inner} + 1)'
+    case lean-level-maximum
+      take left-index
+      take right-index
+
+      firm left-text
+        resolve-lean-level-text-bounded
+          bind environment, environment
+          bind level-index, left-index
+          bind remaining-depth, next-depth
+
+      firm right-text
+        resolve-lean-level-text-bounded
+          bind environment, environment
+          bind level-index, right-index
+          bind remaining-depth, next-depth
+
+      back 'max {left-text} {right-text}'
+    case lean-level-impredicative-maximum
+      take left-index
+      take right-index
+
+      firm left-text
+        resolve-lean-level-text-bounded
+          bind environment, environment
+          bind level-index, left-index
+          bind remaining-depth, next-depth
+
+      firm right-text
+        resolve-lean-level-text-bounded
+          bind environment, environment
+          bind level-index, right-index
+          bind remaining-depth, next-depth
+
+      back 'imax {left-text} {right-text}'
+
+# Format a hash-consed universe level into readable text.
+task resolve-lean-level-text
+  take environment, like lean-export-env
+  take level-index, like number
+  like text
+
+  back
+    resolve-lean-level-text-bounded
+      bind environment, environment
+      bind level-index, level-index
+      bind remaining-depth, 64

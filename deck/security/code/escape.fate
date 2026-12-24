@@ -1,0 +1,145 @@
+# Context-aware output encoding and URL validation to eliminate
+# script injection (XSS), `</script>` JSON breakout, attribute
+# breakout, and `javascript:`/`data:` URL smuggling across all
+# Term web apps and SSR templates.
+mark stable
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find length, name bytes-length
+  find byte-at-or
+  find slice, name bytes-slice
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find replace-all
+  find starts-with
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find from-runes
+
+# Escape untrusted text for safe insertion into HTML element
+# bodies or quoted HTML attributes (`&`, `<`, `>`, `"`, `'`, `` ` ``).
+task escape-html-strict
+  take input, like text
+  like text
+
+  flex out, replace-all(input, '&', '&amp;')
+  save out, replace-all(out, '<', '&lt;')
+  save out, replace-all(out, '>', '&gt;')
+  save out, replace-all(out, '"', '&quot;')
+  save out, replace-all(out, '\'', '&#39;')
+  save out, replace-all(out, '`', '&#96;')
+  back out
+
+# Safely encode a serialized JSON string for inline `<script>`
+# embedding so `</script>`, `<!--`, `-->`, and JS line separators
+# can NEVER break out of a `<script>` tag.
+task escape-script-json
+  take json-text, like text
+  like text
+
+  flex line-sep-codes, make list
+  line-sep-codes.push(8232)
+  firm line-sep, from-runes(line-sep-codes)
+
+  flex para-sep-codes, make list
+  para-sep-codes.push(8233)
+  firm para-sep, from-runes(para-sep-codes)
+
+  flex out, replace-all(json-text, '<', '\\u003c')
+  save out, replace-all(out, '>', '\\u003e')
+  save out, replace-all(out, '&', '\\u0026')
+  save out, replace-all(out, line-sep, '\\u2028')
+  save out, replace-all(out, para-sep, '\\u2029')
+  back out
+
+# Strip ASCII control characters and whitespace from the leading
+# scheme window of a URL before scheme inspection so obfuscations
+# like `\tjava\nscript:` are neutralized in O(1) bounded work
+# (at most 16 non-control bytes are needed to decide any scheme).
+task normalize-url-for-scheme-check, mark private
+  take raw-url, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(raw-url)
+  firm total, bytes-length(raw-bytes)
+  flex pieces, like list, like text
+    make list
+
+  flex span-start, 0
+  flex position, 0
+  flex kept-bytes, 0
+
+  walk case, and(is-below(position, total), is-below(kept-bytes, 16))
+    firm code, byte-at-or(raw-bytes, position, 0)
+    firm is-skipped, or(is-maximum(code, 32), is-equal(code, 127))
+
+    fork
+      case is-skipped
+        case is-below(span-start, position)
+          pieces.push(bytes-to-text(bytes-slice(raw-bytes, span-start, position)))
+
+        save span-start, add(position, 1)
+      miss
+        save kept-bytes, add(kept-bytes, 1)
+
+    save position, add(position, 1)
+
+  case is-below(span-start, position)
+    pieces.push(bytes-to-text(bytes-slice(raw-bytes, span-start, position)))
+
+  back to-lower-case(pieces.join(''))
+
+# Return `true` only when `raw-url` is a safe navigation or
+# resource URL (`https:`, `http:`, `mailto:`, `#fragment`, or
+# single-slash relative path `/...`, rejecting `javascript:`,
+# `vbscript:`, `data:`, protocol-relative `//`, and control-char
+# obfuscation).
+task is-safe-href-url
+  take raw-url, like text
+  like boolean
+
+  firm trimmed, trim(raw-url)
+
+  case is-absent(trimmed)
+    back false
+
+  firm normalized, normalize-url-for-scheme-check(trimmed)
+
+  case starts-with(normalized, '//')
+    back false
+
+  case starts-with(normalized, 'https://')
+    back true
+
+  case starts-with(normalized, 'http://')
+    back true
+
+  case starts-with(normalized, 'mailto:')
+    back true
+
+  case starts-with(normalized, '/')
+    back true
+
+  case starts-with(normalized, '#')
+    back true
+
+  back false
+
+# Return `raw-url` when safe or `fallback` (`'#'`) when unsafe.
+task safe-href-url
+  take raw-url, like text
+  take fallback, like text
+    fall '#'
+  like text
+
+  case is-safe-href-url(raw-url)
+    back trim(raw-url)
+
+  back fallback

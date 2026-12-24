@@ -1,0 +1,1212 @@
+# Redis and Valkey connection URL builder, RESP wire command
+# encoder, and deterministic in-memory store with injectable
+# clock and TTL expiration.
+mark stable
+
+load @fate/base/bytes
+  find from-text
+  find length, name byte-length
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find get
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find index-of
+  find rune-count
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+
+load @fate/base/text-builder
+  find make-text-builder
+
+load @fate/base/json
+  find as-boolean
+  find as-text
+  find get-field
+  find parse
+
+load ./wire
+  find host-redis-send-resp2
+
+# Connection parameters for a Redis or Valkey server.
+form redis-connection
+  link host, like text
+    fall '127.0.0.1'
+  link port, like number
+    fall 6379
+  link username, like text
+    fall ''
+  link password, like text
+    fall ''
+  link database-index, like number
+    fall 0
+  link use-tls, like boolean
+    fall false
+
+# Format a `redis-connection` as a standard `redis://` or
+# `rediss://` connection URL.
+task build-redis-url
+  take connection, like redis-connection
+  like text
+
+  flex scheme, 'redis://'
+
+  case connection.use-tls
+    save scheme, 'rediss://'
+
+  flex credentials, ''
+
+  fork
+    case
+      and
+        is-present(connection.username)
+        is-present(connection.password)
+
+      save credentials, '{connection.username}:{connection.password}@'
+    case is-present(connection.password)
+      save credentials, ':{connection.password}@'
+    case is-present(connection.username)
+      save credentials, '{connection.username}@'
+
+  firm host-part, '{connection.host}:{connection.port}'
+  back '{scheme}{credentials}{host-part}/{connection.database-index}'
+
+# Ordered RESP command argument array.
+form redis-command
+  link arguments, like list, like text
+
+# Build a `redis-command` from 2 arguments.
+task make-command-2, mark private
+  take first, like text
+  take second, like text
+  like redis-command
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push(first)
+  arguments.push(second)
+
+  back make redis-command, bind arguments, arguments
+
+# Build a `redis-command` from 3 arguments.
+task make-command-3, mark private
+  take first, like text
+  take second, like text
+  take third, like text
+  like redis-command
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push(first)
+  arguments.push(second)
+  arguments.push(third)
+
+  back make redis-command, bind arguments, arguments
+
+# Build a `redis-command` from 4 arguments.
+task make-command-4, mark private
+  take first, like text
+  take second, like text
+  take third, like text
+  take fourth, like text
+  like redis-command
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push(first)
+  arguments.push(second)
+  arguments.push(third)
+  arguments.push(fourth)
+
+  back make redis-command, bind arguments, arguments
+
+# Build a `redis-command` from 5 arguments.
+task make-command-5, mark private
+  take first, like text
+  take second, like text
+  take third, like text
+  take fourth, like text
+  take fifth, like text
+  like redis-command
+
+  flex arguments, like list, like text
+    make list
+
+  arguments.push(first)
+  arguments.push(second)
+  arguments.push(third)
+  arguments.push(fourth)
+  arguments.push(fifth)
+
+  back make redis-command, bind arguments, arguments
+
+# Parse a `redis://` or `rediss://` URL into a `redis-connection`.
+task parse-redis-url
+  take url, like text
+  like redis-connection
+
+  flex use-tls, false
+  flex rest, url
+  firm lowered, to-lower-case(url)
+
+  fork
+    case starts-with(lowered, 'rediss://')
+      save use-tls, true
+      save rest, substring(url, 9, rune-count(url))
+    case starts-with(lowered, 'redis://')
+      save rest, substring(url, 8, rune-count(url))
+
+  flex database-index, 0
+  firm slash-at, index-of(rest, '/')
+
+  case is-minimum(slash-at, 0)
+    firm db-part, substring(rest, add(slash-at, 1), rune-count(rest))
+    save database-index, decode-integer-text(db-part)
+    save rest, substring(rest, 0, slash-at)
+
+  flex username, ''
+  flex password, ''
+  firm at-index, index-of(rest, '@')
+
+  case is-minimum(at-index, 0)
+    firm auth-part, substring(rest, 0, at-index)
+    save rest, substring(rest, add(at-index, 1), rune-count(rest))
+    firm colon-at, index-of(auth-part, ':')
+
+    fork
+      case is-minimum(colon-at, 0)
+        save username, substring(auth-part, 0, colon-at)
+        save password, substring(auth-part, add(colon-at, 1), rune-count(auth-part))
+      miss
+        save password, auth-part
+
+  flex host, '127.0.0.1'
+  flex port, 6379
+  firm port-colon, index-of(rest, ':')
+
+  fork
+    case is-minimum(port-colon, 0)
+      firm host-piece, substring(rest, 0, port-colon)
+      firm port-piece, substring(rest, add(port-colon, 1), rune-count(rest))
+      case is-present(host-piece)
+        save host, host-piece
+      firm parsed-port, decode-integer-text(port-piece)
+      case is-above(parsed-port, 0)
+        save port, parsed-port
+    miss
+      case is-present(rest)
+        save host, rest
+
+  back
+    make redis-connection
+      bind host, host
+      bind port, port
+      bind username, username
+      bind password, password
+      bind database-index, database-index
+      bind use-tls, use-tls
+
+# Build an `AUTH <password>` or `AUTH <username> <password>` RESP
+# command.
+task redis-auth
+  take username, like text
+  take password, like text
+  like redis-command
+
+  case is-present(username)
+    back
+      make-command-3
+        bind first, 'AUTH'
+        bind second, username
+        bind third, password
+
+  back make-command-2('AUTH', password)
+
+# Build a `SELECT <database-index>` RESP command.
+task redis-select
+  take database-index, like number
+  like redis-command
+
+  back make-command-2('SELECT', '{database-index}')
+
+# Encode the RESP2 `AUTH` handshake command for `connection`, or
+# `''` when no credentials are configured.
+task encode-redis-handshake-auth
+  take connection, like redis-connection
+  like text
+
+  firm has-auth
+    or
+      is-present(connection.password)
+      is-present(connection.username)
+
+  case has-auth
+    back encode-resp-command(redis-auth(connection.username, connection.password))
+
+  back ''
+
+# Encode the RESP2 `SELECT <db>` handshake command for
+# `connection`, or `''` when targeting database 0.
+task encode-redis-handshake-select
+  take connection, like redis-connection
+  like text
+
+  case is-above(connection.database-index, 0)
+    back encode-resp-command(redis-select(connection.database-index))
+
+  back ''
+
+# Build a `GET <key>` RESP command.
+task redis-get
+  take key, like text
+  like redis-command
+
+  back make-command-2('GET', key)
+
+# Build a `SET <key> <value>` RESP command.
+task redis-set
+  take key, like text
+  take value, like text
+  like redis-command
+
+  back
+    make-command-3
+      bind first, 'SET'
+      bind second, key
+      bind third, value
+
+# Build a `SETEX <key> <seconds> <value>` RESP command.
+task redis-set-ex
+  take key, like text
+  take seconds, like number
+  take value, like text
+  like redis-command
+
+  back
+    make-command-4
+      bind first, 'SETEX'
+      bind second, key
+      bind third, '{seconds}'
+      bind fourth, value
+
+# Build a `DEL <key>` RESP command.
+task redis-delete
+  take key, like text
+  like redis-command
+
+  back make-command-2('DEL', key)
+
+# Build an `INCR <key>` or `INCRBY <key> <amount>` RESP command.
+task redis-increment
+  take key, like text
+  take amount, like number
+    fall 1
+  like redis-command
+
+  case is-equal(amount, 1)
+    back make-command-2('INCR', key)
+
+  back
+    make-command-3
+      bind first, 'INCRBY'
+      bind second, key
+      bind third, '{amount}'
+
+# Build an `EXPIRE <key> <seconds>` RESP command.
+task redis-expire
+  take key, like text
+  take seconds, like number
+  like redis-command
+
+  back
+    make-command-3
+      bind first, 'EXPIRE'
+      bind second, key
+      bind third, '{seconds}'
+
+# Build an `HGET <key> <field>` RESP command.
+task redis-hash-get
+  take key, like text
+  take field, like text
+  like redis-command
+
+  back
+    make-command-3
+      bind first, 'HGET'
+      bind second, key
+      bind third, field
+
+# Build an `HSET <key> <field> <value>` RESP command.
+task redis-hash-set
+  take key, like text
+  take field, like text
+  take value, like text
+  like redis-command
+
+  back
+    make-command-4
+      bind first, 'HSET'
+      bind second, key
+      bind third, field
+      bind fourth, value
+
+# Build an `RPUSH <key> <value>` RESP command.
+task redis-list-push
+  take key, like text
+  take value, like text
+  like redis-command
+
+  back
+    make-command-3
+      bind first, 'RPUSH'
+      bind second, key
+      bind third, value
+
+# Build an `LPOP <key>` RESP command.
+task redis-list-pop
+  take key, like text
+  like redis-command
+
+  back make-command-2('LPOP', key)
+
+# Build a `PUBLISH <channel> <message>` RESP command.
+task redis-publish
+  take channel, like text
+  take message, like text
+  like redis-command
+
+  back
+    make-command-3
+      bind first, 'PUBLISH'
+      bind second, channel
+      bind third, message
+
+# Build an `XADD <stream> <entry-id> <field> <value>` RESP
+# command.
+task redis-stream-add
+  take stream, like text
+  take entry-id, like text
+  take field, like text
+  take value, like text
+  like redis-command
+
+  back
+    make-command-5
+      bind first, 'XADD'
+      bind second, stream
+      bind third, entry-id
+      bind fourth, field
+      bind fifth, value
+
+# Encode a `redis-command` as a standard RESP2 bulk-string array
+# (`*N\r\n$L\r\n...\r\n`) using UTF-8 byte lengths in O(N) time.
+task encode-resp-command
+  take command, like redis-command
+  like text
+
+  firm crlf, '\r\n'
+  firm builder, make-text-builder()
+
+  builder.append('*{command.arguments.length}{crlf}')
+
+  walk command.arguments
+    take item
+    firm octets, from-text(item)
+    firm octet-count, byte-length(octets)
+    builder.append('${octet-count}{crlf}{item}{crlf}')
+
+  back builder.finish()
+
+# Typed reply envelope returned by `send-redis-command`.
+form redis-reply
+  link ok, like boolean
+  link value, like text
+  link error-message, like text
+
+# Parsed RESP2 frame offset cursor used by pure-Term RESP2 decoding.
+form resp2-step, mark hide
+  link ok, like boolean
+  link value, like text
+  link error-message, like text
+  link is-null, like boolean
+  link is-json-raw, like boolean
+  link next-offset, like number
+
+# Escape a text value as a JSON string literal for RESP2 array
+# element serialization matching Node and Rust wire output.
+task escape-resp2-json-text, mark private
+  take source, like text
+  like text
+
+  firm builder, make-text-builder()
+  builder.append('"')
+  firm pieces, split(source, '')
+
+  walk pieces
+    take ch
+
+    sift ch
+      case '"'
+        builder.append('\\"')
+      case '\\'
+        builder.append('\\\\')
+      case '\r'
+        builder.append('\\r')
+      case '\n'
+        builder.append('\\n')
+      case '\t'
+        builder.append('\\t')
+      miss
+        builder.append(ch)
+
+  builder.append('"')
+  back builder.finish()
+
+# Decode one complete RESP2 frame (`+`, `-`, `:`, `$`, `*`)
+# starting at `offset` in `raw`.
+task decode-resp2-at
+  mark private
+  mark roam
+  take raw, like text
+  take offset, like number
+  like resp2-step
+
+  firm total, rune-count(raw)
+  firm rest, substring(raw, offset, total)
+  firm crlf, '\r\n'
+  firm line-end, index-of(rest, crlf)
+
+  case is-below(line-end, 0)
+    back
+      make resp2-step
+        bind ok, false
+        bind value, ''
+        bind error-message, 'incomplete RESP2 frame'
+        bind is-null, false
+        bind is-json-raw, false
+        bind next-offset, total
+
+  firm prefix, substring(rest, 0, 1)
+  firm header, substring(rest, 1, line-end)
+  firm after-header, add(offset, add(line-end, 2))
+
+  sift prefix
+    case '+'
+      back
+        make resp2-step
+          bind ok, true
+          bind value, header
+          bind error-message, ''
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, after-header
+
+    case ':'
+      back
+        make resp2-step
+          bind ok, true
+          bind value, header
+          bind error-message, ''
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, after-header
+
+    case '-'
+      back
+        make resp2-step
+          bind ok, false
+          bind value, ''
+          bind error-message, header
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, after-header
+
+    case '$'
+      firm bulk-length, decode-integer-text(header)
+
+      case is-below(bulk-length, 0)
+        back
+          make resp2-step
+            bind ok, true
+            bind value, ''
+            bind error-message, ''
+            bind is-null, true
+            bind is-json-raw, false
+            bind next-offset, after-header
+
+      firm payload-end, add(after-header, bulk-length)
+      firm frame-end, add(payload-end, 2)
+
+      case is-above(frame-end, total)
+        back
+          make resp2-step
+            bind ok, false
+            bind value, ''
+            bind error-message, 'truncated RESP2 bulk string'
+            bind is-null, false
+            bind is-json-raw, false
+            bind next-offset, total
+
+      back
+        make resp2-step
+          bind ok, true
+          bind value, substring(raw, after-header, payload-end)
+          bind error-message, ''
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, frame-end
+
+    case '*'
+      firm count, decode-integer-text(header)
+
+      case is-below(count, 0)
+        back
+          make resp2-step
+            bind ok, true
+            bind value, ''
+            bind error-message, ''
+            bind is-null, true
+            bind is-json-raw, false
+            bind next-offset, after-header
+
+      firm builder, make-text-builder()
+      builder.append('[')
+      flex cursor, after-header
+      flex index, 0
+
+      walk case, is-below(index, count)
+        case is-above(index, 0)
+          builder.append(',')
+
+        firm elem, decode-resp2-at(raw, cursor)
+
+        fork
+          case elem.is-null
+            builder.append('null')
+          case not(elem.ok)
+            firm err-json, escape-resp2-json-text(elem.error-message)
+            builder.append('\{"error":{err-json}\}')
+          case elem.is-json-raw
+            builder.append(elem.value)
+          miss
+            builder.append(escape-resp2-json-text(elem.value))
+
+        save cursor, elem.next-offset
+        save index, add(index, 1)
+
+      builder.append(']')
+
+      back
+        make resp2-step
+          bind ok, true
+          bind value, builder.finish()
+          bind error-message, ''
+          bind is-null, false
+          bind is-json-raw, true
+          bind next-offset, cursor
+
+    miss
+      back
+        make resp2-step
+          bind ok, false
+          bind value, ''
+          bind error-message, 'unexpected RESP2 prefix: {prefix}'
+          bind is-null, false
+          bind is-json-raw, false
+          bind next-offset, after-header
+
+# Decode a raw RESP2 wire reply frame (`+`, `-`, `:`, `$`, `*`)
+# into a typed `redis-reply`. Array replies serialize as JSON
+# arrays matching the Node and Rust wire transports.
+task decode-resp2-reply, mark roam
+  take raw, like text
+  like redis-reply
+
+  firm step, decode-resp2-at(raw, 0)
+
+  back
+    make redis-reply
+      bind ok, step.ok
+      bind value, step.value
+      bind error-message, step.error-message
+
+# Send a `redis-command` to a live Redis or Valkey server over
+# RESP2 TCP/TLS (performing `AUTH` and `SELECT` handshakes when
+# configured) and return a typed `redis-reply`.
+task send-redis-command
+  mark async
+  mark roam
+  take connection, like redis-connection
+  take command, like redis-command
+  take timeout-milliseconds, like number
+    fall 5000
+  like redis-reply
+
+  firm wire, encode-resp-command(command)
+  firm auth-wire, encode-redis-handshake-auth(connection)
+  firm select-wire, encode-redis-handshake-select(connection)
+  firm raw
+    host-redis-send-resp2
+      bind host, connection.host
+      bind port, connection.port
+      bind use-tls, connection.use-tls
+      bind wire-payload, wire
+      bind timeout-milliseconds, timeout-milliseconds
+      bind database-index, connection.database-index
+      bind auth-wire, auth-wire
+      bind select-wire, select-wire
+      wait true
+  firm parsed, parse(raw)
+  firm ok-flag, as-boolean(get-field(parsed, 'ok'))
+
+  case ok-flag
+    back
+      make redis-reply
+        bind ok, true
+        bind value, as-text(get-field(parsed, 'value'))
+        bind error-message, ''
+
+  back
+    make redis-reply
+      bind ok, false
+      bind value, ''
+      bind error-message, as-text(get-field(parsed, 'error'))
+
+# Map a single ASCII decimal digit string to its integer value,
+# returning `-1` for any non-digit.
+task decimal-digit-value, mark private
+  take symbol, like text
+  like number
+
+  sift symbol
+    case '0'
+      back 0
+    case '1'
+      back 1
+    case '2'
+      back 2
+    case '3'
+      back 3
+    case '4'
+      back 4
+    case '5'
+      back 5
+    case '6'
+      back 6
+    case '7'
+      back 7
+    case '8'
+      back 8
+    case '9'
+      back 9
+    miss back -1
+
+# Decode a base-10 integer string into a number, falling back to
+# `0` for empty or non-numeric strings.
+task decode-integer-text, mark private
+  take input, like text
+  like number
+
+  case is-absent(input)
+    back 0
+
+  firm pieces, split(input, '')
+
+  flex negative, false
+  flex started, false
+  flex seen-digit, false
+  flex result, 0
+
+  walk pieces
+    take piece
+
+    fork
+      case started
+        firm digit, decimal-digit-value(piece)
+
+        case is-below(digit, 0)
+          back 0
+
+        save seen-digit, true
+        save result, add(multiply(result, 10), digit)
+      miss
+        save started, true
+
+        fork
+          case is-equal(piece, '-')
+            save negative, true
+          case is-equal(piece, '+')
+            save negative, false
+          miss
+            firm digit, decimal-digit-value(piece)
+
+            case is-below(digit, 0)
+              back 0
+
+            save seen-digit, true
+            save result, digit
+
+  case not(seen-digit)
+    back 0
+  case negative
+    back subtract(0, result)
+
+  back result
+
+# Deterministic in-memory Redis/Valkey store with injectable
+# clock (`now-seconds`) and per-key TTL expiration across
+# strings, hashes, and lists.
+form redis-store, mark shared
+  link now-seconds, like number
+  link strings
+    like hash
+      like text
+      like text
+  link expirations
+    like hash
+      like text
+      like number
+  link hashes
+    like hash
+      like text
+      like hash
+        like text
+        like text
+  link lists
+    like hash
+      like text
+      like list, like text
+  link list-heads
+    like hash
+      like text
+      like number
+    fall make hash
+
+  # Set the deterministic store clock to `seconds`.
+  task set-clock
+    take self
+    take seconds, like number
+
+    save self.now-seconds, seconds
+
+  # Advance the deterministic store clock by `delta-seconds`.
+  task advance-clock
+    take self
+    take delta-seconds, like number
+
+    save self.now-seconds, add(self.now-seconds, delta-seconds)
+
+  # Purge `key` if its expiration timestamp has elapsed.
+  task prune-if-expired, mark private
+    take self
+    take key, like text
+    like boolean
+
+    case not(self.expirations.has(key))
+      back false
+
+    firm expires-at, self.expirations.get(key)
+
+    case is-minimum(self.now-seconds, expires-at)
+      self.strings.delete(key)
+      self.hashes.delete(key)
+      self.lists.delete(key)
+      self.list-heads.delete(key)
+      self.expirations.delete(key)
+
+      back true
+
+    back false
+
+  # Store a string value under `key` with an optional TTL in
+  # seconds. Passing `ttl-seconds` of `0` or less persists the
+  # key without expiration.
+  task set-key
+    take self
+    take key, like text
+    take value, like text
+    take ttl-seconds, like number
+      fall 0
+
+    self.hashes.delete(key)
+    self.lists.delete(key)
+    self.list-heads.delete(key)
+    self.strings.set(key, value)
+
+    fork
+      case is-above(ttl-seconds, 0)
+        self.expirations.set(key, add(self.now-seconds, ttl-seconds))
+      miss
+        self.expirations.delete(key)
+
+  # Read a string value under `key`, returning `none` if absent
+  # or expired.
+  task get-key
+    take self
+    take key, like text
+    like maybe, like text
+
+    case self.prune-if-expired(key)
+      back make none
+    case self.strings.has(key)
+      back make some, bind value, self.strings.get(key)
+
+    back make none
+
+  # Delete `key` across string, hash, and list namespaces.
+  # Returns `true` when an active key was removed.
+  task delete-key
+    take self
+    take key, like text
+    like boolean
+
+    case self.prune-if-expired(key)
+      back false
+
+    firm existed
+      or
+        self.strings.has(key)
+        self.hashes.has(key)
+        self.lists.has(key)
+
+    self.strings.delete(key)
+    self.hashes.delete(key)
+    self.lists.delete(key)
+    self.list-heads.delete(key)
+    self.expirations.delete(key)
+
+    back existed
+
+  # Rename an active key (preserving string, hash, list, and
+  # TTL). Returns `true` when `from-key` existed.
+  task rename-key
+    take self
+    take from-key, like text
+    take to-key, like text
+    like boolean
+
+    case self.prune-if-expired(from-key)
+      back false
+    case is-equal(from-key, to-key)
+      back
+        or
+          self.strings.has(from-key)
+          self.hashes.has(from-key)
+          self.lists.has(from-key)
+
+    flex moved, false
+    flex had-expiration, false
+    flex expires-at, 0
+
+    case self.expirations.has(from-key)
+      save had-expiration, true
+      save expires-at, self.expirations.get(from-key)
+
+    fork
+      case self.strings.has(from-key)
+        firm value, self.strings.get(from-key)
+
+        self.delete-key(to-key)
+        self.strings.set(to-key, value)
+        self.strings.delete(from-key)
+
+        save moved, true
+      case self.hashes.has(from-key)
+        firm bucket, self.hashes.get(from-key)
+
+        self.delete-key(to-key)
+        self.hashes.set(to-key, bucket)
+        self.hashes.delete(from-key)
+
+        save moved, true
+      case self.lists.has(from-key)
+        firm items, self.lists.get(from-key)
+        flex head-offset, 0
+
+        case self.list-heads.has(from-key)
+          save head-offset, self.list-heads.get(from-key)
+
+        self.delete-key(to-key)
+        self.lists.set(to-key, items)
+        self.lists.delete(from-key)
+        self.list-heads.delete(from-key)
+
+        case is-above(head-offset, 0)
+          self.list-heads.set(to-key, head-offset)
+
+        save moved, true
+
+    self.expirations.delete(from-key)
+
+    case and(moved, had-expiration)
+      self.expirations.set(to-key, expires-at)
+
+    back moved
+
+  # Atomically increment an integer string stored at `key` by
+  # `amount` (default `1`), initializing absent keys to `0`.
+  task increment-key
+    take self
+    take key, like text
+    take amount, like number
+      fall 1
+    like number
+
+    self.prune-if-expired(key)
+
+    flex current, 0
+
+    case self.strings.has(key)
+      save current, decode-integer-text(self.strings.get(key))
+
+    firm next, add(current, amount)
+
+    self.strings.set(key, '{next}')
+    back next
+
+  # Set `field` to `value` inside the hash stored at `key`.
+  task hash-set
+    take self
+    take key, like text
+    take field, like text
+    take value, like text
+
+    self.prune-if-expired(key)
+    self.strings.delete(key)
+    self.lists.delete(key)
+    self.list-heads.delete(key)
+
+    case not(self.hashes.has(key))
+      flex fresh
+        like hash
+          like text
+          like text
+        make hash
+
+      self.hashes.set(key, fresh)
+
+    firm bucket, self.hashes.get(key)
+
+    bucket.set(field, value)
+
+  # Read `field` from the hash stored at `key`.
+  task hash-get
+    take self
+    take key, like text
+    take field, like text
+    like maybe, like text
+
+    case self.prune-if-expired(key)
+      back make none
+    case not(self.hashes.has(key))
+      back make none
+
+    firm bucket, self.hashes.get(key)
+
+    case bucket.has(field)
+      back make some, bind value, bucket.get(field)
+
+    back make none
+
+  # Delete `field` from the hash stored at `key`. Removes the
+  # hash key itself when the last field is deleted.
+  task hash-delete
+    take self
+    take key, like text
+    take field, like text
+    like boolean
+
+    case self.prune-if-expired(key)
+      back false
+    case not(self.hashes.has(key))
+      back false
+
+    firm bucket, self.hashes.get(key)
+
+    case not(bucket.has(field))
+      back false
+
+    bucket.delete(field)
+
+    case is-equal(bucket.size, 0)
+      self.hashes.delete(key)
+      self.expirations.delete(key)
+
+    back true
+
+  # Return all field names in insertion order for the hash at
+  # `key`.
+  task hash-keys
+    take self
+    take key, like text
+    like list, like text
+
+    flex empty, like list, like text
+      make list
+
+    case self.prune-if-expired(key)
+      back empty
+    case not(self.hashes.has(key))
+      back empty
+
+    firm bucket, self.hashes.get(key)
+    back bucket.keys()
+
+  # Push `value` onto the tail of the list at `key` and return
+  # the new active list length.
+  task list-push
+    take self
+    take key, like text
+    take value, like text
+    like number
+
+    self.prune-if-expired(key)
+    self.strings.delete(key)
+    self.hashes.delete(key)
+
+    case not(self.lists.has(key))
+      flex fresh, like list, like text
+        make list
+
+      self.lists.set(key, fresh)
+      self.list-heads.delete(key)
+
+    firm items, self.lists.get(key)
+
+    items.push(value)
+
+    flex head-offset, 0
+
+    case self.list-heads.has(key)
+      save head-offset, self.list-heads.get(key)
+
+    back subtract(items.length, head-offset)
+
+  # Pop and return the head element of the list at `key` (FIFO)
+  # in amortized O(1) time using a head cursor with periodic
+  # compaction.
+  task list-pop
+    take self
+    take key, like text
+    like maybe, like text
+
+    case self.prune-if-expired(key)
+      back make none
+    case not(self.lists.has(key))
+      back make none
+
+    firm items, self.lists.get(key)
+    flex head-offset, 0
+
+    case self.list-heads.has(key)
+      save head-offset, self.list-heads.get(key)
+
+    case is-minimum(head-offset, items.length)
+      self.lists.delete(key)
+      self.list-heads.delete(key)
+      self.expirations.delete(key)
+      back make none
+
+    firm head, get(items, head-offset)
+    firm next-offset, add(head-offset, 1)
+
+    fork
+      case is-minimum(next-offset, items.length)
+        self.lists.delete(key)
+        self.list-heads.delete(key)
+        self.expirations.delete(key)
+      miss
+        fork
+          case
+            and
+              is-minimum(next-offset, 64)
+              is-minimum(multiply(next-offset, 2), items.length)
+
+            flex compacted, like list, like text
+              make list
+            flex cursor, next-offset
+
+            walk case, is-below(cursor, items.length)
+              compacted.push(get(items, cursor))
+              save cursor, add(cursor, 1)
+
+            self.lists.set(key, compacted)
+            self.list-heads.delete(key)
+          miss
+            self.list-heads.set(key, next-offset)
+
+    back make some, bind value, head
+
+  # Return the number of active (non-expired) keys across
+  # strings, hashes, and lists.
+  task key-count
+    take self
+    like number
+
+    firm expiring-keys, self.expirations.keys()
+
+    walk expiring-keys
+      take key
+      self.prune-if-expired(key)
+
+    firm string-total, self.strings.size
+    firm hash-total, self.hashes.size
+    firm list-total, self.lists.size
+
+    back add(add(string-total, hash-total), list-total)
+
+# Construct a fresh deterministic in-memory `redis-store`
+# starting at `now-seconds` (default `0`).
+task make-redis-store
+  take now-seconds, like number
+    fall 0
+  like redis-store
+
+  flex strings
+    like hash
+      like text
+      like text
+    make hash
+  flex expirations
+    like hash
+      like text
+      like number
+    make hash
+  flex hashes
+    like hash
+      like text
+      like hash
+        like text
+        like text
+    make hash
+  flex lists
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex list-heads
+    like hash
+      like text
+      like number
+    make hash
+
+  back
+    make redis-store
+      bind now-seconds, now-seconds
+      bind strings, strings
+      bind expirations, expirations
+      bind hashes, hashes
+      bind lists, lists
+      bind list-heads, list-heads

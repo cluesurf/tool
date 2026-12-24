@@ -1,0 +1,414 @@
+# Automatic negative-control theorem perturber per
+# `note/project/term/math-port/pipeline.md` and `translation.md`.
+#
+# Every ported theorem receives a deterministic strictly
+# falsified sibling rule (`<name>-negative-control`) so the proof
+# kernel must refuse the perturbed statement. Supports five
+# deterministic perturbation strategies: relation flipping,
+# conclusion negation, hypothesis dropping, constant shifting,
+# and operand swapping.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find split
+
+load @fate/base/text/number
+  find parse-integer
+
+load @fate/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load ./ir
+  find empty-lean-axiom-mask
+  find format-lean-axiom-mask
+
+load ./translate
+  find term-form-output
+  find term-module-output
+  find term-parameter-output
+  find term-rule-output
+  find term-task-output
+
+# ---- Perturbation Strategy Types ----
+
+# Deterministic strategy for producing a falsified negative
+# control from a ported theorem.
+form lean-perturbation-strategy
+  case perturb-flip-relation
+  case perturb-negate-conclusion
+  case perturb-drop-hypothesis
+  case perturb-shift-constant
+  case perturb-swap-operands
+
+form perturbed-expression-result
+  link changed, like boolean
+  link text-value, like text
+
+# ---- Internal Deterministic Expression Perturbers ----
+
+# Flip the first top-level relational operator (`<=` -> `>`,
+# `>=` -> `<`, `!=` -> `=`, `<->` -> `!=`, `=` -> `!=`,
+# `<` -> `>=`, `>` -> `<=`).
+task try-flip-relation-operator
+  mark private
+  take expression-text, like text
+  like perturbed-expression-result
+
+  fork
+    case expression-text.includes(' <-> ')
+      back
+        make perturbed-expression-result
+          bind changed, true
+          bind text-value, expression-text.replace(' <-> ', ' != ')
+    case expression-text.includes(' <= ')
+      back
+        make perturbed-expression-result
+          bind changed, true
+          bind text-value, expression-text.replace(' <= ', ' > ')
+    case expression-text.includes(' >= ')
+      back
+        make perturbed-expression-result
+          bind changed, true
+          bind text-value, expression-text.replace(' >= ', ' < ')
+    case expression-text.includes(' != ')
+      back
+        make perturbed-expression-result
+          bind changed, true
+          bind text-value, expression-text.replace(' != ', ' = ')
+    case expression-text.includes(' = ')
+      back
+        make perturbed-expression-result
+          bind changed, true
+          bind text-value, expression-text.replace(' = ', ' != ')
+    case expression-text.includes(' < ')
+      back
+        make perturbed-expression-result
+          bind changed, true
+          bind text-value, expression-text.replace(' < ', ' >= ')
+    case expression-text.includes(' > ')
+      back
+        make perturbed-expression-result
+          bind changed, true
+          bind text-value, expression-text.replace(' > ', ' <= ')
+    miss
+      back
+        make perturbed-expression-result
+          bind changed, false
+          bind text-value, expression-text
+
+# Swap operands around a non-symmetric binary relation (`<`,
+# `<=`, `>`, `>=`, `->`).
+task try-swap-binary-operands
+  mark private
+  take expression-text, like text
+  like perturbed-expression-result
+
+  flex operator-token, ''
+
+  fork
+    case expression-text.includes(' <= ')
+      save operator-token, ' <= '
+    case expression-text.includes(' >= ')
+      save operator-token, ' >= '
+    case expression-text.includes(' -> ')
+      save operator-token, ' -> '
+    case expression-text.includes(' < ')
+      save operator-token, ' < '
+    case expression-text.includes(' > ')
+      save operator-token, ' > '
+    miss
+      save operator-token, ''
+
+  case is-equal(operator-token, '')
+    back
+      make perturbed-expression-result
+        bind changed, false
+        bind text-value, expression-text
+
+  firm halves, split(expression-text, operator-token)
+
+  case is-unequal(halves.length, 2)
+    back
+      make perturbed-expression-result
+        bind changed, false
+        bind text-value, expression-text
+
+  firm left-part, halves.get(0)
+  firm right-part, halves.get(1)
+
+  case is-equal(left-part, right-part)
+    back
+      make perturbed-expression-result
+        bind changed, false
+        bind text-value, expression-text
+
+  back
+    make perturbed-expression-result
+      bind changed, true
+      bind text-value, '{right-part}{operator-token}{left-part}'
+
+task is-digit-rune
+  mark private
+  take code, like number
+  like boolean
+
+  back and(is-minimum(code, 48), is-maximum(code, 57))
+
+task is-identifier-rune
+  mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 97), is-maximum(code, 122)
+      and is-minimum(code, 65), is-maximum(code, 90)
+      is-equal(code, 95)
+      is-equal(code, 45)
+
+# Increment the first standalone decimal constant in
+# `expression-text` by `1` (for example `0` -> `1`, `1` -> `2`),
+# leaving digits embedded inside identifiers (`x1`) untouched.
+task try-shift-numeric-constant
+  mark private
+  take expression-text, like text
+  like perturbed-expression-result
+
+  firm runes, to-runes(expression-text)
+  firm total, runes.length
+
+  flex pieces, like list, like text
+    make list
+
+  flex shifted, false
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, runes.get(index)
+
+    firm previous-is-identifier
+      and
+        is-above(index, 0)
+        is-identifier-rune(runes.get(subtract(index, 1)))
+
+    firm should-shift
+      and
+        not(shifted)
+        is-digit-rune(code)
+        not(previous-is-identifier)
+
+    case should-shift
+      flex digit-run, like list, like text
+        make list
+
+      flex cursor, index
+
+      walk case, and(is-below(cursor, total), is-digit-rune(runes.get(cursor)))
+        digit-run.push(rune-to-text(runes.get(cursor)))
+        save cursor, add(cursor, 1)
+
+      firm token, digit-run.join('')
+      firm incremented, add(parse-integer(token, 10), 1)
+
+      pieces.push('{incremented}')
+      save shifted, true
+      save index, cursor
+      turn next
+
+    pieces.push(rune-to-text(code))
+    save index, add(index, 1)
+
+  back
+    make perturbed-expression-result
+      bind changed, shifted
+      bind text-value, pieces.join('')
+
+# Negate a conclusion expression cleanly for both `math` and
+# native Term proposition forms.
+task negate-conclusion-text
+  mark private
+  take conclusion, like text
+  take conclusion-is-math, like boolean
+  like text
+
+  case conclusion-is-math
+    back 'not ({conclusion})'
+
+  back 'not({conclusion})'
+
+# Return all hypotheses except the last one.
+task drop-last-hypothesis
+  mark private
+  take hypotheses, like list, like term-parameter-output
+  like list, like term-parameter-output
+
+  flex kept, like list, like term-parameter-output
+    make list
+
+  case is-maximum(hypotheses.length, 1)
+    back kept
+
+  firm limit, subtract(hypotheses.length, 1)
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    kept.push(hypotheses.get(index))
+    save index, add(index, 1)
+
+  back kept
+
+# ---- Public Perturbation Functions ----
+
+# Generate a strictly falsified negative-control twin for `rule`
+# using an explicit `lean-perturbation-strategy` (falling back
+# to conclusion negation if the chosen structural perturbation
+# does not apply to `rule`).
+task perturb-term-rule-with-strategy
+  take original, like term-rule-output
+  take strategy, like lean-perturbation-strategy
+  like term-rule-output
+
+  flex next-hypotheses, original.hypotheses
+  flex next-conclusion, original.conclusion
+  flex next-kind, 'negate-conclusion'
+
+  sift strategy
+    case perturb-flip-relation
+      firm flipped, try-flip-relation-operator(original.conclusion)
+
+      fork
+        case flipped.changed
+          save next-conclusion, flipped.text-value
+          save next-kind, 'flip-relation'
+        miss
+          save next-conclusion
+            negate-conclusion-text(original.conclusion, original.conclusion-is-math)
+          save next-kind, 'negate-conclusion'
+    case perturb-negate-conclusion
+      save next-conclusion
+        negate-conclusion-text(original.conclusion, original.conclusion-is-math)
+      save next-kind, 'negate-conclusion'
+    case perturb-drop-hypothesis
+      fork
+        case is-above(original.hypotheses.length, 0)
+          save next-hypotheses, drop-last-hypothesis(original.hypotheses)
+          save next-kind, 'drop-hypothesis'
+        miss
+          save next-conclusion
+            negate-conclusion-text(original.conclusion, original.conclusion-is-math)
+          save next-kind, 'negate-conclusion'
+    case perturb-shift-constant
+      firm shifted, try-shift-numeric-constant(original.conclusion)
+
+      fork
+        case shifted.changed
+          save next-conclusion, shifted.text-value
+          save next-kind, 'shift-constant'
+        miss
+          save next-conclusion
+            negate-conclusion-text(original.conclusion, original.conclusion-is-math)
+          save next-kind, 'negate-conclusion'
+    case perturb-swap-operands
+      firm swapped, try-swap-binary-operands(original.conclusion)
+
+      fork
+        case swapped.changed
+          save next-conclusion, swapped.text-value
+          save next-kind, 'swap-operands'
+        miss
+          save next-conclusion
+            negate-conclusion-text(original.conclusion, original.conclusion-is-math)
+          save next-kind, 'negate-conclusion'
+
+  back
+    make term-rule-output
+      bind name, '{original.name}-negative-control'
+      bind lean-name, original.lean-name
+      bind type-parameters, original.type-parameters
+      bind parameters, original.parameters
+      bind hypotheses, next-hypotheses
+      bind conclusion, next-conclusion
+      bind conclusion-is-math, original.conclusion-is-math
+      bind proof-steps, original.proof-steps
+      bind is-axiom, false
+      bind route, original.route
+      bind route-label, original.route-label
+      bind dependencies, original.dependencies
+      bind axioms, original.axioms
+      bind axioms-label, original.axioms-label
+      bind provenance, original.provenance
+      bind is-negative-control, true
+      bind perturbation-kind, next-kind
+
+# Generate the default deterministic negative-control twin for
+# `original`: flips a relational operator when present, else
+# drops a hypothesis when present, else negates the conclusion.
+task perturb-term-rule
+  take original, like term-rule-output
+  like term-rule-output
+
+  firm flipped, try-flip-relation-operator(original.conclusion)
+
+  case flipped.changed
+    back
+      perturb-term-rule-with-strategy
+        bind original, original
+        bind strategy, make lean-perturbation-strategy.perturb-flip-relation
+
+  case is-above(original.hypotheses.length, 0)
+    back
+      perturb-term-rule-with-strategy
+        bind original, original
+        bind strategy, make lean-perturbation-strategy.perturb-drop-hypothesis
+
+  back
+    perturb-term-rule-with-strategy
+      bind original, original
+      bind strategy, make lean-perturbation-strategy.perturb-negate-conclusion
+
+# Generate a complete negative-control `term-module-output`
+# containing one falsified control rule for every non-axiom
+# theorem in `module`.
+task generate-negative-controls
+  take module, like term-module-output
+  like term-module-output
+
+  flex control-rules, like list, like term-rule-output
+    make list
+
+  walk module.rules
+    take rule-item
+
+    case not(rule-item.is-axiom)
+      control-rules.push(perturb-term-rule(rule-item))
+
+  flex empty-imports, like list, like text
+    make list
+
+  flex empty-forms, like list, like term-form-output
+    make list
+
+  flex empty-tasks, like list, like term-task-output
+    make list
+
+  firm control-axioms, empty-lean-axiom-mask()
+
+  back
+    make term-module-output
+      bind module-path, 'control/{module.module-path}-control'
+      bind provenance, module.provenance
+      bind imports, empty-imports
+      bind forms, empty-forms
+      bind tasks, empty-tasks
+      bind rules, control-rules
+      bind total-declarations, control-rules.length
+      bind axiom-count, 0
+      bind replayed-count, 0
+      bind reproved-count, 0
+      bind imported-count, 0
+      bind module-axioms, control-axioms
+      bind module-axioms-label, format-lean-axiom-mask(control-axioms)

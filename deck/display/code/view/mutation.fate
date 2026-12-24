@@ -1,0 +1,411 @@
+# 16-opcode stack-machine `mutation-op` protocol and pure-Term in-memory
+# `RendererOracle` (Dioxus 0.8 `WriteMutations` + `dioxus-renderer-oracle` pattern).
+#
+# Every renderer (Browser DOM, Native GPU Blitz/Vello, SVG, Canvas 2D, LiveView)
+# consumes the exact same 16 stack-machine operations, and `oracle-document`
+# lets tests differential-verify incremental mutation streams against fresh renders
+# in milliseconds with zero browser startup.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+# 16 stack-machine opcodes shared across all renderers and binary wire transports.
+form mutation-op
+  case op-push-id
+    link element-id, like number
+  case op-child
+    link index, like number
+  case op-pop
+  case op-set-id
+    link element-id, like number
+  case op-create-element
+    link tag, like text
+    link namespace, like text
+  case op-create-text
+    link content, like text
+  case op-clone
+  case op-append-children
+    link count, like number
+  case op-replace-with
+    link count, like number
+  case op-insert-before
+    link count, like number
+  case op-insert-after
+    link count, like number
+  case op-set-attribute
+    link name, like text
+    link value, like text
+  case op-set-text
+    link content, like text
+  case op-add-listener
+    link event-name, like text
+  case op-remove-listener
+    link event-name, like text
+  case op-remove
+
+# One node inside the in-memory `RendererOracle` tree.
+form oracle-node
+  link handle, like number
+  link kind, like text
+  link tag, like text
+  link content, like text
+  link parent, like number
+    fall -1
+  link children, like list, like number
+    fall make list
+  link attributes
+    like hash
+      like text
+      like text
+    fall make hash
+  link listeners, like list, like text
+    fall make list
+
+# Pure-Term in-memory `RendererOracle` maintaining node arena, operand stack,
+# and `element-id -> node-handle` registry.
+form oracle-document
+  link nodes, like list, like oracle-node
+  link stack, like list, like number
+  link element-map
+    like hash
+      like text
+      like number
+  link root-handle, like number
+    fall 0
+
+# Create a fresh `oracle-document` with root node `0` mapped to `element-id 0`.
+task make-oracle-document
+  like oracle-document
+
+  flex nodes, make list
+  firm root
+    make oracle-node
+      bind handle, 0
+      bind kind, 'element'
+      bind tag, 'root'
+      bind content, ''
+      bind parent, -1
+  nodes.push(root)
+
+  flex stack, make list
+  stack.push(0)
+
+  flex element-map, make hash
+  element-map.set('0', 0)
+
+  back
+    make oracle-document
+      bind nodes, nodes
+      bind stack, stack
+      bind element-map, element-map
+      bind root-handle, 0
+
+task clone-oracle-subtree, mark private
+  take doc, like oracle-document
+  take source-handle, like number
+  like number
+
+  firm src, doc.nodes.get(source-handle)
+  firm new-handle, doc.nodes.length
+  flex cloned-attrs, make hash
+
+  walk src.attributes.keys()
+    take key
+    cloned-attrs.set(key, src.attributes.get(key))
+
+  flex cloned-listeners, make list
+
+  walk src.listeners
+    take listener
+    cloned-listeners.push(listener)
+
+  flex placeholder
+    make oracle-node
+      bind handle, new-handle
+      bind kind, src.kind
+      bind tag, src.tag
+      bind content, src.content
+      bind parent, -1
+      bind attributes, cloned-attrs
+      bind listeners, cloned-listeners
+  doc.nodes.push(placeholder)
+
+  flex cloned-children, make list
+
+  walk src.children
+    take child-handle
+    firm cloned-child, clone-oracle-subtree(doc, child-handle)
+    firm child-node, doc.nodes.get(cloned-child)
+    save child-node.parent, new-handle
+    cloned-children.push(cloned-child)
+
+  firm final-node, doc.nodes.get(new-handle)
+  save final-node.children, cloned-children
+
+  back new-handle
+
+task remove-from-parent, mark private
+  take doc, like oracle-document
+  take target-handle, like number
+
+  firm target, doc.nodes.get(target-handle)
+
+  case is-below(target.parent, 0)
+    back
+
+  firm parent-node, doc.nodes.get(target.parent)
+  flex next-children, make list
+
+  walk parent-node.children
+    take item
+    case is-unequal(item, target-handle)
+      next-children.push(item)
+
+  save parent-node.children, next-children
+  save target.parent, -1
+
+task pop-top-nodes, mark private
+  take stack, like list, like number
+  take count, like number
+  like list, like number
+
+  flex reversed, make list
+  flex remaining, count
+
+  walk case, is-above(remaining, 0)
+    reversed.push(stack.pop())
+    save remaining, subtract(remaining, 1)
+
+  flex ordered, make list
+  flex idx, subtract(reversed.length, 1)
+
+  walk case, is-minimum(idx, 0)
+    ordered.push(reversed.get(idx))
+    save idx, subtract(idx, 1)
+
+  back ordered
+
+# Apply one `mutation-op` onto the `oracle-document`.
+task apply-mutation
+  take doc, like oracle-document
+  take op, like mutation-op
+
+  sift op
+    case op-push-id
+      take element-id
+      firm key, '{element-id}'
+      doc.stack.push(doc.element-map.get(key))
+
+    case op-child
+      take index
+      firm parent-handle, doc.stack.pop()
+      firm parent-node, doc.nodes.get(parent-handle)
+      doc.stack.push(parent-node.children.get(index))
+
+    case op-pop
+      firm discarded, doc.stack.pop()
+
+    case op-set-id
+      take element-id
+      firm top-handle, doc.stack.get(subtract(doc.stack.length, 1))
+      doc.element-map.set('{element-id}', top-handle)
+
+    case op-create-element
+      take tag
+      take namespace
+      firm handle, doc.nodes.length
+      firm node
+        make oracle-node
+          bind handle, handle
+          bind kind, 'element'
+          bind tag, tag
+          bind content, ''
+      doc.nodes.push(node)
+      doc.stack.push(handle)
+
+    case op-create-text
+      take content
+      firm handle, doc.nodes.length
+      firm node
+        make oracle-node
+          bind handle, handle
+          bind kind, 'text'
+          bind tag, ''
+          bind content, content
+      doc.nodes.push(node)
+      doc.stack.push(handle)
+
+    case op-clone
+      firm source-handle, doc.stack.pop()
+      firm cloned-handle, clone-oracle-subtree(doc, source-handle)
+      doc.stack.push(cloned-handle)
+
+    case op-append-children
+      take count
+      firm children, pop-top-nodes(doc.stack, count)
+      firm parent-handle, doc.stack.get(subtract(doc.stack.length, 1))
+      firm parent-node, doc.nodes.get(parent-handle)
+
+      walk children
+        take child-handle
+        remove-from-parent(doc, child-handle)
+        firm child-node, doc.nodes.get(child-handle)
+        save child-node.parent, parent-handle
+        parent-node.children.push(child-handle)
+
+    case op-replace-with
+      take count
+      firm replacements, pop-top-nodes(doc.stack, count)
+      firm target-handle, doc.stack.pop()
+      firm target-node, doc.nodes.get(target-handle)
+      firm parent-handle, target-node.parent
+
+      case is-minimum(parent-handle, 0)
+        firm parent-node, doc.nodes.get(parent-handle)
+        flex rebuilt, make list
+
+        walk parent-node.children
+          take existing
+          fork
+            case is-equal(existing, target-handle)
+              walk replacements
+                take rep
+                firm rep-node, doc.nodes.get(rep)
+                save rep-node.parent, parent-handle
+                rebuilt.push(rep)
+            miss
+              rebuilt.push(existing)
+
+        save parent-node.children, rebuilt
+        save target-node.parent, -1
+
+    case op-insert-before
+      take count
+      firm nodes, pop-top-nodes(doc.stack, count)
+      firm anchor-handle, doc.stack.get(subtract(doc.stack.length, 1))
+      firm anchor-node, doc.nodes.get(anchor-handle)
+      firm parent-handle, anchor-node.parent
+
+      case is-minimum(parent-handle, 0)
+        firm parent-node, doc.nodes.get(parent-handle)
+        flex rebuilt, make list
+
+        walk parent-node.children
+          take existing
+          case is-equal(existing, anchor-handle)
+            walk nodes
+              take added
+              firm added-node, doc.nodes.get(added)
+              save added-node.parent, parent-handle
+              rebuilt.push(added)
+          rebuilt.push(existing)
+
+        save parent-node.children, rebuilt
+
+    case op-insert-after
+      take count
+      firm nodes, pop-top-nodes(doc.stack, count)
+      firm anchor-handle, doc.stack.get(subtract(doc.stack.length, 1))
+      firm anchor-node, doc.nodes.get(anchor-handle)
+      firm parent-handle, anchor-node.parent
+
+      case is-minimum(parent-handle, 0)
+        firm parent-node, doc.nodes.get(parent-handle)
+        flex rebuilt, make list
+
+        walk parent-node.children
+          take existing
+          rebuilt.push(existing)
+
+          case is-equal(existing, anchor-handle)
+            walk nodes
+              take added
+              firm added-node, doc.nodes.get(added)
+              save added-node.parent, parent-handle
+              rebuilt.push(added)
+
+        save parent-node.children, rebuilt
+
+    case op-set-attribute
+      take name
+      take value
+      firm top-handle, doc.stack.get(subtract(doc.stack.length, 1))
+      firm top-node, doc.nodes.get(top-handle)
+      top-node.attributes.set(name, value)
+
+    case op-set-text
+      take content
+      firm top-handle, doc.stack.get(subtract(doc.stack.length, 1))
+      firm top-node, doc.nodes.get(top-handle)
+      save top-node.content, content
+
+    case op-add-listener
+      take event-name
+      firm top-handle, doc.stack.get(subtract(doc.stack.length, 1))
+      firm top-node, doc.nodes.get(top-handle)
+      top-node.listeners.push(event-name)
+
+    case op-remove-listener
+      take event-name
+      firm top-handle, doc.stack.get(subtract(doc.stack.length, 1))
+      firm top-node, doc.nodes.get(top-handle)
+      flex kept, make list
+
+      walk top-node.listeners
+        take existing
+        case is-unequal(existing, event-name)
+          kept.push(existing)
+
+      save top-node.listeners, kept
+
+    case op-remove
+      firm target-handle, doc.stack.pop()
+      remove-from-parent(doc, target-handle)
+
+# Apply a batch of `mutation-op`s onto `doc`.
+task apply-mutations
+  take doc, like oracle-document
+  take ops, like list, like mutation-op
+
+  walk ops
+    take op
+    apply-mutation(doc, op)
+
+task render-oracle-node, mark private
+  take doc, like oracle-document
+  take handle, like number
+  like text
+
+  firm node, doc.nodes.get(handle)
+
+  case is-equal(node.kind, 'text')
+    back node.content
+
+  flex attr-parts, make list
+
+  walk node.attributes.keys()
+    take key
+    firm val, node.attributes.get(key)
+    attr-parts.push(' {key}="{val}"')
+
+  firm attr-str, attr-parts.join('')
+  flex child-parts, make list
+
+  walk node.children
+    take child-handle
+    child-parts.push(render-oracle-node(doc, child-handle))
+
+  firm inner, child-parts.join('')
+
+  back '<{node.tag}{attr-str}>{inner}</{node.tag}>'
+
+# Deterministic structural snapshot of the oracle tree for differential mutation testing.
+task render-oracle-snapshot
+  take doc, like oracle-document
+  like text
+
+  back render-oracle-node(doc, doc.root-handle)

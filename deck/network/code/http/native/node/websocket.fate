@@ -1,0 +1,368 @@
+# Node WebSocket server transport wrapping the battle-tested
+# `ws` package (`WebSocketServer({ noServer: true })`) hooked to
+# `node:http`'s `'upgrade'` event via
+# `./runtime/node-websocket.ts`. Zero hand-rolled RFC 6455
+# binary framing.
+bind node-websocket, name 'global:node-websocket'
+
+load @tool/network/http/http
+  find request
+
+load @tool/network/http/websocket
+  find websocket-socket
+  find websocket-handler
+  find make-websocket-socket
+  find find-websocket-handler
+  find is-websocket-origin-allowed
+  find dispatch-websocket-open
+  find dispatch-websocket-message
+  find dispatch-websocket-binary
+  find dispatch-websocket-close
+  find dispatch-websocket-error
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+
+# Load `ws` lazily via `node:module` `createRequire` and attach
+# a noServer `WebSocketServer` to `http-server`'s `'upgrade'`
+# event.
+task node-attach-ws-upgrade
+  take http-server, like dynamic
+  take on-upgrade
+    like task
+      take incoming, like dynamic
+      take raw-socket, like dynamic
+      take head, like dynamic
+      take wss, like dynamic
+      like void
+      halt failure
+  like void
+
+  fork
+    mark unsafe
+    node-websocket.attach-upgrade(http-server, on-upgrade)
+
+  halt take
+    take problem
+
+    read problem
+
+task node-ws-reject-upgrade
+  take raw-socket, like dynamic
+  take status, like number
+  take reason, like text
+  like void
+
+  fork
+    mark unsafe
+    node-websocket.reject-upgrade(raw-socket, status, reason)
+
+  halt take
+    take problem
+
+    read problem
+
+task node-ws-incoming-url
+  take incoming, like dynamic
+  like dynamic
+
+  flex out, like dynamic
+    incoming
+
+  fork
+    mark unsafe
+    save out, node-websocket.incoming-address(incoming)
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
+
+task node-ws-url-path
+  take url, like dynamic
+  like text
+
+  flex out, '/'
+
+  fork
+    mark unsafe
+    save out, node-websocket.address-path(url)
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
+
+task node-ws-url-query
+  take url, like dynamic
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  fork
+    mark unsafe
+    save out, node-websocket.address-query(url)
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
+
+task node-ws-incoming-headers
+  take incoming, like dynamic
+  like hash
+    like text
+    like text
+
+  flex out
+    like hash
+      like text
+      like text
+    make hash
+
+  fork
+    mark unsafe
+    save out, node-websocket.incoming-headers(incoming)
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
+
+task node-ws-handle-upgrade
+  take wss, like dynamic
+  take incoming, like dynamic
+  take raw-socket, like dynamic
+  take head, like dynamic
+  take on-accepted
+    like task
+      take ws, like dynamic
+      like void
+  like void
+
+  fork
+    mark unsafe
+    node-websocket.handle-upgrade wss
+      incoming
+      raw-socket
+      head
+      on-accepted
+
+  halt take
+    take problem
+
+    read problem
+
+task node-ws-send-text
+  take ws, like dynamic
+  take data, like text
+  like void
+
+  fork
+    mark unsafe
+    node-websocket.send-text(ws, data)
+
+  halt take
+    take problem
+
+    read problem
+
+task node-ws-send-bytes
+  take ws, like dynamic
+  take data, like bytes
+  like void
+
+  fork
+    mark unsafe
+    node-websocket.send-bytes(ws, data)
+
+  halt take
+    take problem
+
+    read problem
+
+task node-ws-close
+  take ws, like dynamic
+  take code, like number
+  take reason, like text
+  like void
+
+  fork
+    mark unsafe
+    node-websocket.close(ws, code, reason)
+
+  halt take
+    take problem
+
+    read problem
+
+task node-ws-wire-events
+  take ws, like dynamic
+  take on-text
+    like task
+      take data, like text
+      like void
+  take on-bin
+    like task
+      take data, like bytes
+      like void
+  take on-closed
+    like task
+      take code, like number
+      take reason, like text
+      like void
+  take on-err
+    like task
+      take message, like text
+      like void
+  like void
+
+  fork
+    mark unsafe
+    node-websocket.wire-events ws, on-text, on-bin, on-closed, on-err
+
+  halt take
+    take problem
+
+    read problem
+
+# Wrap an accepted Node `ws` socket in a Term
+# `websocket-socket`, wire events, and fire `upgrade`'s
+# `on-open` callbacks.
+task accept-node-websocket
+  take upgrade, like websocket-handler
+  take req, like request
+  take raw-ws, like dynamic
+  like websocket-socket
+
+  firm sock
+    call make-websocket-socket
+      bind path, req.path
+      bind dock, raw-ws
+      bind send-text-fn
+        task send-t
+          take data, like text
+          like void
+
+          node-ws-send-text(raw-ws, data)
+      bind send-bytes-fn
+        task send-b
+          take data, like bytes
+          like void
+
+          node-ws-send-bytes(raw-ws, data)
+      bind close-fn
+        task do-close
+          take code, like number
+          take reason, like text
+          like void
+
+          node-ws-close(raw-ws, read(code), reason)
+
+  call node-ws-wire-events
+    bind ws, raw-ws
+    bind on-text
+      task handle-text
+        take data, like text
+        like void
+
+        dispatch-websocket-message(sock, data)
+    bind on-bin
+      task handle-bin
+        take data, like bytes
+        like void
+
+        dispatch-websocket-binary(sock, data)
+    bind on-closed
+      task handle-close
+        take code, like number
+        take reason, like text
+        like void
+
+        dispatch-websocket-close(sock, read(code), reason)
+    bind on-err
+      task handle-err
+        take message, like text
+        like void
+
+        dispatch-websocket-error(sock, message)
+
+  dispatch-websocket-open(upgrade, sock, req)
+  back sock
+
+# Attach WebSocket upgrade routing for `handlers` onto a
+# `node:http` `http-server`.
+task attach-websocket-upgrade
+  take http-server, like dynamic
+  take handlers, like list, like websocket-handler
+  like void
+
+  call node-attach-ws-upgrade
+    bind http-server, http-server
+    bind on-upgrade
+      task handle-upgrade
+        take incoming, like dynamic
+        take raw-socket, like dynamic
+        take head, like dynamic
+        take wss, like dynamic
+        like void
+
+        firm url, node-ws-incoming-url(incoming)
+        firm path, node-ws-url-path(url)
+        firm matched, find-websocket-handler(handlers, path)
+
+        sift matched
+          case some
+            firm req
+              make request
+                bind method, 'GET'
+                bind path, path
+                bind body, ''
+                bind headers, node-ws-incoming-headers(incoming)
+                bind query, node-ws-url-query(url)
+
+            firm handler, matched.value
+
+            fork
+              case not(is-websocket-origin-allowed(handler, req))
+                call node-ws-reject-upgrade
+                  bind raw-socket, raw-socket
+                  bind status, 403
+                  bind reason, 'Forbidden'
+              miss
+                call node-ws-handle-upgrade
+                  bind wss, wss
+                  bind incoming, incoming
+                  bind raw-socket, raw-socket
+                  bind head, read head
+                  bind on-accepted
+                    task on-ws
+                      take raw-ws, like dynamic
+                      like void
+
+                      firm accepted, accept-node-websocket(handler, req, raw-ws)
+
+                      read accepted
+
+          case none
+            call node-ws-reject-upgrade
+              bind raw-socket, raw-socket
+              bind status, 404
+              bind reason, 'Not Found'

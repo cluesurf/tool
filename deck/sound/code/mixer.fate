@@ -1,0 +1,269 @@
+# Multi-bus stereo stem mixer with constant-power panning, solo and
+# mute routing, FDN reverb send/return bus, and soft-clip master
+# bus limiting for WAV export or live streaming.
+mark stable
+
+load @fate/base/float
+  find cosine
+  find pi
+  find sine
+
+load @fate/base/list
+  find list
+
+load ./acoustics
+  find make-reverb-network
+  find process-reverb-buffer
+
+load ./signal
+  find clamp-float
+  find make-sound-buffer
+  find soft-clip-sample
+  find sound-buffer
+
+# Single stem bus feeding the stereo master and reverb send buses.
+form mixer-bus
+  link name, like text
+  link buffer, like sound-buffer
+  link gain, like float
+  link pan, like float
+  link muted, like boolean
+  link solo, like boolean
+  link reverb-send, like float
+
+# Construct a mixer-bus with safe clamped gain, pan, and send.
+task make-mixer-bus
+  take name, like text
+  take buffer, like sound-buffer
+  take gain, like float
+    fall 1.0
+  take pan, like float
+    fall 0.0
+  take muted, like boolean
+    fall false
+  take solo, like boolean
+    fall false
+  take reverb-send, like float
+    fall 0.0
+  like mixer-bus
+
+  back
+    make mixer-bus
+      bind name, name
+      bind buffer, buffer
+      bind gain
+        clamp-float
+          bind value, gain
+          bind minimum, 0.0
+          bind maximum, 8.0
+      bind pan
+        clamp-float
+          bind value, pan
+          bind minimum, -1.0
+          bind maximum, 1.0
+      bind muted, muted
+      bind solo, solo
+      bind reverb-send
+        clamp-float
+          bind value, reverb-send
+          bind minimum, 0.0
+          bind maximum, 1.0
+
+# Master bus configuration including FDN reverb return and limiter.
+form mixer-configuration
+  link sample-rate, like number
+  link master-gain, like float
+  link limiter-ceiling, like float
+  link reverb-return-gain, like float
+  link room-volume-cubic-meters, like float
+  link rt60-seconds, like float
+  link reverb-damping, like float
+
+# Construct a mixer-configuration with sensible studio defaults.
+task make-mixer-configuration
+  take sample-rate, like number
+  take master-gain, like float
+    fall 1.0
+  take limiter-ceiling, like float
+    fall 0.98
+  take reverb-return-gain, like float
+    fall 0.35
+  take room-volume-cubic-meters, like float
+    fall 120.0
+  take rt60-seconds, like float
+    fall 1.4
+  take reverb-damping, like float
+    fall 0.35
+  like mixer-configuration
+
+  back
+    make mixer-configuration
+      bind sample-rate, sample-rate
+      bind master-gain
+        clamp-float
+          bind value, master-gain
+          bind minimum, 0.0
+          bind maximum, 8.0
+      bind limiter-ceiling
+        clamp-float
+          bind value, limiter-ceiling
+          bind minimum, 0.05
+          bind maximum, 1.0
+      bind reverb-return-gain
+        clamp-float
+          bind value, reverb-return-gain
+          bind minimum, 0.0
+          bind maximum, 2.0
+      bind room-volume-cubic-meters, room-volume-cubic-meters
+      bind rt60-seconds, rt60-seconds
+      bind reverb-damping, reverb-damping
+
+# Mix all active stems with solo/mute logic, constant-power stereo
+# panning, shared Hadamard FDN reverb send/return, and master
+# soft-clip limiting, returning an interleaved stereo sound-buffer.
+task mix-buses
+  take buses, like list, like mixer-bus
+  take configuration, like mixer-configuration
+  like sound-buffer
+
+  flex any-solo, false
+
+  walk buses
+    take bus
+
+    case and(bus.solo, not(bus.muted))
+      save any-solo, true
+
+  flex active-buses, make list
+  flex output-frames, 0
+  flex has-reverb-send, false
+
+  walk buses
+    take bus
+
+    firm is-active
+      and
+        not(bus.muted)
+        or(not(any-solo), bus.solo)
+
+    case is-active
+      active-buses.push(bus)
+      firm bus-frames, bus.buffer.frame-count()
+
+      case is-above(bus-frames, output-frames)
+        save output-frames, bus-frames
+
+      case is-above(bus.reverb-send, 0.0001)
+        save has-reverb-send, true
+
+  case is-equal(output-frames, 0)
+    back
+      make-sound-buffer
+        bind sample-rate, configuration.sample-rate
+        bind channel-count, 2
+        bind samples, make list
+
+  firm quarter-pi, divide(pi(), 4.0)
+  flex dry-left, make list
+  flex dry-right, make list
+  flex send-samples, make list
+  flex init-index, 0
+
+  walk case, is-below(init-index, output-frames)
+    dry-left.push(0.0)
+    dry-right.push(0.0)
+
+    case has-reverb-send
+      send-samples.push(0.0)
+      send-samples.push(0.0)
+
+    save init-index, add(init-index, 1)
+
+  # Accumulate each active bus into dry stereo and reverb send buffers.
+  walk active-buses
+    take bus
+
+    firm frames, bus.buffer.frame-count()
+    firm channels, bus.buffer.channel-count
+    firm angle, multiply(add(bus.pan, 1.0), quarter-pi)
+    firm pan-left, cosine(angle)
+    firm pan-right, sine(angle)
+    # Normalize stereo balance around center (0.7071 -> 1.0 at pan = 0).
+    firm balance-left, clamp-float(multiply(pan-left, 1.41421356), 0.0, 1.0)
+    firm balance-right, clamp-float(multiply(pan-right, 1.41421356), 0.0, 1.0)
+    firm send-weight, bus.reverb-send
+
+    flex frame, 0
+
+    walk case, is-below(frame, frames)
+      flex left-sample, 0.0
+      flex right-sample, 0.0
+
+      fork
+        case is-equal(channels, 1)
+          firm mono, multiply(bus.buffer.samples.get(frame), bus.gain)
+          save left-sample, multiply(mono, pan-left)
+          save right-sample, multiply(mono, pan-right)
+        miss
+          firm offset, multiply(frame, channels)
+          save left-sample, multiply(multiply(bus.buffer.samples.get(offset), bus.gain), balance-left)
+          save right-sample, multiply(multiply(bus.buffer.samples.get(add(offset, 1)), bus.gain), balance-right)
+
+      dry-left.set(frame, add(dry-left.get(frame), left-sample))
+      dry-right.set(frame, add(dry-right.get(frame), right-sample))
+
+      case and(has-reverb-send, is-above(send-weight, 0.0001))
+        firm send-offset, multiply(frame, 2)
+        send-samples.set(send-offset, add(send-samples.get(send-offset), multiply(left-sample, send-weight)))
+        send-samples.set(add(send-offset, 1), add(send-samples.get(add(send-offset, 1)), multiply(right-sample, send-weight)))
+
+      save frame, add(frame, 1)
+
+  flex wet-samples, make list
+  flex use-wet, false
+
+  case and(has-reverb-send, is-above(configuration.reverb-return-gain, 0.0001))
+    firm send-buffer
+      make-sound-buffer
+        bind sample-rate, configuration.sample-rate
+        bind channel-count, 2
+        bind samples, send-samples
+    firm network
+      make-reverb-network
+        bind sample-rate, configuration.sample-rate
+        bind room-volume-cubic-meters, configuration.room-volume-cubic-meters
+        bind rt60-seconds, configuration.rt60-seconds
+        bind damping-coefficient, configuration.reverb-damping
+    firm wet-buffer
+      process-reverb-buffer
+        bind network, network
+        bind input-buffer, send-buffer
+        bind wet-mix, configuration.reverb-return-gain
+        bind dry-mix, 0.0
+    save wet-samples, wet-buffer.samples
+    save use-wet, true
+
+  flex master-samples, make list
+  flex out-frame, 0
+
+  walk case, is-below(out-frame, output-frames)
+    flex sum-left, dry-left.get(out-frame)
+    flex sum-right, dry-right.get(out-frame)
+
+    case use-wet
+      firm wet-offset, multiply(out-frame, 2)
+      save sum-left, add(sum-left, wet-samples.get(wet-offset))
+      save sum-right, add(sum-right, wet-samples.get(add(wet-offset, 1)))
+
+    firm scaled-left, multiply(sum-left, configuration.master-gain)
+    firm scaled-right, multiply(sum-right, configuration.master-gain)
+
+    master-samples.push(soft-clip-sample(scaled-left, configuration.limiter-ceiling))
+    master-samples.push(soft-clip-sample(scaled-right, configuration.limiter-ceiling))
+    save out-frame, add(out-frame, 1)
+
+  back
+    make-sound-buffer
+      bind sample-rate, configuration.sample-rate
+      bind channel-count, 2
+      bind samples, master-samples
