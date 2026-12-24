@@ -254,6 +254,35 @@ task make-tag-check-step, mark private
       bind code
       bind message
 
+task make-number-check-step, mark private
+  take left-expression, like blob-expression
+  take expected-number, like number
+  take is-upper-bound, like boolean
+  take code, like text
+  take message, like text
+  like blob-mine-step
+
+  firm right-expression
+    make expression-number
+      bind value, expected-number
+
+  firm condition
+    fork
+      case is-upper-bound
+        make expression-maximum
+          bind left, left-expression
+          bind right, right-expression
+      miss
+        make expression-equal
+          bind left, left-expression
+          bind right, right-expression
+
+  back
+    make step-check
+      bind condition
+      bind code
+      bind message
+
 task make-mint-required-field, mark private
   take field-name, like text
   like blob-mint-field
@@ -279,84 +308,63 @@ task make-replication-packet-blob-grammar
   steps.push
     make step-tag
       bind send, make-slot-name('header-magic')
-
   steps.push
     make-tag-check-step
       bind slot-name, 'header-magic'
       bind expected-tag, 'GMBM'
       bind code, 'game-beam-invalid-magic'
       bind message, 'expected GMBM replication packet magic'
-
   steps.push(make-unsigned-little-step(2, 'format-version'))
-
   steps.push
-    make step-check
-      bind condition
-        make expression-equal
-          bind left
-            make expression-slot
-              bind name, 'format-version'
-          bind right
-            make expression-number
-              bind value, 1
+    make-number-check-step
+      bind left-expression
+        make expression-slot
+          bind name, 'format-version'
+      bind expected-number, 1
+      bind is-upper-bound, false
       bind code, 'game-beam-unsupported-version'
       bind message, 'replication packet format version must equal 1'
-
   steps.push(make-unsigned-little-step(2, 'packet-flags'))
-
   steps.push
-    make step-check
-      bind condition
-        make expression-maximum
-          bind left
-            make expression-slot
-              bind name, 'packet-flags'
-          bind right
-            make expression-number
-              bind value, 3
+    make-number-check-step
+      bind left-expression
+        make expression-slot
+          bind name, 'packet-flags'
+      bind expected-number, 3
+      bind is-upper-bound, true
       bind code, 'game-beam-reserved-flags'
       bind message, 'replication packet reserved flag bits must be zero'
-
   steps.push(make-unsigned-little-step(4, 'tick-index'))
   steps.push(make-unsigned-little-step(4, 'peer-id'))
   steps.push(make-unsigned-little-step(4, 'entity-count'))
   steps.push(make-unsigned-little-step(4, 'mutation-count'))
   steps.push(make-unsigned-little-step(4, 'body-byte-length'))
-
   steps.push
     make step-skip
       bind width
         make expression-slot
           bind name, 'body-byte-length'
-
   steps.push
     make step-tag
       bind send, make-slot-name('trailer-magic')
-
   steps.push
     make-tag-check-step
       bind slot-name, 'trailer-magic'
       bind expected-tag, 'MBMG'
       bind code, 'game-beam-invalid-trailer'
       bind message, 'expected MBMG replication packet trailer magic'
-
   steps.push
-    make step-check
-      bind condition
-        make expression-equal
-          bind left, make expression-cursor-remaining
-          bind right
-            make expression-number
-              bind value, 0
+    make-number-check-step
+      bind left-expression, make expression-cursor-remaining
+      bind expected-number, 0
+      bind is-upper-bound, false
       bind code, 'game-beam-trailing-bytes'
       bind message, 'unexpected trailing bytes after MBMG trailer'
 
   flex empty-parameters, like list blob-parameter
     make list
-
   flex rules, like list blob-mine-rule
     make list
-
   rules.push
     make blob-mine-rule
       bind name, 'replication-packet-header'
@@ -365,7 +373,6 @@ task make-replication-packet-blob-grammar
 
   flex mint-fields, like list blob-mint-field
     make list
-
   mint-fields.push(make-mint-required-field('tick-index'))
   mint-fields.push(make-mint-required-field('peer-id'))
   mint-fields.push(make-mint-required-field('entity-count'))
@@ -373,7 +380,6 @@ task make-replication-packet-blob-grammar
 
   flex mints, like list blob-mint-rule
     make list
-
   mints.push
     make blob-mint-rule
       bind name, 'replication-packet-header'
@@ -460,6 +466,17 @@ task expect-blob-tag, mark private
     case okay
       take actual
       back is-equal(actual, expected)
+
+task unwrap-blob-number, mark private
+  take outcome, like blob-outcome number
+  like number
+
+  sift outcome
+    case failure
+      back -1
+    case okay
+      take decoded
+      back decoded
 
 # ---- Public H3-Cell Interest Management & O(N) Delta Diffing ----
 
@@ -698,54 +715,28 @@ task decode-replication-packet-header
   case not(expect-blob-tag(cursor, 'GMBM'))
     back make none
 
-  sift blob-read-u16le(cursor)
-    case failure
-      back make none
-    case okay
-      take format-version
+  firm format-version, unwrap-blob-number(blob-read-u16le(cursor))
+  firm packet-flags, unwrap-blob-number(blob-read-u16le(cursor))
 
-      case is-unequal(format-version, 1)
-        back make none
+  case or(is-unequal(format-version, 1), or(is-below(packet-flags, 0), is-above(packet-flags, 3)))
+    back make none
 
-  sift blob-read-u16le(cursor)
-    case failure
-      back make none
-    case okay
-      take packet-flags
+  firm tick-index, unwrap-blob-number(blob-read-u32le(cursor))
 
-      case is-above(packet-flags, 3)
-        back make none
+  case is-below(tick-index, 0)
+    back make none
 
-  flex tick-index, 0
+  # Skip peer-id, entity-count, and mutation-count (12 header bytes).
+  case is-below(unwrap-blob-number(blob-skip(cursor, 12)), 0)
+    back make none
 
-  sift blob-read-u32le(cursor)
-    case failure
-      back make none
-    case okay
-      take decoded-tick
-      save tick-index, decoded-tick
+  firm body-byte-length, unwrap-blob-number(blob-read-u32le(cursor))
 
-  # Advance past peer-id, entity-count, and mutation-count (12 bytes total).
-  sift blob-skip(cursor, 12)
-    case failure
-      back make none
-    case okay
-      take ignored-header-end
+  case is-below(body-byte-length, 0)
+    back make none
 
-  flex body-byte-length, 0
-
-  sift blob-read-u32le(cursor)
-    case failure
-      back make none
-    case okay
-      take decoded-body-length
-      save body-byte-length, decoded-body-length
-
-  sift blob-skip(cursor, body-byte-length)
-    case failure
-      back make none
-    case okay
-      take ignored-body-end
+  case is-below(unwrap-blob-number(blob-skip(cursor, body-byte-length)), 0)
+    back make none
 
   case not(expect-blob-tag(cursor, 'MBMG'))
     back make none

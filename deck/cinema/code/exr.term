@@ -1,15 +1,15 @@
 # Pure-Term OpenEXR 2.0 32-bit IEEE-754 float multi-AOV scanline writer
-# built on declarative `lace, mark bytes` templates and `@term/base/lace/bytes`
-# with zero external dependencies. Supports standard film AOV layers
-# (`B`, `G`, `R`, `albedo.R/G/B`, `cryptomatte.id`, `depth.Z`, `motion.X/Y`,
-# `normal.X/Y/Z`) sorted lexicographically per the OpenEXR 2.0 specification.
+# built strictly on declarative `lace, mark bytes` templates with zero
+# imperative byte sinks and zero external dependencies. Supports standard
+# film AOV layers (`B`, `G`, `R`, `albedo.R/G/B`, `cryptomatte.id`,
+# `depth.Z`, `motion.X/Y`, `normal.X/Y/Z`) sorted lexicographically per
+# the OpenEXR 2.0 specification (matching `@tool/grammar/blob/image/exr`).
 mark stable
 
 load @term/base/bytes
-  find byte-at-or
   find bytes
   find from-text
-  find length, name bytes-length
+  find to-byte-list
 
 load @term/base/float
   find absolute
@@ -20,15 +20,6 @@ load @term/base/float
   find round-down
   find to-decimal
   find to-number
-
-load @term/base/lace/bytes
-  find byte-sink
-  find finish-bytes
-  find make-byte-sink
-  find write-bytes
-  find write-u32-le
-  find write-u64-le
-  find write-u8
 
 load @term/base/list
   find list
@@ -57,20 +48,32 @@ task make-exr-aov-layer
       bind height
       bind values
 
-form exr-attribute-descriptor, mark private
-  link name-bytes, like bytes
-  link type-bytes, like bytes
-  link payload-length, like number
+# ---- Internal Wire Plan Forms for Pure Declarative `lace, mark bytes` ----
 
-form exr-box-2i, mark private
+form exr-prepared-channel, mark private
+  link name-bytes, like bytes
+
+form exr-window-box, mark private
   link x-minimum, like number
   link y-minimum, like number
   link x-maximum, like number
   link y-maximum, like number
 
-form exr-scanline-header, mark private
+form exr-packed-sample, mark private
+  link bits, like number
+
+form exr-scanline-block-plan, mark private
   link y-coordinate, like number
   link pixel-data-size, like number
+  link pixel-words, like list exr-packed-sample
+
+form exr-document-plan, mark private
+  link channels, like list exr-prepared-channel
+  link window, like exr-window-box
+  link one-float-bits, like number
+  link scanline-height, like number
+  link scanline-block-bytes, like number
+  link scanline-blocks, like list exr-scanline-block-plan
 
 # ---- Exact IEEE-754 Binary32 Bit Packing ----
 
@@ -144,43 +147,14 @@ task float-to-ieee754-bits
 
   back add(add(sign-bit, multiply(exponent-biased, 8388608)), mantissa)
 
-# Write one IEEE-754 binary32 float in little-endian order into `sink`.
-task write-f32-le
-  take sink, like byte-sink
-  take value, like float
-  like byte-sink
-
-  back write-u32-le(sink, float-to-ieee754-bits(value))
-
-# ---- Declarative Binary `lace` OpenEXR 2.0 Framing Emitters ----
-
-# Emit the 8-byte OpenEXR 2.0 magic (`0x76 0x2F 0x31 0x01`) and version
-# word (`2`, single-part scanline, flags = 0).
-lace exr-magic-version-bytes, mark bytes
-  take version, like number
-
-  u8 0x76
-  u8 0x2f
-  u8 0x31
-  u8 0x01
-  u32-le version
-
-# Emit an OpenEXR header attribute prefix: `name\0`, `type\0`, `u32-le size`.
-lace exr-attribute-prefix-bytes, mark bytes
-  take descriptor, like exr-attribute-descriptor
-
-  bytes descriptor.name-bytes
-  u8 0
-  bytes descriptor.type-bytes
-  u8 0
-  u32-le descriptor.payload-length
+# ---- Pure Declarative `lace, mark bytes` OpenEXR 2.0 Emitters ----
 
 # Emit one OpenEXR `chlist` channel entry for 32-bit FLOAT (`pixel_type = 2`),
 # `pLinear = 0`, 3 reserved zero bytes, `xSampling = 1`, `ySampling = 1`.
 lace exr-channel-entry-bytes, mark bytes
-  take name-bytes, like bytes
+  take channel, like exr-prepared-channel
 
-  bytes name-bytes
+  bytes channel.name-bytes
   u8 0
   u32-le 2
   u8 0
@@ -190,29 +164,120 @@ lace exr-channel-entry-bytes, mark bytes
   u32-le 1
   u32-le 1
 
-# Emit a 16-byte OpenEXR `box2i` rectangle `(xMin, yMin, xMax, yMax)`.
-lace exr-box-2i-bytes, mark bytes
-  take box, like exr-box-2i
+# Emit one uncompressed OpenEXR scanline pixel block (`y`, `pixel-data-size`,
+# channel-planar 32-bit IEEE-754 float words).
+lace exr-scanline-block-bytes, mark bytes
+  take block, like exr-scanline-block-plan
 
-  u32-le box.x-minimum
-  u32-le box.y-minimum
-  u32-le box.x-maximum
-  u32-le box.y-maximum
+  u32-le block.y-coordinate
+  u32-le block.pixel-data-size
 
-# Emit an 8-byte OpenEXR `v2f` vector `(x, y)` from packed IEEE-754 bits.
-lace exr-v2f-bytes, mark bytes
-  take x-bits, like number
-  take y-bits, like number
+  walk block.pixel-words
+    take sample
 
-  u32-le x-bits
-  u32-le y-bits
+    u32-le sample.bits
 
-# Emit an 8-byte OpenEXR scanline block header `(y-coordinate, byte-size)`.
-lace exr-scanline-header-bytes, mark bytes
-  take header, like exr-scanline-header
+# Emit a complete spec-compliant OpenEXR 2.0 single-part scanline document
+# in a single streaming pass with zero intermediate byte sinks.
+lace openexr-document-bytes, mark bytes
+  take document, like exr-document-plan
 
-  u32-le header.y-coordinate
-  u32-le header.pixel-data-size
+  # 1. Magic number (0x76 0x2F 0x31 0x01) + version 2 (single-part scanline).
+  bytes 0x76, 0x2f, 0x31, 0x01
+  u32-le 2
+
+  # 2. `channels` (`chlist`) attribute in sorted lexicographical order.
+  bytes 'channels'
+  u8 0
+  bytes 'chlist'
+  u8 0
+  span u32-le
+    walk document.channels
+      take channel
+
+      lace exr-channel-entry-bytes(channel)
+
+    u8 0
+
+  # 3. `compression` = NO_COMPRESSION (0).
+  bytes 'compression'
+  u8 0
+  bytes 'compression'
+  u8 0
+  u32-le 1
+  u8 0
+
+  # 4. `dataWindow` and `displayWindow` (`box2i`: 0, 0, width - 1, height - 1).
+  bytes 'dataWindow'
+  u8 0
+  bytes 'box2i'
+  u8 0
+  u32-le 16
+  u32-le document.window.x-minimum
+  u32-le document.window.y-minimum
+  u32-le document.window.x-maximum
+  u32-le document.window.y-maximum
+
+  bytes 'displayWindow'
+  u8 0
+  bytes 'box2i'
+  u8 0
+  u32-le 16
+  u32-le document.window.x-minimum
+  u32-le document.window.y-minimum
+  u32-le document.window.x-maximum
+  u32-le document.window.y-maximum
+
+  # 5. `lineOrder` = INCREASING_Y (0).
+  bytes 'lineOrder'
+  u8 0
+  bytes 'lineOrder'
+  u8 0
+  u32-le 1
+  u8 0
+
+  # 6. `pixelAspectRatio` = 1.0f.
+  bytes 'pixelAspectRatio'
+  u8 0
+  bytes 'float'
+  u8 0
+  u32-le 4
+  u32-le document.one-float-bits
+
+  # 7. `screenWindowCenter` = (0.0f, 0.0f).
+  bytes 'screenWindowCenter'
+  u8 0
+  bytes 'v2f'
+  u8 0
+  u32-le 8
+  u32-le 0
+  u32-le 0
+
+  # 8. `screenWindowWidth` = 1.0f.
+  bytes 'screenWindowWidth'
+  u8 0
+  bytes 'float'
+  u8 0
+  u32-le 4
+  u32-le document.one-float-bits
+
+  # 9. End-of-header null terminator byte.
+  u8 0
+
+  # 10. Scanline offset table (`height` 64-bit little-endian file offsets).
+  firm header-end-offset, sink.offset
+  firm first-scanline-offset, add(header-end-offset, multiply(document.scanline-height, 8))
+  flex offset-row, 0
+
+  meet is-below(offset-row, document.scanline-height)
+    u64-le add(first-scanline-offset, multiply(offset-row, document.scanline-block-bytes))
+    save offset-row, add(offset-row, 1)
+
+  # 11. Uncompressed scanline blocks (`y`, `pixel-data-size`, channel-planar f32).
+  walk document.scanline-blocks
+    take block
+
+    lace exr-scanline-block-bytes(block)
 
 # ---- O(N log N) Lexicographical Channel Sorting ----
 
@@ -222,10 +287,10 @@ task compare-channel-names, mark private
   take right, like text
   like number
 
-  firm left-bytes, from-text(left)
-  firm right-bytes, from-text(right)
-  firm left-length, bytes-length(left-bytes)
-  firm right-length, bytes-length(right-bytes)
+  firm left-octets, to-byte-list(from-text(left))
+  firm right-octets, to-byte-list(from-text(right))
+  firm left-length, left-octets.length
+  firm right-length, right-octets.length
   firm shared-length
     fork
       case is-below(left-length, right-length)
@@ -236,22 +301,13 @@ task compare-channel-names, mark private
   flex cursor, 0
 
   walk case, is-below(cursor, shared-length)
-    firm lb
-      byte-at-or
-        bind value, left-bytes
-        bind index, cursor
-        bind fallback, 0
+    firm left-byte, left-octets.get(cursor)
+    firm right-byte, right-octets.get(cursor)
 
-    firm rb
-      byte-at-or
-        bind value, right-bytes
-        bind index, cursor
-        bind fallback, 0
-
-    case is-below(lb, rb)
+    case is-below(left-byte, right-byte)
       back -1
 
-    case is-above(lb, rb)
+    case is-above(left-byte, right-byte)
       back 1
 
     save cursor, add(cursor, 1)
@@ -373,21 +429,6 @@ task sort-exr-layers
 
 # ---- OpenEXR 2.0 Multi-AOV Encoder ----
 
-task write-exr-attribute-header, mark private
-  take sink, like byte-sink
-  take attribute-name, like text
-  take attribute-type, like text
-  take payload-length, like number
-  like byte-sink
-
-  firm descriptor
-    make exr-attribute-descriptor
-      bind name-bytes, from-text(attribute-name)
-      bind type-bytes, from-text(attribute-type)
-      bind payload-length
-
-  back write-bytes(sink, lace exr-attribute-prefix-bytes(descriptor))
-
 # Encode `width x height` 32-bit float multi-AOV image `layers` into a
 # spec-compliant uncompressed OpenEXR 2.0 single-part scanline binary buffer.
 task encode-openexr-multi-aov
@@ -412,122 +453,27 @@ task encode-openexr-multi-aov
 
   firm sorted-layers, sort-exr-layers(layers)
   firm channel-count, sorted-layers.length
-  firm sink, make-byte-sink()
+  firm scanline-pixel-bytes, multiply(multiply(channel-count, safe-width), 4)
+  firm scanline-block-bytes, add(8, scanline-pixel-bytes)
 
-  # 1. Magic number (0x76 0x2F 0x31 0x01) + version 2 (single-part scanline).
-  write-bytes(sink, lace exr-magic-version-bytes(2))
-
-  # 2. `channels` (`chlist`) attribute in sorted lexicographical order.
-  firm channel-sink, make-byte-sink()
+  flex prepared-channels, like list exr-prepared-channel
+    make list
 
   walk sorted-layers
     take layer
 
-    write-bytes(channel-sink, lace exr-channel-entry-bytes(from-text(layer.name)))
+    prepared-channels.push
+      make exr-prepared-channel
+        bind name-bytes, from-text(layer.name)
 
-  write-u8(channel-sink, 0)
-  firm channel-payload, finish-bytes(channel-sink)
-
-  write-exr-attribute-header
-    bind sink
-    bind attribute-name, 'channels'
-    bind attribute-type, 'chlist'
-    bind payload-length, bytes-length(channel-payload)
-  write-bytes(sink, channel-payload)
-
-  # 3. `compression` = NO_COMPRESSION (0).
-  write-exr-attribute-header
-    bind sink
-    bind attribute-name, 'compression'
-    bind attribute-type, 'compression'
-    bind payload-length, 1
-  write-u8(sink, 0)
-
-  # 4. `dataWindow` and `displayWindow` (`box2i`: 0, 0, width-1, height-1).
-  firm window-box
-    make exr-box-2i
-      bind x-minimum, 0
-      bind y-minimum, 0
-      bind x-maximum, subtract(safe-width, 1)
-      bind y-maximum, subtract(safe-height, 1)
-
-  firm window-bytes, lace exr-box-2i-bytes(window-box)
-
-  write-exr-attribute-header
-    bind sink
-    bind attribute-name, 'dataWindow'
-    bind attribute-type, 'box2i'
-    bind payload-length, 16
-  write-bytes(sink, window-bytes)
-
-  write-exr-attribute-header
-    bind sink
-    bind attribute-name, 'displayWindow'
-    bind attribute-type, 'box2i'
-    bind payload-length, 16
-  write-bytes(sink, window-bytes)
-
-  # 5. `lineOrder` = INCREASING_Y (0).
-  write-exr-attribute-header
-    bind sink
-    bind attribute-name, 'lineOrder'
-    bind attribute-type, 'lineOrder'
-    bind payload-length, 1
-  write-u8(sink, 0)
-
-  # 6. `pixelAspectRatio` = 1.0f.
-  write-exr-attribute-header
-    bind sink
-    bind attribute-name, 'pixelAspectRatio'
-    bind attribute-type, 'float'
-    bind payload-length, 4
-  write-f32-le(sink, 1.0)
-
-  # 7. `screenWindowCenter` = (0.0f, 0.0f).
-  write-exr-attribute-header
-    bind sink
-    bind attribute-name, 'screenWindowCenter'
-    bind attribute-type, 'v2f'
-    bind payload-length, 8
-  write-bytes(sink, lace exr-v2f-bytes(0, 0))
-
-  # 8. `screenWindowWidth` = 1.0f.
-  write-exr-attribute-header
-    bind sink
-    bind attribute-name, 'screenWindowWidth'
-    bind attribute-type, 'float'
-    bind payload-length, 4
-  write-f32-le(sink, 1.0)
-
-  # 9. End-of-header null terminator byte.
-  write-u8(sink, 0)
-
-  # 10. Scanline offset table: `height` 64-bit little-endian file offsets.
-  firm scanline-pixel-bytes, multiply(multiply(channel-count, safe-width), 4)
-  firm scanline-block-bytes, add(8, scanline-pixel-bytes)
-  firm offset-table-bytes, multiply(safe-height, 8)
-  firm first-scanline-offset, add(sink.offset, offset-table-bytes)
-
-  flex offset-row, 0
-
-  walk case, is-below(offset-row, safe-height)
-    firm row-offset, add(first-scanline-offset, multiply(offset-row, scanline-block-bytes))
-
-    write-u64-le(sink, row-offset)
-    save offset-row, add(offset-row, 1)
-
-  # 11. Uncompressed scanline blocks (`y`, `pixel-data-size`, channel-planar f32).
+  flex scanline-blocks, like list exr-scanline-block-plan
+    make list
   flex scanline-y, 0
 
   walk case, is-below(scanline-y, safe-height)
-    firm block-header
-      make exr-scanline-header
-        bind y-coordinate, scanline-y
-        bind pixel-data-size, scanline-pixel-bytes
-
-    write-bytes(sink, lace exr-scanline-header-bytes(block-header))
-
     firm row-start, multiply(scanline-y, safe-width)
+    flex pixel-words, like list exr-packed-sample
+      make list
 
     walk sorted-layers
       take layer
@@ -544,9 +490,33 @@ task encode-openexr-multi-aov
             miss
               0.0
 
-        write-f32-le(sink, sample-value)
+        pixel-words.push
+          make exr-packed-sample
+            bind bits, float-to-ieee754-bits(sample-value)
         save pixel-x, add(pixel-x, 1)
+
+    scanline-blocks.push
+      make exr-scanline-block-plan
+        bind y-coordinate, scanline-y
+        bind pixel-data-size, scanline-pixel-bytes
+        bind pixel-words
 
     save scanline-y, add(scanline-y, 1)
 
-  back finish-bytes(sink)
+  firm window-box
+    make exr-window-box
+      bind x-minimum, 0
+      bind y-minimum, 0
+      bind x-maximum, subtract(safe-width, 1)
+      bind y-maximum, subtract(safe-height, 1)
+
+  firm document-plan
+    make exr-document-plan
+      bind channels, prepared-channels
+      bind window, window-box
+      bind one-float-bits, float-to-ieee754-bits(1.0)
+      bind scanline-height, safe-height
+      bind scanline-block-bytes
+      bind scanline-blocks
+
+  back lace openexr-document-bytes(document-plan)
