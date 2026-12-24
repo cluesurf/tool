@@ -1,0 +1,186 @@
+# Unbiased same-frame Clarberg (2008) equal-area octahedral directional path
+# guiding, 128-bin light-importance table, and 5-way online MIS blend
+# selector for `@tool/cinema`.
+#
+# Guiding tables for shutter instant `k` are built strictly from completed
+# earlier shutter instants `0 .. k - 1` of the same frame, keeping the
+# MIS-combined path estimator strictly unbiased with exact still/video parity.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-2
+  find vector-3
+
+firm octahedral-grid-resolution, 16
+firm light-importance-bin-count, 128
+
+# Five-candidate online MIS variance tracker (`alpha in {0, 0.25, 0.5, 0.75, 0.9}`).
+form online-mis-alpha-tracker
+  link variance-000, like float
+  link variance-025, like float
+  link variance-050, like float
+  link variance-075, like float
+  link variance-090, like float
+  link trained-instants, like number
+
+# Select the lowest-variance MIS guiding fraction from the 5-way tracker.
+form mis-alpha-selection
+  link best-alpha, like float
+  link best-variance, like float
+  link guiding-active, like boolean
+
+task sign-non-zero, mark private
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back -1.0
+
+  back 1.0
+
+# Map a unit 3D direction onto the Clarberg/octahedral `[0, 1]^2` square.
+task direction-to-octahedral
+  take direction, like vector-3
+  like vector-2
+
+  firm l1-norm, add(add(absolute(direction.x), absolute(direction.y)), absolute(direction.z))
+
+  case is-maximum(l1-norm, 0.0000001)
+    back
+      make vector-2
+        bind x, 0.5
+        bind y, 0.5
+
+  firm px, divide(direction.x, l1-norm)
+  firm py, divide(direction.y, l1-norm)
+
+  firm folded-x
+    fork
+      case is-below(direction.z, 0.0)
+        multiply(subtract(1.0, absolute(py)), sign-non-zero(px))
+      miss
+        px
+
+  firm folded-y
+    fork
+      case is-below(direction.z, 0.0)
+        multiply(subtract(1.0, absolute(px)), sign-non-zero(py))
+      miss
+        py
+
+  back
+    make vector-2
+      bind x, add(multiply(folded-x, 0.5), 0.5)
+      bind y, add(multiply(folded-y, 0.5), 0.5)
+
+# Map an octahedral `[0, 1]^2` coordinate back to a unit 3D direction.
+task octahedral-to-direction
+  take uv, like vector-2
+  like vector-3
+
+  firm ox, subtract(multiply(uv.x, 2.0), 1.0)
+  firm oy, subtract(multiply(uv.y, 2.0), 1.0)
+  firm oz, subtract(subtract(1.0, absolute(ox)), absolute(oy))
+
+  firm rx
+    fork
+      case is-below(oz, 0.0)
+        multiply(subtract(1.0, absolute(oy)), sign-non-zero(ox))
+      miss
+        ox
+
+  firm ry
+    fork
+      case is-below(oz, 0.0)
+        multiply(subtract(1.0, absolute(ox)), sign-non-zero(oy))
+      miss
+        oy
+
+  firm len, square-root(add(add(multiply(rx, rx), multiply(ry, ry)), multiply(oz, oz)))
+
+  case is-maximum(len, 0.0000001)
+    back
+      make vector-3
+        bind x, 0.0
+        bind y, 0.0
+        bind z, 1.0
+
+  back
+    make vector-3
+      bind x, divide(rx, len)
+      bind y, divide(ry, len)
+      bind z, divide(oz, len)
+
+# Convert an octahedral `[0, 1]^2` coordinate into its flat `16x16` bin index (`0..255`).
+task octahedral-bin-index
+  take uv, like vector-2
+  like number
+
+  firm u
+    clamp-float
+      bind value, uv.x
+      bind minimum-value, 0.0
+      bind maximum-value, 0.999999
+
+  firm v
+    clamp-float
+      bind value, uv.y
+      bind minimum-value, 0.0
+      bind maximum-value, 0.999999
+
+  firm bx, to-number(round-down(multiply(u, to-decimal(octahedral-grid-resolution))))
+  firm by, to-number(round-down(multiply(v, to-decimal(octahedral-grid-resolution))))
+
+  back add(multiply(by, octahedral-grid-resolution), bx)
+
+# Pick the optimal online MIS guiding blend `alpha in {0, 0.25, 0.5, 0.75, 0.9}`.
+# Keeps `guiding-active: false` on shutter instant `0` so training strictly
+# uses earlier completed instants and remains unbiased.
+task select-online-mis-alpha
+  take tracker, like online-mis-alpha-tracker
+  like mis-alpha-selection
+
+  case is-maximum(tracker.trained-instants, 0)
+    back
+      make mis-alpha-selection
+        bind best-alpha, 0.0
+        bind best-variance, tracker.variance-000
+        bind guiding-active, false
+
+  flex best-alpha, 0.0
+  flex best-var, tracker.variance-000
+
+  case is-below(tracker.variance-025, best-var)
+    save best-alpha, 0.25
+    save best-var, tracker.variance-025
+
+  case is-below(tracker.variance-050, best-var)
+    save best-alpha, 0.5
+    save best-var, tracker.variance-050
+
+  case is-below(tracker.variance-075, best-var)
+    save best-alpha, 0.75
+    save best-var, tracker.variance-075
+
+  case is-below(tracker.variance-090, best-var)
+    save best-alpha, 0.9
+    save best-var, tracker.variance-090
+
+  back
+    make mis-alpha-selection
+      bind best-alpha
+      bind best-variance, best-var
+      bind guiding-active, is-above(best-alpha, 0.0)

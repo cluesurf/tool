@@ -1,0 +1,365 @@
+# Deterministic tests for Cinema Mode Wave 2:
+#   - Motion vectors, 8-bit normal rotation delta, RGB9E5 quantized-albedo demodulation
+#   - Dual-stage pre-OIDN & post-OIDN temporal stabilizer
+#   - Stateless same-frame diffuse radiance cache + bias guards
+#   - Unbiased Clarberg octahedral path guiding + 5-way online MIS alpha
+#   - Unbiased 2x2 shutter-instant adaptive sampler with water/glass boost
+#   - Targeted water/glass caustic RIS with frame-locked Sobol seeds
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/cinema/adaptive-sampler
+  find adaptive-block-stats
+  find compute-adaptive-sample-multiplier
+
+load @tool/cinema/caustic-photons
+  find caustic-emitter-candidate
+  find compute-caustic-candidate-weight
+  find select-caustic-emitter-ris
+
+load @tool/cinema/motion-vectors
+  find decode-normal-rotation-radians
+  find decode-rgb9e5
+  find demodulate-radiance-quantized-albedo
+  find encode-rgb9e5
+  find pixel-motion-metadata
+  find quantize-normal-rotation-byte
+  find remodulate-irradiance-quantized-albedo
+
+load @tool/cinema/path-guiding
+  find direction-to-octahedral
+  find octahedral-bin-index
+  find octahedral-to-direction
+  find online-mis-alpha-tracker
+  find select-online-mis-alpha
+
+load @tool/cinema/radiance-cache
+  find compute-adaptive-cache-cell-size
+  find compute-radiance-cache-key
+  find emit-radiance-cache-wgsl
+  find evaluate-radiance-cache-policy
+  find quantize-normal-six-face
+
+load @tool/cinema/spectral-path-tracer
+  find rgb-color
+
+load @tool/cinema/temporal-stabilizer
+  find compute-two-sample-variance-statistic
+  find evaluate-pre-denoise-integer-merge
+  find filter-pairwise-median-outliers
+  find generate-coc-motion-disk-taps
+  find local-neighborhood-stats
+  find pair-symmetric-disocclusion-weight
+
+load @tool/graphics/math
+  find vector-3
+
+test 'rgb9e5 quantized albedo demodulation and 8-bit normal rotation delta'
+  firm n0
+    make vector-3
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+
+  firm n1
+    make vector-3
+      bind x, 1.0
+      bind y, 0.0
+      bind z, 0.0
+
+  firm rot-same, quantize-normal-rotation-byte(n0, n0)
+  firm rot-90, quantize-normal-rotation-byte(n0, n1)
+  firm rot-radians, decode-normal-rotation-radians(rot-90)
+
+  firm radiance
+    make rgb-color
+      bind red, 0.42
+      bind green, 0.18
+      bind blue, 0.05
+
+  firm albedo
+    make rgb-color
+      bind red, 0.12
+      bind green, 0.08
+      bind blue, 0.03
+
+  firm packed, encode-rgb9e5(radiance)
+  firm unpacked, decode-rgb9e5(packed)
+  firm demod, demodulate-radiance-quantized-albedo(radiance, albedo)
+  firm remod, remodulate-irradiance-quantized-albedo(demod, albedo)
+
+  want
+    and
+      is-same(rot-same, 0)
+      is-above(rot-90, 120)
+      is-below(rot-90, 136)
+      is-above(rot-radians, 1.5)
+      is-below(absolute(subtract(unpacked.red, radiance.red)), 0.01)
+      is-below(absolute(subtract(remod.red, radiance.red)), 0.0001)
+      is-below(absolute(subtract(remod.blue, radiance.blue)), 0.0001)
+
+test 'dual-stage temporal stabilizer gates strands rotation variance and outliers'
+  firm steady-meta
+    make pixel-motion-metadata
+      bind previous-motion-x, 0.0
+      bind previous-motion-y, 0.0
+      bind next-motion-x, 0.0
+      bind next-motion-y, 0.0
+      bind expected-depth, 10.0
+      bind primitive-identifier, 42
+      bind is-emissive-or-transmissive, false
+      bind is-subpixel-strand, false
+      bind normal-rotation-byte, 4
+      bind is-object-moving, false
+
+  firm strand-meta
+    make pixel-motion-metadata
+      base steady-meta
+      bind is-subpixel-strand, true
+
+  firm rotated-meta
+    make pixel-motion-metadata
+      base steady-meta
+      bind normal-rotation-byte, 80
+
+  firm stats-a
+    make local-neighborhood-stats
+      bind mean-luminance, 0.5
+      bind variance-luminance, 0.02
+
+  firm stats-b
+    make local-neighborhood-stats
+      bind mean-luminance, 0.52
+      bind variance-luminance, 0.02
+
+  firm stats-far
+    make local-neighborhood-stats
+      bind mean-luminance, 1.8
+      bind variance-luminance, 0.01
+
+  firm ok-merge
+    evaluate-pre-denoise-integer-merge
+      bind current-value, 0.5
+      bind neighbor-value, 0.54
+      bind current-meta, steady-meta
+      bind neighbor-meta, steady-meta
+      bind current-stats, stats-a
+      bind neighbor-stats, stats-b
+
+  firm strand-bypass
+    evaluate-pre-denoise-integer-merge
+      bind current-value, 0.5
+      bind neighbor-value, 0.54
+      bind current-meta, strand-meta
+      bind neighbor-meta, steady-meta
+      bind current-stats, stats-a
+      bind neighbor-stats, stats-b
+
+  firm rot-reject
+    evaluate-pre-denoise-integer-merge
+      bind current-value, 0.5
+      bind neighbor-value, 0.54
+      bind current-meta, rotated-meta
+      bind neighbor-meta, steady-meta
+      bind current-stats, stats-a
+      bind neighbor-stats, stats-b
+
+  firm var-reject
+    evaluate-pre-denoise-integer-merge
+      bind current-value, 0.5
+      bind neighbor-value, 1.8
+      bind current-meta, steady-meta
+      bind neighbor-meta, steady-meta
+      bind current-stats, stats-a
+      bind neighbor-stats, stats-far
+
+  firm taps, generate-coc-motion-disk-taps(6.0)
+  firm sym-weight, pair-symmetric-disocclusion-weight(0.9, 0.15)
+
+  flex noisy-samples, like list float
+    make list
+
+  noisy-samples.push(0.50)
+  noisy-samples.push(0.51)
+  noisy-samples.push(0.49)
+  noisy-samples.push(0.52)
+  noisy-samples.push(9.50)
+
+  firm filtered, filter-pairwise-median-outliers(noisy-samples, 0.5)
+
+  want
+    and
+      ok-merge.accepted
+      not(strand-bypass.accepted)
+      is-same(strand-bypass.rejection-reason, 'subpixel-strand-bypass')
+      not(rot-reject.accepted)
+      is-same(rot-reject.rejection-reason, 'normal-rotation-exceeded')
+      not(var-reject.accepted)
+      is-same(var-reject.rejection-reason, 'variance-test-rejected')
+      is-same(taps.length, 48)
+      is-below(absolute(subtract(sym-weight, 0.15)), 0.0001)
+      is-below(filtered, 0.65)
+
+test 'stateless radiance cache policy path guiding adaptive sampler and caustics'
+  firm cell-size
+    compute-adaptive-cache-cell-size
+      bind camera-distance-meters, 12.0
+      bind tan-half-fov-y, 0.5
+      bind viewport-height-pixels, 1080
+      bind target-cell-pixels, 16.0
+
+  firm hit-pos
+    make vector-3
+      bind x, 4.2
+      bind y, 1.1
+      bind z, -3.5
+
+  firm up-normal
+    make vector-3
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+
+  firm key
+    compute-radiance-cache-key
+      bind position, hit-pos
+      bind normal, up-normal
+      bind cell-size-meters, cell-size
+
+  firm primary-policy
+    evaluate-radiance-cache-policy
+      bind bounce-depth, 0
+      bind pixel-block-index, 3
+      bind surface-roughness, 0.95
+      bind diffuse-path-footprint-meters, 4.0
+      bind cell-size-meters, cell-size
+
+  firm bounce-policy
+    evaluate-radiance-cache-policy
+      bind bounce-depth, 2
+      bind pixel-block-index, 3
+      bind surface-roughness, 0.95
+      bind diffuse-path-footprint-meters, multiply(cell-size, 4.0)
+      bind cell-size-meters, cell-size
+
+  firm trainer-policy
+    evaluate-radiance-cache-policy
+      bind bounce-depth, 2
+      bind pixel-block-index, 32
+      bind surface-roughness, 0.95
+      bind diffuse-path-footprint-meters, multiply(cell-size, 4.0)
+      bind cell-size-meters, cell-size
+
+  firm dir
+    make vector-3
+      bind x, 0.3
+      bind y, 0.6
+      bind z, -0.7416
+
+  firm oct-uv, direction-to-octahedral(dir)
+  firm back-dir, octahedral-to-direction(oct-uv)
+  firm oct-bin, octahedral-bin-index(oct-uv)
+
+  firm tracker
+    make online-mis-alpha-tracker
+      bind variance-000, 0.42
+      bind variance-025, 0.31
+      bind variance-050, 0.24
+      bind variance-075, 0.19
+      bind variance-090, 0.27
+      bind trained-instants, 3
+
+  firm mis-pick, select-online-mis-alpha(tracker)
+
+  firm glass-stats
+    make adaptive-block-stats
+      bind mean-luminance, 0.5
+      bind variance-luminance, 0.0001
+      bind contains-water-or-glass, true
+      bind completed-instants, 2
+
+  firm glass-budget, compute-adaptive-sample-multiplier(glass-stats, 0.05)
+
+  flex caustic-list, like list caustic-emitter-candidate
+    make list
+
+  caustic-list.push
+    make caustic-emitter-candidate
+      bind primitive-identifier, 101
+      bind surface-area-square-meters, 2.0
+      bind depth-from-camera-meters, 4.0
+      bind normal, up-normal
+
+  caustic-list.push
+    make caustic-emitter-candidate
+      bind primitive-identifier, 202
+      bind surface-area-square-meters, 2.0
+      bind depth-from-camera-meters, 40.0
+      bind normal, up-normal
+
+  firm sun-dir
+    make vector-3
+      bind x, 0.0
+      bind y, 0.85
+      bind z, 0.52
+
+  firm w-near
+    compute-caustic-candidate-weight
+      bind candidate, caustic-list.get(0)
+      bind focus-distance-meters, 4.0
+      bind focus-band-meters, 2.0
+      bind sun-direction, sun-dir
+
+  firm w-far
+    compute-caustic-candidate-weight
+      bind candidate, caustic-list.get(1)
+      bind focus-distance-meters, 4.0
+      bind focus-band-meters, 2.0
+      bind sun-direction, sun-dir
+
+  firm ris-a
+    select-caustic-emitter-ris
+      bind candidates, caustic-list
+      bind focus-distance-meters, 4.0
+      bind focus-band-meters, 2.0
+      bind sun-direction, sun-dir
+      bind photon-index, 17
+
+  firm ris-b
+    select-caustic-emitter-ris
+      bind candidates, caustic-list
+      bind focus-distance-meters, 4.0
+      bind focus-band-meters, 2.0
+      bind sun-direction, sun-dir
+      bind photon-index, 17
+
+  firm cache-wgsl, emit-radiance-cache-wgsl()
+
+  want
+    and
+      is-above(cell-size, 0.0)
+      is-same(quantize-normal-six-face(up-normal), 2)
+      is-minimum(key.slot-index, 0)
+      not(primary-policy.should-query)
+      bounce-policy.should-query
+      trainer-policy.should-train
+      not(trainer-policy.should-query)
+      is-below(absolute(subtract(back-dir.x, dir.x)), 0.02)
+      is-minimum(oct-bin, 0)
+      is-below(oct-bin, 256)
+      mis-pick.guiding-active
+      is-same(mis-pick.best-alpha, 0.75)
+      is-minimum(glass-budget.sample-multiplier, 4)
+      glass-budget.glass-boost-applied
+      is-above(w-near, multiply(w-far, 4.0))
+      is-same(ris-a.selected-primitive-identifier, ris-b.selected-primitive-identifier)
+      is-same(ris-a.frame-locked-sobol-u, ris-b.frame-locked-sobol-u)
+      contains(cache-wgsl, 'RADIANCE_CACHE_SIZE')

@@ -1,0 +1,92 @@
+# Unbiased 2x2 shutter-instant adaptive sample allocator for `@tool/cinema`.
+#
+# Measures 2x2 block luminance variance strictly from completed shutter
+# instant `k` to decide the sample multiplier (`1..16`) for instant `k + 1`,
+# keeping every Monte Carlo estimate strictly unbiased while guaranteeing
+# boosted sampling on blocks containing refractive water or glass.
+mark stable
+
+load @fate/base/float
+  find round-up
+  find square-root
+  find to-decimal
+  find to-number
+
+load @tool/graphics/math
+  find clamp-float
+
+firm adaptive-minimum-multiplier, 1
+firm adaptive-maximum-multiplier, 16
+firm adaptive-glass-floor-multiplier, 4
+
+# Per-2x2-block statistics collected from completed shutter instant `k`.
+form adaptive-block-stats
+  link mean-luminance, like float
+  link variance-luminance, like float
+  link contains-water-or-glass, like boolean
+  link completed-instants, like number
+
+# Sample budget decision for shutter instant `k + 1`.
+form adaptive-sample-budget
+  link sample-multiplier, like number
+  link normalized-noise, like float
+  link glass-boost-applied, like boolean
+
+# Compute unbiased sample multiplier `1..16` for the next shutter instant.
+task compute-adaptive-sample-multiplier
+  take stats, like adaptive-block-stats
+  take target-noise-threshold, like float
+  like adaptive-sample-budget
+
+  case is-maximum(stats.completed-instants, 0)
+    firm initial-mult
+      fork
+        case stats.contains-water-or-glass
+          adaptive-glass-floor-multiplier
+        miss
+          adaptive-minimum-multiplier
+
+    back
+      make adaptive-sample-budget
+        bind sample-multiplier, initial-mult
+        bind normalized-noise, 0.0
+        bind glass-boost-applied, stats.contains-water-or-glass
+
+  firm safe-var
+    fork
+      case is-above(stats.variance-luminance, 0.0)
+        stats.variance-luminance
+      miss
+        0.0
+
+  firm std-dev, square-root(safe-var)
+  firm safe-mean, add(stats.mean-luminance, 0.05)
+  firm rel-noise, divide(std-dev, safe-mean)
+  firm safe-target
+    fork
+      case is-above(target-noise-threshold, 0.001)
+        target-noise-threshold
+      miss
+        0.001
+
+  firm raw-mult, to-number(round-up(divide(rel-noise, safe-target)))
+
+  flex mult, raw-mult
+
+  case is-below(mult, adaptive-minimum-multiplier)
+    save mult, adaptive-minimum-multiplier
+
+  case is-above(mult, adaptive-maximum-multiplier)
+    save mult, adaptive-maximum-multiplier
+
+  flex glass-applied, false
+
+  case and(stats.contains-water-or-glass, is-below(mult, adaptive-glass-floor-multiplier))
+    save mult, adaptive-glass-floor-multiplier
+    save glass-applied, true
+
+  back
+    make adaptive-sample-budget
+      bind sample-multiplier, mult
+      bind normalized-noise, rel-noise
+      bind glass-boost-applied, glass-applied

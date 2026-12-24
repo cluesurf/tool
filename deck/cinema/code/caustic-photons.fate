@@ -1,0 +1,145 @@
+# Targeted water and glass caustic photon emission with 4-candidate focal-plane
+# + sun-facing Resampled Importance Sampling (RIS) and frame-locked Sobol
+# seeds for `@tool/cinema`.
+#
+# Concentrates photon emission strictly onto refractive water/glass surfaces
+# near the camera focus plane facing the sun, using frame-invariant Sobol
+# seeds so creek and raindrop caustics flow smoothly without boiling.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find power
+
+load @fate/base/list
+  find list
+
+load @tool/cinema/spectral-path-tracer
+  find halton-sample
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+# One candidate transmissive water/glass primitive considered by 4-way RIS.
+form caustic-emitter-candidate
+  link primitive-identifier, like number
+  link surface-area-square-meters, like float
+  link depth-from-camera-meters, like float
+  link normal, like vector-3
+
+# Result of 4-candidate RIS caustic emitter selection.
+form caustic-ris-selection
+  link selected-primitive-identifier, like number
+  link selection-weight, like float
+  link frame-locked-sobol-u, like float
+  link frame-locked-sobol-v, like float
+
+task dot-vector-3, mark private
+  take left, like vector-3
+  take right, like vector-3
+  like float
+
+  back
+    add
+      add(multiply(left.x, right.x), multiply(left.y, right.y))
+      multiply(left.z, right.z)
+
+# Compute focal-plane + sun-facing caustic importance weight:
+# `area * (0.08 + 0.92 / (1 + r^4)) * (0.25 + 0.75 * max(0, dot(n, sun)))`.
+task compute-caustic-candidate-weight
+  take candidate, like caustic-emitter-candidate
+  take focus-distance-meters, like float
+  take focus-band-meters, like float
+  take sun-direction, like vector-3
+  like float
+
+  firm safe-band
+    fork
+      case is-above(focus-band-meters, 0.05)
+        focus-band-meters
+      miss
+        0.05
+
+  firm normalized-r, divide(absolute(subtract(candidate.depth-from-camera-meters, focus-distance-meters)), safe-band)
+  firm r4, power(normalized-r, 4.0)
+  firm focus-weight, add(0.08, divide(0.92, add(1.0, r4)))
+  firm ndotl
+    clamp-float
+      bind value, dot-vector-3(candidate.normal, sun-direction)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm sun-weight, add(0.25, multiply(0.75, ndotl))
+  firm safe-area
+    fork
+      case is-above(candidate.surface-area-square-meters, 0.0)
+        candidate.surface-area-square-meters
+      miss
+        0.0
+
+  back multiply(multiply(safe-area, focus-weight), sun-weight)
+
+# Run 4-candidate RIS over transmissive water/glass candidates using a
+# frame-locked quasi-Monte Carlo seed (`photon-index` only, never `frame-index`)
+# so caustic patterns move coherently with water ripples instead of boiling.
+task select-caustic-emitter-ris
+  take candidates, like list caustic-emitter-candidate
+  take focus-distance-meters, like float
+  take focus-band-meters, like float
+  take sun-direction, like vector-3
+  take photon-index, like number
+  like caustic-ris-selection
+
+  firm sobol-u, halton-sample(add(photon-index, 1), 2)
+  firm sobol-v, halton-sample(add(photon-index, 1), 3)
+  firm select-u, halton-sample(add(photon-index, 1), 5)
+
+  case is-same(candidates.length, 0)
+    back
+      make caustic-ris-selection
+        bind selected-primitive-identifier, -1
+        bind selection-weight, 0.0
+        bind frame-locked-sobol-u, sobol-u
+        bind frame-locked-sobol-v, sobol-v
+
+  flex chosen-id, candidates.get(0).primitive-identifier
+  flex chosen-weight, 0.0
+  flex weight-sum, 0.0
+  flex index, 0
+
+  walk candidates
+    take candidate
+
+    firm w
+      compute-caustic-candidate-weight
+        bind candidate, candidate
+        bind focus-distance-meters
+        bind focus-band-meters
+        bind sun-direction
+
+    save weight-sum, add(weight-sum, w)
+
+    case is-above(weight-sum, 0.0)
+      firm step-u, halton-sample(add(multiply(photon-index, 7), add(index, 1)), 7)
+      firm threshold, multiply(step-u, weight-sum)
+
+      case is-below(threshold, w)
+        save chosen-id, candidate.primitive-identifier
+        save chosen-weight, w
+
+    save index, add(index, 1)
+
+  firm final-weight
+    fork
+      case is-above(chosen-weight, 0.0)
+        divide(weight-sum, multiply(chosen-weight, 4.0))
+      miss
+        0.0
+
+  back
+    make caustic-ris-selection
+      bind selected-primitive-identifier, chosen-id
+      bind selection-weight, final-weight
+      bind frame-locked-sobol-u, sobol-u
+      bind frame-locked-sobol-v, sobol-v

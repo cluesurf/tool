@@ -1,0 +1,360 @@
+# Surgical dirty-region projection, DoF + denoiser halo inflation, and
+# pixel delta verification for persistent GPU live sessions (`@tool/graphics`).
+#
+# Projects pre-edit and post-edit world AABBs across `[frame - radius,
+# frame + radius]`, inflates by circle-of-confusion radius + 24 px denoiser
+# halo, clamps to viewport bounds, and quantifies exact pixel `changed`
+# ratios plus honest `approximate: true/false` staleness signaling.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find round-down
+  find round-up
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find bounding-box-3d
+  find clamp-float
+  find vector-3
+
+# Viewport rectangle in integer pixel coordinates (`[x-min, x-max) x [y-min, y-max)`).
+form screen-region-bounds
+  link x-minimum, like number
+  link y-minimum, like number
+  link x-maximum, like number
+  link y-maximum, like number
+  link viewport-width, like number
+  link viewport-height, like number
+
+# Simple pinhole + thin-lens camera parameters for conservative AABB projection.
+form dirty-projection-camera
+  link position, like vector-3
+  link forward, like vector-3
+  link right, like vector-3
+  link up, like vector-3
+  link focal-scale-pixels, like float
+  link focus-distance-meters, like float
+  link lens-aperture-meters, like float
+  link viewport-width, like number
+  link viewport-height, like number
+
+# Quantified pixel difference between previous and updated frame buffers.
+form region-change-summary
+  link changed-pixel-count, like number
+  link total-pixel-count, like number
+  link changed-ratio, like float
+  link changed-maximum, like float
+  link changed-bounds, like screen-region-bounds
+  link approximate, like boolean
+
+# Mandatory 24-pixel denoiser spatial receptive-field halo.
+firm denoiser-halo-pixels, 24
+
+# Extra conservative CoC margin in pixels matching Retina `zona` discipline.
+firm coc-safety-margin-pixels, 4.0
+
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task dot-vector-3, mark private
+  take left, like vector-3
+  take right, like vector-3
+  like float
+
+  back
+    add
+      add(multiply(left.x, right.x), multiply(left.y, right.y))
+      multiply(left.z, right.z)
+
+task subtract-vector-3, mark private
+  take left, like vector-3
+  take right, like vector-3
+  like vector-3
+
+  back
+    make vector-3
+      bind x, subtract(left.x, right.x)
+      bind y, subtract(left.y, right.y)
+      bind z, subtract(left.z, right.z)
+
+# Compute conservative circle-of-confusion radius in pixels at depth `depth-meters`.
+task compute-coc-inflation-pixels
+  take camera, like dirty-projection-camera
+  take depth-meters, like float
+  like float
+
+  firm safe-depth, maximum-float(depth-meters, 0.05)
+  firm safe-focus, maximum-float(camera.focus-distance-meters, 0.05)
+  firm inv-diff, absolute(subtract(divide(1.0, safe-focus), divide(1.0, safe-depth)))
+  firm coc-pixels, multiply(multiply(camera.lens-aperture-meters, inv-diff), camera.focal-scale-pixels)
+
+  back add(coc-pixels, coc-safety-margin-pixels)
+
+# Merge two 3D axis-aligned bounding boxes (e.g. pre-edit and post-edit poses
+# across `[frame - radius, frame + radius]`).
+task union-bounding-boxes-3d
+  take first, like bounding-box-3d
+  take second, like bounding-box-3d
+  like bounding-box-3d
+
+  back
+    make bounding-box-3d
+      bind minimum
+        make vector-3
+          bind x, minimum-float(first.minimum.x, second.minimum.x)
+          bind y, minimum-float(first.minimum.y, second.minimum.y)
+          bind z, minimum-float(first.minimum.z, second.minimum.z)
+      bind maximum
+        make vector-3
+          bind x, maximum-float(first.maximum.x, second.maximum.x)
+          bind y, maximum-float(first.maximum.y, second.maximum.y)
+          bind z, maximum-float(first.maximum.z, second.maximum.z)
+
+# Project all 8 corners of the union of `boxes` into screen space, inflate by
+# DoF CoC radius + 24 px denoiser halo, and clamp to viewport boundaries.
+task project-dirty-screen-rectangle
+  take camera, like dirty-projection-camera
+  take boxes, like list bounding-box-3d
+  like screen-region-bounds
+
+  case is-same(boxes.length, 0)
+    back
+      make screen-region-bounds
+        bind x-minimum, 0
+        bind y-minimum, 0
+        bind x-maximum, 0
+        bind y-maximum, 0
+        bind viewport-width, camera.viewport-width
+        bind viewport-height, camera.viewport-height
+
+  firm half-width, multiply(to-decimal(camera.viewport-width), 0.5)
+  firm half-height, multiply(to-decimal(camera.viewport-height), 0.5)
+  flex min-x, to-decimal(camera.viewport-width)
+  flex min-y, to-decimal(camera.viewport-height)
+  flex max-x, 0.0
+  flex max-y, 0.0
+  flex max-coc, coc-safety-margin-pixels
+  flex behind-camera, false
+
+  walk boxes
+    take box
+
+    flex corner-index, 0
+
+    walk case, is-below(corner-index, 8)
+      firm use-max-x, is-same(modulo(corner-index, 2), 1)
+      firm use-max-y, is-same(modulo(divide(corner-index, 2), 2), 1)
+      firm use-max-z, is-minimum(corner-index, 4)
+
+      firm cx
+        fork
+          case use-max-x
+            box.maximum.x
+          miss
+            box.minimum.x
+
+      firm cy
+        fork
+          case use-max-y
+            box.maximum.y
+          miss
+            box.minimum.y
+
+      firm cz
+        fork
+          case use-max-z
+            box.maximum.z
+          miss
+            box.minimum.z
+
+      firm corner
+        make vector-3
+          bind x, cx
+          bind y, cy
+          bind z, cz
+
+      firm rel, subtract-vector-3(corner, camera.position)
+      firm depth, dot-vector-3(rel, camera.forward)
+
+      case is-maximum(depth, 0.05)
+        save behind-camera, true
+
+      case is-above(depth, 0.05)
+        firm sx, add(half-width, multiply(divide(dot-vector-3(rel, camera.right), depth), camera.focal-scale-pixels))
+        firm sy, subtract(half-height, multiply(divide(dot-vector-3(rel, camera.up), depth), camera.focal-scale-pixels))
+        firm coc, compute-coc-inflation-pixels(camera, depth)
+
+        save min-x, minimum-float(min-x, sx)
+        save min-y, minimum-float(min-y, sy)
+        save max-x, maximum-float(max-x, sx)
+        save max-y, maximum-float(max-y, sy)
+        save max-coc, maximum-float(max-coc, coc)
+
+      save corner-index, add(corner-index, 1)
+
+  case behind-camera
+    back
+      make screen-region-bounds
+        bind x-minimum, 0
+        bind y-minimum, 0
+        bind x-maximum, camera.viewport-width
+        bind y-maximum, camera.viewport-height
+        bind viewport-width, camera.viewport-width
+        bind viewport-height, camera.viewport-height
+
+  firm inflate, add(max-coc, to-decimal(denoiser-halo-pixels))
+  firm raw-x0, to-number(round-down(subtract(min-x, inflate)))
+  firm raw-y0, to-number(round-down(subtract(min-y, inflate)))
+  firm raw-x1, to-number(round-up(add(max-x, inflate)))
+  firm raw-y1, to-number(round-up(add(max-y, inflate)))
+
+  firm clamped-x0, maximum-number(0, minimum-number(raw-x0, camera.viewport-width))
+  firm clamped-y0, maximum-number(0, minimum-number(raw-y0, camera.viewport-height))
+  firm clamped-x1, maximum-number(clamped-x0, minimum-number(raw-x1, camera.viewport-width))
+  firm clamped-y1, maximum-number(clamped-y0, minimum-number(raw-y1, camera.viewport-height))
+
+  back
+    make screen-region-bounds
+      bind x-minimum, clamped-x0
+      bind y-minimum, clamped-y0
+      bind x-maximum, clamped-x1
+      bind y-maximum, clamped-y1
+      bind viewport-width, camera.viewport-width
+      bind viewport-height, camera.viewport-height
+
+# Compute fraction of the full viewport covered by `bounds` (`0.0..1.0`).
+task screen-region-area-ratio
+  take bounds, like screen-region-bounds
+  like float
+
+  firm total-pixels, multiply(bounds.viewport-width, bounds.viewport-height)
+
+  case is-maximum(total-pixels, 0)
+    back 0.0
+
+  firm region-width, maximum-number(0, subtract(bounds.x-maximum, bounds.x-minimum))
+  firm region-height, maximum-number(0, subtract(bounds.y-maximum, bounds.y-minimum))
+  firm region-pixels, multiply(region-width, region-height)
+
+  back
+    clamp-float
+      bind value, divide(to-decimal(region-pixels), to-decimal(total-pixels))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+# Quantify visible pixel deltas between `previous-luminance` and
+# `updated-luminance` over a `width x height` frame, flagging `approximate: true`
+# whenever the partial crop did not cover the entire frame.
+task measure-region-change
+  take previous-luminance, like list float
+  take updated-luminance, like list float
+  take width, like number
+  take height, like number
+  take epsilon, like float
+  take partial-crop, like boolean
+  like region-change-summary
+
+  firm total-pixels, multiply(width, height)
+  firm limit, minimum-number(total-pixels, minimum-number(previous-luminance.length, updated-luminance.length))
+  flex changed-count, 0
+  flex max-delta, 0.0
+  flex min-x, width
+  flex min-y, height
+  flex max-x, 0
+  flex max-y, 0
+  flex index, 0
+
+  walk case, is-below(index, limit)
+    firm delta, absolute(subtract(updated-luminance.get(index), previous-luminance.get(index)))
+
+    case is-above(delta, max-delta)
+      save max-delta, delta
+
+    case is-above(delta, epsilon)
+      save changed-count, add(changed-count, 1)
+      firm py, divide(index, width)
+      firm px, modulo(index, width)
+
+      save min-x, minimum-number(min-x, px)
+      save min-y, minimum-number(min-y, py)
+      save max-x, maximum-number(max-x, add(px, 1))
+      save max-y, maximum-number(max-y, add(py, 1))
+
+    save index, add(index, 1)
+
+  firm changed-ratio
+    fork
+      case is-above(total-pixels, 0)
+        divide(to-decimal(changed-count), to-decimal(total-pixels))
+      miss
+        0.0
+
+  firm final-bounds
+    fork
+      case is-same(changed-count, 0)
+        make screen-region-bounds
+          bind x-minimum, 0
+          bind y-minimum, 0
+          bind x-maximum, 0
+          bind y-maximum, 0
+          bind viewport-width, width
+          bind viewport-height, height
+      miss
+        make screen-region-bounds
+          bind x-minimum, min-x
+          bind y-minimum, min-y
+          bind x-maximum, max-x
+          bind y-maximum, max-y
+          bind viewport-width, width
+          bind viewport-height, height
+
+  back
+    make region-change-summary
+      bind changed-pixel-count, changed-count
+      bind total-pixel-count, total-pixels
+      bind changed-ratio
+      bind changed-maximum, max-delta
+      bind changed-bounds, final-bounds
+      bind approximate, partial-crop

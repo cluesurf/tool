@@ -1,0 +1,216 @@
+# Rich single-ray bidirectional motion vectors, 8-bit normal rotation delta,
+# RGB9E5 radiance/albedo packing, and quantized-albedo demodulation for
+# `@tool/cinema` and `@tool/graphics` temporal reconstruction.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-cosine
+  find logarithm-2
+  find power
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @tool/cinema/spectral-path-tracer
+  find rgb-color
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+# Rich per-pixel motion and surface-change metadata emitted by primary rays.
+form pixel-motion-metadata
+  link previous-motion-x, like float
+  link previous-motion-y, like float
+  link next-motion-x, like float
+  link next-motion-y, like float
+  link expected-depth, like float
+  link primitive-identifier, like number
+  link is-emissive-or-transmissive, like boolean
+  link is-subpixel-strand, like boolean
+  link normal-rotation-byte, like number
+  link is-object-moving, like boolean
+
+# Packed 32-bit RGB9E5 shared-exponent color (9-bit mantissas + 5-bit exponent).
+form rgb9e5-word
+  link mantissa-red, like number
+  link mantissa-green, like number
+  link mantissa-blue, like number
+  link shared-exponent, like number
+
+firm pi-value, 3.141592653589793
+firm demodulation-albedo-floor, 0.02
+firm rgb9e5-exponent-bias, 15
+firm rgb9e5-max-exponent, 31
+firm rgb9e5-mantissa-scale, 512.0
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task dot-vector-3, mark private
+  take left, like vector-3
+  take right, like vector-3
+  like float
+
+  back
+    add
+      add(multiply(left.x, right.x), multiply(left.y, right.y))
+      multiply(left.z, right.z)
+
+task normalize-vector-3, mark private
+  take vector, like vector-3
+  like vector-3
+
+  firm len-sq, dot-vector-3(vector, vector)
+
+  case is-maximum(len-sq, 0.00000001)
+    back
+      make vector-3
+        bind x, 0.0
+        bind y, 1.0
+        bind z, 0.0
+
+  firm inv-len, divide(1.0, square-root(len-sq))
+
+  back
+    make vector-3
+      bind x, multiply(vector.x, inv-len)
+      bind y, multiply(vector.y, inv-len)
+      bind z, multiply(vector.z, inv-len)
+
+# Quantize the angular rotation between `previous-normal` and `current-normal`
+# into an 8-bit integer (`0..255` representing `0..pi` radians). Temporal
+# blending rejects history when a surface rotates into different lighting.
+task quantize-normal-rotation-byte
+  take previous-normal, like vector-3
+  take current-normal, like vector-3
+  like number
+
+  firm n0, normalize-vector-3(previous-normal)
+  firm n1, normalize-vector-3(current-normal)
+  firm cosine-angle
+    clamp-float
+      bind value, dot-vector-3(n0, n1)
+      bind minimum-value, -1.0
+      bind maximum-value, 1.0
+
+  firm angle-radians, arc-cosine(cosine-angle)
+  firm scaled, multiply(divide(angle-radians, pi-value), 255.0)
+  firm rounded, to-number(round-down(add(scaled, 0.5)))
+
+  back maximum-number(0, minimum-number(rounded, 255))
+
+# Convert an 8-bit quantized normal rotation back into radians (`0..pi`).
+task decode-normal-rotation-radians
+  take rotation-byte, like number
+  like float
+
+  firm clamped, maximum-number(0, minimum-number(rotation-byte, 255))
+
+  back multiply(divide(to-decimal(clamped), 255.0), pi-value)
+
+# Pack linear HDR `rgb-color` into exact 32-bit `RGB9E5` (9-bit mantissa per
+# channel + 5-bit shared exponent, avoiding dark-volume quantization loss).
+task encode-rgb9e5
+  take color, like rgb-color
+  like rgb9e5-word
+
+  firm r, maximum-float(color.red, 0.0)
+  firm g, maximum-float(color.green, 0.0)
+  firm b, maximum-float(color.blue, 0.0)
+  firm peak, maximum-float(r, maximum-float(g, b))
+
+  case is-maximum(peak, 0.00000001)
+    back
+      make rgb9e5-word
+        bind mantissa-red, 0
+        bind mantissa-green, 0
+        bind mantissa-blue, 0
+        bind shared-exponent, 0
+
+  firm raw-exp, add(to-number(round-down(logarithm-2(peak))), add(rgb9e5-exponent-bias, 1))
+  firm clamped-exp, maximum-number(0, minimum-number(raw-exp, rgb9e5-max-exponent))
+  firm denom, power(2.0, to-decimal(subtract(subtract(clamped-exp, rgb9e5-exponent-bias), 9)))
+
+  firm mr, maximum-number(0, minimum-number(to-number(round-down(add(divide(r, denom), 0.5))), 511))
+  firm mg, maximum-number(0, minimum-number(to-number(round-down(add(divide(g, denom), 0.5))), 511))
+  firm mb, maximum-number(0, minimum-number(to-number(round-down(add(divide(b, denom), 0.5))), 511))
+
+  back
+    make rgb9e5-word
+      bind mantissa-red, mr
+      bind mantissa-green, mg
+      bind mantissa-blue, mb
+      bind shared-exponent, clamped-exp
+
+# Decode a packed `RGB9E5` shared-exponent word back to linear HDR RGB.
+task decode-rgb9e5
+  take packed, like rgb9e5-word
+  like rgb-color
+
+  firm scale, power(2.0, to-decimal(subtract(subtract(packed.shared-exponent, rgb9e5-exponent-bias), 9)))
+
+  back
+    make rgb-color
+      bind red, multiply(to-decimal(packed.mantissa-red), scale)
+      bind green, multiply(to-decimal(packed.mantissa-green), scale)
+      bind blue, multiply(to-decimal(packed.mantissa-blue), scale)
+
+# Demodulate noisy HDR radiance by the ALREADY-QUANTIZED `RGB9E5` albedo
+# (`decode(encode(albedo)) + 0.02`) so later re-multiplication cancels albedo
+# quantization drift cleanly across dark fog, shadows, and bark crevices.
+task demodulate-radiance-quantized-albedo
+  take radiance, like rgb-color
+  take albedo, like rgb-color
+  like rgb-color
+
+  firm quantized-albedo, decode-rgb9e5(encode-rgb9e5(albedo))
+
+  back
+    make rgb-color
+      bind red, divide(radiance.red, add(quantized-albedo.red, demodulation-albedo-floor))
+      bind green, divide(radiance.green, add(quantized-albedo.green, demodulation-albedo-floor))
+      bind blue, divide(radiance.blue, add(quantized-albedo.blue, demodulation-albedo-floor))
+
+# Re-modulate denoised irradiance using the exact quantized `RGB9E5` albedo.
+task remodulate-irradiance-quantized-albedo
+  take irradiance, like rgb-color
+  take albedo, like rgb-color
+  like rgb-color
+
+  firm quantized-albedo, decode-rgb9e5(encode-rgb9e5(albedo))
+
+  back
+    make rgb-color
+      bind red, multiply(irradiance.red, add(quantized-albedo.red, demodulation-albedo-floor))
+      bind green, multiply(irradiance.green, add(quantized-albedo.green, demodulation-albedo-floor))
+      bind blue, multiply(irradiance.blue, add(quantized-albedo.blue, demodulation-albedo-floor))

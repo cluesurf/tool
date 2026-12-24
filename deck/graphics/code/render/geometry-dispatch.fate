@@ -1,0 +1,586 @@
+# Maximally-best hybrid geometry dispatch and specialization-constant
+# feature bitmask synthesis for `@tool/graphics`.
+#
+# Selects the single optimal primitive representation for every physical
+# world domain and camera distance (GPU clipmap heightfields, sparse
+# 64-tree brick SDFs, virtualized micropolygon meshlets + hardware RT
+# BLAS/TLAS, analytical cylindrical/ribbon curve strands, SGGX distant
+# canopy volumes, and exponential volumetric froxels) unified inside one
+# scene graph and one specialization-constant shader pipeline.
+mark stable
+
+load @fate/base/list
+  find list
+
+# Physical world asset/surface domain driving optimal primitive selection.
+form world-asset-domain
+  case domain-terrain
+  case domain-overhang-cave
+  case domain-destructible
+  case domain-architecture
+  case domain-rock-boulder
+  case domain-trunk-branch
+  case domain-broad-leaf
+  case domain-conifer-needle
+  case domain-grass-blade
+  case domain-fur-hair
+  case domain-wire-twig
+  case domain-wildlife-human
+  case domain-water-surface
+  case domain-cloud-smoke-fire
+
+# Maximally-best GPU geometry primitive tier inside the unified scene graph.
+form geometry-tier
+  case tier-heightfield-clipmap
+  case tier-sparse-brick-sdf
+  case tier-meshlet-cluster
+  case tier-analytical-strand-curve
+  case tier-sggx-distant-volume
+  case tier-volumetric-froxel
+
+# Inputs governing per-asset hybrid geometry tier selection.
+form geometry-selection-query
+  link domain, like world-asset-domain
+  link camera-distance-meters, like float
+  link has-overhang-or-cutout, like boolean
+  link pixel-footprint-radii, like float
+
+# Active rendering feature set compiled into GPU specialization constants.
+form scene-feature-flags
+  link uses-heightfield-clipmap, like boolean
+  link uses-sparse-brick-sdf, like boolean
+  link uses-meshlet-hardware-rt, like boolean
+  link uses-analytical-strands, like boolean
+  link uses-sggx-canopy-volume, like boolean
+  link uses-volumetric-froxels, like boolean
+  link uses-water-caustics, like boolean
+  link uses-path-guiding, like boolean
+  link uses-radiance-cache, like boolean
+  link uses-stochastic-alpha, like boolean
+
+# Result of checking whether a live scene edit requires hot pipeline adaptation.
+form pipeline-adaptation-plan
+  link previous-mask, like number
+  link next-mask, like number
+  link requires-rebind, like boolean
+  link added-feature-count, like number
+  link removed-feature-count, like number
+
+# Individual specialization bit positions (powers of two for pure Fate safety).
+firm feature-bit-heightfield, 1
+firm feature-bit-sparse-brick, 2
+firm feature-bit-meshlet-rt, 4
+firm feature-bit-analytical-strands, 8
+firm feature-bit-sggx-volume, 16
+firm feature-bit-volumetric-froxels, 32
+firm feature-bit-water-caustics, 64
+firm feature-bit-path-guiding, 128
+firm feature-bit-radiance-cache, 256
+firm feature-bit-stochastic-alpha, 512
+
+# Distance threshold in meters where near botanical micro-geometry transitions
+# into appearance-preserving SGGX microflake directional volumes.
+firm canopy-sggx-transition-meters, 45.0
+
+# Projected pixel footprint in cylinder radii above which thin strands use
+# analytical 12-point `sin(g)` cross-section BSDF integration.
+firm subpixel-strand-footprint-threshold, 0.16
+
+# Select the single maximally-best GPU geometry representation for a world
+# asset given its physical domain, distance from camera, overhang state, and
+# projected strand pixel footprint.
+task select-optimal-geometry-tier
+  take query, like geometry-selection-query
+  like geometry-tier
+
+  sift query.domain
+    case domain-terrain
+      case query.has-overhang-or-cutout
+        back make tier-sparse-brick-sdf
+
+      back make tier-heightfield-clipmap
+
+    case domain-overhang-cave
+      back make tier-sparse-brick-sdf
+
+    case domain-destructible
+      back make tier-sparse-brick-sdf
+
+    case domain-architecture
+      back make tier-meshlet-cluster
+
+    case domain-rock-boulder
+      case query.has-overhang-or-cutout
+        back make tier-sparse-brick-sdf
+
+      back make tier-meshlet-cluster
+
+    case domain-trunk-branch
+      case is-minimum(query.camera-distance-meters, canopy-sggx-transition-meters)
+        back make tier-sggx-distant-volume
+
+      back make tier-meshlet-cluster
+
+    case domain-broad-leaf
+      case is-minimum(query.camera-distance-meters, canopy-sggx-transition-meters)
+        back make tier-sggx-distant-volume
+
+      back make tier-meshlet-cluster
+
+    case domain-conifer-needle
+      case is-minimum(query.camera-distance-meters, canopy-sggx-transition-meters)
+        back make tier-sggx-distant-volume
+
+      back make tier-analytical-strand-curve
+
+    case domain-grass-blade
+      case is-minimum(query.camera-distance-meters, canopy-sggx-transition-meters)
+        back make tier-sggx-distant-volume
+
+      back make tier-analytical-strand-curve
+
+    case domain-fur-hair
+      back make tier-analytical-strand-curve
+
+    case domain-wire-twig
+      back make tier-analytical-strand-curve
+
+    case domain-wildlife-human
+      back make tier-meshlet-cluster
+
+    case domain-water-surface
+      back make tier-heightfield-clipmap
+
+    case domain-cloud-smoke-fire
+      back make tier-volumetric-froxel
+
+# Return whether a strand primitive requires analytical sub-pixel BSDF
+# cross-section integration at the given projected footprint.
+task needs-analytical-strand-integration
+  take query, like geometry-selection-query
+  like boolean
+
+  firm tier, select-optimal-geometry-tier(query)
+
+  sift tier
+    case tier-analytical-strand-curve
+      back is-above(query.pixel-footprint-radii, subpixel-strand-footprint-threshold)
+
+    miss
+      back false
+
+# Construct an all-disabled baseline feature flag record.
+task make-empty-scene-feature-flags
+  like scene-feature-flags
+
+  back
+    make scene-feature-flags
+      bind uses-heightfield-clipmap, false
+      bind uses-sparse-brick-sdf, false
+      bind uses-meshlet-hardware-rt, false
+      bind uses-analytical-strands, false
+      bind uses-sggx-canopy-volume, false
+      bind uses-volumetric-froxels, false
+      bind uses-water-caustics, false
+      bind uses-path-guiding, false
+      bind uses-radiance-cache, false
+      bind uses-stochastic-alpha, false
+
+task add-flag-bit, mark private
+  take current-mask, like number
+  take enabled, like boolean
+  take bit-value, like number
+  like number
+
+  case enabled
+    back add(current-mask, bit-value)
+
+  back current-mask
+
+# Compute the deterministic 32-bit specialization-constant bitmask from
+# active scene feature flags so GPU drivers dead-code-eliminate unused paths.
+task compute-feature-bitmask
+  take flags, like scene-feature-flags
+  like number
+
+  flex mask, 0
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-heightfield-clipmap
+      bind bit-value, feature-bit-heightfield
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-sparse-brick-sdf
+      bind bit-value, feature-bit-sparse-brick
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-meshlet-hardware-rt
+      bind bit-value, feature-bit-meshlet-rt
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-analytical-strands
+      bind bit-value, feature-bit-analytical-strands
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-sggx-canopy-volume
+      bind bit-value, feature-bit-sggx-volume
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-volumetric-froxels
+      bind bit-value, feature-bit-volumetric-froxels
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-water-caustics
+      bind bit-value, feature-bit-water-caustics
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-path-guiding
+      bind bit-value, feature-bit-path-guiding
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-radiance-cache
+      bind bit-value, feature-bit-radiance-cache
+
+  save mask
+    add-flag-bit
+      bind current-mask, mask
+      bind enabled, flags.uses-stochastic-alpha
+      bind bit-value, feature-bit-stochastic-alpha
+
+  back mask
+
+# Derive feature flags automatically from a list of scene asset queries
+# combined with active lighting/optics requirements.
+task derive-scene-feature-flags
+  take queries, like list geometry-selection-query
+  take enable-water-caustics, like boolean
+  take enable-path-guiding, like boolean
+  take enable-radiance-cache, like boolean
+  take enable-stochastic-alpha, like boolean
+  like scene-feature-flags
+
+  flex has-heightfield, false
+  flex has-sparse-brick, false
+  flex has-meshlet, false
+  flex has-strands, false
+  flex has-sggx, false
+  flex has-froxels, false
+
+  walk queries
+    take query
+
+    firm tier, select-optimal-geometry-tier(query)
+
+    sift tier
+      case tier-heightfield-clipmap
+        save has-heightfield, true
+
+      case tier-sparse-brick-sdf
+        save has-sparse-brick, true
+
+      case tier-meshlet-cluster
+        save has-meshlet, true
+
+      case tier-analytical-strand-curve
+        save has-strands, true
+
+      case tier-sggx-distant-volume
+        save has-sggx, true
+
+      case tier-volumetric-froxel
+        save has-froxels, true
+
+  back
+    make scene-feature-flags
+      bind uses-heightfield-clipmap, has-heightfield
+      bind uses-sparse-brick-sdf, has-sparse-brick
+      bind uses-meshlet-hardware-rt, has-meshlet
+      bind uses-analytical-strands, has-strands
+      bind uses-sggx-canopy-volume, has-sggx
+      bind uses-volumetric-froxels, has-froxels
+      bind uses-water-caustics, enable-water-caustics
+      bind uses-path-guiding, enable-path-guiding
+      bind uses-radiance-cache, enable-radiance-cache
+      bind uses-stochastic-alpha, enable-stochastic-alpha
+
+task count-bit-transition, mark private
+  take previous-enabled, like boolean
+  take next-enabled, like boolean
+  like number
+
+  case and(not(previous-enabled), next-enabled)
+    back 1
+
+  back 0
+
+# Plan live GPU pipeline re-specialization when a scene mutation changes
+# active geometry tiers or rendering features (`adapt-pipeline`).
+task plan-pipeline-adaptation
+  take previous-flags, like scene-feature-flags
+  take next-flags, like scene-feature-flags
+  like pipeline-adaptation-plan
+
+  firm previous-mask, compute-feature-bitmask(previous-flags)
+  firm next-mask, compute-feature-bitmask(next-flags)
+
+  flex added, 0
+  flex removed, 0
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-heightfield-clipmap, next-flags.uses-heightfield-clipmap)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-sparse-brick-sdf, next-flags.uses-sparse-brick-sdf)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-meshlet-hardware-rt, next-flags.uses-meshlet-hardware-rt)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-analytical-strands, next-flags.uses-analytical-strands)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-sggx-canopy-volume, next-flags.uses-sggx-canopy-volume)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-volumetric-froxels, next-flags.uses-volumetric-froxels)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-water-caustics, next-flags.uses-water-caustics)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-path-guiding, next-flags.uses-path-guiding)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-radiance-cache, next-flags.uses-radiance-cache)
+
+  save added
+    add
+      added
+      count-bit-transition(previous-flags.uses-stochastic-alpha, next-flags.uses-stochastic-alpha)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-heightfield-clipmap, previous-flags.uses-heightfield-clipmap)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-sparse-brick-sdf, previous-flags.uses-sparse-brick-sdf)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-meshlet-hardware-rt, previous-flags.uses-meshlet-hardware-rt)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-analytical-strands, previous-flags.uses-analytical-strands)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-sggx-canopy-volume, previous-flags.uses-sggx-canopy-volume)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-volumetric-froxels, previous-flags.uses-volumetric-froxels)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-water-caustics, previous-flags.uses-water-caustics)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-path-guiding, previous-flags.uses-path-guiding)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-radiance-cache, previous-flags.uses-radiance-cache)
+
+  save removed
+    add
+      removed
+      count-bit-transition(next-flags.uses-stochastic-alpha, previous-flags.uses-stochastic-alpha)
+
+  back
+    make pipeline-adaptation-plan
+      bind previous-mask
+      bind next-mask
+      bind requires-rebind, is-different(previous-mask, next-mask)
+      bind added-feature-count, added
+      bind removed-feature-count, removed
+
+# ---- Declarative `lace` Specialization Constant Emitters ----
+
+lace feature-mask-wgsl-template
+  mark braces, 2
+  take feature-mask, like number
+
+  '// Generated by @tool/graphics/render/geometry-dispatch (WGSL)'
+  line
+  'override FEATURE_MASK: u32 = {{feature-mask}}u;'
+  line
+  'const FEATURE_HEIGHTFIELD: u32 = 1u;'
+  line
+  'const FEATURE_SPARSE_BRICK: u32 = 2u;'
+  line
+  'const FEATURE_MESHLET_RT: u32 = 4u;'
+  line
+  'const FEATURE_ANALYTICAL_STRANDS: u32 = 8u;'
+  line
+  'const FEATURE_SGGX_VOLUME: u32 = 16u;'
+  line
+  'const FEATURE_VOLUMETRIC_FROXELS: u32 = 32u;'
+  line
+  'const FEATURE_WATER_CAUSTICS: u32 = 64u;'
+  line
+  'const FEATURE_PATH_GUIDING: u32 = 128u;'
+  line
+  'const FEATURE_RADIANCE_CACHE: u32 = 256u;'
+  line
+  'const FEATURE_STOCHASTIC_ALPHA: u32 = 512u;'
+  line
+  'fn has_feature(bit: u32) -> bool {'
+  line
+  indent
+    'return (FEATURE_MASK & bit) != 0u;'
+    line
+  '}'
+  line
+
+lace feature-mask-msl-template
+  mark braces, 2
+  take feature-mask, like number
+
+  '// Generated by @tool/graphics/render/geometry-dispatch (Metal)'
+  line
+  'constant uint FEATURE_MASK [[function_constant(0)]];'
+  line
+  'constant uint FEATURE_MASK_DEFAULT = {{feature-mask}}u;'
+  line
+  'constant uint FEATURE_HEIGHTFIELD = 1u;'
+  line
+  'constant uint FEATURE_SPARSE_BRICK = 2u;'
+  line
+  'constant uint FEATURE_MESHLET_RT = 4u;'
+  line
+  'constant uint FEATURE_ANALYTICAL_STRANDS = 8u;'
+  line
+  'constant uint FEATURE_SGGX_VOLUME = 16u;'
+  line
+  'constant uint FEATURE_VOLUMETRIC_FROXELS = 32u;'
+  line
+  'constant uint FEATURE_WATER_CAUSTICS = 64u;'
+  line
+  'constant uint FEATURE_PATH_GUIDING = 128u;'
+  line
+  'constant uint FEATURE_RADIANCE_CACHE = 256u;'
+  line
+  'constant uint FEATURE_STOCHASTIC_ALPHA = 512u;'
+  line
+  'static inline bool has_feature(uint bit) {'
+  line
+  indent
+    'return (FEATURE_MASK & bit) != 0u;'
+    line
+  '}'
+  line
+
+lace feature-mask-glsl-template
+  mark braces, 2
+  take feature-mask, like number
+
+  '// Generated by @tool/graphics/render/geometry-dispatch (SPIR-V GLSL)'
+  line
+  'layout(constant_id = 0) const uint FEATURE_MASK = {{feature-mask}}u;'
+  line
+  'const uint FEATURE_HEIGHTFIELD = 1u;'
+  line
+  'const uint FEATURE_SPARSE_BRICK = 2u;'
+  line
+  'const uint FEATURE_MESHLET_RT = 4u;'
+  line
+  'const uint FEATURE_ANALYTICAL_STRANDS = 8u;'
+  line
+  'const uint FEATURE_SGGX_VOLUME = 16u;'
+  line
+  'const uint FEATURE_VOLUMETRIC_FROXELS = 32u;'
+  line
+  'const uint FEATURE_WATER_CAUSTICS = 64u;'
+  line
+  'const uint FEATURE_PATH_GUIDING = 128u;'
+  line
+  'const uint FEATURE_RADIANCE_CACHE = 256u;'
+  line
+  'const uint FEATURE_STOCHASTIC_ALPHA = 512u;'
+  line
+  'bool has_feature(uint bit) {'
+  line
+  indent
+    'return (FEATURE_MASK & bit) != 0u;'
+    line
+  '}'
+  line
+
+# Emit WGSL specialization-constant preamble for the active feature bitmask.
+task emit-feature-mask-wgsl
+  take feature-mask, like number
+  like text
+
+  back lace feature-mask-wgsl-template(feature-mask)
+
+# Emit Metal MSL function-constant preamble for the active feature bitmask.
+task emit-feature-mask-msl
+  take feature-mask, like number
+  like text
+
+  back lace feature-mask-msl-template(feature-mask)
+
+# Emit Vulkan SPIR-V GLSL specialization-constant preamble for the active bitmask.
+task emit-feature-mask-glsl
+  take feature-mask, like number
+  like text
+
+  back lace feature-mask-glsl-template(feature-mask)

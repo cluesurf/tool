@@ -1,0 +1,421 @@
+# Persistent GPU live visual-iteration session for `@tool/graphics`.
+#
+# Keeps the hybrid scene graph, acceleration structures, sparse brick pools,
+# and compiled pipelines resident across edits behind structured commands:
+# `open`, `list`, `look`, `set` (atomic with rollback + valid field list),
+# `undo`, `render` (zero-ray post-grade path + surgical partial re-render),
+# `strip` (multi-frame quantitative flicker verification), and `close`.
+# Auto-reaps after 10 minutes (`600` seconds) idle and enforces a hard VRAM cap.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/geometry-dispatch
+  find compute-feature-bitmask
+  find plan-pipeline-adaptation
+  find scene-feature-flags
+
+# Default auto-reap idle timeout (10 minutes in seconds).
+firm live-session-idle-timeout-seconds, 600
+
+# One named parameter mutation requested in an atomic `set` batch.
+form live-session-parameter-mutation
+  link field-name, like text
+  link numeric-value, like float
+
+# Mutable live scene parameters separated into zero-ray display grade vs
+# ray/geometry parameters requiring trace or pipeline adaptation.
+form live-scene-parameters
+  link exposure-ev, like float
+  link contrast, like float
+  link bloom-strength, like float
+  link sun-elevation-degrees, like float
+  link wind-speed-meters-per-second, like float
+  link fog-density, like float
+  link roughness-scale, like float
+  link foliage-detail-scale, like float
+
+# Snapshot of resident scene state stored on the undo stack.
+form live-session-snapshot
+  link revision, like number
+  link parameters, like live-scene-parameters
+  link feature-flags, like scene-feature-flags
+
+# Persistent GPU live session state.
+form live-gpu-session
+  link session-identifier, like text
+  link scene-identifier, like text
+  link is-open, like boolean
+  link revision, like number
+  link last-activity-seconds, like number
+  link idle-timeout-seconds, like number
+  link vram-used-megabytes, like number
+  link vram-budget-megabytes, like number
+  link parameters, like live-scene-parameters
+  link feature-flags, like scene-feature-flags
+  link undo-stack, like list live-session-snapshot
+
+# Result returned after an atomic `set` batch mutation.
+form live-set-result
+  link accepted, like boolean
+  link error-message, like text
+  link valid-fields, like list text
+  link zero-ray-grade-only, like boolean
+  link requires-pipeline-rebind, like boolean
+  link next-session, like live-gpu-session
+
+# Compact 1-line JSON telemetry reported to agents after `render` or `strip`.
+form live-render-telemetry
+  link session-identifier, like text
+  link scene-identifier, like text
+  link revision, like number
+  link zero-ray-grade-only, like boolean
+  link approximate, like boolean
+  link changed-ratio, like float
+  link changed-maximum, like float
+  link render-milliseconds, like float
+  link denoise-milliseconds, like float
+  link adapt-milliseconds, like float
+  link vram-megabytes, like number
+  link temporal-flicker, like float
+
+# Canonical list of mutable fields accepted by `set` (returned on error).
+task list-valid-live-session-fields
+  like list text
+
+  flex fields, like list text
+    make list
+
+  fields.push('exposure-ev')
+  fields.push('contrast')
+  fields.push('bloom-strength')
+  fields.push('sun-elevation-degrees')
+  fields.push('wind-speed-meters-per-second')
+  fields.push('fog-density')
+  fields.push('roughness-scale')
+  fields.push('foliage-detail-scale')
+
+  back fields
+
+# Default calibrated scene parameters for opening a fresh live session.
+task make-default-live-scene-parameters
+  like live-scene-parameters
+
+  back
+    make live-scene-parameters
+      bind exposure-ev, 0.0
+      bind contrast, 1.0
+      bind bloom-strength, 0.04
+      bind sun-elevation-degrees, 34.0
+      bind wind-speed-meters-per-second, 2.5
+      bind fog-density, 0.015
+      bind roughness-scale, 1.0
+      bind foliage-detail-scale, 1.0
+
+# Open a persistent GPU-resident live session for `scene-identifier`.
+task open-live-gpu-session
+  take session-identifier, like text
+  take scene-identifier, like text
+  take now-seconds, like number
+  take vram-used-megabytes, like number
+  take vram-budget-megabytes, like number
+  take feature-flags, like scene-feature-flags
+  like live-gpu-session
+
+  flex empty-undo, like list live-session-snapshot
+    make list
+
+  back
+    make live-gpu-session
+      bind session-identifier
+      bind scene-identifier
+      bind is-open, true
+      bind revision, 1
+      bind last-activity-seconds, now-seconds
+      bind idle-timeout-seconds, live-session-idle-timeout-seconds
+      bind vram-used-megabytes
+      bind vram-budget-megabytes
+      bind parameters, make-default-live-scene-parameters()
+      bind feature-flags
+      bind undo-stack, empty-undo
+
+# Return whether `session` has exceeded its idle auto-reap deadline.
+task should-reap-live-session
+  take session, like live-gpu-session
+  take now-seconds, like number
+  like boolean
+
+  case not(session.is-open)
+    back true
+
+  firm idle-seconds, subtract(now-seconds, session.last-activity-seconds)
+
+  back is-minimum(idle-seconds, session.idle-timeout-seconds)
+
+# Return whether a field only touches post-trace display grading (zero rays).
+task is-post-grade-only-field
+  take field-name, like text
+  like boolean
+
+  back
+    or
+      is-same(field-name, 'exposure-ev')
+      is-same(field-name, 'contrast')
+      is-same(field-name, 'bloom-strength')
+
+task is-valid-field-name, mark private
+  take field-name, like text
+  like boolean
+
+  back
+    or
+      is-same(field-name, 'exposure-ev')
+      is-same(field-name, 'contrast')
+      is-same(field-name, 'bloom-strength')
+      is-same(field-name, 'sun-elevation-degrees')
+      is-same(field-name, 'wind-speed-meters-per-second')
+      is-same(field-name, 'fog-density')
+      is-same(field-name, 'roughness-scale')
+      is-same(field-name, 'foliage-detail-scale')
+
+task apply-single-parameter, mark private
+  take current, like live-scene-parameters
+  take field-name, like text
+  take next-value, like float
+  like live-scene-parameters
+
+  firm exposure
+    fork
+      case is-same(field-name, 'exposure-ev')
+        next-value
+      miss
+        current.exposure-ev
+
+  firm contrast-val
+    fork
+      case is-same(field-name, 'contrast')
+        next-value
+      miss
+        current.contrast
+
+  firm bloom-val
+    fork
+      case is-same(field-name, 'bloom-strength')
+        next-value
+      miss
+        current.bloom-strength
+
+  firm sun-val
+    fork
+      case is-same(field-name, 'sun-elevation-degrees')
+        next-value
+      miss
+        current.sun-elevation-degrees
+
+  firm wind-val
+    fork
+      case is-same(field-name, 'wind-speed-meters-per-second')
+        next-value
+      miss
+        current.wind-speed-meters-per-second
+
+  firm fog-val
+    fork
+      case is-same(field-name, 'fog-density')
+        next-value
+      miss
+        current.fog-density
+
+  firm roughness-val
+    fork
+      case is-same(field-name, 'roughness-scale')
+        next-value
+      miss
+        current.roughness-scale
+
+  firm detail-val
+    fork
+      case is-same(field-name, 'foliage-detail-scale')
+        next-value
+      miss
+        current.foliage-detail-scale
+
+  back
+    make live-scene-parameters
+      bind exposure-ev, exposure
+      bind contrast, contrast-val
+      bind bloom-strength, bloom-val
+      bind sun-elevation-degrees, sun-val
+      bind wind-speed-meters-per-second, wind-val
+      bind fog-density, fog-val
+      bind roughness-scale, roughness-val
+      bind foliage-detail-scale, detail-val
+
+# Atomically apply a batch of parameter mutations to `session`.
+# If ANY field name is invalid, rolls back every mutation completely and
+# returns the exact list of valid fields with zero state change.
+task apply-atomic-live-set
+  take session, like live-gpu-session
+  take mutations, like list live-session-parameter-mutation
+  take next-feature-flags, like scene-feature-flags
+  take now-seconds, like number
+  like live-set-result
+
+  firm valid-fields, list-valid-live-session-fields()
+
+  case not(session.is-open)
+    back
+      make live-set-result
+        bind accepted, false
+        bind error-message, 'session-is-closed'
+        bind valid-fields
+        bind zero-ray-grade-only, false
+        bind requires-pipeline-rebind, false
+        bind next-session, session
+
+  walk mutations
+    take mutation
+
+    case not(is-valid-field-name(mutation.field-name))
+      back
+        make live-set-result
+          bind accepted, false
+          bind error-message, 'unknown-field: {mutation.field-name}'
+          bind valid-fields
+          bind zero-ray-grade-only, false
+          bind requires-pipeline-rebind, false
+          bind next-session, session
+
+  flex updated-parameters, session.parameters
+  flex grade-only, true
+
+  walk mutations
+    take mutation
+
+    case not(is-post-grade-only-field(mutation.field-name))
+      save grade-only, false
+
+    save updated-parameters
+      apply-single-parameter
+        bind current, updated-parameters
+        bind field-name, mutation.field-name
+        bind next-value, mutation.numeric-value
+
+  firm adapt, plan-pipeline-adaptation(session.feature-flags, next-feature-flags)
+
+  case adapt.requires-rebind
+    save grade-only, false
+
+  flex next-undo, like list live-session-snapshot
+    make list
+
+  walk session.undo-stack
+    take item
+
+    next-undo.push(item)
+
+  next-undo.push
+    make live-session-snapshot
+      bind revision, session.revision
+      bind parameters, session.parameters
+      bind feature-flags, session.feature-flags
+
+  firm next-session
+    make live-gpu-session
+      bind session-identifier, session.session-identifier
+      bind scene-identifier, session.scene-identifier
+      bind is-open, true
+      bind revision, add(session.revision, 1)
+      bind last-activity-seconds, now-seconds
+      bind idle-timeout-seconds, session.idle-timeout-seconds
+      bind vram-used-megabytes, session.vram-used-megabytes
+      bind vram-budget-megabytes, session.vram-budget-megabytes
+      bind parameters, updated-parameters
+      bind feature-flags, next-feature-flags
+      bind undo-stack, next-undo
+
+  back
+    make live-set-result
+      bind accepted, true
+      bind error-message, ''
+      bind valid-fields
+      bind zero-ray-grade-only, grade-only
+      bind requires-pipeline-rebind, adapt.requires-rebind
+      bind next-session
+
+# Revert the most recent atomic `set` mutation cleanly from the undo stack.
+task undo-live-session
+  take session, like live-gpu-session
+  take now-seconds, like number
+  like live-gpu-session
+
+  firm stack-depth, session.undo-stack.length
+
+  case is-maximum(stack-depth, 0)
+    back session
+
+  firm last-index, subtract(stack-depth, 1)
+  firm previous, session.undo-stack.get(last-index)
+  flex trimmed-stack, like list live-session-snapshot
+    make list
+  flex index, 0
+
+  walk case, is-below(index, last-index)
+    trimmed-stack.push(session.undo-stack.get(index))
+    save index, add(index, 1)
+
+  back
+    make live-gpu-session
+      bind session-identifier, session.session-identifier
+      bind scene-identifier, session.scene-identifier
+      bind is-open, session.is-open
+      bind revision, previous.revision
+      bind last-activity-seconds, now-seconds
+      bind idle-timeout-seconds, session.idle-timeout-seconds
+      bind vram-used-megabytes, session.vram-used-megabytes
+      bind vram-budget-megabytes, session.vram-budget-megabytes
+      bind parameters, previous.parameters
+      bind feature-flags, previous.feature-flags
+      bind undo-stack, trimmed-stack
+
+# Close a persistent GPU live session and release resident VRAM accounting.
+task close-live-gpu-session
+  take session, like live-gpu-session
+  like live-gpu-session
+
+  flex empty-undo, like list live-session-snapshot
+    make list
+
+  back
+    make live-gpu-session
+      bind session-identifier, session.session-identifier
+      bind scene-identifier, session.scene-identifier
+      bind is-open, false
+      bind revision, session.revision
+      bind last-activity-seconds, session.last-activity-seconds
+      bind idle-timeout-seconds, session.idle-timeout-seconds
+      bind vram-used-megabytes, 0
+      bind vram-budget-megabytes, session.vram-budget-megabytes
+      bind parameters, session.parameters
+      bind feature-flags, session.feature-flags
+      bind undo-stack, empty-undo
+
+# ---- Declarative `lace` 1-Line JSON Telemetry Emitter ----
+
+lace live-render-telemetry-json-template
+  mark braces, 2
+  take telemetry, like live-render-telemetry
+
+  '{"session":"{{telemetry.session-identifier}}","scene":"{{telemetry.scene-identifier}}","revision":{{telemetry.revision}},"zero_ray_grade":{{telemetry.zero-ray-grade-only}},"approximate":{{telemetry.approximate}},"changed_ratio":{{telemetry.changed-ratio}},"changed_maximum":{{telemetry.changed-maximum}},"render_milliseconds":{{telemetry.render-milliseconds}},"denoise_milliseconds":{{telemetry.denoise-milliseconds}},"adapt_milliseconds":{{telemetry.adapt-milliseconds}},"vram_megabytes":{{telemetry.vram-megabytes}},"temporal_flicker":{{telemetry.temporal-flicker}}'
+  '}'
+
+# Format compact 1-line JSON telemetry for agent/MCP responses.
+task format-live-render-telemetry-json
+  take telemetry, like live-render-telemetry
+  like text
+
+  back lace live-render-telemetry-json-template(telemetry)

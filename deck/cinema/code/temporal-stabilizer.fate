@@ -1,0 +1,294 @@
+# Dual-stage bidirectional temporal stabilizer for `@tool/cinema` and
+# `@tool/graphics` (pre-OIDN integer nearest-neighbor 7x7 variance-gated
+# merge + post-OIDN symmetric disocclusion, normal-rotation gating, 48-tap
+# golden-angle CoC motion averaging, and pairwise median outlier rejection).
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/cinema/motion-vectors
+  find decode-normal-rotation-radians
+  find pixel-motion-metadata
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-2
+
+# Local 7x7 luminance statistics used by the pre-OIDN two-sample variance gate.
+form local-neighborhood-stats
+  link mean-luminance, like float
+  link variance-luminance, like float
+
+# Outcome of the pre-OIDN integer nearest-neighbor merge decision.
+form pre-denoise-merge-decision
+  link accepted, like boolean
+  link two-sample-statistic, like float
+  link blended-value, like float
+  link rejection-reason, like text
+
+# One temporal neighbor candidate evaluated during post-OIDN stabilization.
+form temporal-neighbor-sample
+  link frame-offset, like number
+  link value, like float
+  link depth, like float
+  link primitive-identifier, like number
+  link normal-rotation-byte, like number
+  link motion-difference-pixels, like float
+
+# Golden angle in radians (`pi * (3 - sqrt(5))`) for 48-tap CoC disk sampling.
+firm golden-angle-radians, 2.399963229728653
+firm coc-disk-tap-count, 48
+firm max-normal-rotation-radians, 0.35
+firm max-relative-depth-error, 0.04
+firm two-sample-threshold, 2.25
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+# Evaluate the pre-OIDN two-sample statistical agreement test between two
+# 7x7 neighborhoods (`d^2 / (1.8 * (q0 + q1) + 0.01 * max(m0, m1)^2 + 1e-6)`).
+task compute-two-sample-variance-statistic
+  take current-stats, like local-neighborhood-stats
+  take neighbor-stats, like local-neighborhood-stats
+  like float
+
+  firm diff, subtract(current-stats.mean-luminance, neighbor-stats.mean-luminance)
+  firm peak-mean, maximum-float(absolute(current-stats.mean-luminance), absolute(neighbor-stats.mean-luminance))
+  firm var-term, multiply(1.8, add(maximum-float(current-stats.variance-luminance, 0.0), maximum-float(neighbor-stats.variance-luminance, 0.0)))
+  firm mean-term, multiply(0.01, multiply(peak-mean, peak-mean))
+  firm denom, add(add(var-term, mean-term), 0.000001)
+
+  back divide(multiply(diff, diff), denom)
+
+# Pre-OIDN integer-only nearest-neighbor merge gate.
+# Never spatially interpolates raw noisy pixels (so OIDN never mistakes
+# correlated noise for fine texture) and automatically bypasses sub-pixel
+# strands (needles, grass, fur).
+task evaluate-pre-denoise-integer-merge
+  take current-value, like float
+  take neighbor-value, like float
+  take current-meta, like pixel-motion-metadata
+  take neighbor-meta, like pixel-motion-metadata
+  take current-stats, like local-neighborhood-stats
+  take neighbor-stats, like local-neighborhood-stats
+  like pre-denoise-merge-decision
+
+  case or(current-meta.is-subpixel-strand, neighbor-meta.is-subpixel-strand)
+    back
+      make pre-denoise-merge-decision
+        bind accepted, false
+        bind two-sample-statistic, 0.0
+        bind blended-value, current-value
+        bind rejection-reason, 'subpixel-strand-bypass'
+
+  case is-different(current-meta.primitive-identifier, neighbor-meta.primitive-identifier)
+    back
+      make pre-denoise-merge-decision
+        bind accepted, false
+        bind two-sample-statistic, 0.0
+        bind blended-value, current-value
+        bind rejection-reason, 'primitive-id-mismatch'
+
+  firm depth-denom, maximum-float(absolute(current-meta.expected-depth), 0.001)
+  firm rel-depth, divide(absolute(subtract(current-meta.expected-depth, neighbor-meta.expected-depth)), depth-denom)
+
+  case is-above(rel-depth, max-relative-depth-error)
+    back
+      make pre-denoise-merge-decision
+        bind accepted, false
+        bind two-sample-statistic, 0.0
+        bind blended-value, current-value
+        bind rejection-reason, 'depth-disocclusion'
+
+  firm rotation, decode-normal-rotation-radians(current-meta.normal-rotation-byte)
+
+  case is-above(rotation, max-normal-rotation-radians)
+    back
+      make pre-denoise-merge-decision
+        bind accepted, false
+        bind two-sample-statistic, 0.0
+        bind blended-value, current-value
+        bind rejection-reason, 'normal-rotation-exceeded'
+
+  firm stat, compute-two-sample-variance-statistic(current-stats, neighbor-stats)
+
+  case is-above(stat, two-sample-threshold)
+    back
+      make pre-denoise-merge-decision
+        bind accepted, false
+        bind two-sample-statistic, stat
+        bind blended-value, current-value
+        bind rejection-reason, 'variance-test-rejected'
+
+  back
+    make pre-denoise-merge-decision
+      bind accepted, true
+      bind two-sample-statistic, stat
+      bind blended-value, multiply(0.5, add(current-value, neighbor-value))
+      bind rejection-reason, ''
+
+# Generate the deterministic 48-tap golden-angle disk offsets scaled by
+# `coc-radius-pixels` for out-of-focus background motion averaging.
+task generate-coc-motion-disk-taps
+  take coc-radius-pixels, like float
+  like list vector-2
+
+  flex taps, like list vector-2
+    make list
+
+  firm safe-radius, maximum-float(coc-radius-pixels, 0.0)
+  firm tap-limit, 48
+  flex index, 0
+
+  walk case, is-below(index, tap-limit)
+    firm radial-fraction, square-root(divide(add(to-decimal(index), 0.5), 48.0))
+    firm radius, multiply(safe-radius, radial-fraction)
+    firm theta, multiply(to-decimal(index), golden-angle-radians)
+
+    taps.push
+      make vector-2
+        bind x, multiply(radius, cosine(theta))
+        bind y, multiply(radius, sine(theta))
+
+    save index, add(index, 1)
+
+  back taps
+
+# Symmetric disocclusion weight pairing (`min(weight-left, weight-right)`) so
+# motion-blurred silhouettes never artificially harden on one side.
+task pair-symmetric-disocclusion-weight
+  take weight-left, like float
+  take weight-right, like float
+  like float
+
+  firm safe-left
+    clamp-float
+      bind value, weight-left
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm safe-right
+    clamp-float
+      bind value, weight-right
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back minimum-float(safe-left, safe-right)
+
+task sort-floats, mark private
+  take values, like list float
+  like list float
+
+  flex out, like list float
+    make list
+
+  walk values
+    take v
+
+    out.push(v)
+
+  firm n, out.length
+  flex i, 1
+
+  walk case, is-below(i, n)
+    firm key, out.get(i)
+    flex j, subtract(i, 1)
+
+    walk case, and(is-minimum(j, 0), is-above(out.get(j), key))
+      save out.{add(j, 1)}, out.get(j)
+      save j, subtract(j, 1)
+
+    save out.{add(j, 1)}, key
+    save i, add(i, 1)
+
+  back out
+
+# Pairwise median outlier rejection filter for post-OIDN temporal accumulation
+# when more than 3 temporal samples survive: downweights transient specular
+# sparks or passing silhouettes without ghosting.
+task filter-pairwise-median-outliers
+  take samples, like list float
+  take center-value, like float
+  like float
+
+  firm count, samples.length
+
+  case is-maximum(count, 0)
+    back center-value
+
+  case is-maximum(count, 3)
+    flex raw-sum, center-value
+
+    walk samples
+      take s
+
+      save raw-sum, add(raw-sum, s)
+
+    back divide(raw-sum, to-decimal(add(count, 1)))
+
+  flex pairwise-medians, like list float
+    make list
+  flex i, 0
+
+  walk case, is-below(i, count)
+    flex distances, like list float
+      make list
+    flex j, 0
+
+    walk case, is-below(j, count)
+      case is-different(i, j)
+        distances.push(absolute(subtract(samples.get(i), samples.get(j))))
+
+      save j, add(j, 1)
+
+    firm sorted-d, sort-floats(distances)
+    firm mid, divide(sorted-d.length, 2)
+
+    pairwise-medians.push(sorted-d.get(mid))
+    save i, add(i, 1)
+
+  firm sorted-med, sort-floats(pairwise-medians)
+  firm reference-scale, maximum-float(sorted-med.get(divide(sorted-med.length, 2)), 0.005)
+  firm cutoff, multiply(reference-scale, 2.5)
+
+  flex weighted-sum, center-value
+  flex total-weight, 1.0
+  flex k, 0
+
+  walk case, is-below(k, count)
+    firm med-dist, pairwise-medians.get(k)
+
+    case is-maximum(med-dist, cutoff)
+      firm w, divide(1.0, add(1.0, divide(med-dist, reference-scale)))
+
+      save weighted-sum, add(weighted-sum, multiply(samples.get(k), w))
+      save total-weight, add(total-weight, w)
+
+    save k, add(k, 1)
+
+  back divide(weighted-sum, total-weight)

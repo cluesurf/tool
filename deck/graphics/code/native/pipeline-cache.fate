@@ -1,0 +1,217 @@
+# Self-verifying 64-byte atomic disk GPU pipeline cache envelope (`FTPC`)
+# for `@tool/graphics` (supporting Vulkan `VkPipelineCache`, Metal
+# `MTLBinaryArchive`, and lowered WebGPU WGSL/SPIR-V caches).
+#
+# Built strictly with declarative `lace, mark bytes` binary serialization
+# and fail-open hardware/driver/shader/payload hash validation: any driver
+# update, GPU swap, shader edit, feature-mask change, or truncated write
+# discards the cache cleanly so the caller rebuilds atomically.
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find from-byte-list
+  find length, name bytes-length
+  find to-byte-list
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+# Magic bytes `'FTPC'` (`0x46, 0x54, 0x50, 0x43`) and fixed 64-byte header size.
+firm pipeline-cache-format-version, 1
+firm pipeline-cache-header-bytes, 64
+
+# Hardware, driver, shader, and feature-mask identity keying a pipeline cache.
+form pipeline-cache-identity
+  link backend-tag, like number
+  link vendor-identifier, like number
+  link device-identifier, like number
+  link driver-version, like number
+  link cache-uuid-low, like number
+  link cache-uuid-high, like number
+  link shader-bundle-hash, like number
+  link feature-mask, like number
+
+# Decoded self-verifying pipeline cache envelope.
+form pipeline-cache-envelope
+  link version, like number
+  link identity, like pipeline-cache-identity
+  link payload-length, like number
+  link payload-hash, like number
+  link payload, like bytes
+
+# Deterministic 32-bit FNV-1a-style content digest over raw bytes using
+# 16-bit split multiplication so intermediate values stay strictly below
+# 2^40 (zero 53-bit integer overflow across JS, Rust, Swift, and Kotlin).
+task compute-cache-payload-hash
+  take payload, like bytes
+  like number
+
+  firm octets, to-byte-list(payload)
+  flex hash-value, 2166136261
+
+  walk octets
+    take octet
+
+    firm low-16, modulo(hash-value, 65536)
+    firm high-16, divide(hash-value, 65536)
+    firm step-low, multiply(low-16, 16777619)
+    firm step-high, multiply(modulo(multiply(high-16, 16777619), 65536), 65536)
+    firm mixed, modulo(add(add(step-low, step-high), add(octet, 1)), 4294967296)
+
+    save hash-value, mixed
+
+  back hash-value
+
+# Declarative binary serializer for the 64-byte `FTPC` header + payload.
+lace pipeline-cache-envelope-bytes, mark bytes
+  take envelope, like pipeline-cache-envelope
+
+  # Bytes 0..3: Magic `'FTPC'`
+  u8 70
+  u8 84
+  u8 80
+  u8 67
+  # Bytes 4..7: Format version
+  u32-le envelope.version
+  # Bytes 8..11: Backend tag (1=metal, 2=vulkan, 3=webgpu)
+  u32-le envelope.identity.backend-tag
+  # Bytes 12..15: GPU vendor ID
+  u32-le envelope.identity.vendor-identifier
+  # Bytes 16..19: GPU device ID
+  u32-le envelope.identity.device-identifier
+  # Bytes 20..23: Driver version
+  u32-le envelope.identity.driver-version
+  # Bytes 24..31: Pipeline cache UUID low/high (2 x u32-le)
+  u32-le envelope.identity.cache-uuid-low
+  u32-le envelope.identity.cache-uuid-high
+  # Bytes 32..35: Shader bundle hash
+  u32-le envelope.identity.shader-bundle-hash
+  # Bytes 36..39: Active specialization feature bitmask
+  u32-le envelope.identity.feature-mask
+  # Bytes 40..43: Payload byte length
+  u32-le envelope.payload-length
+  # Bytes 44..47: Payload integrity hash
+  u32-le envelope.payload-hash
+  # Bytes 48..63: Reserved 16-byte alignment padding
+  u32-le 0
+  u32-le 0
+  u32-le 0
+  u32-le 0
+  # Bytes 64..: Compiled GPU pipeline payload
+  bytes envelope.payload
+
+# Encode a compiled GPU pipeline blob into a self-verifying 64-byte-header
+# binary envelope ready for temp-file + atomic-rename persistence.
+task encode-pipeline-cache-envelope
+  take identity, like pipeline-cache-identity
+  take payload, like bytes
+  like bytes
+
+  firm payload-length, bytes-length(payload)
+  firm payload-hash, compute-cache-payload-hash(payload)
+
+  firm envelope
+    make pipeline-cache-envelope
+      bind version, pipeline-cache-format-version
+      bind identity
+      bind payload-length
+      bind payload-hash
+      bind payload
+
+  back lace pipeline-cache-envelope-bytes(envelope)
+
+task read-u32-le-at, mark private
+  take octets, like list number
+  take offset, like number
+  like number
+
+  firm b0, octets.get(offset)
+  firm b1, octets.get(add(offset, 1))
+  firm b2, octets.get(add(offset, 2))
+  firm b3, octets.get(add(offset, 3))
+
+  back
+    add
+      add(b0, multiply(b1, 256))
+      add(multiply(b2, 65536), multiply(b3, 16777216))
+
+# Decode and strictly verify a disk pipeline cache buffer against `expected`.
+# Returns `make none` (fail-open cache miss) on ANY magic, version, hardware,
+# driver, shader-hash, feature-mask, length, or payload-hash mismatch.
+task decode-verified-pipeline-cache
+  take raw-bytes, like bytes
+  take expected, like pipeline-cache-identity
+  like maybe bytes
+
+  firm empty-result, like maybe bytes
+    make none
+
+  firm total-length, bytes-length(raw-bytes)
+
+  case is-below(total-length, pipeline-cache-header-bytes)
+    back empty-result
+
+  firm octets, to-byte-list(raw-bytes)
+
+  firm valid-magic
+    and
+      is-same(octets.get(0), 70)
+      is-same(octets.get(1), 84)
+      is-same(octets.get(2), 80)
+      is-same(octets.get(3), 67)
+
+  case not(valid-magic)
+    back empty-result
+
+  firm version, read-u32-le-at(octets, 4)
+
+  case is-different(version, pipeline-cache-format-version)
+    back empty-result
+
+  firm backend-tag, read-u32-le-at(octets, 8)
+  firm vendor-id, read-u32-le-at(octets, 12)
+  firm device-id, read-u32-le-at(octets, 16)
+  firm driver-version, read-u32-le-at(octets, 20)
+  firm uuid-low, read-u32-le-at(octets, 24)
+  firm uuid-high, read-u32-le-at(octets, 28)
+  firm shader-hash, read-u32-le-at(octets, 32)
+  firm feature-mask, read-u32-le-at(octets, 36)
+  firm payload-length, read-u32-le-at(octets, 40)
+  firm stored-hash, read-u32-le-at(octets, 44)
+
+  firm identity-matches
+    and
+      is-same(backend-tag, expected.backend-tag)
+      is-same(vendor-id, expected.vendor-identifier)
+      is-same(device-id, expected.device-identifier)
+      is-same(driver-version, expected.driver-version)
+      is-same(uuid-low, expected.cache-uuid-low)
+      is-same(uuid-high, expected.cache-uuid-high)
+      is-same(shader-hash, expected.shader-bundle-hash)
+      is-same(feature-mask, expected.feature-mask)
+
+  case not(identity-matches)
+    back empty-result
+
+  case is-different(add(pipeline-cache-header-bytes, payload-length), total-length)
+    back empty-result
+
+  flex payload-octets, like list number
+    make list
+  flex cursor, pipeline-cache-header-bytes
+
+  walk case, is-below(cursor, total-length)
+    payload-octets.push(octets.get(cursor))
+    save cursor, add(cursor, 1)
+
+  firm payload, from-byte-list(payload-octets)
+  firm computed-hash, compute-cache-payload-hash(payload)
+
+  case is-different(computed-hash, stored-hash)
+    back empty-result
+
+  back make some, payload

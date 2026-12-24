@@ -1,0 +1,331 @@
+# Analytical sub-pixel cylindrical strand BSDF integrator for `@tool/world`.
+#
+# Replaces noisy point sampling of thin pine needles, grass blades, twigs,
+# wires, and animal fur whenever the projected pixel footprint exceeds `0.16`
+# cylinder radii (`fibra-fina`), integrating Chiang (2016) dielectric fiber
+# lobes (`R`, `TT`, `TRT`) via 12-point Owen-scrambled `sin(g)` cross-section
+# quadrature normalized by exact Abramowitz-Stegun 7.1.26 `erfc` Gaussian mass.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find power
+  find sine
+  find square-root
+  find to-decimal
+
+load @tool/graphics/math
+  find clamp-float
+
+# Physical dielectric fiber optical parameters (Chiang 2016 lobes).
+form strand-optical-parameters
+  link index-of-refraction, like float
+  link longitudinal-roughness, like float
+  link azimuthal-roughness, like float
+  link absorption-red, like float
+  link absorption-green, like float
+  link absorption-blue, like float
+  link detail-scale, like number
+
+# Integrated analytical strand BSDF evaluation across one pixel footprint.
+form strand-bsdf-evaluation
+  link reflectance-red, like float
+  link reflectance-green, like float
+  link reflectance-blue, like float
+  link used-analytical-quadrature, like boolean
+  link gaussian-mass, like float
+
+firm pi-constant, 3.141592653589793
+firm half-pi-constant, 1.570792653589793
+firm sqrt-two-constant, 1.4142135623730951
+firm strand-quadrature-samples, 12
+firm strand-subpixel-threshold, 0.16
+
+# Default ponderosa pine needle optical parameters (waxy cuticle + chlorophyll).
+task make-pine-needle-strand-parameters
+  like strand-optical-parameters
+
+  back
+    make strand-optical-parameters
+      bind index-of-refraction, 1.48
+      bind longitudinal-roughness, 0.28
+      bind azimuthal-roughness, 0.34
+      bind absorption-red, 1.65
+      bind absorption-green, 0.42
+      bind absorption-blue, 2.10
+      bind detail-scale, 2
+
+# Default dry meadow grass blade optical parameters.
+task make-grass-blade-strand-parameters
+  like strand-optical-parameters
+
+  back
+    make strand-optical-parameters
+      bind index-of-refraction, 1.45
+      bind longitudinal-roughness, 0.32
+      bind azimuthal-roughness, 0.38
+      bind absorption-red, 0.55
+      bind absorption-green, 0.48
+      bind absorption-blue, 1.35
+      bind detail-scale, 2
+
+# Abramowitz and Stegun 7.1.26 rational approximation to `erfc(x)` (`|err| < 1.5e-7`).
+task evaluate-erfc
+  take x, like float
+  like float
+
+  firm abs-x, absolute(x)
+  firm t, divide(1.0, add(1.0, multiply(0.3275911, abs-x)))
+  firm poly-5, multiply(1.061405429, t)
+  firm poly-4, multiply(add(poly-5, -1.453152027), t)
+  firm poly-3, multiply(add(poly-4, 1.421413741), t)
+  firm poly-2, multiply(add(poly-3, -0.284496736), t)
+  firm poly-1, multiply(add(poly-2, 0.254829592), t)
+  firm tail, multiply(poly-1, exponent(subtract(0.0, multiply(abs-x, abs-x))))
+
+  case is-below(x, 0.0)
+    back subtract(2.0, tail)
+
+  back tail
+
+# Exact Gaussian probability mass inside cylinder cross-section `h in [-1, 1]`
+# for pixel-center offset `center-offset` and footprint sigma `sigma-radii`.
+task evaluate-strand-gaussian-mass
+  take center-offset, like float
+  take sigma-radii, like float
+  like float
+
+  firm safe-sigma
+    fork
+      case is-above(sigma-radii, 0.0001)
+        sigma-radii
+      miss
+        0.0001
+
+  firm inv-denom, divide(1.0, multiply(safe-sigma, sqrt-two-constant))
+  firm upper, multiply(subtract(1.0, center-offset), inv-denom)
+  firm lower, multiply(subtract(-1.0, center-offset), inv-denom)
+  firm mass, multiply(0.5, subtract(evaluate-erfc(lower), evaluate-erfc(upper)))
+
+  back
+    clamp-float
+      bind value, mass
+      bind minimum-value, 0.000001
+      bind maximum-value, 1.0
+
+task dielectric-fresnel-schlick, mark private
+  take cos-theta, like float
+  take ior, like float
+  like float
+
+  firm r0-root, divide(subtract(ior, 1.0), add(ior, 1.0))
+  firm r0, multiply(r0-root, r0-root)
+  firm clamped
+    clamp-float
+      bind value, cos-theta
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm one-minus, subtract(1.0, clamped)
+
+  back add(r0, multiply(subtract(1.0, r0), power(one-minus, 5.0)))
+
+task evaluate-single-offset-channel, mark private
+  take h-offset, like float
+  take cos-phi, like float
+  take ior, like float
+  take absorption, like float
+  take roughness, like float
+  like float
+
+  firm clamped-h
+    clamp-float
+      bind value, h-offset
+      bind minimum-value, -0.999
+      bind maximum-value, 0.999
+
+  firm cos-gamma, square-root(subtract(1.0, multiply(clamped-h, clamped-h)))
+  firm fresnel, dielectric-fresnel-schlick(cos-gamma, ior)
+  firm path-length, multiply(2.0, cos-gamma)
+  firm transmittance, exponent(subtract(0.0, multiply(absorption, path-length)))
+  firm forward-lobe, add(0.5, multiply(0.5, cos-phi))
+  firm back-lobe, subtract(1.0, forward-lobe)
+  firm lobe-r, multiply(fresnel, add(0.25, multiply(0.75, back-lobe)))
+  firm one-minus-f, subtract(1.0, fresnel)
+  firm lobe-tt, multiply(multiply(multiply(one-minus-f, one-minus-f), transmittance), forward-lobe)
+  firm lobe-trt, multiply(multiply(multiply(multiply(one-minus-f, one-minus-f), fresnel), multiply(transmittance, transmittance)), add(0.35, multiply(0.65, back-lobe)))
+  firm roughness-norm, divide(1.0, add(0.5, roughness))
+
+  back multiply(add(add(lobe-r, lobe-tt), lobe-trt), roughness-norm)
+
+# Evaluate the dielectric fiber BSDF across a cylindrical strand.
+# Uses exact 12-point `h = sin(g)` quadrature (`dh = cos(g) dg`) normalized by
+# `evaluate-strand-gaussian-mass` whenever `pixel-footprint-radii > 0.16`, and
+# single-point evaluation when the strand is cleanly resolved across multiple pixels.
+task evaluate-subpixel-strand-bsdf
+  take parameters, like strand-optical-parameters
+  take center-offset, like float
+  take cos-azimuth, like float
+  take pixel-footprint-radii, like float
+  take scramble-shift, like float
+  like strand-bsdf-evaluation
+
+  firm effective-footprint
+    fork
+      case is-above(parameters.detail-scale, 1)
+        divide(pixel-footprint-radii, to-decimal(parameters.detail-scale))
+      miss
+        pixel-footprint-radii
+
+  case is-maximum(effective-footprint, strand-subpixel-threshold)
+    firm r-single
+      evaluate-single-offset-channel
+        bind h-offset, center-offset
+        bind cos-phi, cos-azimuth
+        bind ior, parameters.index-of-refraction
+        bind absorption, parameters.absorption-red
+        bind roughness, parameters.azimuthal-roughness
+
+    firm g-single
+      evaluate-single-offset-channel
+        bind h-offset, center-offset
+        bind cos-phi, cos-azimuth
+        bind ior, parameters.index-of-refraction
+        bind absorption, parameters.absorption-green
+        bind roughness, parameters.azimuthal-roughness
+
+    firm b-single
+      evaluate-single-offset-channel
+        bind h-offset, center-offset
+        bind cos-phi, cos-azimuth
+        bind ior, parameters.index-of-refraction
+        bind absorption, parameters.absorption-blue
+        bind roughness, parameters.azimuthal-roughness
+
+    back
+      make strand-bsdf-evaluation
+        bind reflectance-red, r-single
+        bind reflectance-green, g-single
+        bind reflectance-blue, b-single
+        bind used-analytical-quadrature, false
+        bind gaussian-mass, 1.0
+
+  firm mass, evaluate-strand-gaussian-mass(center-offset, effective-footprint)
+  firm inv-two-sigma2, divide(0.5, multiply(effective-footprint, effective-footprint))
+  firm norm-factor, divide(1.0, multiply(effective-footprint, 2.5066282746310002))
+  firm dg, divide(pi-constant, to-decimal(strand-quadrature-samples))
+  firm shift
+    clamp-float
+      bind value, scramble-shift
+      bind minimum-value, 0.0
+      bind maximum-value, 0.999999
+
+  firm sample-limit, 12
+  flex sum-r, 0.0
+  flex sum-g, 0.0
+  flex sum-b, 0.0
+  flex weight-sum, 0.0
+  flex index, 0
+
+  walk case, is-below(index, sample-limit)
+    firm u, divide(add(to-decimal(index), shift), 12.0)
+    firm g-angle, subtract(multiply(u, pi-constant), half-pi-constant)
+    firm h-node, sine(g-angle)
+    firm jacobian, cosine(g-angle)
+    firm diff, subtract(h-node, center-offset)
+    firm gauss, multiply(norm-factor, exponent(subtract(0.0, multiply(multiply(diff, diff), inv-two-sigma2))))
+    firm sample-weight, multiply(multiply(gauss, jacobian), dg)
+
+    firm lr
+      evaluate-single-offset-channel
+        bind h-offset, h-node
+        bind cos-phi, cos-azimuth
+        bind ior, parameters.index-of-refraction
+        bind absorption, parameters.absorption-red
+        bind roughness, parameters.azimuthal-roughness
+
+    firm lg
+      evaluate-single-offset-channel
+        bind h-offset, h-node
+        bind cos-phi, cos-azimuth
+        bind ior, parameters.index-of-refraction
+        bind absorption, parameters.absorption-green
+        bind roughness, parameters.azimuthal-roughness
+
+    firm lb
+      evaluate-single-offset-channel
+        bind h-offset, h-node
+        bind cos-phi, cos-azimuth
+        bind ior, parameters.index-of-refraction
+        bind absorption, parameters.absorption-blue
+        bind roughness, parameters.azimuthal-roughness
+
+    save sum-r, add(sum-r, multiply(lr, sample-weight))
+    save sum-g, add(sum-g, multiply(lg, sample-weight))
+    save sum-b, add(sum-b, multiply(lb, sample-weight))
+    save weight-sum, add(weight-sum, sample-weight)
+    save index, add(index, 1)
+
+  firm denom
+    fork
+      case is-above(weight-sum, 0.000001)
+        weight-sum
+      miss
+        mass
+
+  back
+    make strand-bsdf-evaluation
+      bind reflectance-red, divide(sum-r, denom)
+      bind reflectance-green, divide(sum-g, denom)
+      bind reflectance-blue, divide(sum-b, denom)
+      bind used-analytical-quadrature, true
+      bind gaussian-mass, mass
+
+# ---- Declarative `lace` WGSL Sub-Pixel Strand Kernel ----
+
+lace subpixel-strand-wgsl-template
+  mark braces, 2
+  take threshold, like float
+
+  '// Generated by @tool/world/subpixel-strand-bsdf (WGSL)'
+  line
+  'const STRAND_SUBPIXEL_THRESHOLD: f32 = f32({{threshold}});'
+  line
+  'const STRAND_QUADRATURE_COUNT: u32 = 12u;'
+  line
+  'fn strand_erfc(x: f32) -> f32 {'
+  line
+  indent
+    'let ax: f32 = abs(x);'
+    line
+    'let t: f32 = 1.0 / (1.0 + 0.3275911 * ax);'
+    line
+    'let poly: f32 = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));'
+    line
+    'let tail: f32 = poly * exp(-(ax * ax));'
+    line
+    'return select(tail, 2.0 - tail, x < 0.0);'
+    line
+  '}'
+  line
+  'fn strand_gaussian_mass(center_h: f32, sigma: f32) -> f32 {'
+  line
+  indent
+    'let safe_sigma: f32 = max(sigma, 0.0001);'
+    line
+    'let inv_d: f32 = 1.0 / (safe_sigma * 1.41421356);'
+    line
+    'let mass: f32 = 0.5 * (strand_erfc((-1.0 - center_h) * inv_d) - strand_erfc((1.0 - center_h) * inv_d));'
+    line
+    'return clamp(mass, 0.000001, 1.0);'
+    line
+  '}'
+  line
+
+# Emit the WebGPU WGSL analytical sub-pixel strand BSDF library header.
+task emit-subpixel-strand-wgsl
+  like text
+
+  back lace subpixel-strand-wgsl-template(strand-subpixel-threshold)

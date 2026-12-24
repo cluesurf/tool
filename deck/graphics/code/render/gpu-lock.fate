@@ -1,0 +1,203 @@
+# Exclusive GPU turn-lock lease manager for `@tool/graphics`.
+#
+# Serializes concurrent agent render and benchmark jobs with deterministic
+# lease tokens, TTL expiry, stale-owner recovery, and VRAM budget guards so
+# parallel agents never corrupt equal-time timings or OOM the GPU.
+mark stable
+
+load @fate/base/maybe
+  find maybe
+
+# Active exclusive GPU lease record.
+form gpu-turn-lease
+  link owner-identifier, like text
+  link lease-token, like text
+  link acquired-at-seconds, like number
+  link expires-at-seconds, like number
+  link reserved-vram-megabytes, like number
+
+# Current turn-lock state (either idle or exclusively leased).
+form gpu-lock-state
+  link active-lease, like maybe gpu-turn-lease
+  link maximum-vram-megabytes, like number
+  link acquisition-count, like number
+
+# Outcome of attempting to acquire, renew, or release the GPU turn lock.
+form gpu-lock-outcome
+  link granted, like boolean
+  link reason, like text
+  link next-state, like gpu-lock-state
+
+# Create an idle GPU turn-lock controller with hard VRAM ceiling.
+task make-gpu-lock-state
+  take maximum-vram-megabytes, like number
+  like gpu-lock-state
+
+  firm empty-lease, like maybe gpu-turn-lease
+    make none
+
+  back
+    make gpu-lock-state
+      bind active-lease, empty-lease
+      bind maximum-vram-megabytes
+      bind acquisition-count, 0
+
+# Return whether the lock is currently available at `now-seconds` (idle or expired).
+task is-gpu-lock-available
+  take state, like gpu-lock-state
+  take now-seconds, like number
+  like boolean
+
+  sift state.active-lease
+    case none
+      back true
+
+    case some
+      take lease
+
+      back is-minimum(now-seconds, lease.expires-at-seconds)
+
+# Attempt to acquire the exclusive GPU turn lock for `owner-identifier` with
+# `lease-token`, `ttl-seconds`, and `requested-vram-megabytes`.
+task acquire-gpu-turn-lock
+  take state, like gpu-lock-state
+  take owner-identifier, like text
+  take lease-token, like text
+  take now-seconds, like number
+  take ttl-seconds, like number
+  take requested-vram-megabytes, like number
+  like gpu-lock-outcome
+
+  case is-above(requested-vram-megabytes, state.maximum-vram-megabytes)
+    back
+      make gpu-lock-outcome
+        bind granted, false
+        bind reason, 'requested-vram-exceeds-gpu-budget'
+        bind next-state, state
+
+  case is-maximum(ttl-seconds, 0)
+    back
+      make gpu-lock-outcome
+        bind granted, false
+        bind reason, 'ttl-must-be-positive'
+        bind next-state, state
+
+  case not(is-gpu-lock-available(state, now-seconds))
+    back
+      make gpu-lock-outcome
+        bind granted, false
+        bind reason, 'gpu-busy-held-by-active-owner'
+        bind next-state, state
+
+  firm next-lease
+    make gpu-turn-lease
+      bind owner-identifier
+      bind lease-token
+      bind acquired-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, ttl-seconds)
+      bind reserved-vram-megabytes, requested-vram-megabytes
+
+  firm next-state
+    make gpu-lock-state
+      bind active-lease, make some, next-lease
+      bind maximum-vram-megabytes, state.maximum-vram-megabytes
+      bind acquisition-count, add(state.acquisition-count, 1)
+
+  back
+    make gpu-lock-outcome
+      bind granted, true
+      bind reason, 'acquired'
+      bind next-state
+
+# Renew an active exclusive GPU turn lock presenting the exact `lease-token`.
+task renew-gpu-turn-lock
+  take state, like gpu-lock-state
+  take lease-token, like text
+  take now-seconds, like number
+  take ttl-seconds, like number
+  like gpu-lock-outcome
+
+  sift state.active-lease
+    case none
+      back
+        make gpu-lock-outcome
+          bind granted, false
+          bind reason, 'no-active-lease'
+          bind next-state, state
+
+    case some
+      take lease
+
+      case is-different(lease.lease-token, lease-token)
+        back
+          make gpu-lock-outcome
+            bind granted, false
+            bind reason, 'lease-token-mismatch'
+            bind next-state, state
+
+      case is-minimum(now-seconds, lease.expires-at-seconds)
+        back
+          make gpu-lock-outcome
+            bind granted, false
+            bind reason, 'lease-already-expired'
+            bind next-state, state
+
+      firm renewed
+        make gpu-turn-lease
+          bind owner-identifier, lease.owner-identifier
+          bind lease-token, lease.lease-token
+          bind acquired-at-seconds, lease.acquired-at-seconds
+          bind expires-at-seconds, add(now-seconds, ttl-seconds)
+          bind reserved-vram-megabytes, lease.reserved-vram-megabytes
+
+      firm next-state
+        make gpu-lock-state
+          bind active-lease, make some, renewed
+          bind maximum-vram-megabytes, state.maximum-vram-megabytes
+          bind acquisition-count, state.acquisition-count
+
+      back
+        make gpu-lock-outcome
+          bind granted, true
+          bind reason, 'renewed'
+          bind next-state
+
+# Release an active GPU turn lock. Refuses release on mismatched token so
+# parallel agents can never break another agent's active reservation.
+task release-gpu-turn-lock
+  take state, like gpu-lock-state
+  take lease-token, like text
+  like gpu-lock-outcome
+
+  sift state.active-lease
+    case none
+      back
+        make gpu-lock-outcome
+          bind granted, true
+          bind reason, 'already-idle'
+          bind next-state, state
+
+    case some
+      take lease
+
+      case is-different(lease.lease-token, lease-token)
+        back
+          make gpu-lock-outcome
+            bind granted, false
+            bind reason, 'lease-token-mismatch'
+            bind next-state, state
+
+      firm empty-lease, like maybe gpu-turn-lease
+        make none
+
+      firm next-state
+        make gpu-lock-state
+          bind active-lease, empty-lease
+          bind maximum-vram-megabytes, state.maximum-vram-megabytes
+          bind acquisition-count, state.acquisition-count
+
+      back
+        make gpu-lock-outcome
+          bind granted, true
+          bind reason, 'released'
+          bind next-state

@@ -1,0 +1,198 @@
+# Stateless same-frame diffuse radiance cache for `@tool/cinema` and
+# `@tool/graphics` (single-frame SHaRC adaptation).
+#
+# Uses 512K open-addressed hash cells, camera-distance adaptive power-of-two
+# voxel sizing, 6-face quantized normal keys, 1-in-16 training blocks, and
+# strict bias guards (never queried on primary camera hits; queried only
+# when diffuse path footprint >= 3 cell widths on matte bounces >= 0.9).
+# Resets every frame so still renders and animation frames stay identical.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find logarithm-2
+  find power
+  find round-down
+  find round-up
+  find to-decimal
+  find to-number
+
+load @tool/graphics/math
+  find vector-3
+
+# Cache configuration constants matching Retina's 59-line stateless design.
+firm radiance-cache-table-size, 524288
+firm radiance-cache-probe-limit, 16
+firm radiance-cache-training-stride, 16
+firm radiance-cache-minimum-footprint-cells, 3.0
+firm radiance-cache-minimum-roughness, 0.9
+
+# Quantized world-space cache cell key `(ix, iy, iz, level, normal-face)`.
+form radiance-cache-cell-key
+  link cell-x, like number
+  link cell-y, like number
+  link cell-z, like number
+  link resolution-level, like number
+  link normal-face, like number
+  link slot-index, like number
+
+# Query decision enforcing strict bias guards before consulting the cache.
+form radiance-cache-query-decision
+  link should-query, like boolean
+  link should-train, like boolean
+  link cell-size-meters, like float
+
+# Compute camera-distance adaptive power-of-two cell size:
+# `exp2(ceil(log2(distance * 2 * tan_half_fov / viewport_height * cache_pixels)))`.
+task compute-adaptive-cache-cell-size
+  take camera-distance-meters, like float
+  take tan-half-fov-y, like float
+  take viewport-height-pixels, like number
+  take target-cell-pixels, like float
+  like float
+
+  firm safe-dist
+    fork
+      case is-above(camera-distance-meters, 0.05)
+        camera-distance-meters
+      miss
+        0.05
+
+  firm safe-height
+    fork
+      case is-above(viewport-height-pixels, 1)
+        to-decimal(viewport-height-pixels)
+      miss
+        1.0
+
+  firm raw-size, divide(multiply(multiply(safe-dist, multiply(2.0, tan-half-fov-y)), target-cell-pixels), safe-height)
+  firm safe-raw
+    fork
+      case is-above(raw-size, 0.001)
+        raw-size
+      miss
+        0.001
+
+  firm exponent-level, round-up(logarithm-2(safe-raw))
+
+  back power(2.0, exponent-level)
+
+# Quantize a world normal into one of 6 axis-aligned cube faces (`0..5`).
+task quantize-normal-six-face
+  take normal, like vector-3
+  like number
+
+  firm ax, absolute(normal.x)
+  firm ay, absolute(normal.y)
+  firm az, absolute(normal.z)
+
+  case and(is-minimum(ax, ay), is-minimum(ax, az))
+    case is-minimum(normal.x, 0.0)
+      back 0
+
+    back 1
+
+  case is-minimum(ay, az)
+    case is-minimum(normal.y, 0.0)
+      back 2
+
+    back 3
+
+  case is-minimum(normal.z, 0.0)
+    back 4
+
+  back 5
+
+# Hash `(position, normal, cell-size)` into a deterministic 512K table key.
+task compute-radiance-cache-key
+  take position, like vector-3
+  take normal, like vector-3
+  take cell-size-meters, like float
+  like radiance-cache-cell-key
+
+  firm safe-cell
+    fork
+      case is-above(cell-size-meters, 0.001)
+        cell-size-meters
+      miss
+        0.001
+
+  firm cx, to-number(round-down(divide(position.x, safe-cell)))
+  firm cy, to-number(round-down(divide(position.y, safe-cell)))
+  firm cz, to-number(round-down(divide(position.z, safe-cell)))
+  firm level, to-number(round-down(logarithm-2(safe-cell)))
+  firm face, quantize-normal-six-face(normal)
+
+  firm h0, add(multiply(cx, 73856093), multiply(cy, 19349663))
+  firm h1, add(multiply(cz, 83492791), add(multiply(level, 2654435), multiply(face, 97531)))
+  firm combined, add(h0, h1)
+  firm positive
+    fork
+      case is-below(combined, 0)
+        subtract(0, combined)
+      miss
+        combined
+
+  firm slot, modulo(positive, radiance-cache-table-size)
+
+  back
+    make radiance-cache-cell-key
+      bind cell-x, cx
+      bind cell-y, cy
+      bind cell-z, cz
+      bind resolution-level, level
+      bind normal-face, face
+      bind slot-index, slot
+
+# Evaluate strict bias guards: primary camera hits never read the cache;
+# 1 in 16 pixel blocks continues past cache hits to train cells; queries
+# trigger only when diffuse footprint >= 3 cell widths on matte bounces.
+task evaluate-radiance-cache-policy
+  take bounce-depth, like number
+  take pixel-block-index, like number
+  take surface-roughness, like float
+  take diffuse-path-footprint-meters, like float
+  take cell-size-meters, like float
+  like radiance-cache-query-decision
+
+  firm is-trainer, is-same(modulo(pixel-block-index, radiance-cache-training-stride), 0)
+  firm is-primary, is-maximum(bounce-depth, 0)
+  firm is-matte, is-minimum(surface-roughness, radiance-cache-minimum-roughness)
+  firm wide-enough, is-minimum(diffuse-path-footprint-meters, multiply(cell-size-meters, radiance-cache-minimum-footprint-cells))
+  firm allow-query, and(not(is-primary), not(is-trainer), is-matte, wide-enough)
+
+  back
+    make radiance-cache-query-decision
+      bind should-query, allow-query
+      bind should-train, is-trainer
+      bind cell-size-meters
+
+# ---- Declarative `lace` WGSL Stateless Radiance Cache Kernel ----
+
+lace radiance-cache-wgsl-template
+  mark braces, 2
+  take table-size, like number
+
+  '// Generated by @tool/cinema/radiance-cache (WGSL)'
+  line
+  'const RADIANCE_CACHE_SIZE: u32 = {{table-size}}u;'
+  line
+  'const RADIANCE_CACHE_PROBES: u32 = 16u;'
+  line
+  'const RADIANCE_CACHE_TRAIN_STRIDE: u32 = 16u;'
+  line
+  'fn radiance_cache_hash(cx: i32, cy: i32, cz: i32, face: u32) -> u32 {'
+  line
+  indent
+    'let h: u32 = bitcast<u32>(cx) * 73856093u ^ bitcast<u32>(cy) * 19349663u ^ bitcast<u32>(cz) * 83492791u ^ (face * 97531u);'
+    line
+    'return h & (RADIANCE_CACHE_SIZE - 1u);'
+    line
+  '}'
+  line
+
+# Emit WGSL stateless same-frame radiance cache helper header.
+task emit-radiance-cache-wgsl
+  like text
+
+  back lace radiance-cache-wgsl-template(radiance-cache-table-size)

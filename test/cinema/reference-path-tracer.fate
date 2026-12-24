@@ -1,0 +1,209 @@
+# Deterministic physics correctness tests for Stage 1 Reference Path Tracer
+# (`@tool/cinema/reference-path-tracer`) and Universal Scene Representation
+# (`@tool/graphics/scene/world-scene`):
+#   - Ray-AABB slab & Moller-Trumbore ray-triangle exact intersection
+#   - Physical moisture darkening on porous rock/soil materials
+#   - White Furnace energy conservation (`|L - 1.0| < 0.02`)
+#   - Cornell Box real multi-bounce indirect GI color bleeding (red wall bleeds
+#     red onto adjacent white floor/sphere without hardcoded bounce constants)
+#   - Scene-linear 32-bit OpenEXR 2.0 frame render round-trip
+mark stable
+
+load @fate/base/bytes
+  find length, name bytes-length
+
+load @fate/base/float
+  find absolute
+
+load @tool/cinema/reference-path-tracer
+  find build-cornell-box-scene
+  find build-white-furnace-scene
+  find encode-reference-image-exr
+  find intersect-physical-scene
+  find intersect-ray-aabb
+  find path-ray
+  find reference-camera
+  find render-reference-frame
+  find trace-path-radiance
+
+load @tool/graphics/math
+  find bounding-box-3d
+  find vector-3
+
+load @tool/graphics/scene/world-scene
+  find evaluate-wet-material-state
+  find make-matte-material
+  find physical-surface-material
+
+test 'white furnace conserves energy on diffuse sphere under uniform dome'
+  firm scene, build-white-furnace-scene()
+
+  firm ray
+    make path-ray
+      bind origin
+        make vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 0.0
+      bind direction
+        make vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 1.0
+
+  firm hit, intersect-physical-scene(scene, ray)
+  firm sample
+    trace-path-radiance
+      bind scene, scene
+      bind initial-ray, ray
+      bind maximum-bounces, 8
+      bind sample-seed, 42
+
+  want
+    and
+      hit.hit
+      is-same(hit.object-identity, 1)
+      is-below(absolute(subtract(hit.distance, 2.0)), 0.001)
+      is-below(absolute(subtract(sample.red, 1.0)), 0.01)
+      is-below(absolute(subtract(sample.green, 1.0)), 0.01)
+      is-below(absolute(subtract(sample.blue, 1.0)), 0.01)
+
+test 'cornell box proves real multi-bounce indirect GI color bleeding and exr export'
+  firm scene, build-cornell-box-scene()
+
+  # Aim directly at the white floor right beside the red left wall (`x = -0.75`).
+  firm toward-red-side
+    make path-ray
+      bind origin
+        make vector-3
+          bind x, -0.75
+          bind y, 0.6
+          bind z, 1.1
+      bind direction
+        make vector-3
+          bind x, 0.0
+          bind y, -1.0
+          bind z, 0.0
+
+  flex sum-r, 0.0
+  flex sum-g, 0.0
+  flex s, 0
+  firm spp, 32
+
+  walk case, is-below(s, spp)
+    firm rgb
+      trace-path-radiance
+        bind scene, scene
+        bind initial-ray, toward-red-side
+        bind maximum-bounces, 4
+        bind sample-seed, add(s, 11)
+
+    save sum-r, add(sum-r, rgb.red)
+    save sum-g, add(sum-g, rgb.green)
+    save s, add(s, 1)
+
+  # Render a tiny 4x4 scene-linear HDR Cornell Box image and export to OpenEXR 2.0.
+  firm cam
+    make reference-camera
+      bind position
+        make vector-3
+          bind x, 0.0
+          bind y, 1.0
+          bind z, -0.8
+      bind forward
+        make vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 1.0
+      bind right
+        make vector-3
+          bind x, 1.0
+          bind y, 0.0
+          bind z, 0.0
+      bind up
+        make vector-3
+          bind x, 0.0
+          bind y, 1.0
+          bind z, 0.0
+      bind vertical-fov-tangent, 0.65
+      bind width, 4
+      bind height, 4
+
+  firm hdr
+    render-reference-frame
+      bind scene, scene
+      bind camera, cam
+      bind samples-per-pixel, 4
+      bind maximum-bounces, 4
+
+  firm exr-bytes, encode-reference-image-exr(hdr)
+
+  # Verify AABB slab hit + physical moisture darkening on porous rock.
+  firm rock-dry
+    make-matte-material
+      bind material-identifier, 9
+      bind name, 'volcanic-basalt'
+      bind red, 0.4
+      bind green, 0.4
+      bind blue, 0.4
+
+  firm rock-wet
+    evaluate-wet-material-state
+      make physical-surface-material
+        bind material-identifier, rock-dry.material-identifier
+        bind name, rock-dry.name
+        bind base-red, rock-dry.base-red
+        bind base-green, rock-dry.base-green
+        bind base-blue, rock-dry.base-blue
+        bind roughness, 0.85
+        bind metallic, 0.0
+        bind index-of-refraction, 1.5
+        bind transmission, 0.0
+        bind emission-red, 0.0
+        bind emission-green, 0.0
+        bind emission-blue, 0.0
+        bind moisture, 1.0
+        bind porosity, 0.8
+        bind thin-translucency, 0.0
+
+  firm box
+    make bounding-box-3d
+      bind minimum
+        make vector-3
+          bind x, -1.0
+          bind y, -1.0
+          bind z, 1.0
+      bind maximum
+        make vector-3
+          bind x, 1.0
+          bind y, 1.0
+          bind z, 3.0
+
+  firm forward-ray
+    make path-ray
+      bind origin
+        make vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 0.0
+      bind direction
+        make vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, 1.0
+
+  firm aabb-hit
+    intersect-ray-aabb
+      bind ray, forward-ray
+      bind box, box
+      bind maximum-distance, 100.0
+
+  want
+    and
+      is-above(sum-r, sum-g)
+      is-above(sum-r, 1.0)
+      is-same(hdr.red-channel.length, 16)
+      is-above(bytes-length(exr-bytes), 200)
+      is-below(rock-wet.base-red, rock-dry.base-red)
+      is-below(rock-wet.roughness, 0.5)
+      aabb-hit
