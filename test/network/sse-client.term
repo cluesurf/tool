@@ -1,0 +1,296 @@
+# Comprehensive pure-Term tests for `@tool/network/http/sse-client`.
+mark unstable
+
+load @term/base/list
+  find list
+
+load @term/base/maybe
+  find maybe
+  find unwrap-or
+
+load @term/base/text/unicode
+  find rune-to-text
+
+load ../../deck/network/code/http/sse-client
+  find close-sse-client
+  find compute-sse-backoff-milliseconds
+  find dispatch-sse-event
+  find feed-sse-chunk
+  find feed-sse-client-chunk
+  find flush-sse-parser
+  find format-sse-connection-state
+  find handle-sse-disconnect
+  find make-sse-client
+  find make-sse-parser
+  find mark-sse-open
+  find on-sse-close
+  find on-sse-error
+  find on-sse-event
+  find on-sse-message
+  find sse-connection-state
+  find sse-event
+  find sse-options
+
+form test-collector, mark shared
+  link events, like list sse-event
+    fall make list
+
+  link errors, like list text
+    fall make list
+
+  link closed-count, like number
+    fall 0
+
+test 'sse incremental chunked parsing mid-line splits multi-line data and comments'
+  firm parser, make-sse-parser()
+
+  firm first-batch, feed-sse-chunk(parser, ': keepalive comment\ndat')
+  want is-equal(first-batch.length, 0)
+
+  firm second-batch, feed-sse-chunk(parser, 'a: line one\ndata:  line two\n')
+  want is-equal(second-batch.length, 0)
+
+  firm third-batch, feed-sse-chunk(parser, ': mid-event comment\nevent: notice\n\n')
+  want is-equal(third-batch.length, 1)
+
+  firm item, third-batch.get(0)
+  want is-equal(item.event-name, 'notice')
+  want is-equal(item.data, 'line one\n line two')
+
+  # Next event without `event:` reverts to default `'message'`.
+  firm fourth-batch, feed-sse-chunk(parser, 'data: plain\n\n')
+  want is-equal(fourth-batch.length, 1)
+  want is-equal(fourth-batch.get(0).event-name, 'message')
+  want is-equal(fourth-batch.get(0).data, 'plain')
+
+test 'sse line endings CRLF CR LF split across chunk boundaries and BOM stripping'
+  firm parser, make-sse-parser()
+  firm bom, rune-to-text(65279)
+
+  # Leading BOM stripped only once; split \r + \n must not create a double break.
+  firm batch-one, feed-sse-chunk(parser, '{bom}data: alpha\r')
+  want is-equal(batch-one.length, 0)
+
+  firm batch-two, feed-sse-chunk(parser, '\ndata: beta\r\n\r')
+  want is-equal(batch-two.length, 1)
+  want is-equal(batch-two.get(0).data, 'alpha\nbeta')
+
+  # Trailing \n finishes the split \r\n without emitting a phantom event.
+  firm batch-three, feed-sse-chunk(parser, '\ndata: gamma\r\r')
+  want is-equal(batch-three.length, 1)
+  want is-equal(batch-three.get(0).data, 'gamma')
+
+test 'sse id field rejects U+0000 null preserves last-event-id and retry validates ASCII digits'
+  firm parser, make-sse-parser('seed-0')
+  firm null-rune, rune-to-text(0)
+
+  firm batch-one, feed-sse-chunk(parser, 'id: evt-1\nretry: 2500\ndata: first\n\n')
+  want is-equal(batch-one.length, 1)
+  want is-equal(batch-one.get(0).last-event-id, 'evt-1')
+  want is-equal(unwrap-or(batch-one.get(0).retry-milliseconds, -1), 2500)
+  want is-equal(parser.last-event-id, 'evt-1')
+
+  # `id:` containing U+0000 must be ignored; invalid `retry:` values must be ignored.
+  firm bad-chunk, 'id: bad{null-rune}id\nretry: 500ms\nretry: -10\ndata: second\n\n'
+  firm batch-two, feed-sse-chunk(parser, bad-chunk)
+  want is-equal(batch-two.length, 1)
+  want is-equal(batch-two.get(0).last-event-id, 'evt-1')
+  want is-equal(unwrap-or(batch-two.get(0).retry-milliseconds, -1), -1)
+  want is-equal(unwrap-or(parser.retry-milliseconds, -1), 2500)
+
+  # Empty `id:` clears the last event ID per WHATWG 9.2.6.
+  firm batch-three, feed-sse-chunk(parser, 'id:\ndata: third\n\n')
+  want is-equal(batch-three.length, 1)
+  want is-equal(batch-three.get(0).last-event-id, '')
+
+test 'sse flush discards incomplete event by default and dispatches when requested'
+  firm parser, make-sse-parser('start-1')
+
+  firm empty-batch, feed-sse-chunk(parser, 'id: start-2\ndata: pending')
+  want is-equal(empty-batch.length, 0)
+
+  firm discarded, flush-sse-parser(parser)
+  want is-equal(discarded.length, 0)
+
+  firm second-parser, make-sse-parser()
+  firm staged, feed-sse-chunk(second-parser, 'event: final\ndata: trailing')
+  want is-equal(staged.length, 0)
+
+  firm flushed
+    flush-sse-parser
+      bind parser, second-parser
+      bind dispatch-incomplete, true
+
+  want is-equal(flushed.length, 1)
+  want is-equal(flushed.get(0).event-name, 'final')
+  want is-equal(flushed.get(0).data, 'trailing')
+
+test 'sse capped exponential reconnect backoff calculation'
+  firm delay-1
+    compute-sse-backoff-milliseconds
+      bind attempt, 1
+      bind initial-milliseconds, 1000
+      bind maximum-milliseconds, 30000
+  firm delay-2
+    compute-sse-backoff-milliseconds
+      bind attempt, 2
+      bind initial-milliseconds, 1000
+      bind maximum-milliseconds, 30000
+  firm delay-3
+    compute-sse-backoff-milliseconds
+      bind attempt, 3
+      bind initial-milliseconds, 1000
+      bind maximum-milliseconds, 30000
+  firm delay-4
+    compute-sse-backoff-milliseconds
+      bind attempt, 4
+      bind initial-milliseconds, 1000
+      bind maximum-milliseconds, 30000
+  firm delay-5
+    compute-sse-backoff-milliseconds
+      bind attempt, 5
+      bind initial-milliseconds, 1000
+      bind maximum-milliseconds, 30000
+  firm delay-6
+    compute-sse-backoff-milliseconds
+      bind attempt, 6
+      bind initial-milliseconds, 1000
+      bind maximum-milliseconds, 30000
+  firm delay-20
+    compute-sse-backoff-milliseconds
+      bind attempt, 20
+      bind initial-milliseconds, 1000
+      bind maximum-milliseconds, 30000
+  firm delay-clamped
+    compute-sse-backoff-milliseconds
+      bind attempt, 1
+      bind initial-milliseconds, 5000
+      bind maximum-milliseconds, 2000
+  firm delay-zero
+    compute-sse-backoff-milliseconds
+      bind attempt, 1
+      bind initial-milliseconds, 0
+      bind maximum-milliseconds, 30000
+
+  want is-equal(delay-1, 1000)
+  want is-equal(delay-2, 2000)
+  want is-equal(delay-3, 4000)
+  want is-equal(delay-4, 8000)
+  want is-equal(delay-5, 16000)
+  want is-equal(delay-6, 30000)
+  want is-equal(delay-20, 30000)
+  want is-equal(delay-clamped, 2000)
+  want is-equal(delay-zero, 0)
+
+test 'sse client named event dispatch last-event-id tracking backoff and clean disposal'
+  firm options
+    make sse-options
+      bind url, 'https://example.invalid/events'
+      bind with-credentials, true
+      bind initial-retry-milliseconds, 500
+      bind maximum-retry-milliseconds, 2000
+      bind maximum-retries, 3
+      bind last-event-id, 'cursor-0'
+
+  firm client, make-sse-client(options)
+  firm collector, make test-collector
+
+  want is-equal(format-sse-connection-state(client.connection-state), 'connecting')
+  want is-equal(client.last-event-id, 'cursor-0')
+
+  on-sse-message
+    bind client
+    bind listener
+      task record-message
+        take event, like sse-event
+
+        collector.events.push(event)
+
+  on-sse-event
+    bind client
+    bind event-name, 'price'
+    bind listener
+      task record-price
+        take event, like sse-event
+
+        collector.events.push(event)
+
+  on-sse-error
+    bind client
+    bind listener
+      task record-error
+        take message, like text
+
+        collector.errors.push(message)
+
+  on-sse-close
+    bind client
+    bind hook-task
+      task record-close
+        save collector.closed-count, add(collector.closed-count, 1)
+
+  mark-sse-open(client)
+  want is-equal(format-sse-connection-state(client.connection-state), 'open')
+
+  firm streamed
+    feed-sse-client-chunk
+      client
+      'id: cursor-1\ndata: hello\n\nevent: price\nid: cursor-2\nretry: 600\ndata: 42\n\n'
+
+  want is-equal(streamed.length, 2)
+  want is-equal(collector.events.length, 2)
+  want is-equal(collector.events.get(0).event-name, 'message')
+  want is-equal(collector.events.get(0).data, 'hello')
+  want is-equal(collector.events.get(1).event-name, 'price')
+  want is-equal(collector.events.get(1).data, '42')
+  want is-equal(client.last-event-id, 'cursor-2')
+  want is-equal(client.retry-milliseconds, 600)
+  want is-equal(client.received-count, 2)
+
+  # Server-updated retry (600ms) drives exponential backoff up to maximum 2000ms.
+  firm delay-one, unwrap-or(handle-sse-disconnect(client, 'network drop'), -1)
+  want is-equal(delay-one, 600)
+  want is-equal(format-sse-connection-state(client.connection-state), 'reconnecting')
+
+  firm delay-two, unwrap-or(handle-sse-disconnect(client, 'network drop'), -1)
+  want is-equal(delay-two, 1200)
+
+  firm delay-three, unwrap-or(handle-sse-disconnect(client, 'network drop'), -1)
+  want is-equal(delay-three, 2000)
+
+  # Fourth disconnect exceeds maximum-retries (3) and transitions to closed.
+  firm delay-four, unwrap-or(handle-sse-disconnect(client, 'exhausted'), -1)
+  want is-equal(delay-four, -1)
+  want is-equal(format-sse-connection-state(client.connection-state), 'closed')
+  want is-equal(collector.errors.length, 4)
+
+  # Manual close on an active client runs close hooks once and stops dispatch.
+  firm active-client, make-sse-client(options)
+  firm active-collector, make test-collector
+
+  on-sse-message
+    bind client, active-client
+    bind listener
+      task capture-active
+        take event, like sse-event
+
+        active-collector.events.push(event)
+
+  on-sse-close
+    bind client, active-client
+    bind hook-task
+      task capture-close
+        save active-collector.closed-count, add(active-collector.closed-count, 1)
+
+  close-sse-client(active-client)
+  close-sse-client(active-client)
+  want is-equal(active-collector.closed-count, 1)
+
+  firm after-close
+    dispatch-sse-event
+      active-client
+      make sse-event
+        bind data, 'ignored'
+
+  want is-equal(after-close, 0)
+  want is-equal(active-collector.events.length, 0)

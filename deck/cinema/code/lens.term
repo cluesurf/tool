@@ -1,0 +1,388 @@
+# Physical optical camera lens rig and AgX filmic tonemapper for `@tool/cinema`:
+# cinema sensor format presets (Super 35, Full Frame, IMAX 70mm), physical
+# lens profiles (Cooke 35mm, Anamorphic 50mm, Macro 100mm), exact thin-lens
+# field-of-view and circle-of-confusion math, N-bladed polygonal anamorphic
+# aperture sampling, rotary shutter exposure timing, and AgX tonemapping.
+mark stable
+
+load @term/base/float
+  find absolute
+  find arc-tangent
+  find cosine
+  find logarithm-2
+  find pi
+  find round-down
+  find sine
+  find to-decimal
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-2
+  find vector-2
+
+load ./spectral-path-tracer
+  find make-rgb-color
+  find rgb-color
+
+# ---- Sensor Formats ----
+
+# Physical cinema camera sensor gate dimensions in millimeters.
+form sensor-format
+  link name, like text
+  link width-millimeters, like float
+  link height-millimeters, like float
+
+# Super 35 4-perf motion picture sensor gate (24.89 x 18.66 mm).
+task sensor-super-35
+  like sensor-format
+
+  back
+    make sensor-format
+      bind name, 'Super 35'
+      bind width-millimeters, 24.89
+      bind height-millimeters, 18.66
+
+# Full-frame 35mm cinema VistaVision sensor gate (36.0 x 24.0 mm).
+task sensor-full-frame
+  like sensor-format
+
+  back
+    make sensor-format
+      bind name, 'Full Frame 35mm'
+      bind width-millimeters, 36.0
+      bind height-millimeters, 24.0
+
+# IMAX 15-perf 70mm large-format sensor gate (70.41 x 52.63 mm).
+task sensor-imax-70mm
+  like sensor-format
+
+  back
+    make sensor-format
+      bind name, 'IMAX 70mm'
+      bind width-millimeters, 70.41
+      bind height-millimeters, 52.63
+
+# ---- Physical Optical Lens Profiles ----
+
+# Physical cinema lens optical parameters for depth of field, bokeh,
+# anamorphic desqueeze, rotary shutter motion blur, and chromatic aberration.
+form optical-lens-profile
+  link name, like text
+  link focal-length-millimeters, like float
+  link t-stop, like float
+  link focus-distance-meters, like float
+  link anamorphic-squeeze, like float
+  link aperture-blade-count, like number
+  link shutter-angle-degrees, like float
+  link chromatic-dispersion, like float
+  link vignette-strength, like float
+
+# Cooke S4/i 35mm spherical prime preset.
+task lens-cooke-35mm
+  like optical-lens-profile
+
+  back
+    make optical-lens-profile
+      bind name, 'Cooke S4 35mm'
+      bind focal-length-millimeters, 35.0
+      bind t-stop, 2.0
+      bind focus-distance-meters, 5.0
+      bind anamorphic-squeeze, 1.0
+      bind aperture-blade-count, 9
+      bind shutter-angle-degrees, 180.0
+      bind chromatic-dispersion, 0.008
+      bind vignette-strength, 0.22
+
+# Classic 2x squeeze 50mm anamorphic prime preset.
+task lens-anamorphic-50mm
+  like optical-lens-profile
+
+  back
+    make optical-lens-profile
+      bind name, 'Anamorphic 50mm 2x'
+      bind focal-length-millimeters, 50.0
+      bind t-stop, 2.8
+      bind focus-distance-meters, 8.0
+      bind anamorphic-squeeze, 2.0
+      bind aperture-blade-count, 7
+      bind shutter-angle-degrees, 180.0
+      bind chromatic-dispersion, 0.015
+      bind vignette-strength, 0.35
+
+# 100mm cinema macro prime preset focused for 35 cm close-up detail.
+task lens-macro-100mm
+  like optical-lens-profile
+
+  back
+    make optical-lens-profile
+      bind name, 'Cinema Macro 100mm'
+      bind focal-length-millimeters, 100.0
+      bind t-stop, 2.8
+      bind focus-distance-meters, 0.35
+      bind anamorphic-squeeze, 1.0
+      bind aperture-blade-count, 11
+      bind shutter-angle-degrees, 180.0
+      bind chromatic-dispersion, 0.004
+      bind vignette-strength, 0.14
+
+# ---- Thin-Lens Optical Equations ----
+
+# Compute horizontal field of view in radians accounting for sensor
+# gate width, focal length, and anamorphic horizontal squeeze factor.
+task horizontal-field-of-view-radians
+  take sensor, like sensor-format
+  take lens, like optical-lens-profile
+  like float
+
+  firm safe-focal
+    clamp-float
+      bind value, lens.focal-length-millimeters
+      bind minimum-value, 1.0
+      bind maximum-value, 2000.0
+
+  firm safe-squeeze
+    clamp-float
+      bind value, lens.anamorphic-squeeze
+      bind minimum-value, 0.5
+      bind maximum-value, 4.0
+
+  firm effective-width, multiply(sensor.width-millimeters, safe-squeeze)
+  firm half-ratio, divide(effective-width, multiply(2.0, safe-focal))
+
+  back multiply(2.0, arc-tangent(half-ratio))
+
+# Compute exact thin-lens circle-of-confusion diameter in millimeters
+# on the sensor plane for an object at `object-distance-meters`.
+task circle-of-confusion-millimeters
+  take lens, like optical-lens-profile
+  take object-distance-meters, like float
+  like float
+
+  firm focal, lens.focal-length-millimeters
+  firm safe-stop
+    clamp-float
+      bind value, lens.t-stop
+      bind minimum-value, 0.5
+      bind maximum-value, 64.0
+
+  firm focus-mm, multiply(lens.focus-distance-meters, 1000.0)
+  firm object-mm, multiply(object-distance-meters, 1000.0)
+  firm focus-minus-focal, subtract(focus-mm, focal)
+
+  firm invalid
+    or
+      is-maximum(focal, 0.0)
+      is-maximum(object-mm, 0.001)
+      is-maximum(focus-minus-focal, 0.001)
+
+  case invalid
+    back 0.0
+
+  firm numerator, multiply(multiply(focal, focal), absolute(subtract(object-mm, focus-mm)))
+  firm denominator, multiply(multiply(safe-stop, object-mm), focus-minus-focal)
+
+  back divide(numerator, denominator)
+
+# Map uniform unit samples `(sample-u, sample-v)` in `[0, 1]^2` onto
+# an N-bladed polygonal aperture disk scaled by `lens.anamorphic-squeeze`.
+task sample-polygonal-aperture
+  take lens, like optical-lens-profile
+  take sample-u, like float
+  take sample-v, like float
+  like vector-2
+
+  firm clamped-u
+    clamp-float
+      bind value, sample-u
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-v
+    clamp-float
+      bind value, sample-v
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm offset-x, subtract(multiply(2.0, clamped-u), 1.0)
+  firm offset-y, subtract(multiply(2.0, clamped-v), 1.0)
+
+  case and(is-equal(offset-x, 0.0), is-equal(offset-y, 0.0))
+    back make-vector-2(0.0, 0.0)
+
+  firm quarter-pi, divide(pi, 4.0)
+  firm half-pi, divide(pi, 2.0)
+  flex radius, 0.0
+  flex angle, 0.0
+
+  fork
+    case is-above(absolute(offset-x), absolute(offset-y))
+      save radius, offset-x
+      save angle, multiply(quarter-pi, divide(offset-y, offset-x))
+    miss
+      save radius, offset-y
+      save angle, subtract(half-pi, multiply(quarter-pi, divide(offset-x, offset-y)))
+
+  case is-below(radius, 0.0)
+    save radius, subtract(0.0, radius)
+    save angle, add(angle, pi)
+
+  firm two-pi, multiply(2.0, pi)
+  firm wrapped-turns, round-down(divide(angle, two-pi))
+  firm positive-angle, subtract(angle, multiply(wrapped-turns, two-pi))
+  flex polygon-radius, radius
+
+  case is-minimum(lens.aperture-blade-count, 3)
+    firm blade-float, to-decimal(lens.aperture-blade-count)
+    firm sector-angle, divide(two-pi, blade-float)
+    firm half-sector, divide(pi, blade-float)
+    firm sector-index, round-down(divide(positive-angle, sector-angle))
+    firm local-angle, subtract(positive-angle, multiply(sector-index, sector-angle))
+    firm denominator, cosine(subtract(local-angle, half-sector))
+
+    case is-above(absolute(denominator), 0.0001)
+      save polygon-radius, multiply(radius, divide(cosine(half-sector), denominator))
+
+  firm safe-squeeze
+    clamp-float
+      bind value, lens.anamorphic-squeeze
+      bind minimum-value, 0.5
+      bind maximum-value, 4.0
+
+  firm disk-x, divide(multiply(polygon-radius, cosine(positive-angle)), safe-squeeze)
+  firm disk-y, multiply(polygon-radius, sine(positive-angle))
+
+  back make-vector-2(disk-x, disk-y)
+
+# Compute motion-blur exposure duration in seconds from rotary shutter
+# angle in degrees and camera frame rate (e.g. 180 deg at 24 fps = 1/48 s).
+task shutter-exposure-seconds
+  take shutter-angle-degrees, like float
+  take frames-per-second, like float
+  like float
+
+  case or(is-maximum(shutter-angle-degrees, 0.0), is-maximum(frames-per-second, 0.0))
+    back 0.0
+
+  back divide(shutter-angle-degrees, multiply(360.0, frames-per-second))
+
+# ---- AgX Filmic Tonemapper ----
+
+task agx-default-contrast-channel, mark private
+  take x, like float
+  like float
+
+  firm x2, multiply(x, x)
+  firm x3, multiply(x2, x)
+  firm x4, multiply(x2, x2)
+  firm x5, multiply(x4, x)
+  firm x6, multiply(x4, x2)
+
+  firm high-terms, add(add(multiply(15.5, x6), multiply(-40.14, x5)), multiply(31.96, x4))
+  firm mid-terms, add(add(multiply(-6.868, x3), multiply(0.4298, x2)), multiply(0.1191, x))
+
+  back add(add(high-terms, mid-terms), -0.00232)
+
+task agx-log-encode-channel, mark private
+  take value, like float
+  like float
+
+  firm safe-value
+    clamp-float
+      bind value
+      bind minimum-value, 0.000001
+      bind maximum-value, 1000000.0
+
+  firm normalized, divide(subtract(logarithm-2(safe-value), -12.47393), 16.5)
+
+  back
+    clamp-float
+      bind value, normalized
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+# Apply the AgX filmic tonemapping transform (inset rotation, log2
+# compression, 6th-order sigmoid contrast curve, and outset rotation)
+# mapping HDR linear RGB into bounded display-referred `[0, 1]^3`.
+task tonemap-agx-rgb
+  take red, like float
+  take green, like float
+  take blue, like float
+  like rgb-color
+
+  firm safe-red
+    clamp-float
+      bind value, red
+      bind minimum-value, 0.0
+      bind maximum-value, 1000000.0
+
+  firm safe-green
+    clamp-float
+      bind value, green
+      bind minimum-value, 0.0
+      bind maximum-value, 1000000.0
+
+  firm safe-blue
+    clamp-float
+      bind value, blue
+      bind minimum-value, 0.0
+      bind maximum-value, 1000000.0
+
+  # AgX inset matrix rotates primaries inward for natural highlight desaturation.
+  firm inset-r
+    add
+      add(multiply(0.842479062253094, safe-red), multiply(0.0784335999999992, safe-green))
+      multiply(0.0792237451477643, safe-blue)
+
+  firm inset-g
+    add
+      add(multiply(0.0423282422610123, safe-red), multiply(0.878468636469772, safe-green))
+      multiply(0.0791661274605434, safe-blue)
+
+  firm inset-b
+    add
+      add(multiply(0.0423756549057051, safe-red), multiply(0.0784336, safe-green))
+      multiply(0.879142973793104, safe-blue)
+
+  firm curve-r, agx-default-contrast-channel(agx-log-encode-channel(inset-r))
+  firm curve-g, agx-default-contrast-channel(agx-log-encode-channel(inset-g))
+  firm curve-b, agx-default-contrast-channel(agx-log-encode-channel(inset-b))
+
+  # AgX outset matrix returns to display linear RGB.
+  firm out-r
+    add
+      add(multiply(1.19687900512017, curve-r), multiply(-0.0980208811401368, curve-g))
+      multiply(-0.0990297440797205, curve-b)
+
+  firm out-g
+    add
+      add(multiply(-0.0528968517574562, curve-r), multiply(1.15190312990417, curve-g))
+      multiply(-0.0989611768448433, curve-b)
+
+  firm out-b
+    add
+      add(multiply(-0.0529716355144438, curve-r), multiply(-0.0980434501171241, curve-g))
+      multiply(1.15107367264116, curve-b)
+
+  firm final-red
+    clamp-float
+      bind value, out-r
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm final-green
+    clamp-float
+      bind value, out-g
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm final-blue
+    clamp-float
+      bind value, out-b
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make-rgb-color
+      bind red, final-red
+      bind green, final-green
+      bind blue, final-blue

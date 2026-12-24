@@ -1,0 +1,548 @@
+# Deterministic frame-accurate cinema timeline sequencer for `@tool/cinema`:
+# Catmull-Rom cubic Hermite camera and lens interpolation, sub-frame shutter
+# evaluation for physical 3D motion blur, smooth deterministic handheld noise,
+# weather keyframe interpolation, and Belady lookahead prefetch scheduling
+# compatible with `@tool/earth/stream`.
+mark stable
+
+load @term/base/float
+  find cosine
+  find round-down
+  find sine
+  find to-decimal
+  find to-number
+
+load @term/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find interpolate-float
+  find make-vector-3
+  find vector-3
+
+# ---- Keyframe and Sequence Forms ----
+
+# Camera and lens keyframe anchored at `time-seconds` along a shot.
+form camera-keyframe
+  link time-seconds, like float
+  link position, like vector-3
+  link target, like vector-3
+  link roll-degrees, like float
+  link focal-length-millimeters, like float
+  link focus-distance-meters, like float
+  link t-stop, like float
+
+# Atmospheric and weather keyframe anchored at `time-seconds`.
+form weather-keyframe
+  link time-seconds, like float
+  link sun-altitude-degrees, like float
+  link sun-azimuth-degrees, like float
+  link cloud-coverage, like float
+  link fog-density, like float
+  link wind-speed-meters-per-second, like float
+  link precipitation, like float
+
+# Complete deterministic cinema shot timeline specification.
+form cinema-shot-sequence
+  link shot-name, like text
+  link frames-per-second, like float
+  link duration-seconds, like float
+  link camera-keys, like list camera-keyframe
+  link weather-keys, like list weather-keyframe
+  link handheld-amplitude-meters, like float
+  link seed, like number
+
+# Evaluated camera pose at a frame and shutter sub-frame instant.
+form evaluated-camera-pose
+  link time-seconds, like float
+  link position, like vector-3
+  link target, like vector-3
+  link roll-degrees, like float
+  link focal-length-millimeters, like float
+  link focus-distance-meters, like float
+  link t-stop, like float
+
+# Evaluated atmospheric and weather parameters at a timeline frame.
+form evaluated-weather-state
+  link time-seconds, like float
+  link sun-altitude-degrees, like float
+  link sun-azimuth-degrees, like float
+  link cloud-coverage, like float
+  link fog-density, like float
+  link wind-speed-meters-per-second, like float
+  link precipitation, like float
+
+# Lookahead prefetch instruction emitted for Belady cinema tile streaming.
+form belady-prefetch-entry
+  link frame-index, like number
+  link target-frame-index, like number
+  link time-seconds, like float
+  link predicted-position, like vector-3
+  link predicted-target, like vector-3
+  link priority-weight, like float
+
+# ---- Catmull-Rom Spline and Deterministic Handheld Motion ----
+
+task catmull-rom-scalar, mark private
+  take point-0, like float
+  take point-1, like float
+  take point-2, like float
+  take point-3, like float
+  take progress, like float
+  like float
+
+  firm t2, multiply(progress, progress)
+  firm t3, multiply(t2, progress)
+
+  firm c0, multiply(2.0, point-1)
+  firm c1, multiply(subtract(point-2, point-0), progress)
+  firm c2-a, add(multiply(2.0, point-0), multiply(-5.0, point-1))
+  firm c2-b, subtract(multiply(4.0, point-2), point-3)
+  firm c2, multiply(add(c2-a, c2-b), t2)
+  firm c3-a, add(subtract(0.0, point-0), multiply(3.0, point-1))
+  firm c3-b, add(multiply(-3.0, point-2), point-3)
+  firm c3, multiply(add(c3-a, c3-b), t3)
+
+  back multiply(0.5, add(add(c0, c1), add(c2, c3)))
+
+task catmull-rom-vector-3, mark private
+  take point-0, like vector-3
+  take point-1, like vector-3
+  take point-2, like vector-3
+  take point-3, like vector-3
+  take progress, like float
+  like vector-3
+
+  firm out-x
+    catmull-rom-scalar
+      bind point-0, point-0.x
+      bind point-1, point-1.x
+      bind point-2, point-2.x
+      bind point-3, point-3.x
+      bind progress
+
+  firm out-y
+    catmull-rom-scalar
+      bind point-0, point-0.y
+      bind point-1, point-1.y
+      bind point-2, point-2.y
+      bind point-3, point-3.y
+      bind progress
+
+  firm out-z
+    catmull-rom-scalar
+      bind point-0, point-0.z
+      bind point-1, point-1.z
+      bind point-2, point-2.z
+      bind point-3, point-3.z
+      bind progress
+
+  back
+    make-vector-3
+      bind x, out-x
+      bind y, out-y
+      bind z, out-z
+
+# Deterministic smooth three-octave handheld camera micro-shake offset.
+task evaluate-handheld-offset, mark private
+  take time-seconds, like float
+  take amplitude-meters, like float
+  take seed, like number
+  like vector-3
+
+  case is-maximum(amplitude-meters, 0.0)
+    back
+      make-vector-3
+        bind x, 0.0
+        bind y, 0.0
+        bind z, 0.0
+
+  firm phase, multiply(to-decimal(seed), 0.6180339887)
+
+  firm wx1, multiply(0.55, sine(add(multiply(time-seconds, 1.7), phase)))
+  firm wx2, multiply(0.30, cosine(add(multiply(time-seconds, 3.1), multiply(phase, 2.3))))
+  firm wx3, multiply(0.15, sine(add(multiply(time-seconds, 5.9), multiply(phase, 4.1))))
+
+  firm wy1, multiply(0.55, cosine(add(multiply(time-seconds, 1.4), multiply(phase, 1.7))))
+  firm wy2, multiply(0.30, sine(add(multiply(time-seconds, 2.9), multiply(phase, 3.3))))
+  firm wy3, multiply(0.15, cosine(add(multiply(time-seconds, 5.3), multiply(phase, 5.1))))
+
+  firm wz1, multiply(0.55, sine(add(multiply(time-seconds, 1.1), multiply(phase, 2.9))))
+  firm wz2, multiply(0.30, cosine(add(multiply(time-seconds, 2.3), multiply(phase, 4.7))))
+  firm wz3, multiply(0.15, sine(add(multiply(time-seconds, 4.7), multiply(phase, 6.3))))
+
+  back
+    make-vector-3
+      bind x, multiply(add(add(wx1, wx2), wx3), amplitude-meters)
+      bind y, multiply(add(add(wy1, wy2), wy3), amplitude-meters)
+      bind z, multiply(add(add(wz1, wz2), wz3), amplitude-meters)
+
+task clamp-index, mark private
+  take index, like number
+  take count, like number
+  like number
+
+  case is-below(index, 0)
+    back 0
+
+  firm last, subtract(count, 1)
+
+  case is-above(index, last)
+    back last
+
+  back index
+
+# O(log K) binary search locating segment `i` with `keys[i].time <= t`.
+task find-camera-segment, mark private
+  take keys, like list camera-keyframe
+  take time-seconds, like float
+  like number
+
+  firm count, keys.length
+
+  case is-maximum(count, 1)
+    back 0
+
+  flex low, 0
+  flex high, subtract(count, 2)
+
+  walk case, is-below(low, high)
+    firm mid, divide(add(low, add(high, 1)), 2)
+
+    fork
+      case is-maximum(keys.get(mid).time-seconds, time-seconds)
+        save low, mid
+      miss
+        save high, subtract(mid, 1)
+
+  back low
+
+task find-weather-segment, mark private
+  take keys, like list weather-keyframe
+  take time-seconds, like float
+  like number
+
+  firm count, keys.length
+
+  case is-maximum(count, 1)
+    back 0
+
+  flex low, 0
+  flex high, subtract(count, 2)
+
+  walk case, is-below(low, high)
+    firm mid, divide(add(low, add(high, 1)), 2)
+
+    fork
+      case is-maximum(keys.get(mid).time-seconds, time-seconds)
+        save low, mid
+      miss
+        save high, subtract(mid, 1)
+
+  back low
+
+# ---- Public Timeline Evaluation Tasks ----
+
+# Evaluate camera pose at `frame-index + sub-frame-offset` using
+# Catmull-Rom spline interpolation and deterministic smooth handheld offset.
+task evaluate-camera-at-frame
+  take sequence, like cinema-shot-sequence
+  take frame-index, like number
+  take sub-frame-offset, like float
+  like evaluated-camera-pose
+
+  firm safe-fps
+    clamp-float
+      bind value, sequence.frames-per-second
+      bind minimum-value, 1.0
+      bind maximum-value, 1000.0
+
+  firm time-seconds
+    clamp-float
+      bind value, divide(add(to-decimal(frame-index), sub-frame-offset), safe-fps)
+      bind minimum-value, 0.0
+      bind maximum-value, sequence.duration-seconds
+
+  firm key-count, sequence.camera-keys.length
+
+  case is-equal(key-count, 0)
+    firm zero-vector
+      make-vector-3
+        bind x, 0.0
+        bind y, 0.0
+        bind z, 0.0
+
+    back
+      make evaluated-camera-pose
+        bind time-seconds
+        bind position, zero-vector
+        bind target, zero-vector
+        bind roll-degrees, 0.0
+        bind focal-length-millimeters, 35.0
+        bind focus-distance-meters, 5.0
+        bind t-stop, 2.8
+
+  firm shake
+    evaluate-handheld-offset
+      bind time-seconds
+      bind amplitude-meters, sequence.handheld-amplitude-meters
+      bind seed, sequence.seed
+
+  case is-equal(key-count, 1)
+    firm only, sequence.camera-keys.get(0)
+
+    back
+      make evaluated-camera-pose
+        bind time-seconds
+        bind position, only.position.add-vector(shake)
+        bind target, only.target
+        bind roll-degrees, only.roll-degrees
+        bind focal-length-millimeters, only.focal-length-millimeters
+        bind focus-distance-meters, only.focus-distance-meters
+        bind t-stop, only.t-stop
+
+  firm i1, find-camera-segment(sequence.camera-keys, time-seconds)
+  firm k0, sequence.camera-keys.get(clamp-index(subtract(i1, 1), key-count))
+  firm k1, sequence.camera-keys.get(i1)
+  firm k2, sequence.camera-keys.get(clamp-index(add(i1, 1), key-count))
+  firm k3, sequence.camera-keys.get(clamp-index(add(i1, 2), key-count))
+
+  firm span, subtract(k2.time-seconds, k1.time-seconds)
+  firm raw-progress
+    fork
+      case is-above(span, 0.000001)
+        divide(subtract(time-seconds, k1.time-seconds), span)
+      miss
+        0.0
+
+  firm progress
+    clamp-float
+      bind value, raw-progress
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm spline-position
+    catmull-rom-vector-3
+      bind point-0, k0.position
+      bind point-1, k1.position
+      bind point-2, k2.position
+      bind point-3, k3.position
+      bind progress
+
+  firm spline-target
+    catmull-rom-vector-3
+      bind point-0, k0.target
+      bind point-1, k1.target
+      bind point-2, k2.target
+      bind point-3, k3.target
+      bind progress
+
+  firm roll-degrees
+    catmull-rom-scalar
+      bind point-0, k0.roll-degrees
+      bind point-1, k1.roll-degrees
+      bind point-2, k2.roll-degrees
+      bind point-3, k3.roll-degrees
+      bind progress
+
+  firm focal-length
+    catmull-rom-scalar
+      bind point-0, k0.focal-length-millimeters
+      bind point-1, k1.focal-length-millimeters
+      bind point-2, k2.focal-length-millimeters
+      bind point-3, k3.focal-length-millimeters
+      bind progress
+
+  firm focus-distance
+    catmull-rom-scalar
+      bind point-0, k0.focus-distance-meters
+      bind point-1, k1.focus-distance-meters
+      bind point-2, k2.focus-distance-meters
+      bind point-3, k3.focus-distance-meters
+      bind progress
+
+  firm t-stop-value
+    catmull-rom-scalar
+      bind point-0, k0.t-stop
+      bind point-1, k1.t-stop
+      bind point-2, k2.t-stop
+      bind point-3, k3.t-stop
+      bind progress
+
+  back
+    make evaluated-camera-pose
+      bind time-seconds
+      bind position, spline-position.add-vector(shake)
+      bind target, spline-target
+      bind roll-degrees
+      bind focal-length-millimeters, focal-length
+      bind focus-distance-meters, focus-distance
+      bind t-stop, t-stop-value
+
+# Evaluate smoothly interpolated weather and sun parameters at `frame-index`.
+task evaluate-weather-at-frame
+  take sequence, like cinema-shot-sequence
+  take frame-index, like number
+  like evaluated-weather-state
+
+  firm safe-fps
+    clamp-float
+      bind value, sequence.frames-per-second
+      bind minimum-value, 1.0
+      bind maximum-value, 1000.0
+
+  firm time-seconds
+    clamp-float
+      bind value, divide(to-decimal(frame-index), safe-fps)
+      bind minimum-value, 0.0
+      bind maximum-value, sequence.duration-seconds
+
+  firm key-count, sequence.weather-keys.length
+
+  case is-equal(key-count, 0)
+    back
+      make evaluated-weather-state
+        bind time-seconds
+        bind sun-altitude-degrees, 45.0
+        bind sun-azimuth-degrees, 180.0
+        bind cloud-coverage, 0.2
+        bind fog-density, 0.001
+        bind wind-speed-meters-per-second, 3.0
+        bind precipitation, 0.0
+
+  case is-equal(key-count, 1)
+    firm only, sequence.weather-keys.get(0)
+
+    back
+      make evaluated-weather-state
+        bind time-seconds
+        bind sun-altitude-degrees, only.sun-altitude-degrees
+        bind sun-azimuth-degrees, only.sun-azimuth-degrees
+        bind cloud-coverage, only.cloud-coverage
+        bind fog-density, only.fog-density
+        bind wind-speed-meters-per-second, only.wind-speed-meters-per-second
+        bind precipitation, only.precipitation
+
+  firm i1, find-weather-segment(sequence.weather-keys, time-seconds)
+  firm k1, sequence.weather-keys.get(i1)
+  firm k2, sequence.weather-keys.get(clamp-index(add(i1, 1), key-count))
+
+  firm span, subtract(k2.time-seconds, k1.time-seconds)
+  firm raw-progress
+    fork
+      case is-above(span, 0.000001)
+        divide(subtract(time-seconds, k1.time-seconds), span)
+      miss
+        0.0
+
+  firm progress
+    clamp-float
+      bind value, raw-progress
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make evaluated-weather-state
+      bind time-seconds
+      bind sun-altitude-degrees
+        interpolate-float
+          bind start, k1.sun-altitude-degrees
+          bind finish, k2.sun-altitude-degrees
+          bind progress
+      bind sun-azimuth-degrees
+        interpolate-float
+          bind start, k1.sun-azimuth-degrees
+          bind finish, k2.sun-azimuth-degrees
+          bind progress
+      bind cloud-coverage
+        interpolate-float
+          bind start, k1.cloud-coverage
+          bind finish, k2.cloud-coverage
+          bind progress
+      bind fog-density
+        interpolate-float
+          bind start, k1.fog-density
+          bind finish, k2.fog-density
+          bind progress
+      bind wind-speed-meters-per-second
+        interpolate-float
+          bind start, k1.wind-speed-meters-per-second
+          bind finish, k2.wind-speed-meters-per-second
+          bind progress
+      bind precipitation
+        interpolate-float
+          bind start, k1.precipitation
+          bind finish, k2.precipitation
+          bind progress
+
+# Build a deterministic Belady prefetch schedule over every frame in
+# `sequence`, emitting the future lookahead camera position at
+# `min(frame + lookahead-frames, last-frame)` for `@tool/earth/stream`.
+task build-belady-prefetch-schedule
+  take sequence, like cinema-shot-sequence
+  take lookahead-frames, like number
+  like list belady-prefetch-entry
+
+  firm safe-fps
+    clamp-float
+      bind value, sequence.frames-per-second
+      bind minimum-value, 1.0
+      bind maximum-value, 1000.0
+
+  firm safe-duration
+    clamp-float
+      bind value, sequence.duration-seconds
+      bind minimum-value, 0.0
+      bind maximum-value, 86400.0
+
+  firm raw-frames, to-number(round-down(multiply(safe-duration, safe-fps)))
+  firm total-frames
+    fork
+      case is-above(raw-frames, 0)
+        raw-frames
+      miss
+        1
+
+  firm safe-lookahead
+    fork
+      case is-minimum(lookahead-frames, 0)
+        lookahead-frames
+      miss
+        0
+
+  firm last-frame, subtract(total-frames, 1)
+  flex schedule, like list belady-prefetch-entry
+    make list
+  flex frame, 0
+
+  walk case, is-below(frame, total-frames)
+    firm raw-target, add(frame, safe-lookahead)
+    firm target-frame
+      fork
+        case is-above(raw-target, last-frame)
+          last-frame
+        miss
+          raw-target
+
+    firm pose
+      evaluate-camera-at-frame
+        bind sequence
+        bind frame-index, target-frame
+        bind sub-frame-offset, 0.0
+
+    firm delta-frames, subtract(target-frame, frame)
+    firm priority, divide(1.0, add(1.0, to-decimal(delta-frames)))
+
+    schedule.push
+      make belady-prefetch-entry
+        bind frame-index, frame
+        bind target-frame-index, target-frame
+        bind time-seconds, pose.time-seconds
+        bind predicted-position, pose.position
+        bind predicted-target, pose.target
+        bind priority-weight, priority
+
+    save frame, add(frame, 1)
+
+  back schedule

@@ -1,0 +1,377 @@
+# Deterministic unit tests for `@tool/game/multiplayer`:
+# H3-cell interest filtering, O(N) delta entity diffing, deterministic client
+# prediction and server reconciliation replay, declarative `lace, mark bytes`
+# `.beam` / `.roll` binary framing, `@term/grammar/blob` decoding, and
+# fail-closed corrupt-packet rejection.
+mark stable
+
+load @term/base/bytes
+  find allocate
+  find bytes
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @term/base/float
+  find absolute
+
+load @term/base/list
+  find list
+
+load @term/grammar/blob
+  find blob-read-tag
+  find blob-read-u32le
+  find make-blob-cursor-from-bytes
+
+load ../../deck/game/code/multiplayer
+  find client-input-command
+  find compute-delta-entities
+  find decode-replication-packet-header
+  find encode-replication-packet
+  find encode-world-edit-roll-entry
+  find filter-entities-by-h3-interest
+  find filter-mutations-by-h3-interest
+  find make-prediction-buffer
+  find make-replication-packet-blob-grammar
+  find peer-interest-subscription
+  find reconcile-with-server-state
+  find record-client-prediction
+  find replicated-entity-state
+  find world-edit-mutation
+
+task make-test-entity, mark private
+  take entity-id, like number
+  take h3-cell-id, like text
+  take x, like float
+  take z, like float
+  take revision, like number
+  like replicated-entity-state
+
+  back
+    make replicated-entity-state
+      bind entity-id
+      bind h3-cell-id
+      bind x
+      bind y, 1.0
+      bind z
+      bind vx, 0.0
+      bind vy, 0.0
+      bind vz, 0.0
+      bind yaw-radians, 0.5
+      bind revision
+
+task make-test-mutation, mark private
+  take mutation-id, like number
+  take h3-cell-id, like text
+  take delta-elevation-meters, like float
+  like world-edit-mutation
+
+  back
+    make world-edit-mutation
+      bind mutation-id
+      bind author-peer-id, 7
+      bind h3-cell-id
+      bind x-meters, 12.5
+      bind y-meters, 320.0
+      bind z-meters, -48.25
+      bind radius-meters, 4.0
+      bind delta-elevation-meters
+      bind material-id, 7
+
+task make-test-command, mark private
+  take sequence-number, like number
+  take move-x, like float
+  take move-z, like float
+  take jump, like boolean
+  take delta-seconds, like float
+  like client-input-command
+
+  back
+    make client-input-command
+      bind sequence-number
+      bind move-x
+      bind move-z
+      bind jump
+      bind delta-seconds
+
+task expect-header-rejected, mark private
+  take raw-bytes, like bytes
+  take reason, like text
+
+  sift decode-replication-packet-header(raw-bytes)
+    case some
+      halt reason
+    case none
+      want true
+
+# ---- 1. H3-Cell Interest Management (Entities & World-Edit Mutations) ----
+
+test 'H3 cell interest filtering excludes entities and mutations outside subscribed ring'
+  flex entities, like list replicated-entity-state
+    make list
+
+  entities.push
+    make-test-entity
+      bind entity-id, 101
+      bind h3-cell-id, '8928308280fffff'
+      bind x, 10.0
+      bind z, 20.0
+      bind revision, 1
+
+  entities.push
+    make-test-entity
+      bind entity-id, 102
+      bind h3-cell-id, '8928308280bffff'
+      bind x, 35.0
+      bind z, -5.0
+      bind revision, 2
+
+  entities.push
+    make-test-entity
+      bind entity-id, 103
+      bind h3-cell-id, '8928308299fffff'
+      bind x, 900.0
+      bind z, 900.0
+      bind revision, 1
+
+  flex subscribed-cells, like list text
+    make list
+
+  subscribed-cells.push('8928308280fffff')
+  subscribed-cells.push('8928308280bffff')
+
+  firm subscription
+    make peer-interest-subscription
+      bind peer-id, 42
+      bind subscribed-h3-cells, subscribed-cells
+      bind last-acked-snapshot-tick, 12
+
+  firm visible, filter-entities-by-h3-interest(entities, subscription)
+
+  want is-equal(visible.length, 2)
+  want is-equal(visible.get(0).entity-id, 101)
+  want is-equal(visible.get(1).entity-id, 102)
+
+  flex mutations, like list world-edit-mutation
+    make list
+
+  mutations.push
+    make-test-mutation
+      bind mutation-id, 1
+      bind h3-cell-id, '8928308280fffff'
+      bind delta-elevation-meters, 1.25
+
+  mutations.push
+    make-test-mutation
+      bind mutation-id, 2
+      bind h3-cell-id, '8928308299fffff'
+      bind delta-elevation-meters, -2.0
+
+  firm visible-mutations, filter-mutations-by-h3-interest(mutations, subscription)
+
+  want is-equal(visible-mutations.length, 1)
+  want is-equal(visible-mutations.get(0).mutation-id, 1)
+
+# ---- 2. O(N) Delta Entity Diffing ----
+
+test 'O(N) delta entity diffing omits unchanged entities and emits moved or newly spawned ones'
+  flex previous-entities, like list replicated-entity-state
+    make list
+
+  previous-entities.push
+    make-test-entity
+      bind entity-id, 1
+      bind h3-cell-id, '8928308280fffff'
+      bind x, 5.0
+      bind z, 5.0
+      bind revision, 10
+
+  previous-entities.push
+    make-test-entity
+      bind entity-id, 2
+      bind h3-cell-id, '8928308280fffff'
+      bind x, 12.0
+      bind z, 8.0
+      bind revision, 10
+
+  flex current-entities, like list replicated-entity-state
+    make list
+
+  current-entities.push
+    make-test-entity
+      bind entity-id, 1
+      bind h3-cell-id, '8928308280fffff'
+      bind x, 5.0
+      bind z, 5.0
+      bind revision, 10
+
+  current-entities.push
+    make-test-entity
+      bind entity-id, 2
+      bind h3-cell-id, '8928308280fffff'
+      bind x, 14.5
+      bind z, 8.0
+      bind revision, 11
+
+  current-entities.push
+    make-test-entity
+      bind entity-id, 3
+      bind h3-cell-id, '8928308280bffff'
+      bind x, 0.0
+      bind z, -4.0
+      bind revision, 1
+
+  firm deltas, compute-delta-entities(previous-entities, current-entities)
+
+  want is-equal(deltas.length, 2)
+  want is-equal(deltas.get(0).entity-id, 2)
+  want is-equal(deltas.get(1).entity-id, 3)
+
+# ---- 3. Client Prediction & Authoritative Server Reconciliation Replay ----
+
+test 'client prediction drops acknowledged inputs and converges cleanly on server reconciliation'
+  firm buffer
+    make-prediction-buffer
+      bind x, 0.0
+      bind y, 0.0
+      bind z, 0.0
+
+  record-client-prediction
+    bind buffer
+    bind command
+      make-test-command
+        bind sequence-number, 1
+        bind move-x, 4.0
+        bind move-z, 0.0
+        bind jump, false
+        bind delta-seconds, 0.5
+
+  record-client-prediction
+    bind buffer
+    bind command
+      make-test-command
+        bind sequence-number, 2
+        bind move-x, 4.0
+        bind move-z, 2.0
+        bind jump, true
+        bind delta-seconds, 0.5
+
+  record-client-prediction
+    bind buffer
+    bind command
+      make-test-command
+        bind sequence-number, 3
+        bind move-x, 0.0
+        bind move-z, 6.0
+        bind jump, false
+        bind delta-seconds, 0.5
+
+  want is-equal(buffer.pending-inputs.length, 3)
+  want is-below(absolute(subtract(buffer.predicted-x, 4.0)), 0.0001)
+  want is-below(absolute(subtract(buffer.predicted-y, 2.25)), 0.0001)
+  want is-below(absolute(subtract(buffer.predicted-z, 4.0)), 0.0001)
+
+  # Server agrees through sequence 1 at (2.0, 0.0, 0.0): exact zero correction error.
+  firm zero-error
+    reconcile-with-server-state
+      bind buffer
+      bind acknowledged-sequence, 1
+      bind authoritative-x, 2.0
+      bind authoritative-y, 0.0
+      bind authoritative-z, 0.0
+
+  want is-below(zero-error, 0.0001)
+  want is-equal(buffer.acknowledged-sequence, 1)
+  want is-equal(buffer.pending-inputs.length, 2)
+  want is-equal(buffer.pending-inputs.get(0).sequence-number, 2)
+
+  # Server corrects collision at sequence 2 to authoritative x = 3.0 (1.0 m knockback).
+  firm correction
+    reconcile-with-server-state
+      bind buffer
+      bind acknowledged-sequence, 2
+      bind authoritative-x, 3.0
+      bind authoritative-y, 2.25
+      bind authoritative-z, 1.0
+
+  want is-below(absolute(subtract(correction, 1.0)), 0.0001)
+  want is-equal(buffer.pending-inputs.length, 1)
+  want is-equal(buffer.pending-inputs.get(0).sequence-number, 3)
+  want is-below(absolute(subtract(buffer.predicted-x, 3.0)), 0.0001)
+  want is-below(absolute(subtract(buffer.predicted-z, 4.0)), 0.0001)
+
+# ---- 4. Declarative `lace` + `@term/grammar/blob` Round-Trip & Negative Control ----
+
+test 'binary replication packet encodes GMBM frame via lace and decodes via blob grammar'
+  firm grammar, make-replication-packet-blob-grammar()
+
+  want is-equal(grammar.name, 'game-beam-replication')
+  want is-equal(grammar.rules.length, 1)
+  want is-equal(grammar.mints.length, 1)
+
+  flex entities, like list replicated-entity-state
+    make list
+
+  entities.push
+    make-test-entity
+      bind entity-id, 77
+      bind h3-cell-id, '8928308280fffff'
+      bind x, 100.5
+      bind z, -17.75
+      bind revision, 9
+
+  flex mutations, like list world-edit-mutation
+    make list
+
+  mutations.push
+    make-test-mutation
+      bind mutation-id, 501
+      bind h3-cell-id, '8928308280fffff'
+      bind delta-elevation-meters, -0.75
+
+  firm roll-entry, encode-world-edit-roll-entry(mutations.get(0))
+  firm roll-cursor, make-blob-cursor-from-bytes(roll-entry)
+
+  want is-above(bytes-length(roll-entry), 56)
+
+  sift blob-read-tag(roll-cursor)
+    case okay
+      take roll-magic
+      want is-equal(roll-magic, 'RDLT')
+    case failure
+      halt 'expected RDLT tag on encoded world-edit roll entry'
+
+  sift blob-read-u32le(roll-cursor)
+    case okay
+      take decoded-mutation-id
+      want is-equal(decoded-mutation-id, 501)
+    case failure
+      halt 'expected mutation-id 501 on encoded world-edit roll entry'
+
+  firm packet
+    encode-replication-packet
+      bind tick-index, 4096
+      bind peer-id, 17
+      bind entities
+      bind mutations
+
+  want is-equal(packet.tick-index, 4096)
+  want is-equal(packet.entity-count, 1)
+  want is-equal(packet.mutation-count, 1)
+  want is-above(bytes-length(packet.wire-bytes), 32)
+
+  sift decode-replication-packet-header(packet.wire-bytes)
+    case some
+      take decoded-tick
+      want is-equal(decoded-tick, 4096)
+    case none
+      halt 'expected valid GMBM packet header to decode tick-index 4096'
+
+  expect-header-rejected(from-text('BAD!012345678901234567890123456789012345'), 'corrupt magic bytes must be rejected')
+  expect-header-rejected
+    bytes-slice
+      bind value, packet.wire-bytes
+      bind start, 0
+      bind end, 24
+    'truncated packet must be rejected'
+  expect-header-rejected(allocate(0), 'empty buffer must be rejected')

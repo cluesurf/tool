@@ -1,0 +1,323 @@
+# Deterministic unit verification suite for global spectral FFT oceans,
+# coastal shoaling and breaking surf, astronomical Doodson tides, WGSL/MSL
+# ocean compute shader emission via `lace`, Espy LCL cloud physics, 3D
+# volumetric cloud density bounds, and alpine snowpack accumulation vs melt.
+mark stable
+
+load @term/base/float
+  find absolute
+  find square-root
+
+load @term/base/text
+  find contains
+
+load ../../deck/earth/code/ocean
+  find deep-water-dispersion-omega
+  find default-ocean-cascades
+  find emit-ocean-spectrum-msl
+  find emit-ocean-spectrum-wgsl
+  find evaluate-astronomical-tide
+  find evaluate-coastal-shoaling-and-surf
+  find jonswap-spectral-density
+  find sample-ocean-surface
+
+load ../../deck/earth/code/weather
+  find cloud-layer-spec
+  find compute-dew-point-celsius
+  find compute-lifting-condensation-level-meters
+  find make-alpine-storm-weather
+  find make-clear-sky-weather
+  find make-wildfire-smoke-weather
+  find sample-volumetric-cloud-density
+  find step-weather-and-snowpack
+  find weather-state
+
+test 'JONSWAP spectral density positivity and wind-driven peak frequency shift'
+  firm gravity, 9.80665
+  firm fetch-kilometers, 120.0
+
+  # Low wind (6 m/s) peaks at higher omega than high wind (18 m/s).
+  firm low-wind-low-omega
+    jonswap-spectral-density
+      bind omega-radians-per-second, 0.7
+      bind wind-speed-meters-per-second, 6.0
+      bind fetch-kilometers, fetch-kilometers
+      bind gravity-meters-per-second-squared, gravity
+
+  firm low-wind-high-omega
+    jonswap-spectral-density
+      bind omega-radians-per-second, 1.35
+      bind wind-speed-meters-per-second, 6.0
+      bind fetch-kilometers, fetch-kilometers
+      bind gravity-meters-per-second-squared, gravity
+
+  firm high-wind-low-omega
+    jonswap-spectral-density
+      bind omega-radians-per-second, 0.7
+      bind wind-speed-meters-per-second, 18.0
+      bind fetch-kilometers, fetch-kilometers
+      bind gravity-meters-per-second-squared, gravity
+
+  firm high-wind-high-omega
+    jonswap-spectral-density
+      bind omega-radians-per-second, 1.35
+      bind wind-speed-meters-per-second, 18.0
+      bind fetch-kilometers, fetch-kilometers
+      bind gravity-meters-per-second-squared, gravity
+
+  want is-above(low-wind-high-omega, 0.0)
+  want is-above(high-wind-low-omega, 0.0)
+  want is-above(low-wind-high-omega, low-wind-low-omega)
+  want is-above(high-wind-low-omega, high-wind-high-omega)
+  want is-above(high-wind-low-omega, low-wind-low-omega)
+
+  # Fail-closed guard for invalid non-positive frequency.
+  firm invalid-density
+    jonswap-spectral-density
+      bind omega-radians-per-second, 0.0
+      bind wind-speed-meters-per-second, 12.0
+      bind fetch-kilometers, fetch-kilometers
+      bind gravity-meters-per-second-squared, gravity
+
+  want is-equal(invalid-density, 0.0)
+
+test 'Airy dispersion relation recovers deep-water and shallow-water limits'
+  firm gravity, 9.80665
+  firm wavenumber, 0.1
+
+  # Deep water (k * d = 10 >> 1): omega ~= sqrt(g * k).
+  firm deep-omega
+    deep-water-dispersion-omega
+      bind wavenumber-k, wavenumber
+      bind water-depth-meters, 100.0
+      bind gravity-meters-per-second-squared, gravity
+
+  firm expected-deep, square-root(multiply(gravity, wavenumber))
+
+  want is-below(absolute(subtract(deep-omega, expected-deep)), 0.0001)
+
+  # Shallow water (k * d = 0.02 << 1): omega ~= k * sqrt(g * d).
+  firm shallow-depth, 0.2
+  firm shallow-omega
+    deep-water-dispersion-omega
+      bind wavenumber-k, wavenumber
+      bind water-depth-meters, shallow-depth
+      bind gravity-meters-per-second-squared, gravity
+
+  firm expected-shallow, multiply(wavenumber, square-root(multiply(gravity, shallow-depth)))
+
+  want is-below(absolute(subtract(shallow-omega, expected-shallow)), 0.0005)
+  want is-below(shallow-omega, deep-omega)
+
+test 'coastal shoaling Green law and Miche breaking surf trigger at H/d >= 0.78'
+  # Deep offshore swell does not break.
+  firm offshore
+    evaluate-coastal-shoaling-and-surf
+      bind water-depth-meters, 40.0
+      bind deep-wave-height-meters, 1.5
+      bind wavelength-meters, 60.0
+      bind beach-slope, 0.06
+
+  want is-equal(offshore.breaking-intensity, 0.0)
+  want is-below(absolute(subtract(offshore.shoaled-wave-height-meters, 1.5)), 0.01)
+
+  # Mid-depth shoaling increases wave height before breaking.
+  firm shoaling
+    evaluate-coastal-shoaling-and-surf
+      bind water-depth-meters, 8.0
+      bind deep-wave-height-meters, 1.2
+      bind wavelength-meters, 80.0
+      bind beach-slope, 0.06
+
+  want is-above(shoaling.shoaled-wave-height-meters, 1.2)
+  want is-equal(shoaling.breaking-intensity, 0.0)
+
+  # Shallow surf zone (H / d >= 0.78) triggers breaking, foam, and wet shore band.
+  firm surf-zone
+    evaluate-coastal-shoaling-and-surf
+      bind water-depth-meters, 1.2
+      bind deep-wave-height-meters, 1.6
+      bind wavelength-meters, 70.0
+      bind beach-slope, 0.05
+
+  want is-above(surf-zone.breaking-intensity, 0.4)
+  want is-maximum(surf-zone.shoaled-wave-height-meters, add(multiply(0.78, 1.2), 0.001))
+  want is-above(surf-zone.surf-foam-coverage, 0.35)
+  want is-above(surf-zone.wet-shore-band-meters, 1.0)
+
+test 'astronomical M2 and S2 harmonics modulate spring versus neap tides'
+  # Epoch t = 0: M2 and S2 are aligned (spring tide).
+  firm spring-tide
+    evaluate-astronomical-tide
+      bind hours-since-epoch, 0.0
+      bind latitude-degrees, 37.8
+      bind longitude-degrees, 0.0
+      bind lunar-tidal-amplitude-meters, 1.0
+
+  # Quarter synodic month (~177.19 h): M2 and S2 are 180 degrees out of phase (neap tide).
+  firm neap-tide
+    evaluate-astronomical-tide
+      bind hours-since-epoch, 177.19
+      bind latitude-degrees, 37.8
+      bind longitude-degrees, 0.0
+      bind lunar-tidal-amplitude-meters, 1.0
+
+  want is-equal(spring-tide.is-spring-tide, true)
+  want is-equal(neap-tide.is-spring-tide, false)
+  want is-above(spring-tide.lunar-semidiurnal-meters, 0.5)
+  want is-above(spring-tide.solar-semidiurnal-meters, 0.2)
+  want is-above(absolute(spring-tide.astronomical-tide-meters), absolute(neap-tide.astronomical-tide-meters))
+
+test 'multiscale ocean surface sampling and declarative lace WGSL/MSL shaders'
+  firm cascades, default-ocean-cascades(12.0, 0.5)
+
+  want is-equal(cascades.length, 4)
+  want is-equal(cascades.get(0).patch-size-meters, 250.0)
+  want is-equal(cascades.get(1).patch-size-meters, 45.0)
+  want is-equal(cascades.get(2).patch-size-meters, 8.0)
+  want is-equal(cascades.get(3).patch-size-meters, 1.2)
+
+  firm open-ocean-sample
+    sample-ocean-surface
+      bind cascades, cascades
+      bind x-meters, 18.5
+      bind z-meters, -7.25
+      bind time-seconds, 4.0
+      bind water-depth-meters, 120.0
+
+  firm normal-length
+    square-root
+      add
+        add(multiply(open-ocean-sample.normal-x, open-ocean-sample.normal-x), multiply(open-ocean-sample.normal-y, open-ocean-sample.normal-y))
+        multiply(open-ocean-sample.normal-z, open-ocean-sample.normal-z)
+
+  want is-below(absolute(subtract(normal-length, 1.0)), 0.0001)
+  want is-above(open-ocean-sample.normal-y, 0.5)
+  want is-equal(open-ocean-sample.wet-sand-meniscus, 0.0)
+
+  firm shoreline-sample
+    sample-ocean-surface
+      bind cascades, cascades
+      bind x-meters, 18.5
+      bind z-meters, -7.25
+      bind time-seconds, 4.0
+      bind water-depth-meters, 0.2
+
+  want is-above(shoreline-sample.wet-sand-meniscus, 0.5)
+
+  # Declarative `lace` WGSL and Metal-3 MSL spectrum shaders include cascade params.
+  firm swell-cascade, cascades.get(0)
+  firm wgsl-source, emit-ocean-spectrum-wgsl(swell-cascade)
+  firm msl-source, emit-ocean-spectrum-msl(swell-cascade)
+
+  want contains(wgsl-source, '@compute @workgroup_size(8, 8, 1)')
+  want contains(wgsl-source, 'fn ocean_spectrum_main')
+  want contains(wgsl-source, 'jonswap_weight')
+  want contains(wgsl-source, 'airy_dispersion_omega')
+  want contains(msl-source, '#include <metal_stdlib>')
+  want contains(msl-source, 'kernel void ocean_spectrum_main')
+  want contains(msl-source, 'jonswap_weight')
+  want contains(msl-source, 'airy_dispersion_omega')
+
+test 'Espy lifting condensation level dew point and wildfire smoke visibility'
+  firm dew-saturated, compute-dew-point-celsius(20.0, 1.0)
+  firm dew-dry, compute-dew-point-celsius(20.0, 0.4)
+  firm lcl-saturated, compute-lifting-condensation-level-meters(20.0, dew-saturated)
+  firm lcl-dry, compute-lifting-condensation-level-meters(20.0, dew-dry)
+
+  want is-below(absolute(subtract(dew-saturated, 20.0)), 0.01)
+  want is-below(dew-dry, 10.0)
+  want is-below(lcl-saturated, 1.0)
+  want is-above(lcl-dry, 1400.0)
+  want is-below(lcl-dry, 2200.0)
+
+  firm clear-sky, make-clear-sky-weather(22.0, 1016.0)
+  firm heavy-smoke, make-wildfire-smoke-weather(34.0, 320.0)
+
+  want is-above(clear-sky.visibility-kilometers, 40.0)
+  want is-below(heavy-smoke.visibility-kilometers, 5.0)
+  want is-above(heavy-smoke.smoke-optical-depth, 2.0)
+
+test 'volumetric cloud density vanishes outside base-to-top bounds and stays in [0, 1]'
+  firm cumulus
+    make cloud-layer-spec
+      bind kind, 'cumulus'
+      bind base-altitude-meters, 1500.0
+      bind top-altitude-meters, 3200.0
+      bind coverage, 0.85
+      bind liquid-water-density-kg-per-m3, 0.0005
+      bind optical-extinction, 0.055
+      bind anisotropy-g, 0.85
+
+  firm below-base
+    sample-volumetric-cloud-density
+      bind layer, cumulus
+      bind x-meters, 400.0
+      bind y-meters, 1490.0
+      bind z-meters, 800.0
+      bind time-seconds, 12.0
+
+  firm above-top
+    sample-volumetric-cloud-density
+      bind layer, cumulus
+      bind x-meters, 400.0
+      bind y-meters, 3210.0
+      bind z-meters, 800.0
+      bind time-seconds, 12.0
+
+  firm inside-mid
+    sample-volumetric-cloud-density
+      bind layer, cumulus
+      bind x-meters, 400.0
+      bind y-meters, 2250.0
+      bind z-meters, 800.0
+      bind time-seconds, 12.0
+
+  want is-equal(below-base, 0.0)
+  want is-equal(above-top, 0.0)
+  want is-above(inside-mid, 0.0)
+  want is-maximum(inside-mid, 1.0)
+
+test 'alpine storm snowpack accumulation versus daytime solar snowmelt'
+  # Cold alpine blizzard accumulates fresh snowpack with zero liquid runoff.
+  firm storm, make-alpine-storm-weather(-4.0, 18.0)
+  firm blizzard-step
+    step-weather-and-snowpack
+      bind state, storm
+      bind delta-hours, 3.0
+      bind solar-watts-per-square-meter, 40.0
+      bind elevation-meters, 2400.0
+
+  want is-equal(blizzard-step.next-state.is-snowing, true)
+  want is-above(blizzard-step.snowpack-delta-meters, 0.1)
+  want is-above(blizzard-step.next-state.snowpack-depth-meters, storm.snowpack-depth-meters)
+  want is-equal(blizzard-step.runoff-millimeters, 0.0)
+
+  # Warm sunny afternoon melts existing snowpack and produces meltwater runoff.
+  firm clear-base, make-clear-sky-weather(8.0, 1018.0)
+  firm warm-snowy-state
+    make weather-state
+      bind temperature-celsius, 8.0
+      bind relative-humidity, clear-base.relative-humidity
+      bind pressure-hectopascals, clear-base.pressure-hectopascals
+      bind wind-speed-meters-per-second, clear-base.wind-speed-meters-per-second
+      bind wind-direction-radians, clear-base.wind-direction-radians
+      bind precipitation-millimeters-per-hour, 0.0
+      bind is-snowing, false
+      bind snowpack-depth-meters, 0.6
+      bind visibility-kilometers, clear-base.visibility-kilometers
+      bind smoke-optical-depth, 0.0
+      bind lightning-probability, 0.0
+      bind cloud-layers, clear-base.cloud-layers
+
+  firm melt-step
+    step-weather-and-snowpack
+      bind state, warm-snowy-state
+      bind delta-hours, 4.0
+      bind solar-watts-per-square-meter, 820.0
+      bind elevation-meters, 2400.0
+
+  want is-below(melt-step.snowpack-delta-meters, 0.0)
+  want is-below(melt-step.next-state.snowpack-depth-meters, 0.6)
+  want is-above(melt-step.runoff-millimeters, 5.0)
+  want is-above(melt-step.surface-wetness-delta, 0.0)

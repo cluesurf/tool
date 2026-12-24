@@ -127,30 +127,43 @@ form effect, mark shared
     like hash
       like number
       like sub-link
+  link scope, like maybe, like owner
+    fall make none
 
 # an ownership scope (Solid's owner): the effects created while
 # it is open, plus cleanup tasks to run when it is disposed (so
 # the listeners, timers, observers, and outside-click handlers
-# those effects registered are released). Disposing an owner
-# stops its effects re-running and runs its cleanups, so a view
+# those effects registered are released), plus hierarchical
+# parent linkage and context-cleanup hooks for `provide` /
+# `consume`. Disposing an owner stops its effects re-running,
+# runs its cleanups, and removes its context entries so a view
 # region tears down with no leaks. Named `owner` (not `scope`)
 # to avoid colliding with the focus-scope controller in face.
 form owner, mark shared
   link effects, like list, like effect
   link cleanups, like list, like task, halt exception
+  link id, like number
+    fall 0
+  link parent, like maybe, like owner
+    fall make none
+  link context-cleanups, like list, like task
+    fall make list
 
   # Close the ownership scope idempotently: stop every effect,
-  # unlink all signal and computed subscriptions in O(deps), and
-  # run each registered cleanup once.
+  # unlink all signal and computed subscriptions in O(deps),
+  # run each registered cleanup once, and release every context
+  # value provided on this owner.
   task close
     take self
     like void
 
     firm active-effects, self.effects
     firm active-cleanups, self.cleanups
+    firm active-context-cleanups, self.context-cleanups
 
     save self.effects, make list
     save self.cleanups, make list
+    save self.context-cleanups, make list
 
     walk active-effects
       take site, name member
@@ -170,6 +183,13 @@ form owner, mark shared
       halt take
         take problem
         report-raise('cleanup', problem)
+
+    walk active-context-cleanups
+      take site, name release
+
+      release()
+
+    save self.parent, make none
 
   # Register a cleanup task directly on this scope.
   task on-cleanup
@@ -466,6 +486,8 @@ form react-flags, mark shared
   link queue, like list, like effect
   link next-id, like number
   link next-source-id, like number
+  link next-owner-id, like number
+  link next-context-id, like number
   link computeds
     like hash
       like number
@@ -488,6 +510,8 @@ firm flags
     bind queue, make list
     bind next-id, 0
     bind next-source-id, 1
+    bind next-owner-id, 1
+    bind next-context-id, 1
     bind computeds, make hash
     bind effect-deps, make hash
     bind direct-dirty, make hash
@@ -1222,6 +1246,15 @@ task make-effect
   take run, like task, halt exception
   like effect
 
+  flex captured-scope, like maybe, like owner
+    make none
+
+  case is-equal(is-empty(owners), false)
+    firm active-owner, get(owners, subtract(owners.length, 1))
+    save captured-scope
+      make some
+        bind value, active-owner
+
   firm own
     make effect
       bind run, run
@@ -1233,6 +1266,7 @@ task make-effect
       bind dep-tail, make none
       bind dep-cursor, make none
       bind dep-map, make hash
+      bind scope, captured-scope
   save flags.next-id, add(flags.next-id, 1)
 
   # register the effect to the innermost open scope, if any, so
@@ -1244,9 +1278,7 @@ task make-effect
     # given
     firm top, get(owners, subtract(owners.length, 1))
 
-    call push
-      bind list, top.effects
-      bind item, own
+    top.effects.push(own)
 
   call run-effect, bind effect, own
   back own
@@ -1261,9 +1293,7 @@ task on-cleanup
   case is-equal(is-empty(owners), false)
     firm top, get(owners, subtract(owners.length, 1))
 
-    call push
-      bind list, top.cleanups
-      bind item, run
+    top.cleanups.push(run)
 
 # push the effect, run it (so its reads subscribe), then pop. A
 # disposed effect (live false) is skipped. Re-runs reuse
@@ -1304,19 +1334,33 @@ task run-effect, mark private
 
     save flags.paused, was-paused
 
-# open a new ownership scope and return its handle; effects and
-# cleanups created until it closes register to it
+# open a new ownership scope and return its handle; effects,
+# cleanups, and context values created until it closes register
+# to it and inherit parent contexts from the enclosing owner
 task open-scope
   like owner
+
+  firm owner-id, flags.next-owner-id
+  save flags.next-owner-id, add(flags.next-owner-id, 1)
+
+  flex parent-owner, like maybe, like owner
+    make none
+
+  case is-equal(is-empty(owners), false)
+    firm enclosing, get(owners, subtract(owners.length, 1))
+    save parent-owner
+      make some
+        bind value, enclosing
 
   firm own
     make owner
       bind effects, make list
       bind cleanups, make list
+      bind id, owner-id
+      bind parent, parent-owner
+      bind context-cleanups, make list
 
-  call push
-    bind list, owners
-    bind item, own
+  owners.push(own)
 
   back own
 
@@ -1929,3 +1973,262 @@ task make-owned-controller
       controller.dispose('reactive owner disposed')
 
   back controller
+
+# ---- Hierarchical Owner-Scoped Context (`provide` / `consume`) ----
+
+# Typed hierarchical context key backed by an owner-indexed
+# table so `provide` and `consume` stay strictly statically
+# typed across all backends with zero `unknown` or `dynamic`
+# casts.
+form context-key, mark shared
+  suit t
+  link id, like number
+  link fallback, like t
+  link values
+    like hash
+      like number
+      like t
+
+task is-some-owner, mark private
+  take owner-box, like maybe, like owner
+  like boolean
+
+  sift owner-box
+    case some
+      back true
+    case none
+      back false
+
+task current-owner, mark private
+  like maybe, like owner
+
+  case is-equal(is-empty(owners), false)
+    firm active, get(owners, subtract(owners.length, 1))
+
+    back
+      make some
+        bind value, active
+
+  case is-equal(is-empty(running), false)
+    firm active-effect, get(running, subtract(running.length, 1))
+
+    back active-effect.scope
+
+  back make none
+
+# Create a unique typed `context-key t` carrying `fallback`
+# for scopes where no ancestor owner has called `provide`.
+task make-context
+  suit t
+  take fallback, like t
+  like context-key t
+
+  firm context-id, flags.next-context-id
+  save flags.next-context-id, add(flags.next-context-id, 1)
+  flex entries
+    like hash
+      like number
+      like t
+    make hash
+
+  back
+    make context-key
+      bind id, context-id
+      bind fallback, fallback
+      bind values, entries
+
+# Bind `value` for `key` on the currently active `owner`.
+# Shadowing in a child owner never mutates its parent, and
+# disposing the owner removes its entry automatically. Safe
+# no-op when called outside any active owner.
+task provide
+  suit t
+  take key, like context-key t
+  take value, like t
+
+  case is-empty(owners)
+    back
+
+  firm current, get(owners, subtract(owners.length, 1))
+  firm owner-id, current.id
+  firm already-registered, key.values.has(owner-id)
+
+  key.values.set(owner-id, value)
+
+  case not(already-registered)
+    current.context-cleanups.push
+      task release-context-entry
+        key.values.delete(owner-id)
+
+# Resolve `key` by walking `owner` -> `owner.parent` -> ...
+# from the active owner (or running effect's captured owner),
+# returning the nearest provided value or `key.fallback`.
+task consume
+  suit t
+  take key, like context-key t
+  like t
+
+  flex cursor, current-owner()
+
+  walk case, is-some-owner(cursor)
+    sift cursor
+      case some
+        take scope
+
+        case key.values.has(scope.id)
+          back key.values.get(scope.id)
+
+        save cursor, scope.parent
+
+      case none
+        save cursor, make none
+
+  back key.fallback
+
+# ---- Declarative Error Boundary (`guard-view` / `run-guard-boundary`) ----
+
+# Live reactive error boundary handle returned by
+# `run-guard-boundary` and `guard-view`.
+form guard-boundary-state, mark shared
+  link has-error, like boolean
+  link error-message, like text
+  link attempt, like number
+  link reset, like task
+
+# Internal mutable scope slot shared by a boundary's execution
+# and reset closures so child and fallback owners dispose
+# cleanly on retry or parent unmount.
+form guard-boundary-scopes, mark shared
+  link child-scope, like maybe, like owner
+  link fallback-scope, like maybe, like owner
+
+task dispose-maybe-owner, mark private
+  take scope-box, like maybe, like owner
+
+  sift scope-box
+    case some
+      take scope
+      scope.close()
+    case none
+      read scope-box
+
+# Execute `body` inside an isolated child `owner` protected by
+# `risk / hook halt`. When `body` halts, the failed child
+# `owner` is disposed cleanly (running all registered
+# `on-cleanup` hooks and detaching its effects), the error
+# message is captured, and `fallback(error-message, reset)`
+# runs inside a fresh fallback `owner`. Calling `reset()`
+# increments `attempt`, clears `has-error`, disposes the
+# fallback owner, and re-executes `body` in a fresh child
+# `owner` inheriting the enclosing parent context.
+task run-guard-boundary
+  take body, like task, halt exception
+  take fallback
+    like task
+      take error-message, like text
+      take reset, like task
+      halt exception
+  like guard-boundary-state
+
+  firm enclosing-owner, current-owner()
+  firm scopes
+    make guard-boundary-scopes
+      bind child-scope, make none
+      bind fallback-scope, make none
+  firm state
+    make guard-boundary-state
+      bind has-error, false
+      bind error-message, ''
+      bind attempt, 0
+      bind reset
+        task noop-guard-reset
+          read enclosing-owner
+
+  firm invoke-reset
+    task invoke-guard-reset
+      state.reset()
+
+  firm execute-attempt
+    task execute-guard-attempt
+      dispose-maybe-owner(scopes.child-scope)
+      save scopes.child-scope, make none
+      dispose-maybe-owner(scopes.fallback-scope)
+      save scopes.fallback-scope, make none
+
+      firm fresh-child, open-scope()
+      save fresh-child.parent, enclosing-owner
+
+      flex failed, false
+      flex caught-message, ''
+
+      risk
+        body()
+
+        hook halt
+          take problem
+          save failed, true
+          save caught-message, exception-message(problem)
+
+        hook end
+          close-scope()
+
+      fork
+        case failed
+          fresh-child.close()
+          save state.has-error, true
+          save state.error-message, caught-message
+
+          firm fallback-owner, open-scope()
+          save fallback-owner.parent, enclosing-owner
+          save scopes.fallback-scope
+            make some
+              bind value, fallback-owner
+
+          risk
+            fallback(caught-message, invoke-reset)
+
+            hook halt
+              take fallback-problem
+              report-raise('guard-view/fallback', fallback-problem)
+
+            hook end
+              close-scope()
+        miss
+          save scopes.child-scope
+            make some
+              bind value, fresh-child
+          save state.has-error, false
+          save state.error-message, ''
+
+  save state.reset
+    task reset-guard-boundary
+      save state.attempt, add(state.attempt, 1)
+      save state.has-error, false
+      save state.error-message, ''
+      execute-attempt()
+
+  on-cleanup
+    task dispose-guard-boundary
+      dispose-maybe-owner(scopes.child-scope)
+      save scopes.child-scope, make none
+      dispose-maybe-owner(scopes.fallback-scope)
+      save scopes.fallback-scope, make none
+
+  execute-attempt()
+  back state
+
+# Declarative error boundary entry point delegating to
+# `run-guard-boundary`.
+task guard-view
+  take body, like task, halt exception
+  take fallback
+    like task
+      take error-message, like text
+      take reset, like task
+      halt exception
+  like guard-boundary-state
+
+  back
+    run-guard-boundary
+      bind body, body
+      bind fallback, fallback

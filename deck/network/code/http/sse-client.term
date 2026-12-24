@@ -1,0 +1,596 @@
+# Pure-Term WHATWG EventSource (Server-Sent Events) client and parser.
+mark stable
+
+load @term/base/hash
+  find hash
+
+load @term/base/list
+  find join
+  find list
+
+load @term/base/maybe
+  find maybe
+
+load @term/base/text
+  find index-of
+  find substring
+
+load @term/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+# One decoded Server-Sent Event frame.
+form sse-event
+  link event-name, like text
+    fall 'message'
+  link data, like text
+    fall ''
+  link last-event-id, like text
+    fall ''
+  link retry-milliseconds, like maybe number
+    fall make none
+
+# Configuration options for an `sse-client`.
+form sse-options
+  link url, like text
+  link with-credentials, like boolean
+    fall false
+  link initial-retry-milliseconds, like number
+    fall 1000
+  link maximum-retry-milliseconds, like number
+    fall 30000
+  link maximum-retries, like number
+    fall 10
+  link last-event-id, like text
+    fall ''
+
+# Lifecycle state of an `sse-client` connection.
+form sse-connection-state
+  case connecting
+  case open
+  case reconnecting
+  case closed
+
+# Incremental WHATWG EventStream parser state (`O(N)` line accumulation).
+form sse-parser-state, mark shared
+  link bom-checked, like boolean
+    fall false
+  link pending-carriage-return, like boolean
+    fall false
+  link line-buffer-parts, like list text
+    fall make list
+  link event-name-buffer, like text
+    fall ''
+  link data-lines, like list text
+    fall make list
+  link has-data, like boolean
+    fall false
+  link last-event-id-buffer, like text
+    fall ''
+  link last-event-id, like text
+    fall ''
+  link retry-milliseconds, like maybe number
+    fall make none
+  link event-retry-milliseconds, like maybe number
+    fall make none
+
+# Named listener bucket held inside `sse-client.event-listeners`.
+form sse-listener-bucket, mark shared
+  link listeners
+    like list
+      like task
+        take event, like sse-event
+        like void
+    fall make list
+
+# Live typed SSE client with WHATWG parsing, backoff, and dispatch.
+form sse-client, mark shared
+  link options, like sse-options
+  link connection-state, like sse-connection-state
+    fall make sse-connection-state.connecting
+  link parser, like sse-parser-state
+    fall make sse-parser-state
+  link last-event-id, like text
+    fall ''
+  link retry-milliseconds, like number
+    fall 1000
+  link reconnect-attempts, like number
+    fall 0
+  link received-count, like number
+    fall 0
+  link event-listeners, like hash text sse-listener-bucket
+    fall make hash
+  link error-listeners
+    like list
+      like task
+        take message, like text
+        like void
+    fall make list
+  link close-hooks, like list, like task, like void
+    fall make list
+
+# Return a printable name for `state`.
+task format-sse-connection-state
+  take state, like sse-connection-state
+  like text
+
+  sift state
+    case connecting
+      back 'connecting'
+    case open
+      back 'open'
+    case reconnecting
+      back 'reconnecting'
+    case closed
+      back 'closed'
+
+task is-sse-closed, mark private
+  take client, like sse-client
+  like boolean
+
+  sift client.connection-state
+    case closed
+      back true
+    miss
+      back false
+
+task reset-sse-event-buffers, mark private
+  take parser, like sse-parser-state
+
+  parser.data-lines.clear()
+  save parser.has-data, false
+  save parser.event-name-buffer, ''
+  save parser.event-retry-milliseconds, make none
+
+# Parse an ASCII-digits-only string into a non-negative integer.
+task parse-sse-retry-digits, mark private
+  take raw, like text
+  like maybe number
+
+  case is-absent(raw)
+    back make none
+
+  firm codes, to-runes(raw)
+  flex total, 0
+
+  walk codes
+    take code
+
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    case not(is-digit)
+      back make none
+    case is-above(total, 900719925474099)
+      back make none
+
+    save total, add(multiply(total, 10), subtract(code, 48))
+
+  back
+    make some
+      bind value, total
+
+# Create a fresh incremental WHATWG EventStream parser.
+task make-sse-parser
+  take initial-last-event-id, like text
+    fall ''
+  like sse-parser-state
+
+  back
+    make sse-parser-state
+      bind last-event-id-buffer, initial-last-event-id
+      bind last-event-id, initial-last-event-id
+
+# Emit the buffered event on `parser` when `data` was seen.
+task finalize-sse-event, mark private
+  take parser, like sse-parser-state
+  like maybe sse-event
+
+  save parser.last-event-id, parser.last-event-id-buffer
+  case not(parser.has-data)
+    save parser.event-name-buffer, ''
+    save parser.event-retry-milliseconds, make none
+    back make none
+
+  flex resolved-name, 'message'
+  case is-present(parser.event-name-buffer)
+    save resolved-name, parser.event-name-buffer
+
+  firm payload, join(parser.data-lines, '\n')
+  firm recorded-id, parser.last-event-id
+  firm recorded-retry, parser.event-retry-milliseconds
+  reset-sse-event-buffers(parser)
+
+  back
+    make some
+      bind value
+        make sse-event
+          bind event-name, resolved-name
+          bind data, payload
+          bind last-event-id, recorded-id
+          bind retry-milliseconds, recorded-retry
+
+# Apply one parsed field onto `parser` per WHATWG section 9.2.6.
+task apply-sse-field, mark private
+  take parser, like sse-parser-state
+  take field-name, like text
+  take field-value, like text
+
+  fork
+    case is-equal(field-name, 'event')
+      save parser.event-name-buffer, field-value
+    case is-equal(field-name, 'data')
+      parser.data-lines.push(field-value)
+      save parser.has-data, true
+    case is-equal(field-name, 'id')
+      firm null-rune, rune-to-text(0)
+      case not(field-value.contains(null-rune))
+        save parser.last-event-id-buffer, field-value
+    case is-equal(field-name, 'retry')
+      sift parse-sse-retry-digits(field-value)
+        case some
+          take parsed-milliseconds
+
+          firm retry-value
+            make some
+              bind value, parsed-milliseconds
+          save parser.retry-milliseconds, retry-value
+          save parser.event-retry-milliseconds, retry-value
+        case none
+          void
+
+# Process one complete EventStream line into `output`.
+task process-sse-line, mark private
+  take parser, like sse-parser-state
+  take line, like text
+  take output, like list sse-event
+
+  case is-absent(line)
+    sift finalize-sse-event(parser)
+      case some
+        take event
+
+        output.push(event)
+      case none
+        void
+    back
+
+  case line.starts-with(':')
+    back
+
+  firm colon-position, index-of(line, ':')
+  fork
+    case is-below(colon-position, 0)
+      apply-sse-field
+        bind parser
+        bind field-name, line
+        bind field-value, ''
+    miss
+      firm field-name
+        substring
+          bind value, line
+          bind start-index, 0
+          bind end-index, colon-position
+      flex field-value, substring(line, add(colon-position, 1))
+      case field-value.starts-with(' ')
+        save field-value, substring(field-value, 1)
+      apply-sse-field
+        bind parser
+        bind field-name
+        bind field-value
+
+# Feed one incremental UTF-8 text `chunk` into `parser` and
+# return every complete `sse-event` dispatched by this chunk.
+task feed-sse-chunk
+  take parser, like sse-parser-state
+  take chunk, like text
+  like list sse-event
+
+  flex output, like list sse-event
+    make list
+  case is-absent(chunk)
+    back output
+
+  flex working, chunk
+  case not(parser.bom-checked)
+    save parser.bom-checked, true
+    firm bom-rune, rune-to-text(65279)
+    case working.starts-with(bom-rune)
+      save working, substring(working, 1)
+
+  case is-absent(working)
+    back output
+
+  case parser.pending-carriage-return
+    save parser.pending-carriage-return, false
+    case working.starts-with('\n')
+      save working, substring(working, 1)
+
+  case is-absent(working)
+    back output
+
+  firm ends-with-carriage-return, working.ends-with('\r')
+  firm normalized, working.replace-all('\r\n', '\n').replace-all('\r', '\n')
+  firm segments, normalized.split('\n')
+  firm segment-count, segments.length
+
+  case is-equal(segment-count, 1)
+    parser.line-buffer-parts.push(segments.get(0))
+    save parser.pending-carriage-return, ends-with-carriage-return
+    back output
+
+  parser.line-buffer-parts.push(segments.get(0))
+  firm first-line, join(parser.line-buffer-parts, '')
+  parser.line-buffer-parts.clear()
+  process-sse-line
+    bind parser
+    bind line, first-line
+    bind output
+
+  firm last-segment-index, subtract(segment-count, 1)
+  flex segment-index, 1
+
+  walk case, is-below(segment-index, last-segment-index)
+    process-sse-line
+      bind parser
+      bind line, segments.get(segment-index)
+      bind output
+    save segment-index, add(segment-index, 1)
+
+  firm trailing-segment, segments.get(last-segment-index)
+  case is-present(trailing-segment)
+    parser.line-buffer-parts.push(trailing-segment)
+
+  save parser.pending-carriage-return, ends-with-carriage-return
+  back output
+
+# Finalize `parser` at end-of-stream. Discards incomplete events
+# by default per WHATWG 9.2.6; pass `dispatch-incomplete` as
+# `true` to flush and emit any buffered partial line and data.
+task flush-sse-parser
+  take parser, like sse-parser-state
+  take dispatch-incomplete, like boolean
+    fall false
+  like list sse-event
+
+  flex output, like list sse-event
+    make list
+
+  save parser.pending-carriage-return, false
+  case dispatch-incomplete
+    case is-above(parser.line-buffer-parts.length, 0)
+      firm remaining-line, join(parser.line-buffer-parts, '')
+      parser.line-buffer-parts.clear()
+      process-sse-line
+        bind parser
+        bind line, remaining-line
+        bind output
+
+    sift finalize-sse-event(parser)
+      case some
+        take event
+
+        output.push(event)
+      case none
+        void
+    back output
+
+  parser.line-buffer-parts.clear()
+  reset-sse-event-buffers(parser)
+  back output
+
+# Compute capped exponential reconnect backoff in milliseconds.
+task compute-sse-backoff-milliseconds
+  take attempt, like number
+  take initial-milliseconds, like number
+  take maximum-milliseconds, like number
+  like number
+
+  case or(not(is-above(maximum-milliseconds, 0)), not(is-above(initial-milliseconds, 0)))
+    back 0
+
+  flex delay, initial-milliseconds
+  flex step, 1
+
+  walk case, is-below(step, attempt)
+    case not(is-below(delay, maximum-milliseconds))
+      back maximum-milliseconds
+
+    save delay, multiply(delay, 2)
+    save step, add(step, 1)
+
+  case is-above(delay, maximum-milliseconds)
+    back maximum-milliseconds
+
+  back delay
+
+# Construct a typed `sse-client` initialized from `options`.
+task make-sse-client
+  take options, like sse-options
+  like sse-client
+
+  flex starting-retry, options.initial-retry-milliseconds
+  case not(is-above(starting-retry, 0))
+    save starting-retry, 1000
+
+  back
+    make sse-client
+      bind options
+      bind parser, make-sse-parser(options.last-event-id)
+      bind last-event-id, options.last-event-id
+      bind retry-milliseconds, starting-retry
+
+# Register a typed listener for a specific named SSE event.
+task on-sse-event
+  take client, like sse-client
+  take event-name, like text
+  take listener
+    like task
+      take event, like sse-event
+      like void
+
+  case is-absent(event-name)
+    back
+
+  sift client.event-listeners.get(event-name)
+    case some
+      take bucket
+
+      bucket.listeners.push(listener)
+    case none
+      firm fresh-bucket, make sse-listener-bucket
+      fresh-bucket.listeners.push(listener)
+      client.event-listeners.set(event-name, fresh-bucket)
+
+# Register a typed listener for default unnamed `'message'` events.
+task on-sse-message
+  take client, like sse-client
+  take listener
+    like task
+      take event, like sse-event
+      like void
+
+  on-sse-event
+    bind client
+    bind event-name, 'message'
+    bind listener
+
+# Register a listener invoked on transport or reconnect errors.
+task on-sse-error
+  take client, like sse-client
+  take listener
+    like task
+      take message, like text
+      like void
+
+  client.error-listeners.push(listener)
+
+# Register a disposal hook invoked when `close-sse-client` runs.
+task on-sse-close
+  take client, like sse-client
+  take hook-task, like task, like void
+
+  client.close-hooks.push(hook-task)
+
+# Mark `client` open and reset the reconnect attempt counter.
+task mark-sse-open
+  take client, like sse-client
+
+  case is-sse-closed(client)
+    back
+
+  save client.connection-state, make sse-connection-state.open
+  save client.reconnect-attempts, 0
+
+# Dispatch one `sse-event` to matching listeners and update cursor state.
+task dispatch-sse-event
+  take client, like sse-client
+  take event, like sse-event
+  like number
+
+  case is-sse-closed(client)
+    back 0
+
+  save client.last-event-id, event.last-event-id
+  save client.received-count, add(client.received-count, 1)
+
+  sift event.retry-milliseconds
+    case some
+      take updated-retry
+
+      save client.retry-milliseconds, updated-retry
+    case none
+      void
+
+  flex invoked, 0
+  sift client.event-listeners.get(event.event-name)
+    case some
+      take bucket
+
+      walk bucket.listeners
+        take listener
+
+        listener(event)
+        save invoked, add(invoked, 1)
+    case none
+      void
+
+  back invoked
+
+# Feed a raw EventStream chunk into `client` and dispatch events.
+task feed-sse-client-chunk
+  take client, like sse-client
+  take chunk, like text
+  like list sse-event
+
+  case is-sse-closed(client)
+    back make list
+
+  firm events, feed-sse-chunk(client.parser, chunk)
+  save client.last-event-id, client.parser.last-event-id
+
+  sift client.parser.retry-milliseconds
+    case some
+      take server-retry
+
+      save client.retry-milliseconds, server-retry
+    case none
+      void
+
+  walk events
+    take event
+
+    dispatch-sse-event(client, event)
+
+  back events
+
+# Record a disconnect, notify error listeners, and return backoff delay.
+task handle-sse-disconnect
+  take client, like sse-client
+  take reason, like text
+  like maybe number
+
+  case is-sse-closed(client)
+    back make none
+
+  walk client.error-listeners
+    take listener
+
+    listener(reason)
+
+  case not(is-below(client.reconnect-attempts, client.options.maximum-retries))
+    save client.connection-state, make sse-connection-state.closed
+    back make none
+
+  firm next-attempt, add(client.reconnect-attempts, 1)
+  save client.reconnect-attempts, next-attempt
+  save client.connection-state, make sse-connection-state.reconnecting
+
+  firm delay-milliseconds
+    compute-sse-backoff-milliseconds
+      bind attempt, next-attempt
+      bind initial-milliseconds, client.retry-milliseconds
+      bind maximum-milliseconds, client.options.maximum-retry-milliseconds
+
+  back
+    make some
+      bind value, delay-milliseconds
+
+# Close `client`, run close hooks once, clear listeners, and flush parser.
+task close-sse-client
+  take client, like sse-client
+
+  case is-sse-closed(client)
+    back
+
+  save client.connection-state, make sse-connection-state.closed
+
+  walk client.close-hooks
+    take hook-task
+
+    hook-task()
+
+  client.close-hooks.clear()
+  flex fresh-listeners, like hash text sse-listener-bucket
+    make hash
+  save client.event-listeners, fresh-listeners
+  client.error-listeners.clear()
+  flush-sse-parser(client.parser)

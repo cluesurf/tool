@@ -1,7 +1,45 @@
-// Browser DOM mutation, template, SVG/MathML namespace, and attribute
-// sanitization helpers for `@tool/display/dom/native/browser/dom`.
+// minimal-shim-ok: browser DOM mutation, Trusted Types policy, template, SVG/MathML
+// namespace, and attribute sanitization helpers for
+// `@tool/display/dom/native/browser/dom`.
 // Bound via `bind dom-host, name 'global:dom-host'` in `../dom.term`.
+let termTrustedPolicy: { createHTML(input: string): unknown } | null | undefined
+
+function resolveTrustedPolicy(): { createHTML(input: string): unknown } | null {
+  if (termTrustedPolicy !== undefined) {
+    return termTrustedPolicy
+  }
+  const root = globalThis as Record<string, any>
+  if (root.__term_trusted_policy) {
+    termTrustedPolicy = root.__term_trusted_policy
+    return termTrustedPolicy ?? null
+  }
+  const factory = root.trustedTypes
+  if (!factory || typeof factory.createPolicy !== 'function') {
+    termTrustedPolicy = null
+    return null
+  }
+  try {
+    const policy = factory.createPolicy('term-runtime', {
+      createHTML: (value: string) => value,
+    })
+    root.__term_trusted_policy = policy
+    termTrustedPolicy = policy
+  } catch {
+    termTrustedPolicy = null
+  }
+  return termTrustedPolicy ?? null
+}
+
+function termTrustedHtml(html: string): any {
+  const raw = String(html ?? '')
+  const policy = resolveTrustedPolicy()
+  return policy ? policy.createHTML(raw) : raw
+}
+
 const domHost = {
+  trustedHtml(markup: string): unknown {
+    return termTrustedHtml(markup)
+  },
   listOf<T>(item: T): T[] {
     return [item]
   },
@@ -232,8 +270,15 @@ const domHost = {
 
   makeTemplate(markup: string): HTMLTemplateElement {
     const t = document.createElement('template')
-    t.innerHTML = markup
+    t.innerHTML = termTrustedHtml(markup)
     return t
+  },
+
+  setInnerHtml(element: Element, markup: string): void {
+    if (!element) {
+      return
+    }
+    element.innerHTML = termTrustedHtml(markup)
   },
 
   cloneTemplate(t: HTMLTemplateElement): Node {

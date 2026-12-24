@@ -1,0 +1,623 @@
+# Pure-Term 3D Multi-Layer Volumetric Clouds, Precipitation, Snowpack
+# Accumulation and Melt, Wildfire Smoke Optics, and Atmospheric Fronts
+# (`@tool/earth/weather`).
+#
+# Implements:
+#   - Standard atmospheric presets: clear sky, alpine orographic storm, and
+#     wildfire smoke (Koschmieder visibility and aerosol optical depth)
+#   - Alduchov-Eskridge (1996) Magnus-Tetens dew point and Espy lifting
+#     condensation level (`125 * (T - Td)` meters)
+#   - Deterministic 3D multi-octave height-shaped volumetric cloud density
+#     sampler for Game froxels and Cinema delta-tracking path tracing
+#   - Physical degree-day + shortwave radiation snowpack accumulation/melt,
+#     freezing snowline partitioning, surface wetting, and runoff stepping
+mark stable
+
+load @term/base/float
+  find exponent
+  find is-finite
+  find natural-logarithm
+  find pi
+  find round-down
+  find sine
+
+load @term/base/list
+  find list
+
+# Optical and geometric specification for one 3D volumetric cloud layer.
+form cloud-layer-spec
+  link kind, like text
+  link base-altitude-meters, like float
+  link top-altitude-meters, like float
+  link coverage, like float
+  link liquid-water-density-kg-per-m3, like float
+  link optical-extinction, like float
+  link anisotropy-g, like float
+
+# Full local atmospheric, precipitation, snowpack, and visibility state.
+form weather-state
+  link temperature-celsius, like float
+  link relative-humidity, like float
+  link pressure-hectopascals, like float
+  link wind-speed-meters-per-second, like float
+  link wind-direction-radians, like float
+  link precipitation-millimeters-per-hour, like float
+  link is-snowing, like boolean
+  link snowpack-depth-meters, like float
+  link visibility-kilometers, like float
+  link smoke-optical-depth, like float
+  link lightning-probability, like float
+  link cloud-layers, like list cloud-layer-spec
+
+# Output of one deterministic atmospheric and snowpack evolution step.
+form weather-step-result
+  link next-state, like weather-state
+  link surface-wetness-delta, like float
+  link snowpack-delta-meters, like float
+  link runoff-millimeters, like float
+
+task clamp-range, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-unit, mark private
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+
+  case is-above(value, 1.0)
+    back 1.0
+
+  back value
+
+task make-cloud-layer, mark private
+  take kind, like text
+  take base-altitude-meters, like float
+  take top-altitude-meters, like float
+  take coverage, like float
+  take liquid-water-density-kg-per-m3, like float
+  take optical-extinction, like float
+  take anisotropy-g, like float
+  like cloud-layer-spec
+
+  back
+    make cloud-layer-spec
+      bind kind
+      bind base-altitude-meters
+      bind top-altitude-meters
+      bind coverage
+      bind liquid-water-density-kg-per-m3
+      bind optical-extinction
+      bind anisotropy-g
+
+# Construct a calm high-pressure clear-sky weather state with sparse cirrus wisps.
+task make-clear-sky-weather
+  take temperature-celsius, like float
+  take pressure-hectopascals, like float
+  like weather-state
+
+  firm safe-pressure
+    clamp-range
+      bind value, pressure-hectopascals
+      bind minimum-value, 850.0
+      bind maximum-value, 1085.0
+
+  flex cloud-layers, like list cloud-layer-spec
+    make list
+
+  cloud-layers.push
+    make-cloud-layer
+      bind kind, 'cirrus'
+      bind base-altitude-meters, 9500.0
+      bind top-altitude-meters, 11400.0
+      bind coverage, 0.08
+      bind liquid-water-density-kg-per-m3, 0.00003
+      bind optical-extinction, 0.004
+      bind anisotropy-g, 0.78
+
+  back
+    make weather-state
+      bind temperature-celsius
+      bind relative-humidity, 0.38
+      bind pressure-hectopascals, safe-pressure
+      bind wind-speed-meters-per-second, 2.5
+      bind wind-direction-radians, 0.78539816339
+      bind precipitation-millimeters-per-hour, 0.0
+      bind is-snowing, false
+      bind snowpack-depth-meters, 0.0
+      bind visibility-kilometers, 45.0
+      bind smoke-optical-depth, 0.0
+      bind lightning-probability, 0.0
+      bind cloud-layers
+
+# Construct an active alpine frontal storm with stratus and cumulonimbus cloud decks.
+task make-alpine-storm-weather
+  take temperature-celsius, like float
+  take wind-speed-meters-per-second, like float
+  like weather-state
+
+  firm safe-wind
+    clamp-range
+      bind value, wind-speed-meters-per-second
+      bind minimum-value, 2.0
+      bind maximum-value, 65.0
+
+  firm is-snowing, is-maximum(temperature-celsius, 1.5)
+  firm precipitation-rate
+    clamp-range
+      bind value, add(8.0, multiply(safe-wind, 0.45))
+      bind minimum-value, 4.0
+      bind maximum-value, 45.0
+
+  flex initial-snowpack, 0.0
+  flex lightning-probability, 0.38
+
+  case is-snowing
+    save initial-snowpack, 0.35
+    save lightning-probability, 0.12
+
+  flex cloud-layers, like list cloud-layer-spec
+    make list
+
+  cloud-layers.push
+    make-cloud-layer
+      bind kind, 'stratus'
+      bind base-altitude-meters, 1100.0
+      bind top-altitude-meters, 3200.0
+      bind coverage, 0.92
+      bind liquid-water-density-kg-per-m3, 0.00045
+      bind optical-extinction, 0.048
+      bind anisotropy-g, 0.85
+
+  cloud-layers.push
+    make-cloud-layer
+      bind kind, 'cumulonimbus'
+      bind base-altitude-meters, 1800.0
+      bind top-altitude-meters, 11500.0
+      bind coverage, 0.76
+      bind liquid-water-density-kg-per-m3, 0.0014
+      bind optical-extinction, 0.095
+      bind anisotropy-g, 0.87
+
+  back
+    make weather-state
+      bind temperature-celsius
+      bind relative-humidity, 0.94
+      bind pressure-hectopascals, 986.0
+      bind wind-speed-meters-per-second, safe-wind
+      bind wind-direction-radians, 4.18879020478
+      bind precipitation-millimeters-per-hour, precipitation-rate
+      bind is-snowing
+      bind snowpack-depth-meters, initial-snowpack
+      bind visibility-kilometers, 1.4
+      bind smoke-optical-depth, 0.0
+      bind lightning-probability
+      bind cloud-layers
+
+# Construct a wildfire smoke atmospheric state using Koschmieder visibility
+# (`V = 3.912 / b_ext`) and PM2.5 mass extinction (`0.0045 km^-1 per ug/m^3`).
+task make-wildfire-smoke-weather
+  take temperature-celsius, like float
+  take pm25-micrograms-per-cubic-meter, like float
+  like weather-state
+
+  firm safe-pm25
+    clamp-range
+      bind value, pm25-micrograms-per-cubic-meter
+      bind minimum-value, 0.0
+      bind maximum-value, 2000.0
+
+  firm extinction-per-kilometer, add(0.015, multiply(safe-pm25, 0.0045))
+  firm visibility-kilometers
+    clamp-range
+      bind value, divide(3.912, extinction-per-kilometer)
+      bind minimum-value, 0.15
+      bind maximum-value, 45.0
+
+  firm smoke-optical-depth
+    clamp-range
+      bind value, multiply(safe-pm25, 0.0085)
+      bind minimum-value, 0.0
+      bind maximum-value, 8.0
+
+  flex cloud-layers, like list cloud-layer-spec
+    make list
+
+  cloud-layers.push
+    make-cloud-layer
+      bind kind, 'cumulus'
+      bind base-altitude-meters, 2600.0
+      bind top-altitude-meters, 5200.0
+      bind coverage, 0.28
+      bind liquid-water-density-kg-per-m3, 0.00022
+      bind optical-extinction, 0.032
+      bind anisotropy-g, 0.72
+
+  cloud-layers.push
+    make-cloud-layer
+      bind kind, 'cirrus'
+      bind base-altitude-meters, 9200.0
+      bind top-altitude-meters, 11000.0
+      bind coverage, 0.18
+      bind liquid-water-density-kg-per-m3, 0.00004
+      bind optical-extinction, 0.005
+      bind anisotropy-g, 0.76
+
+  back
+    make weather-state
+      bind temperature-celsius
+      bind relative-humidity, 0.22
+      bind pressure-hectopascals, 1009.0
+      bind wind-speed-meters-per-second, 7.5
+      bind wind-direction-radians, 3.66519142918
+      bind precipitation-millimeters-per-hour, 0.0
+      bind is-snowing, false
+      bind snowpack-depth-meters, 0.0
+      bind visibility-kilometers
+      bind smoke-optical-depth
+      bind lightning-probability, 0.04
+      bind cloud-layers
+
+# Alduchov-Eskridge (1996) Magnus-Tetens dew point temperature in degrees Celsius.
+# Accepts relative humidity as a fraction in `[0.01, 1.0]` (or percentage `> 1.0`).
+task compute-dew-point-celsius
+  take temperature-celsius, like float
+  take relative-humidity, like float
+  like float
+
+  flex normalized-humidity, relative-humidity
+
+  case is-above(normalized-humidity, 1.0)
+    save normalized-humidity, divide(normalized-humidity, 100.0)
+
+  firm clamped-humidity
+    clamp-range
+      bind value, normalized-humidity
+      bind minimum-value, 0.01
+      bind maximum-value, 1.0
+
+  firm clamped-temperature
+    clamp-range
+      bind value, temperature-celsius
+      bind minimum-value, -80.0
+      bind maximum-value, 60.0
+
+  firm gamma, add(natural-logarithm(clamped-humidity), divide(multiply(17.625, clamped-temperature), add(243.04, clamped-temperature)))
+
+  back divide(multiply(243.04, gamma), subtract(17.625, gamma))
+
+# Exact Espy Lifting Condensation Level (LCL) cloud-base altitude in meters
+# above ground level: `LCL = 125 * (T - Td)`.
+task compute-lifting-condensation-level-meters
+  take temperature-celsius, like float
+  take dew-point-celsius, like float
+  like float
+
+  firm spread, subtract(temperature-celsius, dew-point-celsius)
+
+  case is-maximum(spread, 0.0)
+    back 0.0
+
+  back multiply(125.0, spread)
+
+task hash-unit, mark private
+  take seed, like float
+  like float
+
+  firm raw, multiply(sine(seed), 43758.5453123)
+
+  back subtract(raw, round-down(raw))
+
+task smoothstep-quintic, mark private
+  take fraction, like float
+  like float
+
+  firm f3, multiply(multiply(fraction, fraction), fraction)
+
+  back multiply(f3, add(multiply(fraction, subtract(multiply(fraction, 6.0), 15.0)), 10.0))
+
+task value-noise-3d, mark private
+  take x, like float
+  take y, like float
+  take z, like float
+  like float
+
+  firm x0, round-down(x)
+  firm y0, round-down(y)
+  firm z0, round-down(z)
+  firm x1, add(x0, 1.0)
+  firm y1, add(y0, 1.0)
+  firm z1, add(z0, 1.0)
+
+  firm ux, smoothstep-quintic(subtract(x, x0))
+  firm uy, smoothstep-quintic(subtract(y, y0))
+  firm uz, smoothstep-quintic(subtract(z, z0))
+
+  firm ax0, multiply(x0, 127.1)
+  firm ax1, multiply(x1, 127.1)
+  firm ay0, multiply(y0, 311.7)
+  firm ay1, multiply(y1, 311.7)
+  firm az0, multiply(z0, 74.7)
+  firm az1, multiply(z1, 74.7)
+
+  firm n000, hash-unit(add(add(ax0, ay0), az0))
+  firm n100, hash-unit(add(add(ax1, ay0), az0))
+  firm n010, hash-unit(add(add(ax0, ay1), az0))
+  firm n110, hash-unit(add(add(ax1, ay1), az0))
+  firm n001, hash-unit(add(add(ax0, ay0), az1))
+  firm n101, hash-unit(add(add(ax1, ay0), az1))
+  firm n011, hash-unit(add(add(ax0, ay1), az1))
+  firm n111, hash-unit(add(add(ax1, ay1), az1))
+
+  firm nx00, add(n000, multiply(subtract(n100, n000), ux))
+  firm nx10, add(n010, multiply(subtract(n110, n010), ux))
+  firm nx01, add(n001, multiply(subtract(n101, n001), ux))
+  firm nx11, add(n011, multiply(subtract(n111, n011), ux))
+  firm nxy0, add(nx00, multiply(subtract(nx10, nx00), uy))
+  firm nxy1, add(nx01, multiply(subtract(nx11, nx01), uy))
+
+  back add(nxy0, multiply(subtract(nxy1, nxy0), uz))
+
+task cloud-vertical-profile, mark private
+  take kind, like text
+  take height-fraction, like float
+  like float
+
+  sift kind
+    case 'cumulus'
+      back multiply(clamp-unit(divide(height-fraction, 0.14)), clamp-unit(divide(subtract(1.0, height-fraction), 0.35)))
+    case 'stratus'
+      back multiply(clamp-unit(divide(height-fraction, 0.1)), clamp-unit(divide(subtract(1.0, height-fraction), 0.16)))
+    case 'cirrus'
+      firm wave, sine(multiply(pi(), height-fraction))
+
+      back multiply(0.55, multiply(wave, wave))
+    case 'cumulonimbus'
+      firm column, multiply(clamp-unit(divide(height-fraction, 0.08)), clamp-unit(divide(subtract(1.0, height-fraction), 0.12)))
+      firm anvil-boost
+        clamp-range
+          bind value, multiply(subtract(height-fraction, 0.72), 1.4)
+          bind minimum-value, 0.0
+          bind maximum-value, 0.25
+
+      back clamp-unit(add(column, anvil-boost))
+    miss
+      back multiply(4.0, multiply(height-fraction, subtract(1.0, height-fraction)))
+
+# Deterministically sample 3D multi-octave height-shaped volumetric cloud
+# density in `[0.0, 1.0]` for Game froxels and Cinema delta tracking.
+# Strictly returns `0.0` outside `[layer.base-altitude-meters, layer.top-altitude-meters]`.
+task sample-volumetric-cloud-density
+  take layer, like cloud-layer-spec
+  take x-meters, like float
+  take y-meters, like float
+  take z-meters, like float
+  take time-seconds, like float
+  like float
+
+  firm thickness, subtract(layer.top-altitude-meters, layer.base-altitude-meters)
+  firm out-of-bounds
+    or
+      not(is-finite(x-meters))
+      not(is-finite(y-meters))
+      not(is-finite(z-meters))
+      not(is-finite(time-seconds))
+      is-maximum(thickness, 1.0)
+      is-maximum(layer.coverage, 0.0)
+      is-below(y-meters, layer.base-altitude-meters)
+      is-above(y-meters, layer.top-altitude-meters)
+
+  case out-of-bounds
+    back 0.0
+
+  firm height-fraction, divide(subtract(y-meters, layer.base-altitude-meters), thickness)
+  firm vertical-envelope, cloud-vertical-profile(layer.kind, height-fraction)
+
+  case is-maximum(vertical-envelope, 0.0001)
+    back 0.0
+
+  firm advected-x, add(x-meters, multiply(time-seconds, 11.5))
+  firm advected-z, add(z-meters, multiply(time-seconds, 4.2))
+  firm base-scale, 0.00045
+
+  firm octave-1
+    value-noise-3d
+      bind x, multiply(advected-x, base-scale)
+      bind y, multiply(y-meters, 0.0008)
+      bind z, multiply(advected-z, base-scale)
+
+  firm octave-2
+    value-noise-3d
+      bind x, multiply(advected-x, multiply(base-scale, 2.03))
+      bind y, multiply(y-meters, 0.0016)
+      bind z, multiply(advected-z, multiply(base-scale, 2.03))
+
+  firm octave-3
+    value-noise-3d
+      bind x, multiply(advected-x, 0.0018)
+      bind y, multiply(y-meters, 0.0032)
+      bind z, multiply(advected-z, 0.0018)
+
+  firm base-shape, add(add(multiply(0.58, octave-1), multiply(0.28, octave-2)), multiply(0.14, octave-3))
+  firm billow-erosion, multiply(0.22, subtract(1.0, octave-3))
+  firm clamped-coverage, clamp-unit(layer.coverage)
+  firm shaped-field, subtract(multiply(base-shape, vertical-envelope), multiply(subtract(1.0, clamped-coverage), 0.65))
+  firm eroded-field, subtract(shaped-field, multiply(billow-erosion, subtract(1.0, vertical-envelope)))
+  firm normalized-density, divide(eroded-field, add(0.25, multiply(0.75, clamped-coverage)))
+  firm optical-gain
+    clamp-range
+      bind value, add(0.55, multiply(layer.optical-extinction, 8.0))
+      bind minimum-value, 0.25
+      bind maximum-value, 1.5
+
+  back clamp-unit(multiply(normalized-density, optical-gain))
+
+task mean-cloud-coverage, mark private
+  take cloud-layers, like list cloud-layer-spec
+  like float
+
+  case is-equal(cloud-layers.length, 0)
+    back 0.0
+
+  flex coverage-sum, 0.0
+  flex layer-count, 0.0
+
+  walk cloud-layers
+    take layer
+
+    save coverage-sum, add(coverage-sum, layer.coverage)
+    save layer-count, add(layer-count, 1.0)
+
+  back clamp-unit(divide(coverage-sum, layer-count))
+
+# Advance weather state, snowpack accumulation/melt, surface wetting, and runoff
+# over `delta-hours` using physical degree-day + shortwave radiation snowmelt
+# (Hock 2003) and pressure/elevation-adjusted freezing snowline partitioning.
+task step-weather-and-snowpack
+  take state, like weather-state
+  take delta-hours, like float
+  take solar-watts-per-square-meter, like float
+  take elevation-meters, like float
+  like weather-step-result
+
+  firm invalid-step
+    or
+      not(is-finite(delta-hours))
+      is-maximum(delta-hours, 0.0)
+
+  case invalid-step
+    back
+      make weather-step-result
+        bind next-state, state
+        bind surface-wetness-delta, 0.0
+        bind snowpack-delta-meters, 0.0
+        bind runoff-millimeters, 0.0
+
+  firm safe-solar
+    clamp-range
+      bind value, solar-watts-per-square-meter
+      bind minimum-value, 0.0
+      bind maximum-value, 1361.0
+
+  firm safe-elevation
+    clamp-range
+      bind value, elevation-meters
+      bind minimum-value, -430.0
+      bind maximum-value, 8850.0
+
+  firm orographic-factor
+    clamp-range
+      bind value, add(1.0, divide(safe-elevation, 4000.0))
+      bind minimum-value, 1.0
+      bind maximum-value, 1.65
+
+  firm snowline-threshold
+    clamp-range
+      bind value, add(1.5, divide(subtract(safe-elevation, 1500.0), 3000.0))
+      bind minimum-value, 1.0
+      bind maximum-value, 2.2
+
+  firm precipitation-rate
+    clamp-range
+      bind value, state.precipitation-millimeters-per-hour
+      bind minimum-value, 0.0
+      bind maximum-value, 250.0
+
+  firm total-precipitation-mm, multiply(multiply(precipitation-rate, delta-hours), orographic-factor)
+  firm is-snowing-now, is-maximum(state.temperature-celsius, snowline-threshold)
+
+  flex snow-added-meters, 0.0
+  flex rain-millimeters, 0.0
+
+  fork
+    case is-snowing-now
+      firm snow-depth-ratio
+        clamp-range
+          bind value, subtract(10.0, multiply(state.temperature-celsius, 0.45))
+          bind minimum-value, 6.0
+          bind maximum-value, 15.0
+
+      save snow-added-meters, multiply(divide(total-precipitation-mm, 1000.0), snow-depth-ratio)
+    miss
+      save rain-millimeters, total-precipitation-mm
+
+  firm cloud-cover, mean-cloud-coverage(state.cloud-layers)
+  firm smoke-transmittance, exponent(multiply(-0.5, state.smoke-optical-depth))
+  firm cloud-transmittance, subtract(1.0, multiply(0.55, cloud-cover))
+  firm solar-elevation-factor
+    clamp-range
+      bind value, add(1.0, divide(safe-elevation, 10000.0))
+      bind minimum-value, 1.0
+      bind maximum-value, 1.25
+
+  firm net-shortwave-watts, multiply(multiply(safe-solar, solar-elevation-factor), multiply(smoke-transmittance, cloud-transmittance))
+
+  flex thermal-melt-mm, 0.0
+
+  case is-above(state.temperature-celsius, 0.0)
+    save thermal-melt-mm, multiply(multiply(0.18, state.temperature-celsius), delta-hours)
+
+  firm solar-warmth-gate, clamp-unit(divide(add(state.temperature-celsius, 2.0), 4.0))
+  firm solar-melt-mm, multiply(multiply(multiply(0.0022, net-shortwave-watts), 0.35), multiply(delta-hours, solar-warmth-gate))
+  firm total-melt-swe-mm, add(thermal-melt-mm, solar-melt-mm)
+
+  # Settled snowpack density ~350 kg/m^3 -> 1 mm SWE = 0.002857 m snow depth.
+  firm swe-to-depth-meters, 0.002857142857
+  firm available-snow-meters, add(state.snowpack-depth-meters, snow-added-meters)
+  flex actual-melt-meters, multiply(total-melt-swe-mm, swe-to-depth-meters)
+
+  case is-above(actual-melt-meters, available-snow-meters)
+    save actual-melt-meters, available-snow-meters
+
+  case is-below(actual-melt-meters, 0.0)
+    save actual-melt-meters, 0.0
+
+  firm actual-melt-swe-mm, divide(actual-melt-meters, swe-to-depth-meters)
+  firm next-snowpack-meters, subtract(available-snow-meters, actual-melt-meters)
+  firm snowpack-delta-meters, subtract(next-snowpack-meters, state.snowpack-depth-meters)
+  firm runoff-millimeters, add(rain-millimeters, actual-melt-swe-mm)
+
+  firm wetting-gain, clamp-unit(multiply(runoff-millimeters, 0.05))
+  firm drying-drive, add(multiply(net-shortwave-watts, 0.00008), multiply(state.wind-speed-meters-per-second, 0.004))
+  firm humidity-deficit, clamp-unit(subtract(1.0, state.relative-humidity))
+  firm evaporation-loss
+    clamp-range
+      bind value, multiply(multiply(drying-drive, humidity-deficit), delta-hours)
+      bind minimum-value, 0.0
+      bind maximum-value, 0.5
+
+  firm surface-wetness-delta, subtract(wetting-gain, evaporation-loss)
+
+  firm next-state
+    make weather-state
+      bind temperature-celsius, state.temperature-celsius
+      bind relative-humidity, state.relative-humidity
+      bind pressure-hectopascals, state.pressure-hectopascals
+      bind wind-speed-meters-per-second, state.wind-speed-meters-per-second
+      bind wind-direction-radians, state.wind-direction-radians
+      bind precipitation-millimeters-per-hour, state.precipitation-millimeters-per-hour
+      bind is-snowing, and(is-snowing-now, is-above(precipitation-rate, 0.0))
+      bind snowpack-depth-meters, next-snowpack-meters
+      bind visibility-kilometers, state.visibility-kilometers
+      bind smoke-optical-depth, state.smoke-optical-depth
+      bind lightning-probability, state.lightning-probability
+      bind cloud-layers, state.cloud-layers
+
+  back
+    make weather-step-result
+      bind next-state
+      bind surface-wetness-delta
+      bind snowpack-delta-meters
+      bind runoff-millimeters

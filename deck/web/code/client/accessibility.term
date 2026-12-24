@@ -20,6 +20,9 @@ load @tool/display/view/reactive
 
 load ./native/{platform}/accessibility
   find host-focus-element-by-id
+  find host-announce-live
+  find host-read-media-preference
+  find host-subscribe-media-preference
 
 # ARIA live-region politeness level.
 form politeness
@@ -74,13 +77,13 @@ task make-accessibility-controller
     fall false
   like accessibility-controller
 
-  firm initial-focus, call make-signal, bind value, ''
+  firm initial-focus, make-signal('')
   firm initial-notice
     make live-announcement
       bind message, ''
       bind level, make polite
       bind sequence, 0
-  firm notice-signal, call make-signal, bind value, initial-notice
+  firm notice-signal, make-signal(initial-notice)
 
   back
     make accessibility-controller
@@ -108,6 +111,9 @@ task announce-status
       bind level, level
       bind sequence, next-sequence
 
+  firm announced, host-announce-live(message, politeness-text(level))
+
+  read announced
   controller.announcement.write(entry)
   back entry
 
@@ -132,7 +138,11 @@ task announce-route-change
   firm moved, host-focus-element-by-id(focus-target)
 
   read moved
-  back announce-status(controller, 'Navigated to {page-title}', make polite)
+  back
+    announce-status
+      bind controller
+      bind message, 'Navigated to {page-title}'
+      bind level, make polite
 
 # Render an HTML-escaped skip link targeting
 # `#target-identifier`.
@@ -188,7 +198,9 @@ task activate-focus-trap
       bind focusable-identifiers, copied
       bind active-index, 0
       bind return-focus-identifier, return-focus-identifier
-  save controller.active-trap, make some, bind value, trap
+  save controller.active-trap
+    make some
+      bind value, trap
 
   controller.focused-identifier.write(first-target)
 
@@ -262,3 +274,174 @@ task deactivate-focus-trap
 
       read moved
       back restore-id
+
+# Canonical CSS media feature queries for accessibility and
+# user-preference signals.
+firm media-query-reduced-motion, '(prefers-reduced-motion: reduce)'
+firm media-query-dark-color-scheme, '(prefers-color-scheme: dark)'
+firm media-query-high-contrast, '(prefers-contrast: more)'
+firm media-query-forced-colors, '(forced-colors: active)'
+
+# Reactive user-preference signals backed by `matchMedia`
+# queries on the browser host and safe `false` defaults on
+# non-browser targets.
+form media-preference-signals, mark shared
+  link reduced-motion, like signal boolean
+  link dark-color-scheme, like signal boolean
+  link high-contrast, like signal boolean
+  link forced-colors, like signal boolean
+
+firm global-media-preferences
+  make media-preference-signals
+    bind reduced-motion, make-signal(false)
+    bind dark-color-scheme, make-signal(false)
+    bind high-contrast, make-signal(false)
+    bind forced-colors, make-signal(false)
+
+# Emit a polite ARIA live-region announcement on `controller`.
+task announce-polite
+  take controller, like accessibility-controller
+  take message, like text
+  like live-announcement
+
+  back
+    announce-status
+      bind controller
+      bind message
+      bind level, make polite
+
+# Emit an assertive ARIA live-region announcement on
+# `controller`.
+task announce-assertive
+  take controller, like accessibility-controller
+  take message, like text
+  like live-announcement
+
+  back
+    announce-status
+      bind controller
+      bind message
+      bind level, make assertive
+
+# Reactive boolean signal tracking `(prefers-reduced-motion: reduce)`.
+task reduced-motion-preferred
+  like signal boolean
+
+  back global-media-preferences.reduced-motion
+
+# Reactive boolean signal tracking `(prefers-color-scheme: dark)`.
+task dark-color-scheme-preferred
+  like signal boolean
+
+  back global-media-preferences.dark-color-scheme
+
+# Reactive boolean signal tracking `(prefers-contrast: more)`.
+task high-contrast-preferred
+  like signal boolean
+
+  back global-media-preferences.high-contrast
+
+# Reactive boolean signal tracking `(forced-colors: active)`.
+task forced-colors-active
+  like signal boolean
+
+  back global-media-preferences.forced-colors
+
+# Update the reactive signal corresponding to one canonical
+# CSS media preference query string.
+task set-media-preference
+  take query, like text
+  take matched, like boolean
+
+  sift query
+    case '(prefers-reduced-motion: reduce)'
+      global-media-preferences.reduced-motion.write(matched)
+    case '(prefers-color-scheme: dark)'
+      global-media-preferences.dark-color-scheme.write(matched)
+    case '(prefers-contrast: more)'
+      global-media-preferences.high-contrast.write(matched)
+    case '(forced-colors: active)'
+      global-media-preferences.forced-colors.write(matched)
+    miss
+      read matched
+
+# Wire host `read-query` and `subscribe-query` callbacks
+# (matching `accessibility-host.ts`'s `readMediaPreference` and
+# `subscribeMediaPreference`) to all four accessibility
+# preference signals, returning one composite dispose task.
+task bind-media-preferences
+  take read-query
+    like task
+      take query, like text
+      like boolean
+  take subscribe-query
+    like task
+      take query, like text
+      take on-change
+        like task
+          take matched, like boolean
+      like task
+  like task
+
+  global-media-preferences.reduced-motion.write(read-query(media-query-reduced-motion))
+  global-media-preferences.dark-color-scheme.write(read-query(media-query-dark-color-scheme))
+  global-media-preferences.high-contrast.write(read-query(media-query-high-contrast))
+  global-media-preferences.forced-colors.write(read-query(media-query-forced-colors))
+
+  firm dispose-motion
+    subscribe-query
+      bind query, media-query-reduced-motion
+      bind on-change
+        task on-motion-change
+          take matched, like boolean
+          global-media-preferences.reduced-motion.write(matched)
+  firm dispose-scheme
+    subscribe-query
+      bind query, media-query-dark-color-scheme
+      bind on-change
+        task on-scheme-change
+          take matched, like boolean
+          global-media-preferences.dark-color-scheme.write(matched)
+  firm dispose-contrast
+    subscribe-query
+      bind query, media-query-high-contrast
+      bind on-change
+        task on-contrast-change
+          take matched, like boolean
+          global-media-preferences.high-contrast.write(matched)
+  firm dispose-forced
+    subscribe-query
+      bind query, media-query-forced-colors
+      bind on-change
+        task on-forced-change
+          take matched, like boolean
+          global-media-preferences.forced-colors.write(matched)
+
+  back
+    task dispose-media-preferences
+      dispose-motion()
+      dispose-scheme()
+      dispose-contrast()
+      dispose-forced()
+
+# Render persistent visually-hidden polite and assertive live
+# announcer regions matching `accessibility-host.ts`.
+task render-persistent-live-regions-html
+  like text
+
+  firm hidden-style, 'position:fixed;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0'
+  firm polite-div, '<div id="term-live-polite" role="status" aria-live="polite" aria-atomic="true" data-term-live-region="1" style="{hidden-style}"></div>'
+  firm assertive-div, '<div id="term-live-assertive" role="alert" aria-live="assertive" aria-atomic="true" data-term-live-region="1" style="{hidden-style}"></div>'
+
+  back '{polite-div}{assertive-div}'
+
+# Connect the browser `window.matchMedia` host bindings directly
+# to all four accessibility preference signals, returning one
+# composite dispose task.
+task connect-browser-media-preferences
+  like task
+
+  back
+    bind-media-preferences
+      bind read-query, host-read-media-preference
+      bind subscribe-query, host-subscribe-media-preference
