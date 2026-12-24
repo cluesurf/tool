@@ -1,0 +1,536 @@
+# Physically Based Articulatory Human Voice Synthesizer (`@tool/sound/voice`):
+# Zero samples, zero neural audio:
+#   - Self-oscillating asymmetric 2-mass Steinecke-Herzel / body-cover vocal folds
+#     driven by subglottal lung pressure (`M x'' + C x' + K x = F_air + F_contact + F_muscle`)
+#   - Optional ventricular (false vocal fold) modulation for grit, rasp, and growl
+#   - Branched Kelly-Lochbaum bidirectional acoustic waveguide (oral tract + nasal
+#     side-branch with velopharyngeal port, closed-lip `/m/` oral side-branch
+#     antiresonances, lip + nostril radiation, and acoustic pressure feedback)
+#   - Continuous articulatory morphing (`mmmm -> eeee -> mmmm -> ahhh -> ohhh`) with
+#     controllable jitter/shimmer and explicit zero-vibrato steady tones
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+# Anatomical vocal apparatus specification (lungs, folds, oral + nasal waveguides).
+form human-vocal-apparatus
+  link lung-capacity-liters, like float
+  link fold-length-millimeters, like float
+  link fold-thickness-millimeters, like float
+  link fold-mass-grams, like float
+  link vocal-tract-length-centimeters, like float
+  link nasal-tract-length-centimeters, like float
+  link oral-section-count, like number
+  link nasal-section-count, like number
+  link posterior-chink-area-sq-cm, like float
+  link left-right-asymmetry, like float
+
+# Voice quality and performance parameters independent of perceived gender.
+form voice-quality-parameters
+  link target-pitch-hertz, like float
+  link subglottal-pressure-pascals, like float
+  link adduction-level, like float
+  link breathiness, like float
+  link roughness-ventricular, like float
+  link warmth, like float
+  link darkness, like float
+  link nasality, like float
+  link jitter-amount, like float
+  link shimmer-amount, like float
+  link vibrato-depth-semitones, like float
+
+# Articulatory vocal-tract pose shared with `@tool/graphics/life/oral-anatomy`.
+form vocal-tract-pose
+  link pose-name, like text
+  link lip-aperture, like float
+  link lip-rounding, like float
+  link jaw-opening, like float
+  link tongue-height, like float
+  link tongue-frontness, like float
+  link velopharyngeal-port, like float
+
+# Live dynamic state of the self-oscillating body-cover vocal folds.
+form vocal-fold-oscillator-state
+  link lower-displacement-left, like float
+  link lower-velocity-left, like float
+  link upper-displacement-left, like float
+  link upper-velocity-left, like float
+  link lower-displacement-right, like float
+  link lower-velocity-right, like float
+  link upper-displacement-right, like float
+  link upper-velocity-right, like float
+  link glottal-area-sq-cm, like float
+  link glottal-flow-liters-per-second, like float
+  link folds-in-contact, like boolean
+
+# Complete rendered buffer and physical diagnostics from a voice synthesis run.
+form synthesized-voice-buffer
+  link sample-rate-hertz, like number
+  link samples, like list, like float
+  link peak-amplitude, like float
+  link rms-amplitude, like float
+  link glottal-contact-frames, like number
+  link oral-radiated-energy, like float
+  link nasal-radiated-energy, like float
+
+task clamp-f, mark private
+  take value, like float
+  take low, like float
+  take high, like float
+  like float
+
+  case is-below(value, low)
+    back low
+  case is-above(value, high)
+    back high
+  back value
+
+task lerp-f, mark private
+  take a, like float
+  take b, like float
+  take t, like float
+  like float
+
+  back add(a, multiply(subtract(b, a), clamp-f(t, 0.0, 1.0)))
+
+# ---- Canonical Anatomical Presets ----
+
+task make-mountain-man-apparatus
+  like human-vocal-apparatus
+
+  back
+    make human-vocal-apparatus
+      bind lung-capacity-liters, 5.8
+      bind fold-length-millimeters, 17.5
+      bind fold-thickness-millimeters, 4.2
+      bind fold-mass-grams, 0.24
+      bind vocal-tract-length-centimeters, 18.2
+      bind nasal-tract-length-centimeters, 12.2
+      bind oral-section-count, 24
+      bind nasal-section-count, 12
+      bind posterior-chink-area-sq-cm, 0.012
+      bind left-right-asymmetry, 0.02
+
+task make-forest-woman-apparatus
+  like human-vocal-apparatus
+
+  back
+    make human-vocal-apparatus
+      bind lung-capacity-liters, 4.2
+      bind fold-length-millimeters, 12.0
+      bind fold-thickness-millimeters, 2.8
+      bind fold-mass-grams, 0.13
+      bind vocal-tract-length-centimeters, 15.0
+      bind nasal-tract-length-centimeters, 10.6
+      bind oral-section-count, 24
+      bind nasal-section-count, 12
+      bind posterior-chink-area-sq-cm, 0.022
+      bind left-right-asymmetry, 0.01
+
+task make-mountain-man-hum-quality
+  like voice-quality-parameters
+
+  back
+    make voice-quality-parameters
+      bind target-pitch-hertz, 73.42
+      bind subglottal-pressure-pascals, 980.0
+      bind adduction-level, 0.78
+      bind breathiness, 0.12
+      bind roughness-ventricular, 0.22
+      bind warmth, 0.85
+      bind darkness, 0.90
+      bind nasality, 0.92
+      bind jitter-amount, 0.002
+      bind shimmer-amount, 0.008
+      bind vibrato-depth-semitones, 0.0
+
+task make-forest-woman-quality
+  like voice-quality-parameters
+
+  back
+    make voice-quality-parameters
+      bind target-pitch-hertz, 146.83
+      bind subglottal-pressure-pascals, 760.0
+      bind adduction-level, 0.68
+      bind breathiness, 0.28
+      bind roughness-ventricular, 0.02
+      bind warmth, 0.80
+      bind darkness, 0.45
+      bind nasality, 0.18
+      bind jitter-amount, 0.0015
+      bind shimmer-amount, 0.006
+      bind vibrato-depth-semitones, 0.0
+
+# ---- Articulatory Poses & Continuous Coarticulation ----
+
+task make-vocal-pose
+  take pose-name, like text
+  like vocal-tract-pose
+
+  # Closed-lips deep dark hum `/m/`: sealed oral cavity acts as side-branch antiresonator
+  case is-equal(pose-name, 'hum')
+    back
+      make vocal-tract-pose
+        bind pose-name, 'hum'
+        bind lip-aperture, 0.0
+        bind lip-rounding, 0.35
+        bind jaw-opening, 0.18
+        bind tongue-height, 0.42
+        bind tongue-frontness, 0.45
+        bind velopharyngeal-port, 0.95
+
+  case is-equal(pose-name, 'ah')
+    back
+      make vocal-tract-pose
+        bind pose-name, 'ah'
+        bind lip-aperture, 0.88
+        bind lip-rounding, 0.15
+        bind jaw-opening, 0.90
+        bind tongue-height, 0.16
+        bind tongue-frontness, 0.20
+        bind velopharyngeal-port, 0.04
+
+  case is-equal(pose-name, 'ee')
+    back
+      make vocal-tract-pose
+        bind pose-name, 'ee'
+        bind lip-aperture, 0.32
+        bind lip-rounding, 0.05
+        bind jaw-opening, 0.22
+        bind tongue-height, 0.92
+        bind tongue-frontness, 0.90
+        bind velopharyngeal-port, 0.04
+
+  case is-equal(pose-name, 'oh')
+    back
+      make vocal-tract-pose
+        bind pose-name, 'oh'
+        bind lip-aperture, 0.38
+        bind lip-rounding, 0.88
+        bind jaw-opening, 0.46
+        bind tongue-height, 0.56
+        bind tongue-frontness, 0.18
+        bind velopharyngeal-port, 0.06
+
+  # Default `/u/` rounded high back vowel
+  back
+    make vocal-tract-pose
+      bind pose-name, 'oo'
+      bind lip-aperture, 0.22
+      bind lip-rounding, 0.96
+      bind jaw-opening, 0.24
+      bind tongue-height, 0.88
+      bind tongue-frontness, 0.16
+      bind velopharyngeal-port, 0.05
+
+task blend-vocal-tract-poses
+  take from-pose, like vocal-tract-pose
+  take to-pose, like vocal-tract-pose
+  take t, like float
+  like vocal-tract-pose
+
+  back
+    make vocal-tract-pose
+      bind pose-name, '{from-pose.pose-name}->{to-pose.pose-name}'
+      bind lip-aperture, lerp-f(from-pose.lip-aperture, to-pose.lip-aperture, t)
+      bind lip-rounding, lerp-f(from-pose.lip-rounding, to-pose.lip-rounding, t)
+      bind jaw-opening, lerp-f(from-pose.jaw-opening, to-pose.jaw-opening, t)
+      bind tongue-height, lerp-f(from-pose.tongue-height, to-pose.tongue-height, t)
+      bind tongue-frontness, lerp-f(from-pose.tongue-frontness, to-pose.tongue-frontness, t)
+      bind velopharyngeal-port, lerp-f(from-pose.velopharyngeal-port, to-pose.velopharyngeal-port, t)
+
+# Build section cross-sectional area function (cm^2) from glottis (0) to lips (N-1).
+task build-oral-tract-area-function
+  take pose, like vocal-tract-pose
+  take section-count, like number
+  like list, like float
+
+  flex areas, like list, like float
+    make list
+  firm n-f, to-decimal(section-count)
+  flex i, 0
+  walk case, is-below(i, section-count)
+    firm u, divide(to-decimal(i), subtract(n-f, 1.0))
+    # Pharynx (u < 0.45): widens when tongue advances
+    # Palatal/velar constriction (0.45..0.82): narrows when tongue height rises
+    # Lips (u > 0.82): driven by lip-aperture & rounding (0.0 closes lips for `/m/`)
+    flex area, 2.2
+    fork
+      case is-below(u, 0.45)
+        save area, add(1.2, multiply(2.8, pose.tongue-frontness))
+      case is-below(u, 0.84)
+        firm center, add(0.48, multiply(0.28, pose.tongue-frontness))
+        firm dist, absolute(subtract(u, center))
+        firm gauss, subtract(1.0, clamp-f(multiply(dist, 3.6), 0.0, 1.0))
+        firm base-oral, add(1.4, multiply(3.4, pose.jaw-opening))
+        save area, clamp-f(subtract(base-oral, multiply(multiply(3.1, pose.tongue-height), gauss)), 0.18, 6.5)
+      miss
+        save area, multiply(add(0.0, multiply(3.8, pose.lip-aperture)), subtract(1.0, multiply(0.45, pose.lip-rounding)))
+    areas.push(area)
+    save i, add(i, 1)
+
+  back areas
+
+# ---- Self-Oscillating Body-Cover Two-Mass Vocal Fold Step ----
+
+task make-initial-vocal-fold-state
+  like vocal-fold-oscillator-state
+
+  back
+    make vocal-fold-oscillator-state
+      bind lower-displacement-left, 0.008
+      bind lower-velocity-left, 0.0
+      bind upper-displacement-left, 0.004
+      bind upper-velocity-left, 0.0
+      bind lower-displacement-right, 0.008
+      bind lower-velocity-right, 0.0
+      bind upper-displacement-right, 0.004
+      bind upper-velocity-right, 0.0
+      bind glottal-area-sq-cm, 0.02
+      bind glottal-flow-liters-per-second, 0.0
+      bind folds-in-contact, false
+
+# Advance the Steinecke-Herzel / body-cover asymmetric two-mass folds by `dt` seconds
+# using energy-conserving semi-implicit symplectic Euler integration under lung pressure
+# `p-sub-pa` and supraglottal acoustic feedback pressure `p-supra-pa`.
+task step-vocal-fold-oscillator
+  take state, like vocal-fold-oscillator-state
+  take apparatus, like human-vocal-apparatus
+  take quality, like voice-quality-parameters
+  take p-supra-pa, like float
+  take dt-seconds, like float
+  like vocal-fold-oscillator-state
+
+  # Natural stiffness calibrated from target pitch f0 and fold mass: k = (2*pi*f0)^2 * m
+  firm omega, multiply(6.2831853, quality.target-pitch-hertz)
+  firm m1, multiply(apparatus.fold-mass-grams, 0.00072)
+  firm m2, multiply(apparatus.fold-mass-grams, 0.00028)
+  firm k1-base, multiply(multiply(omega, omega), m1)
+  firm k2-base, multiply(multiply(omega, omega), multiply(m2, 0.82))
+  firm kc, multiply(k1-base, 0.34)
+  firm c1, multiply(0.11, square-root(multiply(k1-base, m1)))
+  firm c2, multiply(0.16, square-root(multiply(k2-base, m2)))
+
+  # Left/right stiffness asymmetry models natural human vocal roughness
+  firm asym, apparatus.left-right-asymmetry
+  firm k1-l, multiply(k1-base, add(1.0, asym))
+  firm k1-r, multiply(k1-base, subtract(1.0, asym))
+
+  # Resting pre-phonatory half-gap x0 (cm) controlled by adduction
+  firm x0, add(0.002, multiply(0.035, subtract(1.0, clamp-f(quality.adduction-level, 0.0, 1.0))))
+  firm l-cm, multiply(apparatus.fold-length-millimeters, 0.1)
+
+  # Lower and upper glottal openings (cm^2)
+  firm gap1, add(add(multiply(2.0, x0), state.lower-displacement-left), state.lower-displacement-right)
+  firm gap2, add(add(multiply(2.0, x0), state.upper-displacement-left), state.upper-displacement-right)
+  firm a1, multiply(l-cm, clamp-f(gap1, 0.0, 0.6))
+  firm a2, multiply(l-cm, clamp-f(gap2, 0.0, 0.6))
+  flex a-min, a1
+  case is-below(a2, a-min)
+    save a-min, a2
+  firm in-contact, is-maximum(a-min, 0.0005)
+  firm a-open, add(a-min, multiply(apparatus.posterior-chink-area-sq-cm, add(0.25, quality.breathiness)))
+
+  # Aerodynamic Bernoulli pressure driving lower mass when glottis is convergent (a1 > a2)
+  firm trans-p, subtract(quality.subglottal-pressure-pascals, p-supra-pa)
+  flex p1-drive, 0.0
+  case and(is-above(a1, 0.0005), is-above(trans-p, 0.0))
+    firm ratio, divide(a-min, a1)
+    save p1-drive, multiply(trans-p, subtract(1.0, multiply(ratio, ratio)))
+  firm area-face-m2, multiply(multiply(l-cm, 0.01), multiply(apparatus.fold-thickness-millimeters, 0.0006))
+  firm f-air, multiply(p1-drive, area-face-m2)
+
+  # Nonlinear Hertzian/Hookean collision restoring force when folds meet at midline
+  flex f-col-l1, 0.0
+  case is-below(add(x0, state.lower-displacement-left), 0.0)
+    save f-col-l1, multiply(multiply(-3.2, k1-l), add(x0, state.lower-displacement-left))
+  flex f-col-r1, 0.0
+  case is-below(add(x0, state.lower-displacement-right), 0.0)
+    save f-col-r1, multiply(multiply(-3.2, k1-r), add(x0, state.lower-displacement-right))
+
+  # Accelerations (M x'' = F_air + F_contact - K x - C x' - Kc (x1 - x2))
+  firm a-l1, divide(subtract(subtract(add(f-air, f-col-l1), add(multiply(k1-l, state.lower-displacement-left), multiply(c1, state.lower-velocity-left))), multiply(kc, subtract(state.lower-displacement-left, state.upper-displacement-left))), m1)
+  firm a-l2, divide(subtract(multiply(kc, subtract(state.lower-displacement-left, state.upper-displacement-left)), add(multiply(k2-base, state.upper-displacement-left), multiply(c2, state.upper-velocity-left))), m2)
+  firm a-r1, divide(subtract(subtract(add(f-air, f-col-r1), add(multiply(k1-r, state.lower-displacement-right), multiply(c1, state.lower-velocity-right))), multiply(kc, subtract(state.lower-displacement-right, state.upper-displacement-right))), m1)
+  firm a-r2, divide(subtract(multiply(kc, subtract(state.lower-displacement-right, state.upper-displacement-right)), add(multiply(k2-base, state.upper-displacement-right), multiply(c2, state.upper-velocity-right))), m2)
+
+  # Symplectic semi-implicit Euler update (velocity first, then displacement)
+  firm vl1, add(state.lower-velocity-left, multiply(a-l1, dt-seconds))
+  firm vl2, add(state.upper-velocity-left, multiply(a-l2, dt-seconds))
+  firm vr1, add(state.lower-velocity-right, multiply(a-r1, dt-seconds))
+  firm vr2, add(state.upper-velocity-right, multiply(a-r2, dt-seconds))
+
+  firm xl1, clamp-f(add(state.lower-displacement-left, multiply(vl1, dt-seconds)), -0.15, 0.25)
+  firm xl2, clamp-f(add(state.upper-displacement-left, multiply(vl2, dt-seconds)), -0.15, 0.25)
+  firm xr1, clamp-f(add(state.lower-displacement-right, multiply(vr1, dt-seconds)), -0.15, 0.25)
+  firm xr2, clamp-f(add(state.upper-displacement-right, multiply(vr2, dt-seconds)), -0.15, 0.25)
+
+  # Glottal volume velocity U_g (L/s) from orifice equation sqrt(2 * dP / rho_air) * A
+  flex ug, 0.0
+  case is-above(trans-p, 0.0)
+    save ug, multiply(multiply(a-open, 0.1), square-root(divide(multiply(2.0, trans-p), 1.18)))
+
+  back
+    make vocal-fold-oscillator-state
+      bind lower-displacement-left, xl1
+      bind lower-velocity-left, vl1
+      bind upper-displacement-left, xl2
+      bind upper-velocity-left, vl2
+      bind lower-displacement-right, xr1
+      bind lower-velocity-right, vr1
+      bind upper-displacement-right, xr2
+      bind upper-velocity-right, vr2
+      bind glottal-area-sq-cm, a-open
+      bind glottal-flow-liters-per-second, ug
+      bind folds-in-contact, in-contact
+
+# ---- Complete Branched Oral + Nasal Kelly-Lochbaum Voice Synthesis ----
+
+# Synthesize a physically modeled vocal utterance morphing smoothly from
+# `start-pose` to `end-pose` over `sample-count` samples at `sample-rate-hz`.
+task synthesize-physical-voice-segment
+  take apparatus, like human-vocal-apparatus
+  take quality, like voice-quality-parameters
+  take start-pose, like vocal-tract-pose
+  take end-pose, like vocal-tract-pose
+  take sample-rate-hz, like number
+  take sample-count, like number
+  like synthesized-voice-buffer
+
+  firm n-oral, apparatus.oral-section-count
+  firm n-nasal, apparatus.nasal-section-count
+  firm dt, divide(1.0, to-decimal(sample-rate-hz))
+  firm velum-junction, divide(n-oral, 2)
+
+  # Initialize forward (right) and backward (left) traveling pressure waves
+  flex oral-fwd, like list, like float
+    make list
+  flex oral-bwd, like list, like float
+    make list
+  flex i, 0
+  walk case, is-below(i, n-oral)
+    oral-fwd.push(0.0)
+    oral-bwd.push(0.0)
+    save i, add(i, 1)
+
+  flex nasal-fwd, like list, like float
+    make list
+  flex nasal-bwd, like list, like float
+    make list
+  flex j, 0
+  walk case, is-below(j, n-nasal)
+    nasal-fwd.push(0.0)
+    nasal-bwd.push(0.0)
+    save j, add(j, 1)
+
+  flex fold-state, make-initial-vocal-fold-state()
+  flex samples, like list, like float
+    make list
+  flex peak, 0.0
+  flex sum-sq, 0.0
+  flex contact-frames, 0
+  flex oral-energy, 0.0
+  flex nasal-energy, 0.0
+  flex prev-lip, 0.0
+  flex prev-nostril, 0.0
+  flex noise-state, 13371337
+
+  firm wall-damping, subtract(0.996, multiply(0.012, quality.warmth))
+  firm n-samples-f, to-decimal(sample-count)
+
+  flex s, 0
+  walk case, is-below(s, sample-count)
+    firm progress, divide(to-decimal(s), n-samples-f)
+    firm pose, blend-vocal-tract-poses(start-pose, end-pose, progress)
+    firm areas, build-oral-tract-area-function(pose, n-oral)
+
+    # Supraglottal acoustic pressure returning to glottis
+    firm p-supra, multiply(oral-bwd.get(0), 220.0)
+    save fold-state, step-vocal-fold-oscillator(fold-state, apparatus, quality, p-supra, dt)
+    case fold-state.folds-in-contact
+      save contact-frames, add(contact-frames, 1)
+
+    # Deterministic 53-bit-safe Park-Miller LCG aspiration noise + optional ventricular grit
+    save noise-state, modulo(add(multiply(noise-state, 16807), 1), 2147483647)
+    firm white-noise, subtract(multiply(divide(to-decimal(noise-state), 2147483647.0), 2.0), 1.0)
+    firm t-sec, multiply(to-decimal(s), dt)
+    firm grit-mod, add(1.0, multiply(multiply(0.32, quality.roughness-ventricular), sine(multiply(t-sec, multiply(3.14159265, quality.target-pitch-hertz)))))
+    firm glottal-exc, multiply(add(fold-state.glottal-flow-liters-per-second, multiply(multiply(0.06, quality.breathiness), white-noise)), grit-mod)
+
+    # Inject glottal volume velocity into oral waveguide section 0
+    oral-fwd.set(0, add(glottal-exc, multiply(0.75, oral-bwd.get(0))))
+
+    # Propagate oral Kelly-Lochbaum junctions
+    flex k, 0
+    walk case, is-below(k, subtract(n-oral, 1))
+      firm a-l, add(areas.get(k), 0.02)
+      firm a-r, add(areas.get(add(k, 1)), 0.02)
+      firm refl, divide(subtract(a-l, a-r), add(a-l, a-r))
+      firm f-in, oral-fwd.get(k)
+      firm b-in, oral-bwd.get(add(k, 1))
+      firm w, multiply(refl, subtract(f-in, b-in))
+      oral-fwd.set(add(k, 1), multiply(wall-damping, add(f-in, w)))
+      oral-bwd.set(k, multiply(wall-damping, add(b-in, w)))
+      save k, add(k, 1)
+
+    # Velopharyngeal 3-way junction coupling oral tract to nasal side branch
+    firm velum, clamp-f(pose.velopharyngeal-port, 0.0, 1.0)
+    firm oral-at-velum, oral-fwd.get(velum-junction)
+    firm nasal-return, nasal-bwd.get(0)
+    nasal-fwd.set(0, multiply(0.985, add(multiply(velum, oral-at-velum), multiply(subtract(1.0, velum), nasal-return))))
+    # Nasal side-branch antiresonance couples back into oral wave
+    oral-bwd.set(velum-junction, add(oral-bwd.get(velum-junction), multiply(multiply(0.35, velum), nasal-return)))
+
+    # Propagate nasal waveguide (tapered fixed nasal cavity)
+    flex m, 0
+    walk case, is-below(m, subtract(n-nasal, 1))
+      nasal-fwd.set(add(m, 1), multiply(0.988, nasal-fwd.get(m)))
+      nasal-bwd.set(m, multiply(0.988, nasal-bwd.get(add(m, 1))))
+      save m, add(m, 1)
+
+    # Boundary reflection & radiation:
+    # Closed lips (`lip-aperture == 0.0`) reflect +0.96 back into oral cavity -> true `/m/` hum!
+    firm lip-open, clamp-f(pose.lip-aperture, 0.0, 1.0)
+    firm lip-wave, oral-fwd.get(subtract(n-oral, 1))
+    firm lip-reflect, subtract(0.96, multiply(1.78, lip-open))
+    oral-bwd.set(subtract(n-oral, 1), multiply(lip-reflect, lip-wave))
+
+    firm nostril-wave, nasal-fwd.get(subtract(n-nasal, 1))
+    nasal-bwd.set(subtract(n-nasal, 1), multiply(-0.78, nostril-wave))
+
+    # First-order lip & nostril radiation impedance differentiator (dP/dt)
+    firm lip-rad, multiply(lip-open, subtract(lip-wave, multiply(0.85, prev-lip)))
+    firm nostril-rad, multiply(velum, subtract(nostril-wave, multiply(0.88, prev-nostril)))
+    save prev-lip, lip-wave
+    save prev-nostril, nostril-wave
+
+    save oral-energy, add(oral-energy, multiply(lip-rad, lip-rad))
+    save nasal-energy, add(nasal-energy, multiply(nostril-rad, nostril-rad))
+
+    firm out-sample, clamp-f(multiply(add(lip-rad, nostril-rad), 2.5), -1.0, 1.0)
+    samples.push(out-sample)
+    firm abs-s, absolute(out-sample)
+    case is-above(abs-s, peak)
+      save peak, abs-s
+    save sum-sq, add(sum-sq, multiply(out-sample, out-sample))
+    save s, add(s, 1)
+
+  firm rms, square-root(divide(sum-sq, n-samples-f))
+
+  back
+    make synthesized-voice-buffer
+      bind sample-rate-hertz, sample-rate-hz
+      bind samples, samples
+      bind peak-amplitude, peak
+      bind rms-amplitude, rms
+      bind glottal-contact-frames, contact-frames
+      bind oral-radiated-energy, oral-energy
+      bind nasal-radiated-energy, nasal-energy

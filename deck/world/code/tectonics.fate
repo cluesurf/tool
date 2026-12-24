@@ -1,0 +1,591 @@
+# Pure-Term Deterministic Tectonic Uplift, Continental Shelf, Folded Orogeny,
+# and Volcanic Caldera Terrain Synthesizer (`@tool/world/tectonics`).
+#
+# Implements:
+#   - Overflow-safe integer-lattice 2D gradient noise (bit-identical across
+#     Node/TypeScript, Rust, Swift, and Kotlin; zero platform RNG)
+#   - Rotated-domain multi-octave fBm (`deterministic-fbm-2d`) and Musgrave
+#     ridged multifractal noise (`deterministic-ridged-2d`)
+#   - Continental shelf and abyssal basin bathymetry where `land-mask < 0.5`
+#   - Folded orogenic mountain belts, volcanic stratocones with summit calderas,
+#     spatial bedrock hardness (`0.2` soft sediment to `1.0` granite/basalt),
+#     stratum bedding dip, and tectonic uplift rate fields
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find pi
+  find power
+  find round-down
+  find sine
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Physical and geological parameters controlling crustal synthesis.
+form tectonic-parameters
+  link seed, like number
+  link crustal-uplift-scale-meters, like float
+  link shelf-depth-meters, like float
+  link abyssal-depth-meters, like float
+  link fault-fold-amplitude, like float
+  link volcanic-cone-height-meters, like float
+  link geological-age-factor, like float
+  link gravity-meters-per-second-squared, like float
+
+# Synthesized crustal elevation, lithology, and structural geology grid.
+form tectonic-field
+  link width, like number
+  link height, like number
+  link elevation-meters, like list float
+  link bedrock-hardness, like list float
+  link stratum-dip-radians, like list float
+  link uplift-rate-meters-per-myr, like list float
+  link minimum-elevation-meters, like float
+  link maximum-elevation-meters, like float
+
+# Earth-like baseline tectonic parameters for deterministic crustal synthesis.
+task default-tectonic-parameters
+  take seed, like number
+  like tectonic-parameters
+
+  back
+    make tectonic-parameters
+      bind seed, seed
+      bind crustal-uplift-scale-meters, 4800.0
+      bind shelf-depth-meters, 220.0
+      bind abyssal-depth-meters, 4200.0
+      bind fault-fold-amplitude, 320.0
+      bind volcanic-cone-height-meters, 2600.0
+      bind geological-age-factor, 0.55
+      bind gravity-meters-per-second-squared, 9.80665
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+  back right
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+  back right
+
+task clamp-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+  back value
+
+task smoothstep-float, mark private
+  take edge-low, like float
+  take edge-high, like float
+  take value, like float
+  like float
+
+  firm span, subtract(edge-high, edge-low)
+
+  case is-maximum(span, 0.000001)
+    fork
+      case is-minimum(value, edge-high)
+        back 1.0
+      miss
+        back 0.0
+
+  firm unit
+    clamp-float
+      bind value, divide(subtract(value, edge-low), span)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back multiply(unit, multiply(unit, subtract(3.0, multiply(2.0, unit))))
+
+task positive-modulo, mark private
+  take value, like number
+  take modulus, like number
+  like number
+
+  firm remainder, modulo(value, modulus)
+
+  case is-below(remainder, 0)
+    back add(remainder, modulus)
+  back remainder
+
+# Overflow-safe 2D integer lattice hash returning a deterministic value in [0, 1).
+# Keeps every intermediate well below 2^53 so JS/TS, Rust, Swift, and Kotlin agree.
+task hash-lattice-2d, mark private
+  take cell-x, like number
+  take cell-y, like number
+  take seed, like number
+  like float
+
+  firm wrapped-x, positive-modulo(cell-x, 65521)
+  firm wrapped-y, positive-modulo(cell-y, 65521)
+  firm wrapped-seed, positive-modulo(seed, 65521)
+  firm sum-first, add(add(multiply(wrapped-x, 73856093), multiply(wrapped-y, 19349663)), multiply(wrapped-seed, 83492791))
+  firm mixed-first, positive-modulo(sum-first, 16777213)
+  firm mixed-second, positive-modulo(add(multiply(mixed-first, 2654435), 1013904223), 16777213)
+  firm sum-third, add(add(multiply(mixed-second, 1597334), multiply(wrapped-x, 2246822)), multiply(wrapped-y, 3266489))
+  firm mixed-third, positive-modulo(sum-third, 16777213)
+
+  back divide(to-decimal(mixed-third), 16777213.0)
+
+task quintic-fade, mark private
+  take fraction, like float
+  like float
+
+  firm polynomial, add(multiply(fraction, subtract(multiply(fraction, 6.0), 15.0)), 10.0)
+  back multiply(fraction, multiply(fraction, multiply(fraction, polynomial)))
+
+task gradient-dot-2d, mark private
+  take cell-x, like number
+  take cell-y, like number
+  take offset-x, like float
+  take offset-y, like float
+  take seed, like number
+  like float
+
+  firm unit-hash
+    hash-lattice-2d
+      bind cell-x, cell-x
+      bind cell-y, cell-y
+      bind seed, seed
+  firm angle, multiply(unit-hash, multiply(2.0, pi()))
+
+  back add(multiply(cosine(angle), offset-x), multiply(sine(angle), offset-y))
+
+# C2-continuous 2D gradient noise in [-1, 1].
+task gradient-noise-2d, mark private
+  take x, like float
+  take y, like float
+  take seed, like number
+  like float
+
+  firm floor-x, round-down(x)
+  firm floor-y, round-down(y)
+  firm cell-x, to-number(floor-x)
+  firm cell-y, to-number(floor-y)
+  firm local-x, subtract(x, floor-x)
+  firm local-y, subtract(y, floor-y)
+  firm fade-x, quintic-fade(local-x)
+  firm fade-y, quintic-fade(local-y)
+  firm dot-south-west
+    gradient-dot-2d
+      bind cell-x, cell-x
+      bind cell-y, cell-y
+      bind offset-x, local-x
+      bind offset-y, local-y
+      bind seed, seed
+  firm dot-south-east
+    gradient-dot-2d
+      bind cell-x, add(cell-x, 1)
+      bind cell-y, cell-y
+      bind offset-x, subtract(local-x, 1.0)
+      bind offset-y, local-y
+      bind seed, seed
+  firm dot-north-west
+    gradient-dot-2d
+      bind cell-x, cell-x
+      bind cell-y, add(cell-y, 1)
+      bind offset-x, local-x
+      bind offset-y, subtract(local-y, 1.0)
+      bind seed, seed
+  firm dot-north-east
+    gradient-dot-2d
+      bind cell-x, add(cell-x, 1)
+      bind cell-y, add(cell-y, 1)
+      bind offset-x, subtract(local-x, 1.0)
+      bind offset-y, subtract(local-y, 1.0)
+      bind seed, seed
+  firm blend-south, add(dot-south-west, multiply(subtract(dot-south-east, dot-south-west), fade-x))
+  firm blend-north, add(dot-north-west, multiply(subtract(dot-north-east, dot-north-west), fade-x))
+  firm interpolated, add(blend-south, multiply(subtract(blend-north, blend-south), fade-y))
+
+  back
+    clamp-float
+      bind value, multiply(interpolated, 1.4142135623730951)
+      bind minimum-value, -1.0
+      bind maximum-value, 1.0
+
+# Deterministic rotated-domain 2D fractal Brownian motion in [-1, 1].
+task deterministic-fbm-2d
+  take x, like float
+  take y, like float
+  take octaves, like number
+  take lacunarity, like float
+  take persistence, like float
+  take seed, like number
+  like float
+
+  case is-maximum(octaves, 0)
+    back 0.0
+
+  flex sample-x, x
+  flex sample-y, y
+  flex amplitude, 1.0
+  flex total-value, 0.0
+  flex total-weight, 0.0
+  flex octave-index, 0
+
+  walk case, is-below(octave-index, octaves)
+    firm noise-value
+      gradient-noise-2d
+        bind x, sample-x
+        bind y, sample-y
+        bind seed, add(seed, multiply(octave-index, 7919))
+
+    save total-value, add(total-value, multiply(amplitude, noise-value))
+    save total-weight, add(total-weight, amplitude)
+    save amplitude, multiply(amplitude, persistence)
+
+    firm rotated-x, subtract(multiply(sample-x, 0.8), multiply(sample-y, 0.6))
+    firm rotated-y, add(multiply(sample-x, 0.6), multiply(sample-y, 0.8))
+
+    save sample-x, add(multiply(rotated-x, lacunarity), 13.7)
+    save sample-y, add(multiply(rotated-y, lacunarity), 29.3)
+    save octave-index, add(octave-index, 1)
+
+  case is-maximum(total-weight, 0.000001)
+    back 0.0
+  back divide(total-value, total-weight)
+
+# Deterministic Musgrave 2D ridged multifractal noise in [0, 1].
+# Produces sharp tectonic crests and secondary dendritic spurs.
+task deterministic-ridged-2d
+  take x, like float
+  take y, like float
+  take octaves, like number
+  take lacunarity, like float
+  take persistence, like float
+  take seed, like number
+  like float
+
+  case is-maximum(octaves, 0)
+    back 0.0
+
+  flex sample-x, x
+  flex sample-y, y
+  flex amplitude, 1.0
+  flex ridge-weight, 1.0
+  flex total-value, 0.0
+  flex total-weight, 0.0
+  flex octave-index, 0
+
+  walk case, is-below(octave-index, octaves)
+    firm noise-sample
+      gradient-noise-2d
+        bind x, sample-x
+        bind y, sample-y
+        bind seed, add(seed, multiply(octave-index, 104729))
+    firm crest, subtract(1.0, absolute(noise-sample))
+    firm sharpened, multiply(crest, multiply(crest, ridge-weight))
+
+    save ridge-weight
+      clamp-float
+        bind value, multiply(sharpened, 2.0)
+        bind minimum-value, 0.15
+        bind maximum-value, 1.0
+
+    save total-value, add(total-value, multiply(amplitude, sharpened))
+    save total-weight, add(total-weight, amplitude)
+    save amplitude, multiply(amplitude, persistence)
+
+    firm rotated-x, subtract(multiply(sample-x, 0.8), multiply(sample-y, 0.6))
+    firm rotated-y, add(multiply(sample-x, 0.6), multiply(sample-y, 0.8))
+
+    save sample-x, add(multiply(rotated-x, lacunarity), 7.1)
+    save sample-y, add(multiply(rotated-y, lacunarity), 19.9)
+    save octave-index, add(octave-index, 1)
+
+  case is-maximum(total-weight, 0.000001)
+    back 0.0
+
+  back
+    clamp-float
+      bind value, divide(total-value, total-weight)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task sample-field-or, mark private
+  take values, like list float
+  take index, like number
+  take fallback, like float
+  like float
+
+  firm in-range
+    and
+      is-minimum(index, 0)
+      is-below(index, values.length)
+
+  case in-range
+    back values.get(index)
+  back fallback
+
+# Synthesize a complete tectonic elevation, bedrock hardness, stratum dip, and
+# uplift-rate grid from plain 2D input masks and geological parameters.
+task synthesize-tectonic-terrain
+  take width, like number
+  take height, like number
+  take land-mask, like list float
+  take coast-signed-distance, like list float
+  take ridge-uplift, like list float
+  take volcanic-mask, like list float
+  take parameters, like tectonic-parameters
+  like tectonic-field
+
+  flex elevation-meters, like list float
+    make list
+  flex bedrock-hardness, like list float
+    make list
+  flex stratum-dip-radians, like list float
+    make list
+  flex uplift-rate-meters-per-myr, like list float
+    make list
+
+  firm invalid-grid
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+
+  case invalid-grid
+    back
+      make tectonic-field
+        bind width, 0
+        bind height, 0
+        bind elevation-meters, elevation-meters
+        bind bedrock-hardness, bedrock-hardness
+        bind stratum-dip-radians, stratum-dip-radians
+        bind uplift-rate-meters-per-myr, uplift-rate-meters-per-myr
+        bind minimum-elevation-meters, 0.0
+        bind maximum-elevation-meters, 0.0
+
+  firm safe-gravity
+    clamp-float
+      bind value, parameters.gravity-meters-per-second-squared
+      bind minimum-value, 1.0
+      bind maximum-value, 50.0
+  firm gravity-scale, divide(9.80665, safe-gravity)
+  firm age-clamped
+    clamp-float
+      bind value, parameters.geological-age-factor
+      bind minimum-value, 0.05
+      bind maximum-value, 2.0
+  firm age-sharpness, divide(1.0, add(0.55, multiply(0.65, age-clamped)))
+  firm shelf-depth, absolute(parameters.shelf-depth-meters)
+  firm abyssal-depth, absolute(parameters.abyssal-depth-meters)
+  firm width-span, to-decimal(maximum-number(subtract(width, 1), 1))
+  firm height-span, to-decimal(maximum-number(subtract(height, 1), 1))
+
+  flex minimum-elevation, 0.0
+  flex maximum-elevation, 0.0
+  flex has-sample, false
+  flex row, 0
+
+  walk case, is-below(row, height)
+    firm domain-y, multiply(divide(to-decimal(row), height-span), 4.0)
+    flex column, 0
+
+    walk case, is-below(column, width)
+      firm flat-index, add(multiply(row, width), column)
+      firm domain-x, multiply(divide(to-decimal(column), width-span), 4.0)
+
+      firm land-value
+        sample-field-or
+          bind values, land-mask
+          bind index, flat-index
+          bind fallback, 0.0
+      firm coast-distance
+        sample-field-or
+          bind values, coast-signed-distance
+          bind index, flat-index
+          bind fallback, subtract(land-value, 0.5)
+      firm ridge-input
+        sample-field-or
+          bind values, ridge-uplift
+          bind index, flat-index
+          bind fallback, 0.0
+      firm ridge-weight
+        clamp-float
+          bind value, ridge-input
+          bind minimum-value, 0.0
+          bind maximum-value, 2.0
+      firm volcanic-input
+        sample-field-or
+          bind values, volcanic-mask
+          bind index, flat-index
+          bind fallback, 0.0
+      firm volcanic-weight
+        clamp-float
+          bind value, volcanic-input
+          bind minimum-value, 0.0
+          bind maximum-value, 1.5
+
+      firm macro-fbm
+        deterministic-fbm-2d
+          bind x, domain-x
+          bind y, domain-y
+          bind octaves, 5
+          bind lacunarity, 2.03
+          bind persistence, 0.5
+          bind seed, parameters.seed
+      firm ridged-detail
+        deterministic-ridged-2d
+          bind x, multiply(domain-x, 1.85)
+          bind y, multiply(domain-y, 1.85)
+          bind octaves, 5
+          bind lacunarity, 2.08
+          bind persistence, 0.48
+          bind seed, add(parameters.seed, 31337)
+      firm lithology-noise
+        deterministic-fbm-2d
+          bind x, multiply(domain-x, 2.6)
+          bind y, multiply(domain-y, 2.6)
+          bind octaves, 4
+          bind lacunarity, 2.05
+          bind persistence, 0.52
+          bind seed, add(parameters.seed, 9187)
+
+      firm fold-phase, add(add(multiply(domain-x, 3.2), multiply(domain-y, 1.4)), multiply(macro-fbm, 2.8))
+      firm fold-wave, multiply(sine(fold-phase), parameters.fault-fold-amplitude)
+
+      flex cell-elevation, 0.0
+      flex cell-hardness, 0.5
+      flex cell-dip, 0.08
+      flex cell-uplift, 0.0
+
+      fork
+        case is-below(land-value, 0.5)
+          # Continental shelf smoothly descending into abyssal ocean basins.
+          firm offshore-distance, absolute(minimum-float(coast-distance, 0.0))
+          firm coast-falloff
+            smoothstep-float
+              bind edge-low, 0.0
+              bind edge-high, 0.5
+              bind value, subtract(0.5, land-value)
+          firm slope-blend
+            smoothstep-float
+              bind edge-low, 0.08
+              bind edge-high, 0.55
+              bind value, add(offshore-distance, multiply(0.35, coast-falloff))
+          firm shelf-floor, subtract(0.0, multiply(shelf-depth, add(0.15, multiply(0.85, coast-falloff))))
+          firm basin-floor, subtract(0.0, abyssal-depth)
+          firm bathymetry-base, add(shelf-floor, multiply(subtract(basin-floor, shelf-floor), slope-blend))
+          firm abyssal-hills, multiply(macro-fbm, multiply(280.0, gravity-scale))
+          firm oceanic-ridge, multiply(ridge-weight, multiply(ridged-detail, multiply(parameters.crustal-uplift-scale-meters, multiply(0.42, gravity-scale))))
+          firm seamount, multiply(volcanic-weight, multiply(parameters.volcanic-cone-height-meters, multiply(0.55, gravity-scale)))
+          firm ocean-hardness-sum, add(add(0.28, multiply(0.22, ridge-weight)), add(multiply(0.32, volcanic-weight), multiply(0.08, lithology-noise)))
+          firm ocean-dip-sum, add(add(0.04, multiply(0.25, ridge-weight)), multiply(0.18, slope-blend))
+
+          save cell-elevation, add(add(bathymetry-base, abyssal-hills), add(oceanic-ridge, seamount))
+          save cell-hardness
+            clamp-float
+              bind value, ocean-hardness-sum
+              bind minimum-value, 0.2
+              bind maximum-value, 1.0
+          save cell-dip
+            clamp-float
+              bind value, ocean-dip-sum
+              bind minimum-value, 0.01
+              bind maximum-value, 1.25
+          save cell-uplift, subtract(multiply(add(ridge-weight, volcanic-weight), 240.0), multiply(slope-blend, 45.0))
+        miss
+          # Continental lowlands, folded orogenic ranges, and volcanic calderas.
+          firm inland-factor
+            smoothstep-float
+              bind edge-low, 0.0
+              bind edge-high, 0.35
+              bind value, maximum-float(coast-distance, subtract(land-value, 0.5))
+          firm craton-base, multiply(inland-factor, multiply(add(160.0, multiply(260.0, add(macro-fbm, 0.65))), gravity-scale))
+          firm orogeny-power, power(maximum-float(ridge-weight, 0.0), 1.15)
+          firm orogenic-scale, multiply(parameters.crustal-uplift-scale-meters, multiply(age-sharpness, gravity-scale))
+          firm orogenic-lift, multiply(orogeny-power, multiply(orogenic-scale, add(0.32, multiply(0.68, ridged-detail))))
+          firm strata-folds, multiply(fold-wave, multiply(add(0.25, multiply(0.75, ridge-weight)), multiply(age-sharpness, gravity-scale)))
+
+          flex volcanic-lift, 0.0
+
+          case is-above(volcanic-weight, 0.02)
+            firm cone-profile, power(volcanic-weight, 1.25)
+            firm cone-height, multiply(cone-profile, multiply(parameters.volcanic-cone-height-meters, multiply(add(0.82, multiply(0.18, ridged-detail)), gravity-scale)))
+            firm caldera-mask
+              smoothstep-float
+                bind edge-low, 0.72
+                bind edge-high, 0.96
+                bind value, volcanic-weight
+            firm caldera-depression, multiply(caldera-mask, multiply(parameters.volcanic-cone-height-meters, multiply(0.24, gravity-scale)))
+
+            save volcanic-lift, subtract(cone-height, caldera-depression)
+
+          save cell-elevation, maximum-float(add(add(craton-base, orogenic-lift), add(strata-folds, volcanic-lift)), 0.5)
+
+          firm sediment-softness, multiply(subtract(1.0, inland-factor), 0.22)
+          firm strata-band, multiply(add(0.5, multiply(0.5, cosine(fold-phase))), 0.16)
+          firm combined-hardness, add(add(0.34, multiply(ridge-weight, 0.42)), add(multiply(volcanic-weight, 0.48), add(strata-band, multiply(0.12, lithology-noise))))
+          firm land-dip-sum, add(add(0.06, multiply(0.58, ridge-weight)), add(multiply(0.28, absolute(cosine(fold-phase))), multiply(0.22, volcanic-weight)))
+
+          save cell-hardness
+            clamp-float
+              bind value, subtract(combined-hardness, sediment-softness)
+              bind minimum-value, 0.2
+              bind maximum-value, 1.0
+          save cell-dip
+            clamp-float
+              bind value, land-dip-sum
+              bind minimum-value, 0.02
+              bind maximum-value, 1.48
+          save cell-uplift, add(add(multiply(ridge-weight, multiply(850.0, age-sharpness)), multiply(volcanic-weight, 620.0)), multiply(inland-factor, 35.0))
+
+      elevation-meters.push(cell-elevation)
+      bedrock-hardness.push(cell-hardness)
+      stratum-dip-radians.push(cell-dip)
+      uplift-rate-meters-per-myr.push(cell-uplift)
+
+      fork
+        case not(has-sample)
+          save minimum-elevation, cell-elevation
+          save maximum-elevation, cell-elevation
+          save has-sample, true
+        miss
+          case is-below(cell-elevation, minimum-elevation)
+            save minimum-elevation, cell-elevation
+          case is-above(cell-elevation, maximum-elevation)
+            save maximum-elevation, cell-elevation
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back
+    make tectonic-field
+      bind width, width
+      bind height, height
+      bind elevation-meters, elevation-meters
+      bind bedrock-hardness, bedrock-hardness
+      bind stratum-dip-radians, stratum-dip-radians
+      bind uplift-rate-meters-per-myr, uplift-rate-meters-per-myr
+      bind minimum-elevation-meters, minimum-elevation
+      bind maximum-elevation-meters, maximum-elevation

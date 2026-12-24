@@ -1,0 +1,214 @@
+# The parsed JSON value (RFC 8259) plus selective `json-want`
+# path-projection types. Case names are prefixed `json-*` on
+# purpose: `@fate/data`'s own `data` form already owns the
+# unprefixed `hash`/`array`/`flag`/`blank` case names as global
+# constructors, and top-level case names are package-global.
+
+load @fate/base/boolean
+  find and
+  find or
+
+load @fate/base/list
+  find list
+
+form json-value
+  case json-object
+    link entries, like list, like json-entry
+  case json-array
+    link items, like list, like json-value
+  case json-string
+    link value, like text
+  case json-number
+    link value, like float
+  case json-flag
+    link value, like boolean
+  case json-blank
+
+form json-entry
+  link key, like text
+  link value, like json-value
+
+# Selective JSON path projection (`paths` lists segment patterns
+# such as `['users', '*', 'email']` or `['meta', 'total']`).
+form json-want
+  link paths, like list, like list, like text
+  link max-depth, like number
+    fall 64
+  link max-token-bytes, like number
+    fall 65536
+
+# Single value extracted by a `json-want` path pattern.
+form json-stream-match
+  link path, like list, like text
+  link value, like json-value
+
+task default-json-want
+  like json-want
+
+  back
+    make json-want
+      bind paths, make list
+      bind max-depth, 64
+      bind max-token-bytes, 65536
+
+task pattern-matches-path, mark private
+  take pattern, like list, like text
+  take path, like list, like text
+  like boolean
+
+  case is-unequal(pattern.length, path.length)
+    back false
+
+  flex index, 0
+  firm total, pattern.length
+
+  walk case, is-below(index, total)
+    firm expected, pattern.get(index)
+    firm actual, path.get(index)
+    case
+      and
+        is-unequal(expected, '*')
+        is-unequal(expected, actual)
+
+      back false
+    save index, add(index, 1)
+
+  back true
+
+task path-has-exact-match, mark private
+  take path, like list, like text
+  take patterns, like list, like list, like text
+  like boolean
+
+  walk patterns
+    take pattern
+
+    case pattern-matches-path(pattern, path)
+      back true
+
+  back false
+
+task path-has-prefix-match, mark private
+  take path, like list, like text
+  take patterns, like list, like list, like text
+  like boolean
+
+  firm current-depth, path.length
+
+  walk patterns
+    take pattern
+
+    case is-above(pattern.length, current-depth)
+      flex ok, true
+      flex index, 0
+
+      walk case, and(ok, is-below(index, current-depth))
+        firm expected, pattern.get(index)
+        firm actual, path.get(index)
+        case
+          and
+            is-unequal(expected, '*')
+            is-unequal(expected, actual)
+
+          save ok, false
+        save index, add(index, 1)
+
+      case ok
+        back true
+
+  back false
+
+task clone-path-with, mark private
+  take base-path, like list, like text
+  take segment, like text
+  like list, like text
+
+  flex next-path, like list, like text
+    make list
+
+  walk base-path
+    take item
+    next-path.push(item)
+
+  next-path.push(segment)
+  back next-path
+
+task collect-json-want-matches, mark private
+  take current, like json-value
+  take path, like list, like text
+  take want, like json-want
+  take matches, like list, like json-stream-match
+  like boolean
+
+  case is-above(path.length, want.max-depth)
+    back false
+
+  case path-has-exact-match(path, want.paths)
+    matches.push
+      make json-stream-match
+        bind path, path
+        bind value, current
+
+  case not(path-has-prefix-match(path, want.paths))
+    back true
+
+  sift current
+    case json-object
+      take entries
+
+      walk entries
+        take entry
+        firm child-path, clone-path-with(path, entry.key)
+
+        collect-json-want-matches
+          bind current, entry.value
+          bind path, child-path
+          bind want, want
+          bind matches, matches
+
+    case json-array
+      take items
+      flex index, 0
+      firm total, items.length
+
+      walk case, is-below(index, total)
+        firm child-path, clone-path-with(path, '{index}')
+        collect-json-want-matches
+          bind current, items.get(index)
+          bind path, child-path
+          bind want, want
+          bind matches, matches
+        save index, add(index, 1)
+
+    miss true
+
+  back true
+
+# Project all values matching `want.paths` (supporting `'*'`
+# wildcards on object keys and array indices) from a parsed
+# `json-value`.
+task select-json-paths, mark roam
+  take root, like json-value
+  take want, like json-want
+  like list, like json-stream-match
+
+  flex matches, like list, like json-stream-match
+    make list
+  flex empty-path, like list, like text
+    make list
+
+  case is-equal(want.paths.length, 0)
+    matches.push
+      make json-stream-match
+        bind path, empty-path
+        bind value, root
+
+    back matches
+
+  collect-json-want-matches
+    bind current, root
+    bind path, empty-path
+    bind want, want
+    bind matches, matches
+
+  back matches

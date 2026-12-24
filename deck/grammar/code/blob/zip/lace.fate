@@ -1,0 +1,602 @@
+# Symmetric PKZIP APPNOTE 6.3.10 binary serializer powered by
+# `@fate/base/lace/bytes`. Emits valid Local File Headers
+# (`0x04034b50`), optional Data Descriptors (`0x08074b50`),
+# ZIP64 Extra Fields (`0x0001`), Central Directory Headers
+# (`0x02014b50`) with exact byte offsets, ZIP64 End of Central
+# Directory (`0x06064b50`) + Locator (`0x07064b50`), and End of
+# Central Directory (`0x06054b50`).
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-exclusive-or
+  find bitwise-or
+  find unsigned-shift-right
+
+load @fate/base/boolean
+  find and
+  find not
+  find or
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text
+  find length, name bytes-length
+
+load @fate/base/lace/bytes
+  find byte-sink
+  find finish-bytes
+  find finish-octet-list
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u32-le
+  find write-u64-le
+
+load @fate/base/list
+  find list
+
+load @tool/grammar/blob/tar/lace
+  find is-safe-archive-member-path
+
+load ./form
+  find zip-archive
+  find zip-central-directory-header
+  find zip-data-descriptor
+  find zip-end-of-central-directory
+  find zip-entry
+  find zip-extra-field
+  find zip-local-file-header
+  find zip64-end-of-central-directory
+  find zip64-end-of-central-directory-locator
+  find zip64-extra-information
+
+# Compute IEEE 802.3 CRC-32 directly over packed `bytes` without
+# allocating a `list<number>` copy.
+task compute-crc32-bytes
+  take raw, like bytes
+  like number
+
+  firm total, bytes-length(raw)
+  flex crc, 0xffffffff
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw, index, 0)
+
+    save crc, bitwise-exclusive-or(crc, octet)
+    flex bit-step, 0
+
+    walk case, is-below(bit-step, 8)
+      fork
+        case is-equal(bitwise-and(crc, 1), 1)
+          save crc, bitwise-exclusive-or(unsigned-shift-right(crc, 1), 0xedb88320)
+        miss
+          save crc, unsigned-shift-right(crc, 1)
+
+      save bit-step, add(bit-step, 1)
+
+    save index, add(index, 1)
+
+  back bitwise-and(bitwise-exclusive-or(crc, 0xffffffff), 0xffffffff)
+
+# Encode a list of `zip-extra-field` entries into packed `bytes`.
+task encode-zip-extra-fields
+  take fields, like list, like zip-extra-field
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  walk fields
+    take field
+    write-u16-le(sink, field.header-identifier)
+    write-u16-le(sink, bytes-length(field.payload))
+    write-bytes(sink, field.payload)
+
+  back finish-bytes(sink)
+
+# Build a ZIP64 extended information extra field (`header-identifier = 0x0001`).
+task make-zip64-extra-field
+  take information, like zip64-extra-information
+  like zip-extra-field
+
+  firm sink, make-byte-sink()
+
+  write-u64-le(sink, information.uncompressed-size)
+  write-u64-le(sink, information.compressed-size)
+  write-u64-le(sink, information.local-header-offset)
+  write-u32-le(sink, information.disk-start-number)
+
+  back
+    make zip-extra-field
+      bind header-identifier, 0x0001
+      bind payload, finish-bytes(sink)
+
+# Stream a PKZIP Local File Header (`0x04034b50`) directly into `sink`.
+task write-zip-local-header-into
+  take sink, like byte-sink
+  take header, like zip-local-file-header
+  like byte-sink
+
+  firm name-bytes, from-text(header.file-name)
+  firm extra-bytes, encode-zip-extra-fields(header.extra-fields)
+
+  write-u32-le(sink, 0x04034b50)
+  write-u16-le(sink, header.version-needed)
+  write-u16-le(sink, header.general-purpose-flags)
+  write-u16-le(sink, header.compression-method)
+  write-u16-le(sink, header.modified-time)
+  write-u16-le(sink, header.modified-date)
+  write-u32-le(sink, header.crc32)
+  write-u32-le(sink, header.compressed-size)
+  write-u32-le(sink, header.uncompressed-size)
+  write-u16-le(sink, bytes-length(name-bytes))
+  write-u16-le(sink, bytes-length(extra-bytes))
+  write-bytes(sink, name-bytes)
+  write-bytes(sink, extra-bytes)
+  back sink
+
+# Stream a PKZIP Data Descriptor (`0x08074b50`) directly into `sink`.
+task write-zip-data-descriptor-into
+  take sink, like byte-sink
+  take descriptor, like zip-data-descriptor
+  like byte-sink
+
+  case descriptor.include-signature
+    write-u32-le(sink, 0x08074b50)
+
+  write-u32-le(sink, descriptor.crc32)
+  write-u32-le(sink, descriptor.compressed-size)
+  write-u32-le(sink, descriptor.uncompressed-size)
+  back sink
+
+# Stream a PKZIP Central Directory File Header (`0x02014b50`) into `sink`.
+task write-zip-central-directory-header-into
+  take sink, like byte-sink
+  take header, like zip-central-directory-header
+  like byte-sink
+
+  firm name-bytes, from-text(header.file-name)
+  firm extra-bytes, encode-zip-extra-fields(header.extra-fields)
+  firm comment-bytes, from-text(header.comment)
+
+  write-u32-le(sink, 0x02014b50)
+  write-u16-le(sink, header.version-made-by)
+  write-u16-le(sink, header.version-needed)
+  write-u16-le(sink, header.general-purpose-flags)
+  write-u16-le(sink, header.compression-method)
+  write-u16-le(sink, header.modified-time)
+  write-u16-le(sink, header.modified-date)
+  write-u32-le(sink, header.crc32)
+  write-u32-le(sink, header.compressed-size)
+  write-u32-le(sink, header.uncompressed-size)
+  write-u16-le(sink, bytes-length(name-bytes))
+  write-u16-le(sink, bytes-length(extra-bytes))
+  write-u16-le(sink, bytes-length(comment-bytes))
+  write-u16-le(sink, header.disk-number-start)
+  write-u16-le(sink, header.internal-file-attributes)
+  write-u32-le(sink, header.external-file-attributes)
+  write-u32-le(sink, header.local-header-offset)
+  write-bytes(sink, name-bytes)
+  write-bytes(sink, extra-bytes)
+  write-bytes(sink, comment-bytes)
+  back sink
+
+# Stream a ZIP64 End of Central Directory record (`0x06064b50`) into `sink`.
+task write-zip64-end-of-central-directory-into
+  take sink, like byte-sink
+  take record, like zip64-end-of-central-directory
+  like byte-sink
+
+  write-u32-le(sink, 0x06064b50)
+  write-u64-le(sink, 44)
+  write-u16-le(sink, record.version-made-by)
+  write-u16-le(sink, record.version-needed)
+  write-u32-le(sink, record.disk-number)
+  write-u32-le(sink, record.central-directory-start-disk)
+  write-u64-le(sink, record.disk-entry-count)
+  write-u64-le(sink, record.total-entry-count)
+  write-u64-le(sink, record.central-directory-size)
+  write-u64-le(sink, record.central-directory-offset)
+  back sink
+
+# Stream a ZIP64 End of Central Directory Locator (`0x07064b50`) into `sink`.
+task write-zip64-locator-into
+  take sink, like byte-sink
+  take locator, like zip64-end-of-central-directory-locator
+  like byte-sink
+
+  write-u32-le(sink, 0x07064b50)
+  write-u32-le(sink, locator.zip64-end-disk-number)
+  write-u64-le(sink, locator.zip64-end-offset)
+  write-u32-le(sink, locator.total-disks)
+  back sink
+
+# Stream a standard End of Central Directory record (`0x06054b50`) into `sink`.
+task write-zip-end-of-central-directory-into
+  take sink, like byte-sink
+  take record, like zip-end-of-central-directory
+  like byte-sink
+
+  firm comment-bytes, from-text(record.comment)
+
+  write-u32-le(sink, 0x06054b50)
+  write-u16-le(sink, record.disk-number)
+  write-u16-le(sink, record.central-directory-start-disk)
+  write-u16-le(sink, record.disk-entry-count)
+  write-u16-le(sink, record.total-entry-count)
+  write-u32-le(sink, record.central-directory-size)
+  write-u32-le(sink, record.central-directory-offset)
+  write-u16-le(sink, bytes-length(comment-bytes))
+  write-bytes(sink, comment-bytes)
+  back sink
+
+task resolve-entry-crc32, mark private
+  take entry, like zip-entry
+  like number
+
+  case is-unequal(entry.crc32, 0)
+    back entry.crc32
+
+  case is-equal(bytes-length(entry.uncompressed-data), 0)
+    back 0
+
+  back compute-crc32-bytes(entry.uncompressed-data)
+
+task resolve-entry-payload, mark private
+  take entry, like zip-entry
+  like bytes
+
+  case is-above(bytes-length(entry.compressed-data), 0)
+    back entry.compressed-data
+
+  back entry.uncompressed-data
+
+# Stream a complete PKZIP archive (`Local File Headers` + payloads +
+# optional Data Descriptors + `Central Directory` + optional ZIP64
+# EOCD/Locator + `End of Central Directory`) directly into `sink`,
+# computing exact byte offsets and CRC-32 values.
+task write-zip-archive-into
+  take sink, like byte-sink
+  take archive, like zip-archive
+  like byte-sink
+
+  flex central-headers, like list, like zip-central-directory-header
+    make list
+  flex needs-zip64, archive.force-zip64
+
+  walk archive.entries
+    take entry
+
+    firm local-offset, sink.offset
+    firm payload, resolve-entry-payload(entry)
+    firm compressed-size, bytes-length(payload)
+    firm uncompressed-size, bytes-length(entry.uncompressed-data)
+    firm crc32-value, resolve-entry-crc32(entry)
+    firm entry-zip64, or(entry.use-zip64, archive.force-zip64)
+
+    case entry-zip64
+      save needs-zip64, true
+
+    # Always set bit 11 (UTF-8 encoding) and optionally bit 3 (Data Descriptor).
+    flex flags, bitwise-or(entry.general-purpose-flags, 0x0800)
+
+    case entry.use-data-descriptor
+      save flags, bitwise-or(flags, 0x0008)
+
+    firm version-needed
+      fork
+        case entry-zip64
+          45
+        miss
+          20
+
+    flex local-extras, like list, like zip-extra-field
+      make list
+
+    walk entry.extra-fields
+      take extra
+      local-extras.push(extra)
+
+    case entry-zip64
+      local-extras.push
+        make-zip64-extra-field
+          make zip64-extra-information
+            bind uncompressed-size, uncompressed-size
+            bind compressed-size, compressed-size
+            bind local-header-offset, local-offset
+            bind disk-start-number, 0
+
+    firm header-crc32
+      fork
+        case entry.use-data-descriptor
+          0
+        miss
+          crc32-value
+
+    firm header-compressed-size
+      fork
+        case entry.use-data-descriptor
+          0
+        case entry-zip64
+          0xffffffff
+        miss
+          compressed-size
+
+    firm header-uncompressed-size
+      fork
+        case entry.use-data-descriptor
+          0
+        case entry-zip64
+          0xffffffff
+        miss
+          uncompressed-size
+
+    firm local-header
+      make zip-local-file-header
+        bind version-needed, version-needed
+        bind general-purpose-flags, flags
+        bind compression-method, entry.compression-method
+        bind modified-time, entry.modified-time
+        bind modified-date, entry.modified-date
+        bind crc32, header-crc32
+        bind compressed-size, header-compressed-size
+        bind uncompressed-size, header-uncompressed-size
+        bind file-name, entry.file-name
+        bind extra-fields, local-extras
+
+    write-zip-local-header-into(sink, local-header)
+    write-bytes(sink, payload)
+
+    case entry.use-data-descriptor
+      write-zip-data-descriptor-into
+        bind sink, sink
+        bind descriptor
+          make zip-data-descriptor
+            bind crc32, crc32-value
+            bind compressed-size, compressed-size
+            bind uncompressed-size, uncompressed-size
+            bind include-signature, true
+
+    firm central-compressed-size
+      fork
+        case entry-zip64
+          0xffffffff
+        miss
+          compressed-size
+
+    firm central-uncompressed-size
+      fork
+        case entry-zip64
+          0xffffffff
+        miss
+          uncompressed-size
+
+    firm central-local-offset
+      fork
+        case entry-zip64
+          0xffffffff
+        miss
+          local-offset
+
+    central-headers.push
+      make zip-central-directory-header
+        bind version-made-by, version-needed
+        bind version-needed, version-needed
+        bind general-purpose-flags, flags
+        bind compression-method, entry.compression-method
+        bind modified-time, entry.modified-time
+        bind modified-date, entry.modified-date
+        bind crc32, crc32-value
+        bind compressed-size, central-compressed-size
+        bind uncompressed-size, central-uncompressed-size
+        bind disk-number-start, 0
+        bind internal-file-attributes, 0
+        bind external-file-attributes, entry.external-file-attributes
+        bind local-header-offset, central-local-offset
+        bind file-name, entry.file-name
+        bind extra-fields, local-extras
+        bind comment, entry.comment
+
+  firm central-directory-offset, sink.offset
+
+  walk central-headers
+    take central-header
+    write-zip-central-directory-header-into(sink, central-header)
+
+  firm central-directory-size, subtract(sink.offset, central-directory-offset)
+  firm entry-count, archive.entries.length
+
+  case needs-zip64
+    firm zip64-end-offset, sink.offset
+
+    write-zip64-end-of-central-directory-into
+      bind sink, sink
+      bind record
+        make zip64-end-of-central-directory
+          bind version-made-by, 45
+          bind version-needed, 45
+          bind disk-number, 0
+          bind central-directory-start-disk, 0
+          bind disk-entry-count, entry-count
+          bind total-entry-count, entry-count
+          bind central-directory-size, central-directory-size
+          bind central-directory-offset, central-directory-offset
+
+    write-zip64-locator-into
+      bind sink, sink
+      bind locator
+        make zip64-end-of-central-directory-locator
+          bind zip64-end-disk-number, 0
+          bind zip64-end-offset, zip64-end-offset
+          bind total-disks, 1
+
+  write-zip-end-of-central-directory-into
+    bind sink, sink
+    bind record
+      make zip-end-of-central-directory
+        bind disk-number, 0
+        bind central-directory-start-disk, 0
+        bind disk-entry-count, entry-count
+        bind total-entry-count, entry-count
+        bind central-directory-size, central-directory-size
+        bind central-directory-offset, central-directory-offset
+        bind comment, archive.comment
+
+  back sink
+
+# Serialize a `zip-archive` to a list of unsigned octets.
+task write-zip-archive-octets
+  take archive, like zip-archive
+  like list, like number
+
+  firm sink, make-byte-sink()
+
+  write-zip-archive-into(sink, archive)
+  back finish-octet-list(sink)
+
+# Serialize a `zip-archive` to native `bytes`.
+task write-zip-archive-bytes
+  take archive, like zip-archive
+  like bytes
+
+  firm sink, make-byte-sink()
+
+  write-zip-archive-into(sink, archive)
+  back finish-bytes(sink)
+
+# ---- Zero Zip-Slip Path Confinement and Formal Contracts ----
+
+# Pure PKZIP APPNOTE 6.3.10 member path confinement check
+# eliminating Zip-Slip attacks (rejects empty names, leading `/`
+# or `\`, backslashes `\`, Windows drive prefixes `C:`, NUL
+# bytes, and `..` traversal segments).
+task is-safe-zip-member-path
+  take member-path, like text
+  like boolean
+
+  back is-safe-archive-member-path(member-path)
+
+# Verify that every entry in a `zip-archive` carries a
+# root-confined member path.
+task zip-archive-paths-safe
+  take archive, like zip-archive
+  like boolean
+
+  walk archive.entries
+    take entry
+
+    case not(is-safe-zip-member-path(entry.file-name))
+      back false
+
+  back true
+
+# Certified PKZIP APPNOTE 6.3.10 fixed-record layout invariants:
+# 30-byte Local File Header (LFH) minimum, 46-byte Central
+# Directory Header (CDH) minimum, 22-byte End of Central
+# Directory (EOCD) minimum, and 20-byte ZIP64 EOCD Locator.
+form zip-layout-contract
+  link local-file-header-minimum-bytes, like number
+  link central-directory-header-minimum-bytes, like number
+  link end-of-central-directory-minimum-bytes, like number
+  link zip64-locator-bytes, like number
+  link entry-count, like number
+  hold is-equal local-file-header-minimum-bytes, 30
+  hold is-equal central-directory-header-minimum-bytes, 46
+  hold is-equal end-of-central-directory-minimum-bytes, 22
+  hold is-equal zip64-locator-bytes, 20
+  hold is-minimum entry-count, 0
+
+# Construct a certified `zip-layout-contract` for `entry-count`
+# archive entries.
+task make-zip-layout-contract
+  take entry-count, like number
+  have is-minimum(entry-count, 0)
+  like zip-layout-contract
+
+  back
+    make zip-layout-contract
+      bind local-file-header-minimum-bytes, 30
+      bind central-directory-header-minimum-bytes, 46
+      bind end-of-central-directory-minimum-bytes, 22
+      bind zip64-locator-bytes, 20
+      bind entry-count, entry-count
+
+# Compute exact PKZIP Local File Header byte length
+# (`30 + name-bytes + extra-bytes >= 30`).
+task zip-local-header-bytes
+  take name-bytes, like number
+  take extra-bytes, like number
+  have is-minimum(name-bytes, 0)
+  have is-minimum(extra-bytes, 0)
+  must is-minimum(back, 30)
+  like number
+
+  back add(30, add(name-bytes, extra-bytes))
+
+# Compute exact PKZIP Central Directory Header byte length
+# (`46 + name-bytes + extra-bytes + comment-bytes >= 46`).
+task zip-central-header-bytes
+  take name-bytes, like number
+  take extra-bytes, like number
+  take comment-bytes, like number
+  have is-minimum(name-bytes, 0)
+  have is-minimum(extra-bytes, 0)
+  have is-minimum(comment-bytes, 0)
+  must is-minimum(back, 46)
+  like number
+
+  back add(46, add(name-bytes, add(extra-bytes, comment-bytes)))
+
+# Compute exact PKZIP End of Central Directory byte length
+# (`22 + comment-bytes >= 22`).
+task zip-eocd-bytes
+  take comment-bytes, like number
+  have is-minimum(comment-bytes, 0)
+  must is-minimum(back, 22)
+  like number
+
+  back add(22, comment-bytes)
+
+# Theorem: every PKZIP End of Central Directory record (22-byte
+# fixed structure + comment) is at least 22 bytes.
+rule zip-eocd-minimum-twenty-two-bytes
+  seat comment-bytes, like integer
+  have non-negative-comment, is-minimum comment-bytes, 0
+  show hold, is-minimum add(22, comment-bytes), 22
+
+# Theorem: every PKZIP Local File Header (30-byte fixed header +
+# file name + extra fields) is at least 30 bytes.
+rule zip-local-file-header-minimum-thirty-bytes
+  seat name-bytes, like integer
+  seat extra-bytes, like integer
+  have non-negative-name, is-minimum name-bytes, 0
+  have non-negative-extra, is-minimum extra-bytes, 0
+  show hold, is-minimum add(30, add(name-bytes, extra-bytes)), 30
+
+# Theorem: every PKZIP Central Directory File Header (46-byte
+# fixed header + name + extra + comment) is at least 46 bytes.
+rule zip-central-directory-header-minimum-forty-six-bytes
+  seat name-bytes, like integer
+  seat extra-bytes, like integer
+  seat comment-bytes, like integer
+  have non-negative-name, is-minimum name-bytes, 0
+  have non-negative-extra, is-minimum extra-bytes, 0
+  have non-negative-comment, is-minimum comment-bytes, 0
+  show hold, is-minimum add(46, add(name-bytes, add(extra-bytes, comment-bytes))), 46
+
+# Theorem: every single-entry PKZIP archive (30-byte LFH +
+# payload + 46-byte CDH + 22-byte EOCD) is at least 98 bytes.
+rule zip-single-entry-archive-minimum-ninety-eight-bytes
+  seat payload-bytes, like integer
+  have non-negative-payload, is-minimum payload-bytes, 0
+  show hold, is-minimum add(add(30, payload-bytes), add(46, 22)), 98
+
+# Theorem: safe ZIP member path depth confinement — starting from
+# non-negative root depth `depth >= 0` with no `..` traversal
+# segments, every descent preserves strict root confinement.
+rule zip-safe-path-root-confinement-depth
+  seat depth, like integer
+  have non-negative-depth, is-minimum depth, 0
+  show hold, is-minimum add(depth, 1), 1

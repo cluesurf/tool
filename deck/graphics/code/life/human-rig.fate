@@ -1,0 +1,157 @@
+# MHR-Compatible Parametric Human Rig, FACS Wrinkle Solver & 3-Tier LOD Policy
+# (`@tool/graphics/life/human-rig`):
+#   - Integrates Meta Momentum Human Rig (MHR) parametric proportions with
+#     FACS facial action units (wrinkle compression, nasolabial fold, lip press,
+#     brow furrow, cheek squint)
+#   - Continuous 3-tier LOD policy (`cinematic`, `realtime`, `webgpu`) selecting
+#     geometry subdivision, SSS mode, saliva simulation, hair strands, and
+#     fingertip deformation fidelity by camera distance
+#   - Resolves heavy scan/displacement `.rack` + `.slab` packs outside git via
+#     the 4-tier `@tool/storage/land-resolver` (`.base/land/`, NAS, `land.term.surf`, HF Hub)
+mark stable
+
+load @fate/base/list
+  find list
+
+load @tool/storage/land-resolver
+  find land-pack-entry
+
+# Rendering quality tier for continuous-scale human avatars.
+form human-lod-tier
+  case human-lod-cinematic
+  case human-lod-realtime
+  case human-lod-webgpu
+
+# Subset of core FACS action units driving facial tissue compression & wrinkles.
+form facial-action-unit-state
+  link au1-inner-brow-raiser, like float
+  link au4-brow-lowerer, like float
+  link au6-cheek-raiser, like float
+  link au12-lip-corner-puller, like float
+  link au15-lip-corner-depressor, like float
+  link au23-lip-tightener, like float
+  link au26-jaw-drop, like float
+
+# Derived expression-dependent skin wrinkle & tissue fold weights.
+form dynamic-wrinkle-weights
+  link forehead-horizontal-wrinkle, like float
+  link glabella-vertical-furrow, like float
+  link crows-feet-radial-wrinkle, like float
+  link nasolabial-fold-depth, like float
+  link lip-vertical-compression, like float
+  link neck-platysma-tension, like float
+
+# Resolved per-feature rendering configuration for a given camera distance.
+form human-lod-configuration
+  link tier, like human-lod-tier
+  link tier-name, like text
+  link subdivision-level, like number
+  link enable-random-walk-sss, like boolean
+  link enable-saliva-filaments, like boolean
+  link enable-physical-cornea-caustic, like boolean
+  link enable-soft-body-fingertip, like boolean
+  link enable-individual-hair-strands, like boolean
+
+task clamp-au, mark private
+  take value, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+  case is-above(value, 1.0)
+    back 1.0
+  back value
+
+# Compute expression-dependent dynamic wrinkle & skin fold maps from FACS action units.
+task evaluate-facs-dynamic-wrinkles
+  take au, like facial-action-unit-state
+  like dynamic-wrinkle-weights
+
+  firm au1, clamp-au(au.au1-inner-brow-raiser)
+  firm au4, clamp-au(au.au4-brow-lowerer)
+  firm au6, clamp-au(au.au6-cheek-raiser)
+  firm au12, clamp-au(au.au12-lip-corner-puller)
+  firm au15, clamp-au(au.au15-lip-corner-depressor)
+  firm au23, clamp-au(au.au23-lip-tightener)
+  firm au26, clamp-au(au.au26-jaw-drop)
+
+  firm forehead, clamp-au(multiply(0.95, au1))
+  firm glabella, clamp-au(multiply(1.0, au4))
+  firm crows-feet, clamp-au(add(multiply(0.75, au6), multiply(0.35, au12)))
+  firm nasolabial, clamp-au(add(multiply(0.70, au12), multiply(0.40, au6)))
+  firm lip-compress, clamp-au(add(multiply(0.85, au23), multiply(0.30, au15)))
+  firm neck-tension, clamp-au(add(multiply(0.45, au15), multiply(0.35, au26)))
+
+  back
+    make dynamic-wrinkle-weights
+      bind forehead-horizontal-wrinkle, forehead
+      bind glabella-vertical-furrow, glabella
+      bind crows-feet-radial-wrinkle, crows-feet
+      bind nasolabial-fold-depth, nasolabial
+      bind lip-vertical-compression, lip-compress
+      bind neck-platysma-tension, neck-tension
+
+# Select continuous human rendering tier from camera distance and target runtime.
+task select-human-lod-configuration
+  take camera-distance-meters, like float
+  take is-browser-webgpu, like boolean
+  like human-lod-configuration
+
+  case is-browser-webgpu
+    back
+      make human-lod-configuration
+        bind tier, make human-lod-webgpu
+        bind tier-name, 'webgpu'
+        bind subdivision-level, 1
+        bind enable-random-walk-sss, false
+        bind enable-saliva-filaments, false
+        bind enable-physical-cornea-caustic, false
+        bind enable-soft-body-fingertip, false
+        bind enable-individual-hair-strands, false
+
+  case is-maximum(camera-distance-meters, 1.8)
+    back
+      make human-lod-configuration
+        bind tier, make human-lod-cinematic
+        bind tier-name, 'cinematic'
+        bind subdivision-level, 4
+        bind enable-random-walk-sss, true
+        bind enable-saliva-filaments, true
+        bind enable-physical-cornea-caustic, true
+        bind enable-soft-body-fingertip, true
+        bind enable-individual-hair-strands, true
+
+  back
+    make human-lod-configuration
+      bind tier, make human-lod-realtime
+      bind tier-name, 'realtime'
+      bind subdivision-level, 2
+      bind enable-random-walk-sss, false
+      bind enable-saliva-filaments, false
+      bind enable-physical-cornea-caustic, true
+      bind enable-soft-body-fingertip, false
+      bind enable-individual-hair-strands, true
+
+# Build a content-addressed `land-pack-entry` descriptor for an external human
+# geometry / FACS displacement `.rack` archive hosted on `land.term.surf` & HF Hub.
+task make-human-asset-pack-entry
+  take subject-slug, like text
+  take version, like text
+  take file-name, like text
+  take byte-length, like number
+  take digest-hex, like text
+  take entity-tag, like text
+  like land-pack-entry
+
+  back
+    make land-pack-entry
+      bind pack-namespace, 'cluesurf'
+      bind pack-name, subject-slug
+      bind version, version
+      bind file-name, file-name
+      bind media-type, 'term/rack'
+      bind byte-length, byte-length
+      bind content-digest-hex, digest-hex
+      bind entity-tag, entity-tag
+      bind huggingface-dataset, 'human-assets'
+      bind nas-relative-path, 'humans/{subject-slug}/{version}/{file-name}'

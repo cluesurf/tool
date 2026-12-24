@@ -1,0 +1,699 @@
+# Pure-Term End-to-End 9-Stage Sketch-to-Living-World Compiler (`@tool/world/compile`).
+mark stable
+
+load @fate/base/bytes
+  find allocate
+  find bytes
+  find from-text
+  find length, name bytes-length
+
+load @fate/base/float
+  find is-finite
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/data/format/common
+  find compute-xxh64
+  find encode-be-key-8
+  find make-word-64
+  find word-64-from-number
+
+load @tool/data/format/rack
+  find encode-rack
+  find rack-build-options
+  find rack-entry-input
+  find serialize-rack-spatial-domain-metadata
+
+load @tool/data/format/roll
+  find build-roll-segment
+  find default-roll-frame-write-options
+  find make-roll-frame-batch
+  find make-roll-stream-header
+  find roll-frame-batch
+  find roll-stream-flags
+
+load ./climate
+  find climate-grid
+  find climate-parameters
+  find default-climate-parameters
+  find solve-world-climate
+
+load ./delta-dag
+  find apply-hero-deltas-to-heightfield
+  find collect-dirty-tiles
+  find encode-hero-deltas-to-roll-records
+  find invalidate-world-region
+  find make-world-delta-dag
+  find mark-tile-clean
+  find stage-sketch
+  find world-delta-dag
+  find world-stage-kind
+
+load ./erosion
+  find default-erosion-parameters
+  find erosion-parameters
+  find erosion-result
+  find run-coupled-erosion
+
+load ./hydrology
+  find detect-three-dimensional-features
+  find hydrology-grid
+  find road-segment
+  find route-least-cost-road
+  find settlement-site
+  find site-settlements-and-roads
+  find solve-monotonic-hydrology
+  find three-dimensional-feature
+
+load ./sketch
+  find landmark-pin
+  find rasterize-sketch-constraints
+  find sketch-constraint-field
+  find world-sketch
+
+load ./tectonics
+  find default-tectonic-parameters
+  find synthesize-tectonic-terrain
+  find tectonic-field
+  find tectonic-parameters
+
+# Compilation options for end-to-end Sketch-to-Living-World compilation.
+form world-compile-options
+  link erosion-iterations, like number
+  link allow-floating-islands, like boolean
+  link maximum-settlements, like number
+  link tile-grid-x, like number
+  link tile-grid-y, like number
+  link encode-archive, like boolean
+
+# Complete compiled living-world artifact and canonical `.rack`/`.roll` archives.
+form compiled-world-result
+  link world-name, like text
+  link width, like number
+  link height, like number
+  link constraints, like sketch-constraint-field
+  link tectonics, like tectonic-field
+  link erosion, like erosion-result
+  link climate, like climate-grid
+  link hydrology, like hydrology-grid
+  link features-3d, like list three-dimensional-feature
+  link settlements, like list settlement-site
+  link roads, like list road-segment
+  link dag, like world-delta-dag
+  link rack-bytes, like bytes
+  link roll-bytes, like bytes
+  link uphill-river-count, like number
+  link stable, like boolean
+  link compile-revision, like number
+
+form compiled-tile-wire-record, mark hide
+  link tile-x, like number
+  link tile-y, like number
+  link cell-count, like number
+  link revision, like number
+  link mean-elevation-encoded, like number
+  link mean-temperature-encoded, like number
+  link mean-precipitation-millimeters, like number
+  link peak-river-width-millimeters, like number
+
+# Binary tile payload serializer for canonical `term/rack` (`RACK` v1) archives.
+lace world-tile-payload-bytes, mark bytes
+  take record, like compiled-tile-wire-record
+
+  u32-le record.tile-x
+  u32-le record.tile-y
+  u32-le record.cell-count
+  u32-le record.revision
+  u32-le record.mean-elevation-encoded
+  u32-le record.mean-temperature-encoded
+  u32-le record.mean-precipitation-millimeters
+  u32-le record.peak-river-width-millimeters
+
+# Calibrated default options for end-to-end Sketch-to-Living-World compilation.
+task default-world-compile-options
+  like world-compile-options
+
+  back
+    make world-compile-options
+      bind erosion-iterations, 16
+      bind allow-floating-islands, false
+      bind maximum-settlements, 6
+      bind tile-grid-x, 4
+      bind tile-grid-y, 4
+      bind encode-archive, true
+
+task at-least-number, mark private
+  take value, like number
+  take minimum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  back value
+
+task at-most-number, mark private
+  take value, like number
+  take maximum-value, like number
+  like number
+
+  case is-above(value, maximum-value)
+    back maximum-value
+  back value
+
+task encode-u32-metric, mark private
+  take value, like float
+  take offset, like float
+  like number
+
+  flex shifted, add(value, offset)
+  case is-below(shifted, 0.0)
+    save shifted, 0.0
+  case is-above(shifted, 4000000000.0)
+    save shifted, 4000000000.0
+  back to-number(round-down(shifted))
+
+task scale-float-list, mark private
+  take values, like list float
+  take divisor, like float
+  like list float
+
+  flex scaled, like list float
+    make list
+  walk values
+    take sample
+
+    scaled.push(divide(sample, divisor))
+  back scaled
+
+task build-climate-parameters-for-sketch, mark private
+  take sketch, like world-sketch
+  like climate-parameters
+
+  firm defaults, default-climate-parameters()
+  flex minimum-latitude, -90.0
+  flex maximum-latitude, 90.0
+  case is-below(sketch.world-height-kilometers, 8000.0)
+    flex half-span, divide(sketch.world-height-kilometers, 40.0)
+    case is-below(half-span, 4.0)
+      save half-span, 4.0
+    case is-above(half-span, 12.0)
+      save half-span, 12.0
+    save minimum-latitude, subtract(44.0, half-span)
+    save maximum-latitude, add(44.0, half-span)
+  back
+    make climate-parameters
+      bind equator-temperature-celsius, defaults.equator-temperature-celsius
+      bind pole-temperature-celsius, defaults.pole-temperature-celsius
+      bind lapse-rate-celsius-per-kilometer, defaults.lapse-rate-celsius-per-kilometer
+      bind moisture-pickup-rate, defaults.moisture-pickup-rate
+      bind orographic-condensation-rate, defaults.orographic-condensation-rate
+      bind rain-shadow-decay-rate, defaults.rain-shadow-decay-rate
+      bind minimum-latitude-degrees, minimum-latitude
+      bind maximum-latitude-degrees, maximum-latitude
+      bind sea-level-meters, sketch.planet.mean-sea-level-meters
+
+task check-elevation-list-finite, mark private
+  take values, like list float
+  like boolean
+
+  walk values
+    take sample
+
+    case not(is-finite(sample))
+      back false
+  back true
+
+task is-settlement-well-spaced, mark private
+  take existing, like list settlement-site
+  take candidate-x, like number
+  take candidate-y, like number
+  like boolean
+
+  walk existing
+    take site
+
+    firm delta-x, subtract(candidate-x, site.grid-x)
+    firm delta-y, subtract(candidate-y, site.grid-y)
+    case is-below(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)), 4)
+      back false
+  back true
+
+task merge-landmark-settlements, mark private
+  take base-settlements, like list settlement-site
+  take landmarks, like list landmark-pin
+  take width, like number
+  take height, like number
+  take elevation-meters, like list float
+  take maximum-settlements, like number
+  like list settlement-site
+
+  flex merged, like list settlement-site
+    make list
+  walk base-settlements
+    take site
+
+    case is-below(merged.length, maximum-settlements)
+      merged.push(site)
+  case or(is-below(width, 3), is-below(height, 3))
+    back merged
+  firm maximum-column, subtract(width, 2)
+  firm maximum-row, subtract(height, 2)
+  walk landmarks
+    take landmark
+
+    case is-below(merged.length, maximum-settlements)
+      flex mapped-kind, ''
+      sift landmark.kind
+        case 'city'
+        case 'port'
+          save mapped-kind, 'harbor'
+        case 'fortress'
+          save mapped-kind, 'pass'
+      case is-present(mapped-kind)
+        firm grid-x, at-most-number(at-least-number(to-number(round-down(multiply(landmark.x, to-decimal(width)))), 1), maximum-column)
+        firm grid-y, at-most-number(at-least-number(to-number(round-down(multiply(landmark.y, to-decimal(height)))), 1), maximum-row)
+        firm spaced
+          is-settlement-well-spaced
+            bind existing, merged
+            bind candidate-x, grid-x
+            bind candidate-y, grid-y
+        case spaced
+          merged.push
+            make settlement-site
+              bind name, landmark.name
+              bind kind, mapped-kind
+              bind grid-x
+              bind grid-y
+              bind elevation-meters, elevation-meters.get(add(multiply(grid-y, width), grid-x))
+              bind suitability-score, 50.0
+  back merged
+
+task encode-world-rack-archive, mark private
+  take sketch, like world-sketch
+  take tile-grid-x, like number
+  take tile-grid-y, like number
+  take revision, like number
+  take elevation-meters, like list float
+  take climate, like climate-grid
+  take hydrology, like hydrology-grid
+  like bytes
+
+  firm width, climate.width
+  firm height, climate.height
+  flex entries, like list rack-entry-input
+    make list
+  flex tile-y, 0
+  walk case, is-below(tile-y, tile-grid-y)
+    firm start-row, to-number(round-down(divide(to-decimal(multiply(tile-y, height)), to-decimal(tile-grid-y))))
+    firm end-row, to-number(round-down(divide(to-decimal(multiply(add(tile-y, 1), height)), to-decimal(tile-grid-y))))
+    flex tile-x, 0
+    walk case, is-below(tile-x, tile-grid-x)
+      firm start-column, to-number(round-down(divide(to-decimal(multiply(tile-x, width)), to-decimal(tile-grid-x))))
+      firm end-column, to-number(round-down(divide(to-decimal(multiply(add(tile-x, 1), width)), to-decimal(tile-grid-x))))
+      flex cell-count, 0
+      flex elevation-sum, 0.0
+      flex temperature-sum, 0.0
+      flex precipitation-sum, 0.0
+      flex peak-river-width, 0.0
+      flex row, start-row
+      walk case, is-below(row, end-row)
+        flex column, start-column
+        walk case, is-below(column, end-column)
+          firm flat-index, add(multiply(row, width), column)
+          save elevation-sum, add(elevation-sum, elevation-meters.get(flat-index))
+          save temperature-sum, add(temperature-sum, climate.mean-temperature-celsius.get(flat-index))
+          save precipitation-sum, add(precipitation-sum, climate.annual-precipitation-millimeters.get(flat-index))
+          firm river-width, hydrology.river-width-meters.get(flat-index)
+          case is-above(river-width, peak-river-width)
+            save peak-river-width, river-width
+          save cell-count, add(cell-count, 1)
+          save column, add(column, 1)
+        save row, add(row, 1)
+      flex divisor, to-decimal(cell-count)
+      case is-below(divisor, 1.0)
+        save divisor, 1.0
+      firm tile-record
+        make compiled-tile-wire-record
+          bind tile-x
+          bind tile-y
+          bind cell-count
+          bind revision
+          bind mean-elevation-encoded, encode-u32-metric(multiply(divide(elevation-sum, divisor), 1000.0), 20000000.0)
+          bind mean-temperature-encoded, encode-u32-metric(multiply(divide(temperature-sum, divisor), 1000.0), 100000.0)
+          bind mean-precipitation-millimeters, encode-u32-metric(divide(precipitation-sum, divisor), 0.0)
+          bind peak-river-width-millimeters, encode-u32-metric(multiply(peak-river-width, 1000.0), 0.0)
+      entries.push
+        make rack-entry-input
+          bind key, encode-be-key-8(make-word-64(tile-y, tile-x))
+          bind secondary-key, word-64-from-number(revision)
+          bind level, 0
+          bind payload-kind, 0
+          bind tombstone, false
+          bind has-checksum, true
+          bind is-key-run, false
+          bind user-flags, 0
+          bind error-or-metadata, cell-count
+          bind payload, lace world-tile-payload-bytes(tile-record)
+      save tile-x, add(tile-x, 1)
+    save tile-y, add(tile-y, 1)
+
+  firm zero-word, make-word-64(0, 0)
+  firm spatial-metadata
+    serialize-rack-spatial-domain-metadata
+      bind epoch-seconds, 1
+      bind tile-extent-code, 21
+      bind maximum-level, 23
+      bind coordinate-reference-system, 4326
+  firm world-seed-word, word-64-from-number(sketch.seed)
+  firm schema-hash, compute-xxh64(from-text('cluesurf.world.compiled-rack.v1'))
+  firm lineage-word, compute-xxh64(encode-be-key-8(world-seed-word))
+  firm rack-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 1
+      bind key-bytes, 8
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, true
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, true
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 64
+      bind target-internal-entries, 64
+      bind generator-version, 1
+      bind world-seed, world-seed-word
+      bind schema-hash
+      bind compacted-through-sequence, zero-word
+      bind zstd-dictionary-identifier, zero-word
+      bind domain-metadata, spatial-metadata
+      bind lineage-root-xxh64, lineage-word
+  firm encoded, encode-rack(entries, rack-options)
+  case encoded.valid
+    back encoded.data
+  back allocate(0)
+
+task encode-world-roll-archive, mark private
+  take sketch, like world-sketch
+  take dag, like world-delta-dag
+  like bytes
+
+  firm records, encode-hero-deltas-to-roll-records(dag)
+  flex batches, like list roll-frame-batch
+    make list
+  flex has-batches, false
+  case is-above(records.length, 0)
+    batches.push(make-roll-frame-batch(records))
+    save has-batches, true
+  firm world-seed-word, word-64-from-number(sketch.seed)
+  firm schema-hash, compute-xxh64(from-text('cluesurf.world.compiled-rack.v1'))
+  firm lineage-word, compute-xxh64(encode-be-key-8(world-seed-word))
+  firm stream-flags
+    make roll-stream-flags
+      bind hash-chained, true
+      bind has-lineage-root, true
+      bind canonical, false
+      bind has-segment-index, has-batches
+  firm base-header
+    make-roll-stream-header
+      bind flags, stream-flags
+      bind key-kind, 1
+      bind key-bytes, 8
+      bind segment-index, 0
+      bind lineage-root-xxh64, lineage-word
+      bind start-sequence, make-word-64(0, 1)
+      bind schema-hash
+      bind created-epoch-nanoseconds, make-word-64(0, 0)
+      bind previous-segment-tail-xxh64, make-word-64(0, 0)
+  firm built
+    build-roll-segment
+      bind base-header
+      bind frame-batches, batches
+      bind options, default-roll-frame-write-options()
+      bind finalize-with-segment-index, has-batches
+  case built.valid
+    back built.segment-bytes
+  back allocate(0)
+
+task compile-world-with-dag, mark private
+  take sketch, like world-sketch
+  take options, like world-compile-options
+  take dag, like world-delta-dag
+  take next-revision, like number
+  like compiled-world-result
+
+  # Stage 1-2: Rasterize 2D sketch constraints and synthesize tectonic terrain.
+  firm constraints, rasterize-sketch-constraints(sketch)
+  firm width, constraints.width
+  firm height, constraints.height
+  firm sea-level, sketch.planet.mean-sea-level-meters
+  firm base-tectonics, default-tectonic-parameters(sketch.seed)
+  firm tectonic-params
+    make tectonic-parameters
+      bind seed, base-tectonics.seed
+      bind crustal-uplift-scale-meters, base-tectonics.crustal-uplift-scale-meters
+      bind shelf-depth-meters, base-tectonics.shelf-depth-meters
+      bind abyssal-depth-meters, base-tectonics.abyssal-depth-meters
+      bind fault-fold-amplitude, base-tectonics.fault-fold-amplitude
+      bind volcanic-cone-height-meters, base-tectonics.volcanic-cone-height-meters
+      bind geological-age-factor, base-tectonics.geological-age-factor
+      bind gravity-meters-per-second-squared, sketch.planet.surface-gravity-meters-per-second-squared
+  firm normalized-ridge, scale-float-list(constraints.ridge-uplift, tectonic-params.crustal-uplift-scale-meters)
+  firm tectonics
+    synthesize-tectonic-terrain
+      bind width
+      bind height
+      bind land-mask, constraints.land-mask
+      bind coast-signed-distance, constraints.coast-signed-distance
+      bind ridge-uplift, normalized-ridge
+      bind volcanic-mask, constraints.volcanic-mask
+      bind parameters, tectonic-params
+
+  # Stage 3-4: Initial climate -> coupled erosion -> hero Delta overlay -> final climate.
+  firm climate-params, build-climate-parameters-for-sketch(sketch)
+  firm initial-climate
+    solve-world-climate
+      bind width
+      bind height
+      bind elevation-meters, tectonics.elevation-meters
+      bind planet, sketch.planet
+      bind parameters, climate-params
+  firm rainfall-meters, scale-float-list(initial-climate.annual-precipitation-millimeters, 1000.0)
+  flex cell-size-meters, divide(multiply(sketch.world-width-kilometers, 1000.0), to-decimal(width))
+  case is-below(cell-size-meters, 1.0)
+    save cell-size-meters, 1.0
+  firm base-erosion, default-erosion-parameters(cell-size-meters)
+  firm erosion-params
+    make erosion-parameters
+      bind iterations, at-most-number(at-least-number(options.erosion-iterations, 0), 512)
+      bind cell-size-meters, base-erosion.cell-size-meters
+      bind timestep-years, base-erosion.timestep-years
+      bind stream-power-k, base-erosion.stream-power-k
+      bind thermal-talus-angle-degrees, base-erosion.thermal-talus-angle-degrees
+      bind thermal-rate, base-erosion.thermal-rate
+      bind glacial-snowline-meters, base-erosion.glacial-snowline-meters
+      bind glacial-erosion-rate, base-erosion.glacial-erosion-rate
+      bind sediment-deposition-rate, base-erosion.sediment-deposition-rate
+      bind sea-level-meters, sea-level
+  firm raw-erosion
+    run-coupled-erosion
+      bind width
+      bind height
+      bind elevation-meters, tectonics.elevation-meters
+      bind bedrock-hardness, tectonics.bedrock-hardness
+      bind rainfall-meters-per-year, rainfall-meters
+      bind parameters, erosion-params
+  firm final-elevation
+    apply-hero-deltas-to-heightfield
+      bind dag
+      bind heights, raw-erosion.elevation-meters
+      bind width
+      bind height
+  firm erosion
+    make erosion-result
+      bind width, raw-erosion.width
+      bind height, raw-erosion.height
+      bind elevation-meters, final-elevation
+      bind sediment-depth-meters, raw-erosion.sediment-depth-meters
+      bind glacial-carve-depth-meters, raw-erosion.glacial-carve-depth-meters
+      bind iterations-completed, raw-erosion.iterations-completed
+      bind total-eroded-volume-cubic-meters, raw-erosion.total-eroded-volume-cubic-meters
+      bind stable, and(raw-erosion.stable, check-elevation-list-finite(final-elevation))
+  firm climate
+    solve-world-climate
+      bind width
+      bind height
+      bind elevation-meters, final-elevation
+      bind planet, sketch.planet
+      bind parameters, climate-params
+
+  # Stage 5-7: Monotonic hydrology, 3D non-heightfield features, settlements, and A* road.
+  firm hydrology
+    solve-monotonic-hydrology
+      bind width
+      bind height
+      bind elevation-meters, final-elevation
+      bind annual-precipitation-millimeters, climate.annual-precipitation-millimeters
+      bind sea-level-meters, sea-level
+      bind cell-size-meters
+  firm features-3d
+    detect-three-dimensional-features
+      bind width
+      bind height
+      bind elevation-meters, final-elevation
+      bind flow-accumulation, hydrology.flow-accumulation
+      bind bedrock-hardness, tectonics.bedrock-hardness
+      bind sea-level-meters, sea-level
+      bind allow-floating-islands, options.allow-floating-islands
+  firm maximum-settlements, at-most-number(at-least-number(options.maximum-settlements, 0), 64)
+  firm geomorph-settlements
+    site-settlements-and-roads
+      bind width
+      bind height
+      bind elevation-meters, final-elevation
+      bind hydrology
+      bind sea-level-meters, sea-level
+      bind maximum-settlements
+  firm settlements
+    merge-landmark-settlements
+      bind base-settlements, geomorph-settlements
+      bind landmarks, sketch.landmarks
+      bind width
+      bind height
+      bind elevation-meters, final-elevation
+      bind maximum-settlements
+  flex roads, like list road-segment
+    make list
+  case is-minimum(settlements.length, 2)
+    firm first-site, settlements.get(0)
+    firm second-site, settlements.get(1)
+    save roads
+      route-least-cost-road
+        bind width
+        bind height
+        bind elevation-meters, final-elevation
+        bind hydrology
+        bind start-x, first-site.grid-x
+        bind start-y, first-site.grid-y
+        bind goal-x, second-site.grid-x
+        bind goal-y, second-site.grid-y
+
+  # Stage 8-9: Clear dirty DAG tiles and pack canonical `.rack` + `.roll` archives.
+  firm dirty-nodes, collect-dirty-tiles(dag)
+  walk dirty-nodes
+    take dirty-node
+
+    mark-tile-clean
+      bind dag
+      bind tile-x, dirty-node.tile-x
+      bind tile-y, dirty-node.tile-y
+
+  flex rack-bytes, allocate(0)
+  flex roll-bytes, allocate(0)
+  case options.encode-archive
+    save rack-bytes
+      encode-world-rack-archive
+        bind sketch
+        bind tile-grid-x, dag.grid-tiles-x
+        bind tile-grid-y, dag.grid-tiles-y
+        bind revision, next-revision
+        bind elevation-meters, final-elevation
+        bind climate
+        bind hydrology
+    save roll-bytes, encode-world-roll-archive(sketch, dag)
+
+  back
+    make compiled-world-result
+      bind world-name, sketch.world-name
+      bind width
+      bind height
+      bind constraints
+      bind tectonics
+      bind erosion
+      bind climate
+      bind hydrology
+      bind features-3d
+      bind settlements
+      bind roads
+      bind dag
+      bind rack-bytes
+      bind roll-bytes
+      bind uphill-river-count, hydrology.uphill-edge-count
+      bind stable, erosion.stable
+      bind compile-revision, next-revision
+
+# Compile a 2D `world-sketch` through all 9 physical, ecological, and archive stages.
+task compile-world-from-sketch
+  take sketch, like world-sketch
+  take options, like world-compile-options
+  like compiled-world-result
+
+  firm safe-tiles-x, at-most-number(at-least-number(options.tile-grid-x, 1), 64)
+  firm safe-tiles-y, at-most-number(at-least-number(options.tile-grid-y, 1), 64)
+  firm dag, make-world-delta-dag(safe-tiles-x, safe-tiles-y)
+  invalidate-world-region
+    bind dag
+    bind min-tile-x, 0
+    bind max-tile-x, subtract(safe-tiles-x, 1)
+    bind min-tile-y, 0
+    bind max-tile-y, subtract(safe-tiles-y, 1)
+    bind origin-stage, make stage-sketch
+  back
+    compile-world-with-dag
+      bind sketch
+      bind options
+      bind dag
+      bind next-revision, 1
+
+task has-floating-island-feature, mark private
+  take features, like list three-dimensional-feature
+  like boolean
+
+  walk features
+    take feature
+
+    case is-equal(feature.kind, 'floating-island')
+      back true
+  back false
+
+# Invalidate affected tiles, preserve hero Delta patches, and recompile cleanly.
+task recompile-dirty-world-region
+  take previous, like compiled-world-result
+  take sketch, like world-sketch
+  take min-tile-x, like number
+  take max-tile-x, like number
+  take min-tile-y, like number
+  take max-tile-y, like number
+  take origin-stage, like world-stage-kind
+  like compiled-world-result
+
+  invalidate-world-region
+    bind dag, previous.dag
+    bind min-tile-x
+    bind max-tile-x
+    bind min-tile-y
+    bind max-tile-y
+    bind origin-stage
+  flex iteration-count, previous.erosion.iterations-completed
+  case is-maximum(iteration-count, 0)
+    save iteration-count, 16
+  firm inferred-options
+    make world-compile-options
+      bind erosion-iterations, iteration-count
+      bind allow-floating-islands, has-floating-island-feature(previous.features-3d)
+      bind maximum-settlements, at-least-number(previous.settlements.length, 6)
+      bind tile-grid-x, previous.dag.grid-tiles-x
+      bind tile-grid-y, previous.dag.grid-tiles-y
+      bind encode-archive, is-above(bytes-length(previous.rack-bytes), 0)
+  back
+    compile-world-with-dag
+      bind sketch
+      bind options, inferred-options
+      bind dag, previous.dag
+      bind next-revision, add(previous.compile-revision, 1)

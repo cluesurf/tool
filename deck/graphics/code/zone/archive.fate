@@ -1,0 +1,415 @@
+# Pure-Term Canonical `.zone` Binary Archive Codec via `@fate/base/lace/bytes`.
+# One portable, HTTP Range-streamable binary envelope (PMTiles + 3D Tiles
+# Implicit Tiling + W = G(S, V) + Delta) serving Browser WebGPU, Desktop
+# Metal/Vulkan, and Cinematic Path Tracing from the exact same world data:
+#   - 48-byte fixed little-endian header (magic `ZONE` from term-list-4.csv,
+#     version 1, Earth micrometer addressing params, root seed, generator
+#     version, directory and edit-delta section offsets)
+#   - Hilbert-sorted 36-byte fixed-stride Region Directory (enables O(log N)
+#     binary search + single coalesced HTTP `Range` request per neighborhood!)
+#   - Contiguous region payload blocks (inner payloads stay standard open
+#     formats: glTF/meshoptimizer, KTX2/Basis, VDB, or procedural descriptors)
+#   - Sparse persistent Edit-Delta log (`W = G(S, V) + Delta`)
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+
+load @fate/base/bytes
+  find byte-at
+  find bytes
+  find length, name bytes-length
+  find slice, name bytes-slice
+
+load @fate/base/lace/bytes
+  find finish-bytes
+  find make-byte-sink
+  find write-bytes
+  find write-u16-le
+  find write-u32-le
+  find write-u8
+
+load @fate/base/list
+  find list
+
+load ./address
+  find make-region-key
+  find region-key
+  find region-key-compare
+
+# Sparse persistent modification record (`Delta` in `W = G(S, V) + Delta`).
+form world-edit-kind
+  case edit-remove
+  case edit-place
+  case edit-carve
+  case edit-plant
+  case edit-modify
+
+form world-edit-record
+  link kind, like world-edit-kind
+  link region, like region-key
+  link local-x, like number
+  link local-y, like number
+  link local-z, like number
+  link object-seed, like number
+  link payload, like bytes
+
+# Input region block to pack into a `.world` archive (automatically sorted
+# by Hilbert key during encoding for optimal HTTP byte-range locality).
+form world-region-block
+  link morton-key, like region-key
+  link hilbert-key, like region-key
+  link level, like number
+  link occupancy-mask, like number
+  link flags, like number
+  link geometric-error-micrometers, like number
+  link payload, like bytes
+
+# Decoded 36-byte Region Directory entry stored inside a `.world` archive.
+form world-directory-entry
+  link hilbert-key, like region-key
+  link morton-key, like region-key
+  link level, like number
+  link occupancy-mask, like number
+  link flags, like number
+  link payload-offset, like number
+  link payload-length, like number
+  link geometric-error-micrometers, like number
+
+# Decoded 48-byte `.world` archive header.
+form world-archive-header
+  link format-version, like number
+  link flags, like number
+  link micrometers-per-unit, like number
+  link region-axis-bits, like number
+  link local-axis-bits, like number
+  link world-seed-high, like number
+  link world-seed-low, like number
+  link generator-version, like number
+  link directory-offset, like number
+  link directory-count, like number
+  link edit-delta-offset, like number
+  link edit-delta-count, like number
+
+# Complete in-memory specification of a `.world` archive to serialize.
+form world-archive-document
+  link world-seed-high, like number
+  link world-seed-low, like number
+  link generator-version, like number
+  link regions, like list, like world-region-block
+  link edits, like list, like world-edit-record
+
+task edit-kind-code, mark private
+  take kind, like world-edit-kind
+  like number
+
+  sift kind
+    case edit-remove
+      back 1
+    case edit-place
+      back 2
+    case edit-carve
+      back 3
+    case edit-plant
+      back 4
+    case edit-modify
+      back 5
+
+task edit-kind-from-code, mark private
+  take code, like number
+  like world-edit-kind
+
+  case is-equal(code, 1)
+    back make edit-remove
+
+  case is-equal(code, 2)
+    back make edit-place
+
+  case is-equal(code, 3)
+    back make edit-carve
+
+  case is-equal(code, 4)
+    back make edit-plant
+
+  back make edit-modify
+
+task read-u8, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  sift byte-at(data, offset)
+    case some
+      take value
+      back value
+    case none
+      back 0
+
+task read-u16-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm b0, read-u8(data, offset)
+  firm b1, read-u8(data, add(offset, 1))
+
+  back bitwise-or(b0, shift-left(b1, 8))
+
+task read-u32-le, mark private
+  take data, like bytes
+  take offset, like number
+  like number
+
+  firm b0, read-u8(data, offset)
+  firm b1, read-u8(data, add(offset, 1))
+  firm b2, read-u8(data, add(offset, 2))
+  firm b3, read-u8(data, add(offset, 3))
+  firm low16, bitwise-or(b0, shift-left(b1, 8))
+  firm high16, bitwise-or(b2, shift-left(b3, 8))
+
+  back add(low16, multiply(high16, 65536))
+
+# Encode a complete `.world` binary archive using `@fate/base/lace/bytes`.
+# Regions are automatically sorted in ascending 3D Hilbert key order so
+# physically neighboring 3D regions occupy contiguous byte offsets.
+task encode-world-archive
+  take document, like world-archive-document
+  like bytes
+
+  # Sort regions by ascending 3D Hilbert curve key for maximum disk/HTTP locality
+  flex sorted, make list
+
+  walk document.regions
+    take region
+
+    sorted.push(region)
+
+  flex i, 1
+
+  walk case, is-below(i, sorted.length)
+    firm current, sorted.get(i)
+    flex j, subtract(i, 1)
+
+    walk case, and(is-minimum(j, 0), is-above(region-key-compare(sorted.get(j).hilbert-key, current.hilbert-key), 0))
+      sorted.set(add(j, 1), sorted.get(j))
+      save j, subtract(j, 1)
+
+    sorted.set(add(j, 1), current)
+    save i, add(i, 1)
+
+  # Exact section layout math:
+  #   Header:          48 bytes  [0 .. 47]
+  #   Directory:       36 * N    [48 .. 48 + 36*N - 1]
+  #   Region Payloads: sum(len)  [payload-base .. edit-delta-offset - 1]
+  #   Edit-Delta Log:  variable  [edit-delta-offset .. EOF]
+  firm header-size, 48
+  firm directory-entry-size, 36
+  firm directory-offset, header-size
+  firm directory-count, sorted.length
+  firm payload-base, add(directory-offset, multiply(directory-count, directory-entry-size))
+
+  flex payload-cursor, payload-base
+  flex payload-offsets, make list
+
+  walk sorted
+    take region
+
+    payload-offsets.push(payload-cursor)
+    save payload-cursor, add(payload-cursor, bytes-length(region.payload))
+
+  firm edit-delta-offset, payload-cursor
+  firm edit-delta-count, document.edits.length
+  firm sink, make-byte-sink()
+
+  # 1. Fixed 48-byte little-endian Header (magic `ZONE` = 0x5A 0x4F 0x4E 0x45, from term-list-4.csv)
+  write-u8(sink, 90)
+  write-u8(sink, 79)
+  write-u8(sink, 78)
+  write-u8(sink, 69)
+  write-u16-le(sink, 1)
+  write-u16-le(sink, 0)
+  write-u32-le(sink, 1)
+  write-u16-le(sink, 21)
+  write-u16-le(sink, 23)
+  write-u32-le(sink, document.world-seed-high)
+  write-u32-le(sink, document.world-seed-low)
+  write-u32-le(sink, document.generator-version)
+  write-u32-le(sink, directory-offset)
+  write-u32-le(sink, directory-count)
+  write-u32-le(sink, edit-delta-offset)
+  write-u32-le(sink, edit-delta-count)
+  write-u32-le(sink, 0)
+
+  # 2. Hilbert-sorted 36-byte fixed-stride Region Directory
+  flex idx, 0
+
+  walk sorted
+    take region
+
+    firm off, payload-offsets.get(idx)
+    firm len, bytes-length(region.payload)
+
+    write-u32-le(sink, region.hilbert-key.high)
+    write-u32-le(sink, region.hilbert-key.low)
+    write-u32-le(sink, region.morton-key.high)
+    write-u32-le(sink, region.morton-key.low)
+    write-u8(sink, region.level)
+    write-u8(sink, region.occupancy-mask)
+    write-u16-le(sink, region.flags)
+    write-u32-le(sink, off)
+    write-u32-le(sink, len)
+    write-u32-le(sink, region.geometric-error-micrometers)
+    write-u32-le(sink, 0)
+    save idx, add(idx, 1)
+
+  # 3. Contiguous Hilbert-clustered Region Payload Blocks
+  walk sorted
+    take region
+
+    write-bytes(sink, region.payload)
+
+  # 4. Sparse Persistent Edit-Delta Log (`W = G(S, V) + Delta`)
+  walk document.edits
+    take edit
+
+    write-u8(sink, edit-kind-code(edit.kind))
+    write-u8(sink, 0)
+    write-u16-le(sink, 0)
+    write-u32-le(sink, edit.region.high)
+    write-u32-le(sink, edit.region.low)
+    write-u32-le(sink, edit.local-x)
+    write-u32-le(sink, edit.local-y)
+    write-u32-le(sink, edit.local-z)
+    write-u32-le(sink, edit.object-seed)
+    write-u32-le(sink, bytes-length(edit.payload))
+    write-bytes(sink, edit.payload)
+
+  back finish-bytes(sink)
+
+# Verify magic bytes (`ZONE` = 90, 79, 78, 69) and decode the 48-byte `.zone` archive header.
+task is-valid-world-archive
+  take data, like bytes
+  like boolean
+
+  case is-below(bytes-length(data), 48)
+    back false
+
+  back and(and(is-equal(read-u8(data, 0), 90), is-equal(read-u8(data, 1), 79)), and(is-equal(read-u8(data, 2), 78), is-equal(read-u8(data, 3), 69)))
+
+task decode-world-archive-header
+  take data, like bytes
+  like world-archive-header
+
+  back
+    make world-archive-header
+      bind format-version, read-u16-le(data, 4)
+      bind flags, read-u16-le(data, 6)
+      bind micrometers-per-unit, read-u32-le(data, 8)
+      bind region-axis-bits, read-u16-le(data, 12)
+      bind local-axis-bits, read-u16-le(data, 14)
+      bind world-seed-high, read-u32-le(data, 16)
+      bind world-seed-low, read-u32-le(data, 20)
+      bind generator-version, read-u32-le(data, 24)
+      bind directory-offset, read-u32-le(data, 28)
+      bind directory-count, read-u32-le(data, 32)
+      bind edit-delta-offset, read-u32-le(data, 36)
+      bind edit-delta-count, read-u32-le(data, 40)
+
+# Decode the Hilbert-sorted Region Directory table from a `.world` archive.
+task decode-region-directory
+  take data, like bytes
+  like list, like world-directory-entry
+
+  firm header, decode-world-archive-header(data)
+  flex entries, make list
+  flex idx, 0
+
+  walk case, is-below(idx, header.directory-count)
+    firm base, add(header.directory-offset, multiply(idx, 36))
+    firm h-key, make-region-key(read-u32-le(data, base), read-u32-le(data, add(base, 4)))
+    firm m-key, make-region-key(read-u32-le(data, add(base, 8)), read-u32-le(data, add(base, 12)))
+
+    entries.push
+      make world-directory-entry
+        bind hilbert-key, h-key
+        bind morton-key, m-key
+        bind level, read-u8(data, add(base, 16))
+        bind occupancy-mask, read-u8(data, add(base, 17))
+        bind flags, read-u16-le(data, add(base, 18))
+        bind payload-offset, read-u32-le(data, add(base, 20))
+        bind payload-length, read-u32-le(data, add(base, 24))
+        bind geometric-error-micrometers, read-u32-le(data, add(base, 28))
+
+    save idx, add(idx, 1)
+
+  back entries
+
+# O(log N) binary search over a Hilbert-sorted Region Directory.
+task find-directory-entry-by-hilbert
+  take entries, like list, like world-directory-entry
+  take target-hilbert, like region-key
+  like number
+
+  flex low, 0
+  flex high, subtract(entries.length, 1)
+
+  walk case, is-maximum(low, high)
+    firm mid, add(low, divide(subtract(high, low), 2))
+    firm cmp, region-key-compare(entries.get(mid).hilbert-key, target-hilbert)
+
+    fork
+      case is-equal(cmp, 0)
+        back mid
+      case is-below(cmp, 0)
+        save low, add(mid, 1)
+      miss
+        save high, subtract(mid, 1)
+
+  back -1
+
+# Extract the exact zero-copy byte slice for a directory entry (equivalent to
+# an HTTP `Range: bytes=offset..(offset+length-1)` server response).
+task slice-region-payload
+  take data, like bytes
+  take entry, like world-directory-entry
+  like bytes
+
+  back bytes-slice(data, entry.payload-offset, add(entry.payload-offset, entry.payload-length))
+
+# Decode all sparse persistent edit-delta records (`W = G(S, V) + Delta`).
+task decode-world-edits
+  take data, like bytes
+  like list, like world-edit-record
+
+  firm header, decode-world-archive-header(data)
+  flex edits, make list
+  flex cursor, header.edit-delta-offset
+  flex idx, 0
+
+  walk case, is-below(idx, header.edit-delta-count)
+    firm kind-code, read-u8(data, cursor)
+    firm reg, make-region-key(read-u32-le(data, add(cursor, 4)), read-u32-le(data, add(cursor, 8)))
+    firm lx, read-u32-le(data, add(cursor, 12))
+    firm ly, read-u32-le(data, add(cursor, 16))
+    firm lz, read-u32-le(data, add(cursor, 20))
+    firm seed, read-u32-le(data, add(cursor, 24))
+    firm p-len, read-u32-le(data, add(cursor, 28))
+    firm p-start, add(cursor, 32)
+    firm payload, bytes-slice(data, p-start, add(p-start, p-len))
+
+    edits.push
+      make world-edit-record
+        bind kind, edit-kind-from-code(kind-code)
+        bind region, reg
+        bind local-x, lx
+        bind local-y, ly
+        bind local-z, lz
+        bind object-seed, seed
+        bind payload, payload
+
+    save cursor, add(p-start, p-len)
+    save idx, add(idx, 1)
+
+  back edits

@@ -1,0 +1,541 @@
+# Reusable OAuth 2.0 / 2.1 PKCE (RFC 7636) challenge/verifier generation,
+# authorization URL builder, single-use callback state store, and OAuth 2.1
+# authorization-code/token record primitives for `@tool/identity/federation`.
+#
+# Security invariants:
+# - Mandates PKCE `S256` exclusively (never `plain`).
+# - Enforces RFC 7636 verifier charset `[A-Za-z0-9\-._~]` and length `43..128`.
+# - Verifies PKCE challenges and state tokens in constant time via
+#   `@fate/base/cryptography/random` (`constant-time-equal`).
+# - Marks OAuth state and authorization codes single-use atomically to block replay.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/cryptography/digest
+  find sha256-sync
+
+load @fate/base/cryptography/random
+  find constant-time-equal
+  find fill-bytes
+
+load @fate/base/encoding/base64
+  find encode-url
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find trim
+
+load @fate/base/url/percent
+  find encode-set-urlencoded
+  find percent-encode
+
+# Supported OAuth 2.1 PKCE transformation methods (`S256` only).
+form pkce-method
+  case pkce-s256
+
+# Paired PKCE `code_verifier` and derived `code_challenge`.
+form pkce-pair
+  link code-verifier, like text
+  link code-challenge, like text
+  link method, like pkce-method
+
+# Static OAuth 2.0 / 2.1 client endpoint configuration.
+form oauth-client-configuration
+  link client-identifier, like text
+  link authorization-endpoint, like text
+  link token-endpoint, like text
+  link redirect-uri, like text
+  link scopes, like list text
+
+# Pending authorization-request state bound to a PKCE verifier and nonce.
+form oauth-state-record
+  link state, like text
+  link nonce, like text
+  link code-verifier, like text
+  link code-challenge, like text
+  link redirect-uri, like text
+  link return-path, like text
+  link created-at-seconds, like number
+  link expires-at-seconds, like number
+  link consumed, like boolean
+
+# Result of verifying and consuming an OAuth callback `state` token.
+form oauth-state-verification
+  case oauth-state-valid
+    link record, like oauth-state-record
+  case oauth-state-rejected
+    link reason, like text
+
+# Shared in-memory store for single-use OAuth callback states.
+form oauth-state-store, mark shared
+  link time-to-live-seconds, like number
+  link records, like hash text oauth-state-record
+
+# OAuth 2.1 authorization code bound to client, account, redirect URI, and PKCE challenge.
+form oauth-authorization-code-record
+  link code, like text
+  link client-identifier, like text
+  link account-identifier, like text
+  link redirect-uri, like text
+  link code-challenge, like text
+  link code-challenge-method, like text
+  link scopes, like list text
+  link issued-at-seconds, like number
+  link expires-at-seconds, like number
+  link used, like boolean
+
+# Result of verifying and redeeming an OAuth 2.1 authorization code with PKCE.
+form oauth-code-exchange-outcome
+  case oauth-code-exchanged
+    link record, like oauth-authorization-code-record
+  case oauth-code-rejected
+    link reason, like text
+
+# Shared in-memory store for single-use OAuth 2.1 authorization codes.
+form oauth-authorization-code-store, mark shared
+  link time-to-live-seconds, like number
+  link codes, like hash text oauth-authorization-code-record
+
+# OAuth 2.1 token response / storage record.
+form oauth-token-record
+  link access-token, like text
+  link token-type, like text
+    fall 'Bearer'
+  link expires-in-seconds, like number
+  link scope, like text
+  link refresh-token, like maybe text
+    fall make none
+  link id-token, like maybe text
+    fall make none
+  link issued-at-seconds, like number
+
+# Return the wire label for `method` (`'S256'`).
+task pkce-method-name
+  take method, like pkce-method
+  like text
+
+  sift method
+    case pkce-s256
+      back 'S256'
+
+# True when `code-verifier` satisfies RFC 7636 section 4.1 (`43..128` unreserved ASCII bytes).
+task is-valid-pkce-verifier
+  take code-verifier, like text
+  like boolean
+
+  firm raw, bytes-from-text(code-verifier)
+  firm total, bytes-length(raw)
+
+  case or(is-below(total, 43), is-above(total, 128))
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      byte-at-or
+        bind value, raw
+        bind index
+        bind fallback, 0
+    firm is-upper, and(is-minimum(octet, 65), is-maximum(octet, 90))
+    firm is-lower, and(is-minimum(octet, 97), is-maximum(octet, 122))
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+    firm is-unreserved
+      or
+        is-equal(octet, 45)
+        is-equal(octet, 46)
+        is-equal(octet, 95)
+        is-equal(octet, 126)
+
+    case not(or(is-upper, is-lower, is-digit, is-unreserved))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Derive the RFC 7636 S256 `code_challenge = BASE64URL(SHA256(ASCII(code_verifier)))`.
+task compute-pkce-challenge
+  take code-verifier, like text
+  like text
+
+  firm digest, sha256-sync(bytes-from-text(code-verifier))
+
+  back encode-url(digest)
+
+# Verify `code-verifier` against `expected-challenge` using constant-time comparison.
+task verify-pkce-challenge
+  take code-verifier, like text
+  take expected-challenge, like text
+  like boolean
+
+  case not(is-valid-pkce-verifier(code-verifier))
+    back false
+
+  case is-absent(expected-challenge)
+    back false
+
+  firm derived, compute-pkce-challenge(code-verifier)
+
+  back constant-time-equal(bytes-from-text(derived), bytes-from-text(expected-challenge))
+
+# Generate a fresh CSPRNG 256-bit PKCE verifier (43 base64url characters) and S256 challenge.
+task generate-pkce-pair
+  like pkce-pair
+
+  firm code-verifier, encode-url(fill-bytes(32))
+  firm code-challenge, compute-pkce-challenge(code-verifier)
+
+  back
+    make pkce-pair
+      bind code-verifier
+      bind code-challenge
+      bind method, make pkce-s256
+
+# ---- OAuth 2.0 / 2.1 Callback State Store and Authorization URL Builder ----
+
+# Create an empty `oauth-state-store` (default 600 second state TTL).
+task make-oauth-state-store
+  take time-to-live-seconds, like number
+    fall 600
+  like oauth-state-store
+
+  flex clean-ttl, time-to-live-seconds
+
+  case is-below(clean-ttl, 30)
+    save clean-ttl, 30
+
+  flex records, like hash text oauth-state-record
+    make hash
+
+  back
+    make oauth-state-store
+      bind time-to-live-seconds, clean-ttl
+      bind records
+
+# Issue and persist a single-use OAuth state + nonce + PKCE S256 record.
+task issue-oauth-state
+  take store, like oauth-state-store
+  take redirect-uri, like text
+  take return-path, like text
+  take now-seconds, like number
+  like oauth-state-record
+
+  firm state, encode-url(fill-bytes(24))
+  firm nonce, encode-url(fill-bytes(24))
+  firm pkce, generate-pkce-pair()
+  firm record
+    make oauth-state-record
+      bind state
+      bind nonce
+      bind code-verifier, pkce.code-verifier
+      bind code-challenge, pkce.code-challenge
+      bind redirect-uri, trim(redirect-uri)
+      bind return-path
+      bind created-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, store.time-to-live-seconds)
+      bind consumed, false
+
+  store.records.set(state, record)
+  back record
+
+# Percent-encode one query component with RFC 3986 / WHATWG urlencoded rules.
+task encode-query-component, mark private
+  take value, like text
+  like text
+
+  back percent-encode(value, encode-set-urlencoded)
+
+# Internal URL parameter payload passed to `oauth-authorization-url-template`.
+form oauth-authorization-url-parameters, mark private
+  link endpoint, like text
+  link separator, like text
+  link client-identifier, like text
+  link redirect-uri, like text
+  link scope-text, like text
+  link state, like text
+  link nonce, like text
+  link code-challenge, like text
+
+# Declarative `lace` formatter for OAuth 2.1 PKCE authorization URLs.
+lace oauth-authorization-url-template
+  take parameters, like oauth-authorization-url-parameters
+
+  '{parameters.endpoint}{parameters.separator}response_type=code'
+  '&client_id={parameters.client-identifier}'
+  '&redirect_uri={parameters.redirect-uri}'
+  case is-present(parameters.scope-text)
+    '&scope={parameters.scope-text}'
+  '&state={parameters.state}'
+  '&nonce={parameters.nonce}'
+  '&code_challenge={parameters.code-challenge}'
+  '&code_challenge_method=S256'
+
+# Build a complete RFC 6749 + RFC 7636 authorization URL carrying `state`,
+# `nonce`, `code_challenge`, and `code_challenge_method=S256`.
+task build-oauth-authorization-url
+  take configuration, like oauth-client-configuration
+  take state-record, like oauth-state-record
+  like text
+
+  firm endpoint, trim(configuration.authorization-endpoint)
+  flex separator, '?'
+
+  case contains(endpoint, '?')
+    save separator, '&'
+
+  firm joined-scopes, join(configuration.scopes, ' ')
+  firm parameters
+    make oauth-authorization-url-parameters
+      bind endpoint
+      bind separator
+      bind client-identifier, encode-query-component(configuration.client-identifier)
+      bind redirect-uri, encode-query-component(configuration.redirect-uri)
+      bind scope-text, encode-query-component(joined-scopes)
+      bind state, encode-query-component(state-record.state)
+      bind nonce, encode-query-component(state-record.nonce)
+      bind code-challenge, encode-query-component(state-record.code-challenge)
+
+  back lace oauth-authorization-url-template(parameters)
+
+# Verify an OAuth callback `state` and atomically mark it consumed (single-use).
+task verify-and-consume-oauth-state
+  take store, like oauth-state-store
+  take state, like text
+  take expected-redirect-uri, like text
+  take now-seconds, like number
+  like oauth-state-verification
+
+  firm clean-state, trim(state)
+
+  case is-absent(clean-state)
+    back
+      make oauth-state-rejected
+        bind reason, 'missing-state'
+
+  case not(store.records.has(clean-state))
+    back
+      make oauth-state-rejected
+        bind reason, 'unknown-state'
+
+  firm existing, store.records.get(clean-state)
+
+  case existing.consumed
+    back
+      make oauth-state-rejected
+        bind reason, 'already-consumed'
+
+  case is-above(now-seconds, existing.expires-at-seconds)
+    store.records.remove(clean-state)
+    back
+      make oauth-state-rejected
+        bind reason, 'state-expired'
+
+  firm clean-redirect, trim(expected-redirect-uri)
+
+  case is-unequal(existing.redirect-uri, clean-redirect)
+    back
+      make oauth-state-rejected
+        bind reason, 'redirect-uri-mismatch'
+
+  firm consumed-record
+    make oauth-state-record
+      bind state, existing.state
+      bind nonce, existing.nonce
+      bind code-verifier, existing.code-verifier
+      bind code-challenge, existing.code-challenge
+      bind redirect-uri, existing.redirect-uri
+      bind return-path, existing.return-path
+      bind created-at-seconds, existing.created-at-seconds
+      bind expires-at-seconds, existing.expires-at-seconds
+      bind consumed, true
+
+  store.records.set(clean-state, consumed-record)
+  back
+    make oauth-state-valid
+      bind record, consumed-record
+
+# Evict expired or already-consumed state entries from `store`.
+task evict-expired-oauth-states
+  take store, like oauth-state-store
+  take now-seconds, like number
+  like number
+
+  firm all-keys, keys(store.records)
+  flex evicted, 0
+
+  walk all-keys
+    take key
+
+    case store.records.has(key)
+      firm entry, store.records.get(key)
+
+      case or(entry.consumed, is-above(now-seconds, entry.expires-at-seconds))
+        store.records.remove(key)
+        save evicted, add(evicted, 1)
+
+  back evicted
+
+# ---- OAuth 2.1 Authorization Code Store and Token Record Helpers ----
+
+# Create an empty single-use OAuth 2.1 authorization-code store (default 120s TTL).
+task make-oauth-authorization-code-store
+  take time-to-live-seconds, like number
+    fall 120
+  like oauth-authorization-code-store
+
+  flex clean-ttl, time-to-live-seconds
+
+  case is-below(clean-ttl, 10)
+    save clean-ttl, 10
+
+  flex codes, like hash text oauth-authorization-code-record
+    make hash
+
+  back
+    make oauth-authorization-code-store
+      bind time-to-live-seconds, clean-ttl
+      bind codes
+
+# Issue a single-use OAuth 2.1 authorization code bound to a PKCE S256 challenge.
+task issue-oauth-authorization-code
+  take store, like oauth-authorization-code-store
+  take client-identifier, like text
+  take account-identifier, like text
+  take redirect-uri, like text
+  take code-challenge, like text
+  take scopes, like list text
+  take now-seconds, like number
+  like oauth-authorization-code-record
+
+  firm code, encode-url(fill-bytes(32))
+  firm record
+    make oauth-authorization-code-record
+      bind code
+      bind client-identifier
+      bind account-identifier
+      bind redirect-uri, trim(redirect-uri)
+      bind code-challenge, trim(code-challenge)
+      bind code-challenge-method, 'S256'
+      bind scopes
+      bind issued-at-seconds, now-seconds
+      bind expires-at-seconds, add(now-seconds, store.time-to-live-seconds)
+      bind used, false
+
+  store.codes.set(code, record)
+  back record
+
+# Verify and atomically redeem an OAuth 2.1 authorization code with PKCE S256.
+task exchange-oauth-authorization-code
+  take store, like oauth-authorization-code-store
+  take code, like text
+  take client-identifier, like text
+  take redirect-uri, like text
+  take code-verifier, like text
+  take now-seconds, like number
+  like oauth-code-exchange-outcome
+
+  firm clean-code, trim(code)
+
+  case is-absent(clean-code)
+    back
+      make oauth-code-rejected
+        bind reason, 'missing-code'
+
+  case not(store.codes.has(clean-code))
+    back
+      make oauth-code-rejected
+        bind reason, 'unknown-code'
+
+  firm existing, store.codes.get(clean-code)
+
+  case existing.used
+    back
+      make oauth-code-rejected
+        bind reason, 'code-already-used'
+
+  case is-above(now-seconds, existing.expires-at-seconds)
+    store.codes.remove(clean-code)
+    back
+      make oauth-code-rejected
+        bind reason, 'code-expired'
+
+  case is-unequal(existing.client-identifier, client-identifier)
+    back
+      make oauth-code-rejected
+        bind reason, 'client-mismatch'
+
+  case is-unequal(existing.redirect-uri, trim(redirect-uri))
+    back
+      make oauth-code-rejected
+        bind reason, 'redirect-uri-mismatch'
+
+  case not(verify-pkce-challenge(code-verifier, existing.code-challenge))
+    back
+      make oauth-code-rejected
+        bind reason, 'pkce-verification-failed'
+
+  firm redeemed
+    make oauth-authorization-code-record
+      bind code, existing.code
+      bind client-identifier, existing.client-identifier
+      bind account-identifier, existing.account-identifier
+      bind redirect-uri, existing.redirect-uri
+      bind code-challenge, existing.code-challenge
+      bind code-challenge-method, existing.code-challenge-method
+      bind scopes, existing.scopes
+      bind issued-at-seconds, existing.issued-at-seconds
+      bind expires-at-seconds, existing.expires-at-seconds
+      bind used, true
+
+  store.codes.set(clean-code, redeemed)
+  back
+    make oauth-code-exchanged
+      bind record, redeemed
+
+# Construct a typed OAuth 2.1 Bearer `oauth-token-record`.
+task make-oauth-token-record
+  take access-token, like text
+  take expires-in-seconds, like number
+  take scope, like text
+  take refresh-token, like maybe text
+  take id-token, like maybe text
+  take issued-at-seconds, like number
+  like oauth-token-record
+
+  back
+    make oauth-token-record
+      bind access-token
+      bind token-type, 'Bearer'
+      bind expires-in-seconds
+      bind scope
+      bind refresh-token
+      bind id-token
+      bind issued-at-seconds
+
+# True when `token-record` is expired at `now-seconds` (with optional skew seconds).
+task is-oauth-token-expired
+  take token-record, like oauth-token-record
+  take now-seconds, like number
+  take skew-seconds, like number
+    fall 0
+  like boolean
+
+  firm deadline, subtract(add(token-record.issued-at-seconds, token-record.expires-in-seconds), skew-seconds)
+
+  back is-minimum(now-seconds, deadline)

@@ -1,0 +1,4494 @@
+# Declarative Packrat PEG rule table and lookahead-enabled Packrat
+# executor for Lean 4 surface syntax, mirroring `./mine.term` 1-to-1
+# with bounded O(N) memoization, static left-recursion validation,
+# exact furthest-failure line/column error spans, and a standard
+# `@fate/grammar/engine` projection (`make-lean-grammar-engine`).
+mark stable
+
+load @fate/base/boolean
+  find and
+  find not
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+  find none
+  find some
+
+load @fate/base/text
+  find rune-count
+
+load @fate/base/text/unicode
+  find rune-to-text
+  find to-runes
+
+load @fate/grammar/diagnostic
+  find make-parse-diagnostic
+  find make-parse-failure
+  find make-parse-okay
+  find make-source-span
+  find parse-diagnostic
+  find parse-outcome
+  find severity-error
+
+load @fate/grammar/engine
+  find grammar-engine
+  find grammar-match
+  find grammar-pattern
+  find grammar-rule
+  find make-grammar-engine
+  find match-choice
+  find match-literal
+  find match-optional
+  find match-range
+  find match-reference
+  find match-repeat
+  find match-sequence
+
+# ---- Packrat PEG Pattern & Engine Types ----
+
+# Declarative PEG pattern node extending `@fate/grammar/engine`
+# with zero-width negative lookahead (`lean-match-not`) for exact
+# keyword word boundaries, nested `/- ... -/` comments, and
+# layout-aware Lean 4 juxtaposition application.
+form lean-pattern
+  case lean-match-literal
+    link value, like text
+  case lean-match-range
+    link minimum-code, like number
+    link maximum-code, like number
+  case lean-match-reference
+    link rule-name, like text
+  case lean-match-sequence
+    link items, like list, like lean-pattern
+  case lean-match-choice
+    link branches, like list, like lean-pattern
+  case lean-match-optional
+    link inner, like lean-pattern
+  case lean-match-repeat
+    link inner, like lean-pattern
+    link minimum-count, like number
+  case lean-match-not
+    link inner, like lean-pattern
+
+form lean-peg-rule
+  link name, like text
+  link pattern, like lean-pattern
+
+form lean-memo-slot, mark hide
+  case lean-memo-hit
+    link matched, like grammar-match
+    link next-offset, like number
+  case lean-memo-miss
+
+form lean-match-step, mark hide
+  case lean-step-okay
+    link matched, like grammar-match
+    link next-offset, like number
+  case lean-step-miss
+
+form lean-line-column, mark hide
+  link line, like number
+  link column, like number
+
+form lean-peg-engine, mark shared
+  link start-rule, like text
+  link rules
+    like hash
+      like text
+      like lean-peg-rule
+  link rule-order, like list, like text
+  link left-recursive-rules, like list, like text
+  link maximum-memo-entries, like number
+  link rule-identifiers
+    like hash
+      like text
+      like number
+  link rules-by-identifier, like list, like lean-peg-rule
+  link literal-codes
+    like hash
+      like text
+      like list, like number
+
+form lean-peg-run-state
+  mark hide
+  mark shared
+  link source-codes, like list, like number
+  link source-length, like number
+  link stride, like number
+  link memo
+    like hash
+      like number
+      like lean-memo-slot
+  link memo-count, like number
+  link active
+    like hash
+      like number
+      like boolean
+  link ascii-runes, like list, like text
+  link furthest-offset, like number
+  link furthest-expected, like text
+  link suppress-errors, like boolean
+
+form lean-literal-collector
+  mark hide
+  mark shared
+  link table
+    like hash
+      like text
+      like list, like number
+
+# ---- Cached ASCII Rune Lookup ----
+
+firm lean-ascii-rune-table
+  like list, like text
+  make list
+
+task cached-ascii-runes, mark private
+  like list, like text
+
+  case is-equal(lean-ascii-rune-table.length, 0)
+    flex code, 0
+
+    walk case, is-below(code, 128)
+      lean-ascii-rune-table.push(rune-to-text(code))
+      save code, add(code, 1)
+
+  back lean-ascii-rune-table
+
+task rune-text-for-code, mark private
+  take code, like number
+  take ascii-runes, like list, like text
+  like text
+
+  case and(is-minimum(code, 0), is-below(code, 128))
+    back ascii-runes.get(code)
+
+  back rune-to-text(code)
+
+# ---- Line/Column Error Location Calculation ----
+
+task compute-line-column, mark private
+  take source-codes, like list, like number
+  take target-offset, like number
+  like lean-line-column
+
+  flex line-number, 1
+  flex column-number, 1
+  flex index, 0
+  flex limit, target-offset
+
+  case is-above(limit, source-codes.length)
+    save limit, source-codes.length
+
+  walk case, is-below(index, limit)
+    firm code, source-codes.get(index)
+
+    fork
+      case is-equal(code, 10)
+        save line-number, add(line-number, 1)
+        save column-number, 1
+      miss
+        save column-number, add(column-number, 1)
+
+    save index, add(index, 1)
+
+  back
+    make lean-line-column
+      bind line, line-number
+      bind column, column-number
+
+# ---- Pattern Analysis & Engine Construction ----
+
+task collect-lean-literal-codes
+  mark private
+  # roam-reason: structural recursion over finite grammar pattern tree
+  mark roam
+  take pattern, like lean-pattern
+  take collector, like lean-literal-collector
+  like boolean
+
+  sift pattern
+    case lean-match-literal
+      take value
+
+      case not(collector.table.has(value))
+        collector.table.set(value, to-runes(value))
+
+    case lean-match-range
+      true
+    case lean-match-reference
+      true
+    case lean-match-optional
+      take inner
+      collect-lean-literal-codes(inner, collector)
+    case lean-match-repeat
+      take inner
+      collect-lean-literal-codes(inner, collector)
+    case lean-match-not
+      take inner
+      collect-lean-literal-codes(inner, collector)
+    case lean-match-sequence
+      take items
+
+      walk items
+        take item
+
+        collect-lean-literal-codes(item, collector)
+
+    case lean-match-choice
+      take branches
+
+      walk branches
+        take branch
+
+        collect-lean-literal-codes(branch, collector)
+
+  back true
+
+task lean-pattern-nullable
+  mark private
+  # roam-reason: structural recursion over finite grammar pattern tree
+  mark roam
+  take pattern, like lean-pattern
+  like boolean
+
+  sift pattern
+    case lean-match-literal
+      take value
+      back is-equal(rune-count(value), 0)
+    case lean-match-range
+      back false
+    case lean-match-reference
+      back false
+    case lean-match-optional
+      back true
+    case lean-match-not
+      back true
+    case lean-match-repeat
+      take minimum-count
+      back is-equal(minimum-count, 0)
+    case lean-match-sequence
+      take items
+
+      walk items
+        take item
+
+        case not(lean-pattern-nullable(item))
+          back false
+
+      back true
+    case lean-match-choice
+      take branches
+
+      walk branches
+        take branch
+
+        case lean-pattern-nullable(branch)
+          back true
+
+      back false
+
+task leading-lean-references
+  mark private
+  # roam-reason: structural recursion over finite grammar pattern tree
+  mark roam
+  take pattern, like lean-pattern
+  like list, like text
+
+  flex names, like list, like text
+    make list
+
+  sift pattern
+    case lean-match-reference
+      take rule-name
+      names.push(rule-name)
+    case lean-match-optional
+      take inner
+
+      walk leading-lean-references(inner)
+        take found
+
+        names.push(found)
+
+    case lean-match-repeat
+      take inner
+
+      walk leading-lean-references(inner)
+        take found
+
+        names.push(found)
+
+    case lean-match-not
+      take inner
+
+      walk leading-lean-references(inner)
+        take found
+
+        names.push(found)
+
+    case lean-match-choice
+      take branches
+
+      walk branches
+        take branch
+
+        walk leading-lean-references(branch)
+          take found
+
+          names.push(found)
+
+    case lean-match-sequence
+      take items
+      flex keep-going, true
+
+      walk items
+        take item
+
+        case keep-going
+          walk leading-lean-references(item)
+            take found
+
+            names.push(found)
+
+          case not(lean-pattern-nullable(item))
+            save keep-going, false
+
+    case lean-match-literal
+      true
+    case lean-match-range
+      true
+
+  back names
+
+task can-reach-left-rule
+  mark private
+  # roam-reason: depth-first cycle check guarded by visited set over finite rule graph
+  mark roam
+  take target, like text
+  take current, like text
+  take edges
+    like hash
+      like text
+      like list, like text
+  take visited
+    like hash
+      like text
+      like boolean
+  like boolean
+
+  case not(edges.has(current))
+    back false
+
+  firm neighbors, edges.get(current)
+
+  walk neighbors
+    take neighbor
+
+    case is-equal(neighbor, target)
+      back true
+
+    case not(visited.has(neighbor))
+      visited.set(neighbor, true)
+
+      firm reachable
+        can-reach-left-rule
+          bind target, target
+          bind current, neighbor
+          bind edges, edges
+          bind visited, visited
+
+      case reachable
+        back true
+
+  back false
+
+task detect-lean-left-recursion, mark private
+  take rules
+    like hash
+      like text
+      like lean-peg-rule
+  take rule-order, like list, like text
+  like list, like text
+
+  flex edges
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  walk rule-order
+    take rule-name
+
+    case rules.has(rule-name)
+      firm rule, rules.get(rule-name)
+      edges.set(rule-name, leading-lean-references(rule.pattern))
+
+  flex cycles, like list, like text
+    make list
+
+  walk rule-order
+    take rule-name
+    flex visited
+      like hash
+        like text
+        like boolean
+      make hash
+
+    firm has-cycle
+      can-reach-left-rule
+        bind target, rule-name
+        bind current, rule-name
+        bind edges, edges
+        bind visited, visited
+
+    case has-cycle
+      cycles.push(rule-name)
+
+  back cycles
+
+task build-lean-peg-engine, mark private
+  take start-rule, like text
+  take rules, like list, like lean-peg-rule
+  take maximum-memo-entries, like number
+    fall 524288
+  like lean-peg-engine
+
+  flex table
+    like hash
+      like text
+      like lean-peg-rule
+    make hash
+
+  flex order, like list, like text
+    make list
+
+  flex rule-identifiers
+    like hash
+      like text
+      like number
+    make hash
+
+  flex rules-by-identifier, like list, like lean-peg-rule
+    make list
+
+  flex literal-table
+    like hash
+      like text
+      like list, like number
+    make hash
+
+  firm collector
+    make lean-literal-collector
+      bind table, literal-table
+
+  walk rules
+    take rule
+
+    table.set(rule.name, rule)
+    order.push(rule.name)
+    collect-lean-literal-codes(rule.pattern, collector)
+
+    fork
+      case rule-identifiers.has(rule.name)
+        rules-by-identifier.set(rule-identifiers.get(rule.name), rule)
+      miss
+        rule-identifiers.set(rule.name, rules-by-identifier.length)
+        rules-by-identifier.push(rule)
+
+  firm cycles, detect-lean-left-recursion(table, order)
+
+  back
+    make lean-peg-engine
+      bind start-rule, start-rule
+      bind rules, table
+      bind rule-order, order
+      bind left-recursive-rules, cycles
+      bind maximum-memo-entries, maximum-memo-entries
+      bind rule-identifiers, rule-identifiers
+      bind rules-by-identifier, rules-by-identifier
+      bind literal-codes, collector.table
+
+# ---- Packrat PEG Execution with Furthest-Failure Spans ----
+
+task record-failure, mark private
+  take state, like lean-peg-run-state
+  take offset, like number
+  take expected, like text
+  like boolean
+
+  case state.suppress-errors
+    back false
+
+  fork
+    case is-above(offset, state.furthest-offset)
+      save state.furthest-offset, offset
+      save state.furthest-expected, expected
+    case and(is-equal(offset, state.furthest-offset), is-equal(state.furthest-expected, ''))
+      save state.furthest-expected, expected
+
+  back true
+
+task join-matched-parts, mark private
+  take parts, like list, like text
+  like text
+
+  case is-equal(parts.length, 0)
+    back ''
+
+  case is-equal(parts.length, 1)
+    back parts.get(0)
+
+  back parts.join('')
+
+task execute-lean-pattern
+  mark private
+  # roam-reason: packrat-memoized recursion guarded by active-set cycle protection
+  mark roam
+  take engine, like lean-peg-engine
+  take state, like lean-peg-run-state
+  take pattern, like lean-pattern
+  take offset, like number
+  like lean-match-step
+
+  sift pattern
+    case lean-match-literal
+      take value
+
+      flex piece-codes, like list, like number
+        make list
+
+      fork
+        case engine.literal-codes.has(value)
+          save piece-codes, engine.literal-codes.get(value)
+        miss
+          save piece-codes, to-runes(value)
+
+      firm piece-length, piece-codes.length
+      firm end-offset, add(offset, piece-length)
+
+      case is-above(end-offset, state.source-length)
+        record-failure
+          bind state, state
+          bind offset, offset
+          bind expected, '"{value}"'
+        back make lean-step-miss
+
+      flex index, 0
+
+      walk case, is-below(index, piece-length)
+        firm actual, state.source-codes.get(add(offset, index))
+        firm wanted, piece-codes.get(index)
+
+        case is-unequal(actual, wanted)
+          record-failure
+            bind state, state
+            bind offset, offset
+            bind expected, '"{value}"'
+          back make lean-step-miss
+
+        save index, add(index, 1)
+
+      flex empty-children, like list, like grammar-match
+        make list
+
+      firm matched
+        make grammar-match
+          bind rule-name, ''
+          bind matched-text, value
+          bind start-offset, offset
+          bind end-offset, end-offset
+          bind children, empty-children
+
+      back
+        make lean-step-okay
+          bind matched, matched
+          bind next-offset, end-offset
+
+    case lean-match-range
+      take minimum-code
+      take maximum-code
+
+      case not(is-below(offset, state.source-length))
+        record-failure
+          bind state, state
+          bind offset, offset
+          bind expected, 'character'
+        back make lean-step-miss
+
+      firm code, state.source-codes.get(offset)
+
+      fork
+        case and(is-minimum(code, minimum-code), is-maximum(code, maximum-code))
+          firm single, rune-text-for-code(code, state.ascii-runes)
+
+          flex empty-children, like list, like grammar-match
+            make list
+
+          firm matched
+            make grammar-match
+              bind rule-name, ''
+              bind matched-text, single
+              bind start-offset, offset
+              bind end-offset, add(offset, 1)
+              bind children, empty-children
+
+          back
+            make lean-step-okay
+              bind matched, matched
+              bind next-offset, add(offset, 1)
+        miss
+          record-failure
+            bind state, state
+            bind offset, offset
+            bind expected, 'character'
+          back make lean-step-miss
+
+    case lean-match-reference
+      take rule-name
+
+      case not(engine.rule-identifiers.has(rule-name))
+        back make lean-step-miss
+
+      firm rule-identifier, engine.rule-identifiers.get(rule-name)
+      firm key, add(multiply(rule-identifier, state.stride), offset)
+
+      case state.memo.has(key)
+        firm cached, state.memo.get(key)
+
+        sift cached
+          case lean-memo-hit
+            take matched
+            take next-offset
+
+            back
+              make lean-step-okay
+                bind matched, matched
+                bind next-offset, next-offset
+          case lean-memo-miss
+            record-failure
+              bind state, state
+              bind offset, offset
+              bind expected, rule-name
+            back make lean-step-miss
+
+      case state.active.has(key)
+        back make lean-step-miss
+
+      firm target-rule, engine.rules-by-identifier.get(rule-identifier)
+      state.active.set(key, true)
+
+      firm outcome
+        execute-lean-pattern
+          bind engine, engine
+          bind state, state
+          bind pattern, target-rule.pattern
+          bind offset, offset
+
+      state.active.remove(key)
+
+      firm can-store, is-below(state.memo-count, engine.maximum-memo-entries)
+
+      sift outcome
+        case lean-step-okay
+          take matched
+          take next-offset
+          flex tagged-children, matched.children
+
+          case is-unequal(matched.rule-name, '')
+            flex wrapped, like list, like grammar-match
+              make list
+
+            wrapped.push(matched)
+            save tagged-children, wrapped
+
+          firm tagged
+            make grammar-match
+              bind rule-name, rule-name
+              bind matched-text, matched.matched-text
+              bind start-offset, matched.start-offset
+              bind end-offset, matched.end-offset
+              bind children, tagged-children
+
+          case can-store
+            firm hit-slot
+              make lean-memo-hit
+                bind matched, tagged
+                bind next-offset, next-offset
+
+            state.memo.set(key, hit-slot)
+            save state.memo-count, add(state.memo-count, 1)
+
+          back
+            make lean-step-okay
+              bind matched, tagged
+              bind next-offset, next-offset
+
+        case lean-step-miss
+          case can-store
+            state.memo.set(key, make lean-memo-miss)
+            save state.memo-count, add(state.memo-count, 1)
+
+          back make lean-step-miss
+
+    case lean-match-sequence
+      take items
+      flex cursor, offset
+
+      flex parts, like list, like text
+        make list
+
+      flex children, like list, like grammar-match
+        make list
+
+      walk items
+        take item
+
+        firm step
+          execute-lean-pattern
+            bind engine, engine
+            bind state, state
+            bind pattern, item
+            bind offset, cursor
+
+        sift step
+          case lean-step-okay
+            take matched
+            take next-offset
+            parts.push(matched.matched-text)
+            children.push(matched)
+            save cursor, next-offset
+          case lean-step-miss
+            back make lean-step-miss
+
+      firm matched
+        make grammar-match
+          bind rule-name, ''
+          bind matched-text, join-matched-parts(parts)
+          bind start-offset, offset
+          bind end-offset, cursor
+          bind children, children
+
+      back
+        make lean-step-okay
+          bind matched, matched
+          bind next-offset, cursor
+
+    case lean-match-choice
+      take branches
+
+      walk branches
+        take branch
+
+        firm step
+          execute-lean-pattern
+            bind engine, engine
+            bind state, state
+            bind pattern, branch
+            bind offset, offset
+
+        sift step
+          case lean-step-okay
+            take matched
+            take next-offset
+
+            back
+              make lean-step-okay
+                bind matched, matched
+                bind next-offset, next-offset
+          case lean-step-miss
+            true
+
+      back make lean-step-miss
+
+    case lean-match-optional
+      take inner
+
+      firm step
+        execute-lean-pattern
+          bind engine, engine
+          bind state, state
+          bind pattern, inner
+          bind offset, offset
+
+      sift step
+        case lean-step-okay
+          take matched
+          take next-offset
+
+          back
+            make lean-step-okay
+              bind matched, matched
+              bind next-offset, next-offset
+        case lean-step-miss
+          flex empty-children, like list, like grammar-match
+            make list
+
+          firm matched
+            make grammar-match
+              bind rule-name, ''
+              bind matched-text, ''
+              bind start-offset, offset
+              bind end-offset, offset
+              bind children, empty-children
+
+          back
+            make lean-step-okay
+              bind matched, matched
+              bind next-offset, offset
+
+    case lean-match-repeat
+      take inner
+      take minimum-count
+      flex cursor, offset
+      flex count, 0
+
+      flex parts, like list, like text
+        make list
+
+      flex children, like list, like grammar-match
+        make list
+
+      flex keep-going, true
+
+      walk case, keep-going
+        firm step
+          execute-lean-pattern
+            bind engine, engine
+            bind state, state
+            bind pattern, inner
+            bind offset, cursor
+
+        sift step
+          case lean-step-okay
+            take matched
+            take next-offset
+
+            fork
+              case is-equal(next-offset, cursor)
+                save keep-going, false
+              miss
+                parts.push(matched.matched-text)
+                children.push(matched)
+                save cursor, next-offset
+                save count, add(count, 1)
+          case lean-step-miss
+            save keep-going, false
+
+      case is-below(count, minimum-count)
+        back make lean-step-miss
+
+      firm matched
+        make grammar-match
+          bind rule-name, ''
+          bind matched-text, join-matched-parts(parts)
+          bind start-offset, offset
+          bind end-offset, cursor
+          bind children, children
+
+      back
+        make lean-step-okay
+          bind matched, matched
+          bind next-offset, cursor
+
+    case lean-match-not
+      take inner
+      firm previous-suppress, state.suppress-errors
+      save state.suppress-errors, true
+
+      firm step
+        execute-lean-pattern
+          bind engine, engine
+          bind state, state
+          bind pattern, inner
+          bind offset, offset
+
+      save state.suppress-errors, previous-suppress
+
+      sift step
+        case lean-step-okay
+          back make lean-step-miss
+        case lean-step-miss
+          flex empty-children, like list, like grammar-match
+            make list
+
+          firm matched
+            make grammar-match
+              bind rule-name, ''
+              bind matched-text, ''
+              bind start-offset, offset
+              bind end-offset, offset
+              bind children, empty-children
+
+          back
+            make lean-step-okay
+              bind matched, matched
+              bind next-offset, offset
+
+# Execute a `lean-peg-engine` on `source`, returning a structured
+# `parse-outcome` over `@fate/grammar/engine` `grammar-match` with
+# exact furthest-failure `(offset, line, column)` diagnostics.
+task run-lean-peg-engine
+  # roam-reason: calls packrat-memoized pattern executor over finite source
+  mark roam
+  take engine, like lean-peg-engine
+  take source, like text
+  like parse-outcome, like grammar-match
+
+  case is-above(engine.left-recursive-rules.length, 0)
+    flex diagnostics, like list, like parse-diagnostic
+      make list
+
+    firm names, engine.left-recursive-rules.join(', ')
+    firm no-hint, like maybe, like text
+      make none
+
+    diagnostics.push
+      make-parse-diagnostic
+        bind code, 'left-recursion'
+        bind message, 'grammar rejected unguarded left recursion in rules: {names}'
+        bind span
+          make-source-span
+            bind start-offset, 0
+            bind end-offset, 0
+            bind line, 1
+            bind column, 1
+        bind severity, make severity-error
+        bind hint, no-hint
+
+    back make-parse-failure(diagnostics)
+
+  firm source-codes, to-runes(source)
+  firm source-length, source-codes.length
+  firm stride, add(source-length, 1)
+
+  flex memo
+    like hash
+      like number
+      like lean-memo-slot
+    make hash
+
+  flex active
+    like hash
+      like number
+      like boolean
+    make hash
+
+  firm state
+    make lean-peg-run-state
+      bind source-codes, source-codes
+      bind source-length, source-length
+      bind stride, stride
+      bind memo, memo
+      bind memo-count, 0
+      bind active, active
+      bind ascii-runes, cached-ascii-runes()
+      bind furthest-offset, 0
+      bind furthest-expected, ''
+      bind suppress-errors, false
+
+  firm root-pattern
+    make lean-match-reference
+      bind rule-name, engine.start-rule
+
+  firm step
+    execute-lean-pattern
+      bind engine, engine
+      bind state, state
+      bind pattern, root-pattern
+      bind offset, 0
+
+  sift step
+    case lean-step-okay
+      take matched
+      take next-offset
+
+      case is-equal(next-offset, source-length)
+        back make-parse-okay(matched)
+
+      flex error-offset, next-offset
+
+      case is-above(state.furthest-offset, error-offset)
+        save error-offset, state.furthest-offset
+
+      firm location, compute-line-column(source-codes, error-offset)
+
+      flex diagnostics, like list, like parse-diagnostic
+        make list
+
+      flex message, 'unexpected Lean 4 syntax at line {location.line}, column {location.column}'
+
+      case is-unequal(state.furthest-expected, '')
+        save message, 'unexpected Lean 4 syntax at line {location.line}, column {location.column} (expected {state.furthest-expected})'
+
+      firm hint-text
+        make some
+          bind value, 'check Lean 4 syntax near line {location.line}, column {location.column}'
+
+      diagnostics.push
+        make-parse-diagnostic
+          bind code, 'trailing-input'
+          bind message, message
+          bind span
+            make-source-span
+              bind start-offset, error-offset
+              bind end-offset, source-length
+              bind line, location.line
+              bind column, location.column
+          bind severity, make severity-error
+          bind hint, hint-text
+
+      back make-parse-failure(diagnostics)
+
+    case lean-step-miss
+      firm location, compute-line-column(source-codes, state.furthest-offset)
+
+      flex diagnostics, like list, like parse-diagnostic
+        make list
+
+      flex message, 'Lean 4 parse failed at line {location.line}, column {location.column}'
+
+      case is-unequal(state.furthest-expected, '')
+        save message, 'Lean 4 parse failed at line {location.line}, column {location.column} (expected {state.furthest-expected})'
+
+      firm hint-text
+        make some
+          bind value, 'check Lean 4 syntax near line {location.line}, column {location.column}'
+
+      diagnostics.push
+        make-parse-diagnostic
+          bind code, 'parse-failed'
+          bind message, message
+          bind span
+            make-source-span
+              bind start-offset, state.furthest-offset
+              bind end-offset, state.furthest-offset
+              bind line, location.line
+              bind column, location.column
+          bind severity, make severity-error
+          bind hint, hint-text
+
+      back make-parse-failure(diagnostics)
+
+# ---- Rule Combinator Helpers ----
+
+task pattern-literal, mark private
+  take value, like text
+  like lean-pattern
+
+  back make lean-match-literal, bind value, value
+
+task pattern-range, mark private
+  take minimum-code, like number
+  take maximum-code, like number
+  like lean-pattern
+
+  back
+    make lean-match-range
+      bind minimum-code, minimum-code
+      bind maximum-code, maximum-code
+
+task pattern-reference, mark private
+  take rule-name, like text
+  like lean-pattern
+
+  back make lean-match-reference, bind rule-name, rule-name
+
+task pattern-optional, mark private
+  take inner, like lean-pattern
+  like lean-pattern
+
+  back make lean-match-optional, bind inner, inner
+
+task pattern-many, mark private
+  take inner, like lean-pattern
+  like lean-pattern
+
+  back
+    make lean-match-repeat
+      bind inner, inner
+      bind minimum-count, 0
+
+task pattern-some, mark private
+  take inner, like lean-pattern
+  like lean-pattern
+
+  back
+    make lean-match-repeat
+      bind inner, inner
+      bind minimum-count, 1
+
+task pattern-not, mark private
+  take inner, like lean-pattern
+  like lean-pattern
+
+  back make lean-match-not, bind inner, inner
+
+task pattern-sequence, mark private
+  take items, like list, like lean-pattern
+  like lean-pattern
+
+  back make lean-match-sequence, bind items, items
+
+task pattern-choice, mark private
+  take branches, like list, like lean-pattern
+  like lean-pattern
+
+  back make lean-match-choice, bind branches, branches
+
+task pattern-pair, mark private
+  take first, like lean-pattern
+  take second, like lean-pattern
+  like lean-pattern
+
+  flex items, like list, like lean-pattern
+    make list
+
+  items.push(first)
+  items.push(second)
+  back pattern-sequence(items)
+
+task pattern-triple, mark private
+  take first, like lean-pattern
+  take second, like lean-pattern
+  take third, like lean-pattern
+  like lean-pattern
+
+  flex items, like list, like lean-pattern
+    make list
+
+  items.push(first)
+  items.push(second)
+  items.push(third)
+  back pattern-sequence(items)
+
+task pattern-either, mark private
+  take first, like lean-pattern
+  take second, like lean-pattern
+  like lean-pattern
+
+  flex branches, like list, like lean-pattern
+    make list
+
+  branches.push(first)
+  branches.push(second)
+  back pattern-choice(branches)
+
+task pattern-keyword, mark private
+  take word, like text
+  like lean-pattern
+
+  back pattern-pair(pattern-literal(word), pattern-not(pattern-reference('identifier-continue')))
+
+task pattern-keywords, mark private
+  take words, like list, like text
+  like lean-pattern
+
+  flex branches, like list, like lean-pattern
+    make list
+
+  walk words
+    take word
+
+    branches.push(pattern-keyword(word))
+
+  back pattern-choice(branches)
+
+task pattern-literals, mark private
+  take values, like list, like text
+  like lean-pattern
+
+  flex branches, like list, like lean-pattern
+    make list
+
+  walk values
+    take value
+
+    branches.push(pattern-literal(value))
+
+  back pattern-choice(branches)
+
+task pattern-references, mark private
+  take names, like list, like text
+  like lean-pattern
+
+  flex branches, like list, like lean-pattern
+    make list
+
+  walk names
+    take rule-name
+
+    branches.push(pattern-reference(rule-name))
+
+  back pattern-choice(branches)
+
+task comma-separated-pattern, mark private
+  take element-rule, like text
+  like lean-pattern
+
+  flex tail, like list, like lean-pattern
+    make list
+
+  tail.push(pattern-reference('space'))
+  tail.push(pattern-literal(','))
+  tail.push(pattern-reference('space'))
+  tail.push(pattern-reference(element-rule))
+
+  back pattern-pair(pattern-reference(element-rule), pattern-many(pattern-sequence(tail)))
+
+task binary-chain-pattern, mark private
+  take operand-rule, like text
+  take operator-rule, like text
+  like lean-pattern
+
+  flex tail, like list, like lean-pattern
+    make list
+
+  tail.push(pattern-reference('inline-or-indented-space'))
+  tail.push(pattern-reference(operator-rule))
+  tail.push(pattern-reference('space'))
+  tail.push(pattern-reference(operand-rule))
+
+  back pattern-pair(pattern-reference(operand-rule), pattern-many(pattern-sequence(tail)))
+
+task add-rule, mark private
+  take rules, like list, like lean-peg-rule
+  take name, like text
+  take pattern, like lean-pattern
+  like boolean
+
+  rules.push
+    make lean-peg-rule
+      bind name, name
+      bind pattern, pattern
+
+  back true
+
+# ---- Top-Level and Module Header Rules ----
+
+task add-top-level-rules, mark private
+  take rules, like list, like lean-peg-rule
+  like boolean
+
+  # lean-file
+  add-rule
+    bind rules, rules
+    bind name, 'lean-file'
+    bind pattern
+      pattern-pair
+        pattern-reference('top-level-space')
+        pattern-many
+          pattern-pair
+            pattern-reference('top-level-item')
+            pattern-reference('top-level-space')
+
+  # lean-expression-document (standalone expression entry point)
+  add-rule
+    bind rules, rules
+    bind name, 'lean-expression-document'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('space')
+        bind second, pattern-reference('expression')
+        bind third, pattern-reference('space')
+
+  # top-level-item
+  add-rule
+    bind rules, rules
+    bind name, 'top-level-item'
+    bind pattern
+      pattern-either
+        pattern-reference('declaration-item')
+        pattern-reference('top-level-comment')
+
+  # top-level-comment
+  flex comment-branches, like list, like text
+    make list
+
+  comment-branches.push('module-documentation-comment')
+  comment-branches.push('documentation-comment')
+  comment-branches.push('block-comment')
+  comment-branches.push('line-comment')
+
+  add-rule
+    bind rules, rules
+    bind name, 'top-level-comment'
+    bind pattern, pattern-references(comment-branches)
+
+  # declaration-item
+  flex declaration-branches, like list, like text
+    make list
+
+  declaration-branches.push('module-directive')
+  declaration-branches.push('import-declaration')
+  declaration-branches.push('open-declaration')
+  declaration-branches.push('export-declaration')
+  declaration-branches.push('namespace-declaration')
+  declaration-branches.push('end-declaration')
+  declaration-branches.push('universe-declaration')
+  declaration-branches.push('variable-declaration')
+  declaration-branches.push('attribute-declaration')
+  declaration-branches.push('set-option-declaration')
+  declaration-branches.push('deriving-instance-declaration')
+  declaration-branches.push('section-declaration')
+  declaration-branches.push('inductive-declaration')
+  declaration-branches.push('structure-declaration')
+  declaration-branches.push('instance-declaration')
+  declaration-branches.push('axiom-declaration')
+  declaration-branches.push('definition-declaration')
+
+  add-rule
+    bind rules, rules
+    bind name, 'declaration-item'
+    bind pattern, pattern-references(declaration-branches)
+
+  # declaration-header
+  flex header-items, like list, like lean-pattern
+    make list
+
+  header-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('documentation-comment')
+        pattern-reference('plain-space')
+
+  header-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('attribute-group')
+        pattern-reference('plain-space')
+
+  header-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('modifier-keyword')
+        pattern-reference('plain-gap')
+
+  add-rule
+    bind rules, rules
+    bind name, 'declaration-header'
+    bind pattern, pattern-sequence(header-items)
+
+  # attribute-group & attribute-item
+  flex attr-group-items, like list, like lean-pattern
+    make list
+
+  attr-group-items.push(pattern-literal('@['))
+  attr-group-items.push(pattern-reference('space'))
+  attr-group-items.push(comma-separated-pattern('attribute-item'))
+  attr-group-items.push(pattern-reference('space'))
+  attr-group-items.push(pattern-literal(']'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'attribute-group'
+    bind pattern, pattern-sequence(attr-group-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'attribute-item'
+    bind pattern
+      pattern-pair
+        pattern-reference('qualified-name')
+        pattern-many
+          pattern-pair
+            pattern-reference('inline-gap')
+            pattern-reference('attribute-argument')
+
+  flex attr-arg-branches, like list, like text
+    make list
+
+  attr-arg-branches.push('attribute-paren-argument')
+  attr-arg-branches.push('string-literal')
+  attr-arg-branches.push('number-literal')
+  attr-arg-branches.push('qualified-name')
+
+  add-rule
+    bind rules, rules
+    bind name, 'attribute-argument'
+    bind pattern, pattern-references(attr-arg-branches)
+
+  flex attr-paren-inner, like list, like text
+    make list
+
+  attr-paren-inner.push('attribute-paren-argument')
+  attr-paren-inner.push('string-literal')
+  attr-paren-inner.push('attribute-inner-rune')
+
+  add-rule
+    bind rules, rules
+    bind name, 'attribute-paren-argument'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal('(')
+        bind second, pattern-many(pattern-references(attr-paren-inner))
+        bind third, pattern-literal(')')
+
+  flex attr-stop-chars, like list, like text
+    make list
+
+  attr-stop-chars.push('(')
+  attr-stop-chars.push(')')
+  attr-stop-chars.push('"')
+
+  add-rule
+    bind rules, rules
+    bind name, 'attribute-inner-rune'
+    bind pattern
+      pattern-pair
+        pattern-not(pattern-literals(attr-stop-chars))
+        pattern-reference('any-rune')
+
+  # modifier-keyword
+  flex modifier-words, like list, like text
+    make list
+
+  modifier-words.push('noncomputable')
+  modifier-words.push('protected')
+  modifier-words.push('private')
+  modifier-words.push('partial')
+  modifier-words.push('public')
+  modifier-words.push('unsafe')
+  modifier-words.push('scoped')
+  modifier-words.push('local')
+
+  add-rule
+    bind rules, rules
+    bind name, 'modifier-keyword'
+    bind pattern, pattern-keywords(modifier-words)
+
+  # module-directive
+  flex module-words, like list, like text
+    make list
+
+  module-words.push('module')
+  module-words.push('prelude')
+
+  add-rule
+    bind rules, rules
+    bind name, 'module-directive'
+    bind pattern, pattern-keywords(module-words)
+
+  # import-declaration
+  add-rule
+    bind rules, rules
+    bind name, 'public-import-flag'
+    bind pattern, pattern-keyword('public')
+
+  flex import-items, like list, like lean-pattern
+    make list
+
+  import-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('public-import-flag')
+        pattern-reference('inline-gap')
+
+  import-items.push(pattern-keyword('import'))
+  import-items.push(pattern-reference('inline-gap'))
+  import-items.push(pattern-reference('qualified-name'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'import-declaration'
+    bind pattern, pattern-sequence(import-items)
+
+  # open-declaration
+  add-rule
+    bind rules, rules
+    bind name, 'open-scoped-flag'
+    bind pattern, pattern-keyword('scoped')
+
+  flex open-name-list-items, like list, like lean-pattern
+    make list
+
+  open-name-list-items.push(pattern-literal('('))
+  open-name-list-items.push(pattern-reference('space'))
+  open-name-list-items.push(pattern-reference('identifier'))
+  open-name-list-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('plain-gap')
+        pattern-reference('identifier')
+  open-name-list-items.push(pattern-reference('space'))
+  open-name-list-items.push(pattern-literal(')'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'open-name-list'
+    bind pattern, pattern-sequence(open-name-list-items)
+
+  flex open-extra-ns, like list, like lean-pattern
+    make list
+
+  open-extra-ns.push(pattern-reference('inline-gap'))
+  open-extra-ns.push(pattern-not(pattern-reference('open-name-list')))
+  open-extra-ns.push(pattern-not(pattern-keyword('in')))
+  open-extra-ns.push(pattern-reference('qualified-name'))
+
+  flex open-items, like list, like lean-pattern
+    make list
+
+  open-items.push(pattern-keyword('open'))
+  open-items.push(pattern-reference('inline-gap'))
+  open-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('open-scoped-flag')
+        pattern-reference('inline-gap')
+  open-items.push(pattern-reference('qualified-name'))
+  open-items.push(pattern-many(pattern-sequence(open-extra-ns)))
+  open-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('open-name-list')
+  open-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-keyword('in')
+
+  add-rule
+    bind rules, rules
+    bind name, 'open-declaration'
+    bind pattern, pattern-sequence(open-items)
+
+  # export-declaration
+  flex export-items, like list, like lean-pattern
+    make list
+
+  export-items.push(pattern-keyword('export'))
+  export-items.push(pattern-reference('inline-gap'))
+  export-items.push(pattern-reference('qualified-name'))
+  export-items.push(pattern-reference('inline-gap'))
+  export-items.push(pattern-reference('open-name-list'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'export-declaration'
+    bind pattern, pattern-sequence(export-items)
+
+  # namespace-declaration
+  add-rule
+    bind rules, rules
+    bind name, 'namespace-declaration'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('namespace')
+        bind second, pattern-reference('inline-gap')
+        bind third, pattern-reference('qualified-name')
+
+  # section-declaration
+  flex section-items, like list, like lean-pattern
+    make list
+
+  section-items.push(pattern-reference('declaration-header'))
+  section-items.push(pattern-keyword('section'))
+  section-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('qualified-name')
+
+  add-rule
+    bind rules, rules
+    bind name, 'section-declaration'
+    bind pattern, pattern-sequence(section-items)
+
+  # end-declaration
+  add-rule
+    bind rules, rules
+    bind name, 'end-declaration'
+    bind pattern
+      pattern-pair
+        pattern-keyword('end')
+        pattern-optional
+          pattern-pair
+            pattern-reference('inline-gap')
+            pattern-reference('qualified-name')
+
+  # universe-declaration
+  flex universe-items, like list, like lean-pattern
+    make list
+
+  universe-items.push(pattern-keyword('universe'))
+  universe-items.push(pattern-reference('inline-gap'))
+  universe-items.push(pattern-reference('identifier'))
+  universe-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('identifier')
+
+  add-rule
+    bind rules, rules
+    bind name, 'universe-declaration'
+    bind pattern, pattern-sequence(universe-items)
+
+  # variable-declaration
+  flex variable-items, like list, like lean-pattern
+    make list
+
+  variable-items.push(pattern-keyword('variable'))
+  variable-items.push(pattern-reference('inline-gap'))
+  variable-items.push(pattern-reference('binder'))
+  variable-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('arg-gap')
+        pattern-reference('binder')
+
+  add-rule
+    bind rules, rules
+    bind name, 'variable-declaration'
+    bind pattern, pattern-sequence(variable-items)
+
+  # attribute-declaration
+  flex attr-decl-items, like list, like lean-pattern
+    make list
+
+  attr-decl-items.push(pattern-keyword('attribute'))
+  attr-decl-items.push(pattern-reference('inline-gap'))
+  attr-decl-items.push(pattern-literal('['))
+  attr-decl-items.push(pattern-reference('space'))
+  attr-decl-items.push(comma-separated-pattern('attribute-item'))
+  attr-decl-items.push(pattern-reference('space'))
+  attr-decl-items.push(pattern-literal(']'))
+  attr-decl-items.push(pattern-reference('inline-gap'))
+  attr-decl-items.push(pattern-reference('qualified-name'))
+  attr-decl-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('qualified-name')
+
+  add-rule
+    bind rules, rules
+    bind name, 'attribute-declaration'
+    bind pattern, pattern-sequence(attr-decl-items)
+
+  # set-option-declaration
+  flex option-val-branches, like list, like text
+    make list
+
+  option-val-branches.push('string-literal')
+  option-val-branches.push('number-literal')
+  option-val-branches.push('qualified-name')
+
+  add-rule
+    bind rules, rules
+    bind name, 'option-value'
+    bind pattern, pattern-references(option-val-branches)
+
+  flex set-option-items, like list, like lean-pattern
+    make list
+
+  set-option-items.push(pattern-keyword('set_option'))
+  set-option-items.push(pattern-reference('inline-gap'))
+  set-option-items.push(pattern-reference('qualified-name'))
+  set-option-items.push(pattern-reference('inline-gap'))
+  set-option-items.push(pattern-reference('option-value'))
+  set-option-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-keyword('in')
+
+  add-rule
+    bind rules, rules
+    bind name, 'set-option-declaration'
+    bind pattern, pattern-sequence(set-option-items)
+
+  # deriving-instance-declaration
+  add-rule
+    bind rules, rules
+    bind name, 'deriving-class-list'
+    bind pattern, comma-separated-pattern('qualified-name')
+
+  add-rule
+    bind rules, rules
+    bind name, 'deriving-target-list'
+    bind pattern, comma-separated-pattern('qualified-name')
+
+  flex deriving-inst-items, like list, like lean-pattern
+    make list
+
+  deriving-inst-items.push(pattern-keyword('deriving'))
+  deriving-inst-items.push(pattern-reference('inline-gap'))
+  deriving-inst-items.push(pattern-keyword('instance'))
+  deriving-inst-items.push(pattern-reference('inline-gap'))
+  deriving-inst-items.push(pattern-reference('deriving-class-list'))
+  deriving-inst-items.push(pattern-reference('inline-gap'))
+  deriving-inst-items.push(pattern-keyword('for'))
+  deriving-inst-items.push(pattern-reference('inline-gap'))
+  deriving-inst-items.push(pattern-reference('deriving-target-list'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'deriving-instance-declaration'
+    bind pattern, pattern-sequence(deriving-inst-items)
+
+  back true
+
+# ---- Core Declaration Rules ----
+
+task add-declaration-rules, mark private
+  take rules, like list, like lean-peg-rule
+  like boolean
+
+  # definition-keyword & declaration-name
+  flex def-words, like list, like text
+    make list
+
+  def-words.push('theorem')
+  def-words.push('example')
+  def-words.push('abbrev')
+  def-words.push('opaque')
+  def-words.push('lemma')
+  def-words.push('def')
+
+  add-rule
+    bind rules, rules
+    bind name, 'definition-keyword'
+    bind pattern, pattern-keywords(def-words)
+
+  add-rule
+    bind rules, rules
+    bind name, 'declaration-name'
+    bind pattern
+      pattern-pair
+        pattern-not(pattern-reference('reserved-declaration-stop'))
+        pattern-reference('qualified-name')
+
+  # definition-declaration
+  flex def-items, like list, like lean-pattern
+    make list
+
+  def-items.push(pattern-reference('declaration-header'))
+  def-items.push(pattern-reference('definition-keyword'))
+  def-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('declaration-name')
+  def-items.push(pattern-optional(pattern-reference('universe-parameter-list')))
+  def-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('arg-gap')
+        pattern-reference('binder')
+  def-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-reference('type-annotation')
+  def-items.push(pattern-reference('space'))
+  def-items.push(pattern-literal(':='))
+  def-items.push(pattern-reference('space'))
+  def-items.push(pattern-reference('expression'))
+  def-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('space')
+        pattern-reference('deriving-clause')
+
+  add-rule
+    bind rules, rules
+    bind name, 'definition-declaration'
+    bind pattern, pattern-sequence(def-items)
+
+  # axiom-declaration
+  flex axiom-items, like list, like lean-pattern
+    make list
+
+  axiom-items.push(pattern-reference('declaration-header'))
+  axiom-items.push(pattern-keyword('axiom'))
+  axiom-items.push(pattern-reference('inline-gap'))
+  axiom-items.push(pattern-reference('qualified-name'))
+  axiom-items.push(pattern-optional(pattern-reference('universe-parameter-list')))
+  axiom-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('arg-gap')
+        pattern-reference('binder')
+  axiom-items.push(pattern-reference('inline-or-indented-space'))
+  axiom-items.push(pattern-reference('type-annotation'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'axiom-declaration'
+    bind pattern, pattern-sequence(axiom-items)
+
+  # inductive-declaration & constructor-item
+  flex inductive-items, like list, like lean-pattern
+    make list
+
+  inductive-items.push(pattern-reference('declaration-header'))
+  inductive-items.push(pattern-keyword('inductive'))
+  inductive-items.push(pattern-reference('inline-gap'))
+  inductive-items.push(pattern-reference('qualified-name'))
+  inductive-items.push(pattern-optional(pattern-reference('universe-parameter-list')))
+  inductive-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('arg-gap')
+        pattern-reference('binder')
+  inductive-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-reference('type-annotation')
+  inductive-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-keyword('where')
+  inductive-items.push(pattern-many(pattern-reference('constructor-item')))
+  inductive-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('space')
+        pattern-reference('deriving-clause')
+
+  add-rule
+    bind rules, rules
+    bind name, 'inductive-declaration'
+    bind pattern, pattern-sequence(inductive-items)
+
+  flex ctor-items, like list, like lean-pattern
+    make list
+
+  ctor-items.push(pattern-reference('space'))
+  ctor-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('documentation-comment')
+        pattern-reference('plain-space')
+  ctor-items.push(pattern-literal('|'))
+  ctor-items.push(pattern-reference('inline-space'))
+  ctor-items.push(pattern-reference('identifier'))
+  ctor-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('arg-gap')
+        pattern-reference('binder')
+  ctor-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-reference('type-annotation')
+
+  add-rule
+    bind rules, rules
+    bind name, 'constructor-item'
+    bind pattern, pattern-sequence(ctor-items)
+
+  # structure-declaration, class, extends, structure-body, structure-field
+  flex struct-words, like list, like text
+    make list
+
+  struct-words.push('structure')
+  struct-words.push('class')
+
+  add-rule
+    bind rules, rules
+    bind name, 'structure-keyword'
+    bind pattern, pattern-keywords(struct-words)
+
+  add-rule
+    bind rules, rules
+    bind name, 'extends-clause'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('extends')
+        bind second, pattern-reference('inline-gap')
+        bind third, comma-separated-pattern('expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'structure-constructor-name'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('identifier')
+        bind second, pattern-reference('inline-space')
+        bind third, pattern-literal('::')
+
+  flex struct-ctor-part, like list, like lean-pattern
+    make list
+
+  struct-ctor-part.push(pattern-reference('indented-newline'))
+  struct-ctor-part.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('documentation-comment')
+        pattern-reference('plain-space')
+  struct-ctor-part.push(pattern-reference('structure-constructor-name'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'structure-body'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('where')
+        bind second, pattern-optional(pattern-sequence(struct-ctor-part))
+        bind third, pattern-many(pattern-reference('structure-field'))
+
+  flex field-default-part, like list, like lean-pattern
+    make list
+
+  field-default-part.push(pattern-reference('inline-space'))
+  field-default-part.push(pattern-literal(':='))
+  field-default-part.push(pattern-reference('space'))
+  field-default-part.push(pattern-reference('expression'))
+
+  flex struct-field-items, like list, like lean-pattern
+    make list
+
+  struct-field-items.push(pattern-reference('indented-newline'))
+  struct-field-items.push(pattern-reference('declaration-header'))
+  struct-field-items.push(pattern-reference('identifier'))
+  struct-field-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('arg-gap')
+        pattern-reference('binder')
+  struct-field-items.push(pattern-reference('inline-space'))
+  struct-field-items.push(pattern-literal(':'))
+  struct-field-items.push(pattern-not(pattern-literal('=')))
+  struct-field-items.push(pattern-not(pattern-literal(':')))
+  struct-field-items.push(pattern-reference('space'))
+  struct-field-items.push(pattern-reference('expression'))
+  struct-field-items.push(pattern-optional(pattern-sequence(field-default-part)))
+
+  add-rule
+    bind rules, rules
+    bind name, 'structure-field'
+    bind pattern, pattern-sequence(struct-field-items)
+
+  flex struct-decl-items, like list, like lean-pattern
+    make list
+
+  struct-decl-items.push(pattern-reference('declaration-header'))
+  struct-decl-items.push(pattern-reference('structure-keyword'))
+  struct-decl-items.push(pattern-reference('inline-gap'))
+  struct-decl-items.push(pattern-reference('qualified-name'))
+  struct-decl-items.push(pattern-optional(pattern-reference('universe-parameter-list')))
+  struct-decl-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('arg-gap')
+        pattern-reference('binder')
+  struct-decl-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-reference('extends-clause')
+  struct-decl-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-reference('type-annotation')
+  struct-decl-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-reference('structure-body')
+  struct-decl-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('space')
+        pattern-reference('deriving-clause')
+
+  add-rule
+    bind rules, rules
+    bind name, 'structure-declaration'
+    bind pattern, pattern-sequence(struct-decl-items)
+
+  # instance-declaration, priority-clause, instance-body, where-field
+  flex priority-items, like list, like lean-pattern
+    make list
+
+  priority-items.push(pattern-literal('('))
+  priority-items.push(pattern-reference('space'))
+  priority-items.push(pattern-keyword('priority'))
+  priority-items.push(pattern-reference('space'))
+  priority-items.push(pattern-literal(':='))
+  priority-items.push(pattern-reference('space'))
+  priority-items.push(pattern-reference('decimal-digits'))
+  priority-items.push(pattern-reference('space'))
+  priority-items.push(pattern-literal(')'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'priority-clause'
+    bind pattern, pattern-sequence(priority-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'instance-expression-body'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal(':=')
+        bind second, pattern-reference('space')
+        bind third, pattern-reference('expression')
+
+  flex where-field-items, like list, like lean-pattern
+    make list
+
+  where-field-items.push(pattern-reference('indented-newline'))
+  where-field-items.push(pattern-reference('identifier'))
+  where-field-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('lambda-binder')
+  where-field-items.push(pattern-reference('inline-space'))
+  where-field-items.push(pattern-literal(':='))
+  where-field-items.push(pattern-reference('space'))
+  where-field-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'where-field'
+    bind pattern, pattern-sequence(where-field-items)
+
+  flex where-start-items, like list, like lean-pattern
+    make list
+
+  where-start-items.push(pattern-reference('identifier'))
+  where-start-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('lambda-binder')
+  where-start-items.push(pattern-reference('inline-space'))
+  where-start-items.push(pattern-literal(':='))
+
+  add-rule
+    bind rules, rules
+    bind name, 'where-field-start'
+    bind pattern, pattern-sequence(where-start-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'instance-where-body'
+    bind pattern
+      pattern-pair
+        pattern-keyword('where')
+        pattern-many(pattern-reference('where-field'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'instance-body'
+    bind pattern
+      pattern-either
+        pattern-reference('instance-expression-body')
+        pattern-reference('instance-where-body')
+
+  flex instance-items, like list, like lean-pattern
+    make list
+
+  instance-items.push(pattern-reference('declaration-header'))
+  instance-items.push(pattern-keyword('instance'))
+  instance-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('priority-clause')
+  instance-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('declaration-name')
+  instance-items.push(pattern-optional(pattern-reference('universe-parameter-list')))
+  instance-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('arg-gap')
+        pattern-reference('binder')
+  instance-items.push(pattern-reference('inline-or-indented-space'))
+  instance-items.push(pattern-reference('type-annotation'))
+  instance-items.push(pattern-reference('inline-or-indented-space'))
+  instance-items.push(pattern-reference('instance-body'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'instance-declaration'
+    bind pattern, pattern-sequence(instance-items)
+
+  # deriving-clause, universe-parameter-list, type-annotation
+  add-rule
+    bind rules, rules
+    bind name, 'deriving-clause'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('deriving')
+        bind second, pattern-reference('inline-gap')
+        bind third, comma-separated-pattern('qualified-name')
+
+  flex universe-param-items, like list, like lean-pattern
+    make list
+
+  universe-param-items.push(pattern-literal('.\{'))
+  universe-param-items.push(pattern-reference('space'))
+  universe-param-items.push(comma-separated-pattern('identifier'))
+  universe-param-items.push(pattern-reference('space'))
+  universe-param-items.push(pattern-literal('\}'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'universe-parameter-list'
+    bind pattern, pattern-sequence(universe-param-items)
+
+  flex type-ann-items, like list, like lean-pattern
+    make list
+
+  type-ann-items.push(pattern-literal(':'))
+  type-ann-items.push(pattern-not(pattern-literal('=')))
+  type-ann-items.push(pattern-not(pattern-literal(':')))
+  type-ann-items.push(pattern-reference('space'))
+  type-ann-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'type-annotation'
+    bind pattern, pattern-sequence(type-ann-items)
+
+  back true
+
+# ---- Binders and Universe Level Rules ----
+
+task add-binder-and-level-rules, mark private
+  take rules, like list, like lean-peg-rule
+  like boolean
+
+  flex binder-branches, like list, like text
+    make list
+
+  binder-branches.push('explicit-binder')
+  binder-branches.push('implicit-binder')
+  binder-branches.push('strict-implicit-binder')
+  binder-branches.push('instance-binder')
+
+  add-rule
+    bind rules, rules
+    bind name, 'binder'
+    bind pattern, pattern-references(binder-branches)
+
+  flex dep-binder-branches, like list, like text
+    make list
+
+  dep-binder-branches.push('typed-explicit-binder')
+  dep-binder-branches.push('implicit-binder')
+  dep-binder-branches.push('strict-implicit-binder')
+  dep-binder-branches.push('instance-binder')
+
+  add-rule
+    bind rules, rules
+    bind name, 'dependent-binder'
+    bind pattern, pattern-references(dep-binder-branches)
+
+  flex binder-default-part, like list, like lean-pattern
+    make list
+
+  binder-default-part.push(pattern-reference('space'))
+  binder-default-part.push(pattern-literal(':='))
+  binder-default-part.push(pattern-reference('space'))
+  binder-default-part.push(pattern-reference('expression'))
+
+  flex explicit-items, like list, like lean-pattern
+    make list
+
+  explicit-items.push(pattern-literal('('))
+  explicit-items.push(pattern-reference('space'))
+  explicit-items.push(pattern-reference('binder-name-list'))
+  explicit-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('space')
+        pattern-reference('type-annotation')
+  explicit-items.push(pattern-optional(pattern-sequence(binder-default-part)))
+  explicit-items.push(pattern-reference('space'))
+  explicit-items.push(pattern-literal(')'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'explicit-binder'
+    bind pattern, pattern-sequence(explicit-items)
+
+  flex typed-explicit-items, like list, like lean-pattern
+    make list
+
+  typed-explicit-items.push(pattern-literal('('))
+  typed-explicit-items.push(pattern-reference('space'))
+  typed-explicit-items.push(pattern-reference('binder-name-list'))
+  typed-explicit-items.push(pattern-reference('space'))
+  typed-explicit-items.push(pattern-reference('type-annotation'))
+  typed-explicit-items.push(pattern-optional(pattern-sequence(binder-default-part)))
+  typed-explicit-items.push(pattern-reference('space'))
+  typed-explicit-items.push(pattern-literal(')'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'typed-explicit-binder'
+    bind pattern, pattern-sequence(typed-explicit-items)
+
+  flex implicit-items, like list, like lean-pattern
+    make list
+
+  implicit-items.push(pattern-literal('\{'))
+  implicit-items.push(pattern-reference('space'))
+  implicit-items.push(pattern-reference('binder-name-list'))
+  implicit-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('space')
+        pattern-reference('type-annotation')
+  implicit-items.push(pattern-reference('space'))
+  implicit-items.push(pattern-literal('\}'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'implicit-binder'
+    bind pattern, pattern-sequence(implicit-items)
+
+  flex strict-implicit-items, like list, like lean-pattern
+    make list
+
+  strict-implicit-items.push(pattern-literal('⦃'))
+  strict-implicit-items.push(pattern-reference('space'))
+  strict-implicit-items.push(pattern-reference('binder-name-list'))
+  strict-implicit-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('space')
+        pattern-reference('type-annotation')
+  strict-implicit-items.push(pattern-reference('space'))
+  strict-implicit-items.push(pattern-literal('⦄'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'strict-implicit-binder'
+    bind pattern, pattern-sequence(strict-implicit-items)
+
+  flex inst-name-prefix, like list, like lean-pattern
+    make list
+
+  inst-name-prefix.push(pattern-reference('binder-name'))
+  inst-name-prefix.push(pattern-reference('space'))
+  inst-name-prefix.push(pattern-literal(':'))
+  inst-name-prefix.push(pattern-not(pattern-literal('=')))
+  inst-name-prefix.push(pattern-reference('space'))
+
+  flex instance-binder-items, like list, like lean-pattern
+    make list
+
+  instance-binder-items.push(pattern-literal('['))
+  instance-binder-items.push(pattern-reference('space'))
+  instance-binder-items.push(pattern-optional(pattern-sequence(inst-name-prefix)))
+  instance-binder-items.push(pattern-reference('expression'))
+  instance-binder-items.push(pattern-reference('space'))
+  instance-binder-items.push(pattern-literal(']'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'instance-binder'
+    bind pattern, pattern-sequence(instance-binder-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'binder-name-list'
+    bind pattern
+      pattern-pair
+        pattern-reference('binder-name')
+        pattern-many
+          pattern-pair
+            pattern-reference('inline-gap')
+            pattern-reference('binder-name')
+
+  add-rule
+    bind rules, rules
+    bind name, 'lambda-binder'
+    bind pattern
+      pattern-either
+        pattern-reference('binder')
+        pattern-reference('binder-name')
+
+  add-rule
+    bind rules, rules
+    bind name, 'binder-name'
+    bind pattern
+      pattern-either
+        pattern-reference('hole-token')
+        pattern-reference('identifier')
+
+  # Universe levels
+  flex level-branches, like list, like text
+    make list
+
+  level-branches.push('level-maximum')
+  level-branches.push('level-impredicative-maximum')
+  level-branches.push('level-successor')
+  level-branches.push('level-atom')
+
+  add-rule
+    bind rules, rules
+    bind name, 'universe-level'
+    bind pattern, pattern-references(level-branches)
+
+  flex level-max-items, like list, like lean-pattern
+    make list
+
+  level-max-items.push(pattern-keyword('max'))
+  level-max-items.push(pattern-reference('inline-gap'))
+  level-max-items.push(pattern-reference('level-atom'))
+  level-max-items.push(pattern-reference('inline-gap'))
+  level-max-items.push(pattern-reference('universe-level'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'level-maximum'
+    bind pattern, pattern-sequence(level-max-items)
+
+  flex level-imax-items, like list, like lean-pattern
+    make list
+
+  level-imax-items.push(pattern-keyword('imax'))
+  level-imax-items.push(pattern-reference('inline-gap'))
+  level-imax-items.push(pattern-reference('level-atom'))
+  level-imax-items.push(pattern-reference('inline-gap'))
+  level-imax-items.push(pattern-reference('universe-level'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'level-impredicative-maximum'
+    bind pattern, pattern-sequence(level-imax-items)
+
+  flex level-succ-items, like list, like lean-pattern
+    make list
+
+  level-succ-items.push(pattern-reference('level-atom'))
+  level-succ-items.push(pattern-reference('inline-space'))
+  level-succ-items.push(pattern-literal('+'))
+  level-succ-items.push(pattern-reference('inline-space'))
+  level-succ-items.push(pattern-reference('decimal-digits'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'level-successor'
+    bind pattern, pattern-sequence(level-succ-items)
+
+  flex level-atom-branches, like list, like text
+    make list
+
+  level-atom-branches.push('level-group')
+  level-atom-branches.push('level-wildcard')
+  level-atom-branches.push('decimal-digits')
+  level-atom-branches.push('identifier')
+
+  add-rule
+    bind rules, rules
+    bind name, 'level-atom'
+    bind pattern, pattern-references(level-atom-branches)
+
+  flex level-group-items, like list, like lean-pattern
+    make list
+
+  level-group-items.push(pattern-literal('('))
+  level-group-items.push(pattern-reference('space'))
+  level-group-items.push(pattern-reference('universe-level'))
+  level-group-items.push(pattern-reference('space'))
+  level-group-items.push(pattern-literal(')'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'level-group'
+    bind pattern, pattern-sequence(level-group-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'level-wildcard'
+    bind pattern
+      pattern-either
+        pattern-literal('*')
+        pattern-reference('hole-token')
+
+  back true
+
+# ---- Expression Precedence Rules ----
+
+task add-expression-rules, mark private
+  take rules, like list, like lean-peg-rule
+  like boolean
+
+  flex expr-branches, like list, like text
+    make list
+
+  expr-branches.push('by-expression')
+  expr-branches.push('do-expression')
+  expr-branches.push('lambda-expression')
+  expr-branches.push('forall-expression')
+  expr-branches.push('exists-expression')
+  expr-branches.push('let-expression')
+  expr-branches.push('have-expression')
+  expr-branches.push('show-expression')
+  expr-branches.push('if-expression')
+  expr-branches.push('match-expression')
+  expr-branches.push('dependent-arrow-expression')
+  expr-branches.push('arrow-expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'expression'
+    bind pattern, pattern-references(expr-branches)
+
+  add-rule
+    bind rules, rules
+    bind name, 'by-expression'
+    bind pattern
+      pattern-pair
+        pattern-keyword('by')
+        pattern-reference('tactic-block')
+
+  add-rule
+    bind rules, rules
+    bind name, 'do-expression'
+    bind pattern
+      pattern-pair
+        pattern-keyword('do')
+        pattern-reference('do-block')
+
+  # lambda, forall, exists
+  add-rule
+    bind rules, rules
+    bind name, 'lambda-keyword'
+    bind pattern
+      pattern-either
+        pattern-keyword('fun')
+        pattern-literal('λ')
+
+  add-rule
+    bind rules, rules
+    bind name, 'arrow-fat'
+    bind pattern
+      pattern-either
+        pattern-literal('=>')
+        pattern-literal('↦')
+
+  flex lambda-items, like list, like lean-pattern
+    make list
+
+  lambda-items.push(pattern-reference('lambda-keyword'))
+  lambda-items.push(pattern-reference('inline-gap'))
+  lambda-items.push(pattern-reference('lambda-binder'))
+  lambda-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('lambda-binder')
+  lambda-items.push(pattern-reference('space'))
+  lambda-items.push(pattern-reference('arrow-fat'))
+  lambda-items.push(pattern-reference('space'))
+  lambda-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'lambda-expression'
+    bind pattern, pattern-sequence(lambda-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'forall-keyword'
+    bind pattern
+      pattern-either
+        pattern-literal('∀')
+        pattern-keyword('forall')
+
+  add-rule
+    bind rules, rules
+    bind name, 'exists-keyword'
+    bind pattern
+      pattern-either
+        pattern-literal('∃')
+        pattern-keyword('exists')
+
+  add-rule
+    bind rules, rules
+    bind name, 'typed-bare-binder'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('binder-name-list')
+        bind second, pattern-reference('inline-space')
+        bind third, pattern-reference('type-annotation')
+
+  add-rule
+    bind rules, rules
+    bind name, 'binder-sequence'
+    bind pattern
+      pattern-pair
+        pattern-reference('lambda-binder')
+        pattern-many
+          pattern-pair
+            pattern-reference('inline-gap')
+            pattern-reference('lambda-binder')
+
+  add-rule
+    bind rules, rules
+    bind name, 'quantifier-binders'
+    bind pattern
+      pattern-either
+        pattern-reference('typed-bare-binder')
+        pattern-reference('binder-sequence')
+
+  flex forall-items, like list, like lean-pattern
+    make list
+
+  forall-items.push(pattern-reference('forall-keyword'))
+  forall-items.push(pattern-reference('inline-gap'))
+  forall-items.push(pattern-reference('quantifier-binders'))
+  forall-items.push(pattern-reference('space'))
+  forall-items.push(pattern-literal(','))
+  forall-items.push(pattern-reference('space'))
+  forall-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'forall-expression'
+    bind pattern, pattern-sequence(forall-items)
+
+  flex exists-items, like list, like lean-pattern
+    make list
+
+  exists-items.push(pattern-reference('exists-keyword'))
+  exists-items.push(pattern-reference('inline-gap'))
+  exists-items.push(pattern-reference('quantifier-binders'))
+  exists-items.push(pattern-reference('space'))
+  exists-items.push(pattern-literal(','))
+  exists-items.push(pattern-reference('space'))
+  exists-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'exists-expression'
+    bind pattern, pattern-sequence(exists-items)
+
+  # let, have, show, if, match
+  add-rule
+    bind rules, rules
+    bind name, 'let-in-separator'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('inline-or-indented-space')
+        bind second, pattern-keyword('in')
+        bind third, pattern-reference('space')
+
+  add-rule
+    bind rules, rules
+    bind name, 'let-semicolon-separator'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('inline-space')
+        bind second, pattern-literal(';')
+        bind third, pattern-reference('space')
+
+  flex let-sep-branches, like list, like text
+    make list
+
+  let-sep-branches.push('let-in-separator')
+  let-sep-branches.push('let-semicolon-separator')
+  let-sep-branches.push('indented-newline')
+
+  add-rule
+    bind rules, rules
+    bind name, 'let-separator'
+    bind pattern, pattern-references(let-sep-branches)
+
+  flex let-items, like list, like lean-pattern
+    make list
+
+  let-items.push(pattern-keyword('let'))
+  let-items.push(pattern-reference('inline-gap'))
+  let-items.push(pattern-reference('binder-name'))
+  let-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('lambda-binder')
+  let-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-space')
+        pattern-reference('type-annotation')
+  let-items.push(pattern-reference('space'))
+  let-items.push(pattern-literal(':='))
+  let-items.push(pattern-reference('space'))
+  let-items.push(pattern-reference('expression'))
+  let-items.push(pattern-reference('let-separator'))
+  let-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'let-expression'
+    bind pattern, pattern-sequence(let-items)
+
+  flex have-items, like list, like lean-pattern
+    make list
+
+  have-items.push(pattern-keyword('have'))
+  have-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('binder-name')
+  have-items.push(pattern-reference('inline-space'))
+  have-items.push(pattern-reference('type-annotation'))
+  have-items.push(pattern-reference('space'))
+  have-items.push(pattern-literal(':='))
+  have-items.push(pattern-reference('space'))
+  have-items.push(pattern-reference('expression'))
+  have-items.push(pattern-reference('let-separator'))
+  have-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'have-expression'
+    bind pattern, pattern-sequence(have-items)
+
+  flex show-items, like list, like lean-pattern
+    make list
+
+  show-items.push(pattern-keyword('show'))
+  show-items.push(pattern-reference('inline-gap'))
+  show-items.push(pattern-reference('expression'))
+  show-items.push(pattern-reference('inline-or-indented-space'))
+  show-items.push(pattern-keyword('from'))
+  show-items.push(pattern-reference('space'))
+  show-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'show-expression'
+    bind pattern, pattern-sequence(show-items)
+
+  flex if-hyp-items, like list, like lean-pattern
+    make list
+
+  if-hyp-items.push(pattern-reference('identifier'))
+  if-hyp-items.push(pattern-reference('inline-space'))
+  if-hyp-items.push(pattern-literal(':'))
+  if-hyp-items.push(pattern-not(pattern-literal('=')))
+  if-hyp-items.push(pattern-reference('space'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'if-hypothesis'
+    bind pattern, pattern-sequence(if-hyp-items)
+
+  flex if-items, like list, like lean-pattern
+    make list
+
+  if-items.push(pattern-keyword('if'))
+  if-items.push(pattern-reference('inline-gap'))
+  if-items.push(pattern-optional(pattern-reference('if-hypothesis')))
+  if-items.push(pattern-reference('expression'))
+  if-items.push(pattern-reference('inline-or-indented-space'))
+  if-items.push(pattern-keyword('then'))
+  if-items.push(pattern-reference('space'))
+  if-items.push(pattern-reference('expression'))
+  if-items.push(pattern-reference('inline-or-indented-space'))
+  if-items.push(pattern-keyword('else'))
+  if-items.push(pattern-reference('space'))
+  if-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'if-expression'
+    bind pattern, pattern-sequence(if-items)
+
+  flex match-arm-items, like list, like lean-pattern
+    make list
+
+  match-arm-items.push(pattern-reference('space'))
+  match-arm-items.push(pattern-literal('|'))
+  match-arm-items.push(pattern-reference('inline-space'))
+  match-arm-items.push(comma-separated-pattern('expression'))
+  match-arm-items.push(pattern-reference('space'))
+  match-arm-items.push(pattern-reference('arrow-fat'))
+  match-arm-items.push(pattern-reference('space'))
+  match-arm-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'match-arm'
+    bind pattern, pattern-sequence(match-arm-items)
+
+  flex match-items, like list, like lean-pattern
+    make list
+
+  match-items.push(pattern-keyword('match'))
+  match-items.push(pattern-reference('inline-gap'))
+  match-items.push(comma-separated-pattern('expression'))
+  match-items.push(pattern-reference('inline-or-indented-space'))
+  match-items.push(pattern-keyword('with'))
+  match-items.push(pattern-reference('match-arm'))
+  match-items.push(pattern-many(pattern-reference('match-arm')))
+
+  add-rule
+    bind rules, rules
+    bind name, 'match-expression'
+    bind pattern, pattern-sequence(match-items)
+
+  # Arrows and operator ladder
+  add-rule
+    bind rules, rules
+    bind name, 'arrow-operator'
+    bind pattern
+      pattern-either
+        pattern-literal('→')
+        pattern-literal('->')
+
+  flex dep-arrow-items, like list, like lean-pattern
+    make list
+
+  dep-arrow-items.push(pattern-reference('dependent-binder'))
+  dep-arrow-items.push(pattern-reference('inline-or-indented-space'))
+  dep-arrow-items.push(pattern-reference('arrow-operator'))
+  dep-arrow-items.push(pattern-reference('space'))
+  dep-arrow-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'dependent-arrow-expression'
+    bind pattern, pattern-sequence(dep-arrow-items)
+
+  flex arrow-tail, like list, like lean-pattern
+    make list
+
+  arrow-tail.push(pattern-reference('inline-or-indented-space'))
+  arrow-tail.push(pattern-reference('arrow-operator'))
+  arrow-tail.push(pattern-reference('space'))
+  arrow-tail.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'arrow-expression'
+    bind pattern
+      pattern-pair
+        pattern-reference('iff-expression')
+        pattern-optional(pattern-sequence(arrow-tail))
+
+  add-rule
+    bind rules, rules
+    bind name, 'iff-operator'
+    bind pattern
+      pattern-either
+        pattern-literal('↔')
+        pattern-literal('<->')
+
+  add-rule
+    bind rules, rules
+    bind name, 'iff-expression'
+    bind pattern, binary-chain-pattern('or-expression', 'iff-operator')
+
+  add-rule
+    bind rules, rules
+    bind name, 'or-operator'
+    bind pattern
+      pattern-either
+        pattern-literal('∨')
+        pattern-literal('||')
+
+  add-rule
+    bind rules, rules
+    bind name, 'or-expression'
+    bind pattern, binary-chain-pattern('and-expression', 'or-operator')
+
+  add-rule
+    bind rules, rules
+    bind name, 'and-operator'
+    bind pattern
+      pattern-either
+        pattern-literal('∧')
+        pattern-literal('&&')
+
+  add-rule
+    bind rules, rules
+    bind name, 'and-expression'
+    bind pattern, binary-chain-pattern('comparison-expression', 'and-operator')
+
+  # comparison operators
+  flex eq-not-chars, like list, like text
+    make list
+
+  eq-not-chars.push('>')
+  eq-not-chars.push('=')
+
+  add-rule
+    bind rules, rules
+    bind name, 'single-equals-operator'
+    bind pattern
+      pattern-pair
+        pattern-literal('=')
+        pattern-not(pattern-literals(eq-not-chars))
+
+  flex lt-not-chars, like list, like text
+    make list
+
+  lt-not-chars.push('-')
+  lt-not-chars.push('=')
+  lt-not-chars.push('<')
+
+  add-rule
+    bind rules, rules
+    bind name, 'single-less-operator'
+    bind pattern
+      pattern-pair
+        pattern-literal('<')
+        pattern-not(pattern-literals(lt-not-chars))
+
+  flex gt-not-chars, like list, like text
+    make list
+
+  gt-not-chars.push('=')
+  gt-not-chars.push('>')
+
+  add-rule
+    bind rules, rules
+    bind name, 'single-greater-operator'
+    bind pattern
+      pattern-pair
+        pattern-literal('>')
+        pattern-not(pattern-literals(gt-not-chars))
+
+  flex cmp-branches, like list, like lean-pattern
+    make list
+
+  cmp-branches.push(pattern-literal('=='))
+  cmp-branches.push(pattern-literal('!='))
+  cmp-branches.push(pattern-literal('<='))
+  cmp-branches.push(pattern-literal('>='))
+  cmp-branches.push(pattern-literal('≠'))
+  cmp-branches.push(pattern-literal('≤'))
+  cmp-branches.push(pattern-literal('≥'))
+  cmp-branches.push(pattern-literal('≍'))
+  cmp-branches.push(pattern-literal('∈'))
+  cmp-branches.push(pattern-literal('∉'))
+  cmp-branches.push(pattern-literal('⊆'))
+  cmp-branches.push(pattern-reference('single-equals-operator'))
+  cmp-branches.push(pattern-reference('single-less-operator'))
+  cmp-branches.push(pattern-reference('single-greater-operator'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'comparison-operator'
+    bind pattern, pattern-choice(cmp-branches)
+
+  add-rule
+    bind rules, rules
+    bind name, 'comparison-expression'
+    bind pattern, binary-chain-pattern('cons-expression', 'comparison-operator')
+
+  # cons, additive, multiplicative, power
+  flex cons-ops, like list, like text
+    make list
+
+  cons-ops.push('::')
+  cons-ops.push('++')
+  cons-ops.push('⊕')
+  cons-ops.push('×')
+  cons-ops.push('▸')
+
+  add-rule
+    bind rules, rules
+    bind name, 'cons-operator'
+    bind pattern, pattern-literals(cons-ops)
+
+  add-rule
+    bind rules, rules
+    bind name, 'cons-expression'
+    bind pattern, binary-chain-pattern('additive-expression', 'cons-operator')
+
+  flex minus-not-chars, like list, like text
+    make list
+
+  minus-not-chars.push('>')
+  minus-not-chars.push('-')
+  minus-not-chars.push('/')
+
+  add-rule
+    bind rules, rules
+    bind name, 'single-minus-operator'
+    bind pattern
+      pattern-pair
+        pattern-literal('-')
+        pattern-not(pattern-literals(minus-not-chars))
+
+  add-rule
+    bind rules, rules
+    bind name, 'additive-operator'
+    bind pattern
+      pattern-either
+        pattern-literal('+')
+        pattern-reference('single-minus-operator')
+
+  add-rule
+    bind rules, rules
+    bind name, 'additive-expression'
+    bind pattern, binary-chain-pattern('multiplicative-expression', 'additive-operator')
+
+  add-rule
+    bind rules, rules
+    bind name, 'single-slash-operator'
+    bind pattern
+      pattern-pair
+        pattern-literal('/')
+        pattern-not(pattern-literal('-'))
+
+  flex mul-branches, like list, like lean-pattern
+    make list
+
+  mul-branches.push(pattern-literal('*'))
+  mul-branches.push(pattern-reference('single-slash-operator'))
+  mul-branches.push(pattern-literal('%'))
+  mul-branches.push(pattern-literal('∘'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'multiplicative-operator'
+    bind pattern, pattern-choice(mul-branches)
+
+  add-rule
+    bind rules, rules
+    bind name, 'multiplicative-expression'
+    bind pattern, binary-chain-pattern('power-expression', 'multiplicative-operator')
+
+  add-rule
+    bind rules, rules
+    bind name, 'power-operator'
+    bind pattern, pattern-literal('^')
+
+  add-rule
+    bind rules, rules
+    bind name, 'power-expression'
+    bind pattern, binary-chain-pattern('prefix-expression', 'power-operator')
+
+  # prefix, application, postfix, primary
+  flex prefix-ops, like list, like lean-pattern
+    make list
+
+  prefix-ops.push(pattern-literal('@&'))
+  prefix-ops.push(pattern-literal('@'))
+  prefix-ops.push(pattern-literal('¬'))
+  prefix-ops.push(pattern-literal('!'))
+  prefix-ops.push(pattern-literal('←'))
+  prefix-ops.push(pattern-reference('single-minus-operator'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'prefix-operator'
+    bind pattern, pattern-choice(prefix-ops)
+
+  add-rule
+    bind rules, rules
+    bind name, 'prefix-application'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('prefix-operator')
+        bind second, pattern-reference('inline-space')
+        bind third, pattern-reference('prefix-expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'prefix-expression'
+    bind pattern
+      pattern-either
+        pattern-reference('prefix-application')
+        pattern-reference('application-expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'application-expression'
+    bind pattern
+      pattern-pair
+        pattern-reference('postfix-expression')
+        pattern-many
+          pattern-pair
+            pattern-reference('inline-gap')
+            pattern-reference('postfix-expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'postfix-inverse'
+    bind pattern, pattern-literal('⁻¹')
+
+  flex proj-not-chars, like list, like text
+    make list
+
+  proj-not-chars.push('.')
+  proj-not-chars.push('\{')
+
+  add-rule
+    bind rules, rules
+    bind name, 'postfix-projection'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal('.')
+        bind second, pattern-not(pattern-literals(proj-not-chars))
+        bind third
+          pattern-either
+            pattern-reference('decimal-digits')
+            pattern-reference('identifier-segment')
+
+  add-rule
+    bind rules, rules
+    bind name, 'postfix-suffix'
+    bind pattern
+      pattern-either
+        pattern-reference('postfix-inverse')
+        pattern-reference('postfix-projection')
+
+  add-rule
+    bind rules, rules
+    bind name, 'postfix-expression'
+    bind pattern
+      pattern-pair
+        pattern-reference('primary-expression')
+        pattern-many(pattern-reference('postfix-suffix'))
+
+  flex primary-branches, like list, like text
+    make list
+
+  primary-branches.push('sort-expression')
+  primary-branches.push('angle-expression')
+  primary-branches.push('synthesized-expression')
+  primary-branches.push('array-expression')
+  primary-branches.push('list-expression')
+  primary-branches.push('structure-literal-expression')
+  primary-branches.push('parenthesized-expression')
+  primary-branches.push('string-literal')
+  primary-branches.push('character-literal')
+  primary-branches.push('number-literal')
+  primary-branches.push('dot-identifier-expression')
+  primary-branches.push('hole-expression')
+  primary-branches.push('identifier-expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'primary-expression'
+    bind pattern, pattern-references(primary-branches)
+
+  # sort, angle, synthesized, array, list, struct-literal, paren, atoms
+  add-rule
+    bind rules, rules
+    bind name, 'type-star-expression'
+    bind pattern, pattern-literal('Type*')
+
+  add-rule
+    bind rules, rules
+    bind name, 'type-level-expression'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('Type')
+        bind second, pattern-reference('inline-gap')
+        bind third, pattern-reference('level-atom')
+
+  add-rule
+    bind rules, rules
+    bind name, 'sort-level-expression'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('Sort')
+        bind second, pattern-reference('inline-gap')
+        bind third, pattern-reference('level-atom')
+
+  add-rule
+    bind rules, rules
+    bind name, 'prop-keyword'
+    bind pattern, pattern-keyword('Prop')
+
+  add-rule
+    bind rules, rules
+    bind name, 'type-keyword'
+    bind pattern, pattern-keyword('Type')
+
+  add-rule
+    bind rules, rules
+    bind name, 'sort-keyword'
+    bind pattern, pattern-keyword('Sort')
+
+  flex sort-branches, like list, like text
+    make list
+
+  sort-branches.push('type-star-expression')
+  sort-branches.push('type-level-expression')
+  sort-branches.push('sort-level-expression')
+  sort-branches.push('prop-keyword')
+  sort-branches.push('type-keyword')
+  sort-branches.push('sort-keyword')
+
+  add-rule
+    bind rules, rules
+    bind name, 'sort-expression'
+    bind pattern, pattern-references(sort-branches)
+
+  flex angle-items, like list, like lean-pattern
+    make list
+
+  angle-items.push(pattern-literal('⟨'))
+  angle-items.push(pattern-reference('space'))
+  angle-items.push(pattern-optional(comma-separated-pattern('expression')))
+  angle-items.push(pattern-reference('space'))
+  angle-items.push(pattern-literal('⟩'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'angle-expression'
+    bind pattern, pattern-sequence(angle-items)
+
+  flex synth-items, like list, like lean-pattern
+    make list
+
+  synth-items.push(pattern-literal('‹'))
+  synth-items.push(pattern-reference('space'))
+  synth-items.push(pattern-reference('expression'))
+  synth-items.push(pattern-reference('space'))
+  synth-items.push(pattern-literal('›'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'synthesized-expression'
+    bind pattern, pattern-sequence(synth-items)
+
+  flex array-items, like list, like lean-pattern
+    make list
+
+  array-items.push(pattern-literal('#['))
+  array-items.push(pattern-reference('space'))
+  array-items.push(pattern-optional(comma-separated-pattern('expression')))
+  array-items.push(pattern-reference('space'))
+  array-items.push(pattern-literal(']'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'array-expression'
+    bind pattern, pattern-sequence(array-items)
+
+  flex list-items, like list, like lean-pattern
+    make list
+
+  list-items.push(pattern-literal('['))
+  list-items.push(pattern-reference('space'))
+  list-items.push(pattern-optional(comma-separated-pattern('expression')))
+  list-items.push(pattern-reference('space'))
+  list-items.push(pattern-literal(']'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'list-expression'
+    bind pattern, pattern-sequence(list-items)
+
+  flex struct-sources-items, like list, like lean-pattern
+    make list
+
+  struct-sources-items.push(comma-separated-pattern('expression'))
+  struct-sources-items.push(pattern-reference('space'))
+  struct-sources-items.push(pattern-keyword('with'))
+  struct-sources-items.push(pattern-reference('space'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'structure-update-sources'
+    bind pattern, pattern-sequence(struct-sources-items)
+
+  flex field-assign-items, like list, like lean-pattern
+    make list
+
+  field-assign-items.push(pattern-reference('identifier'))
+  field-assign-items.push(pattern-reference('space'))
+  field-assign-items.push(pattern-literal(':='))
+  field-assign-items.push(pattern-reference('space'))
+  field-assign-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'field-assignment'
+    bind pattern, pattern-sequence(field-assign-items)
+
+  flex struct-lit-fields, like list, like lean-pattern
+    make list
+
+  struct-lit-fields.push(comma-separated-pattern('field-assignment'))
+  struct-lit-fields.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('space')
+        pattern-literal(',')
+
+  flex struct-lit-items, like list, like lean-pattern
+    make list
+
+  struct-lit-items.push(pattern-literal('\{'))
+  struct-lit-items.push(pattern-reference('space'))
+  struct-lit-items.push(pattern-optional(pattern-reference('structure-update-sources')))
+  struct-lit-items.push(pattern-optional(pattern-sequence(struct-lit-fields)))
+  struct-lit-items.push(pattern-reference('space'))
+  struct-lit-items.push(pattern-literal('\}'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'structure-literal-expression'
+    bind pattern, pattern-sequence(struct-lit-items)
+
+  # parenthesized-expression
+  flex paren-ascription-items, like list, like lean-pattern
+    make list
+
+  paren-ascription-items.push(pattern-reference('space'))
+  paren-ascription-items.push(pattern-literal(':'))
+  paren-ascription-items.push(pattern-not(pattern-literal('=')))
+  paren-ascription-items.push(pattern-reference('space'))
+  paren-ascription-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'parenthesized-ascription'
+    bind pattern, pattern-sequence(paren-ascription-items)
+
+  flex paren-tuple-items, like list, like lean-pattern
+    make list
+
+  paren-tuple-items.push(pattern-reference('space'))
+  paren-tuple-items.push(pattern-literal(','))
+  paren-tuple-items.push(pattern-reference('space'))
+  paren-tuple-items.push(comma-separated-pattern('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'parenthesized-tuple-tail'
+    bind pattern, pattern-sequence(paren-tuple-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'parenthesized-body'
+    bind pattern
+      pattern-pair
+        pattern-reference('expression')
+        pattern-optional
+          pattern-either
+            pattern-reference('parenthesized-ascription')
+            pattern-reference('parenthesized-tuple-tail')
+
+  flex paren-items, like list, like lean-pattern
+    make list
+
+  paren-items.push(pattern-literal('('))
+  paren-items.push(pattern-reference('space'))
+  paren-items.push(pattern-optional(pattern-reference('parenthesized-body')))
+  paren-items.push(pattern-reference('space'))
+  paren-items.push(pattern-literal(')'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'parenthesized-expression'
+    bind pattern, pattern-sequence(paren-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'dot-identifier-expression'
+    bind pattern
+      pattern-pair
+        pattern-literal('.')
+        pattern-reference('identifier-segment')
+
+  add-rule
+    bind rules, rules
+    bind name, 'hole-expression'
+    bind pattern, pattern-reference('hole-token')
+
+  add-rule
+    bind rules, rules
+    bind name, 'identifier-expression'
+    bind pattern
+      pattern-triple
+        bind first, pattern-not(pattern-reference('reserved-expression-stop'))
+        bind second, pattern-reference('qualified-name')
+        bind third, pattern-optional(pattern-reference('universe-parameter-list'))
+
+  back true
+
+# ---- Do Block and Tactic Rules ----
+
+task add-do-and-tactic-rules, mark private
+  take rules, like list, like lean-peg-rule
+  like boolean
+
+  # do block
+  add-rule
+    bind rules, rules
+    bind name, 'do-separator'
+    bind pattern
+      pattern-either
+        pattern-reference('let-semicolon-separator')
+        pattern-reference('indented-newline')
+
+  add-rule
+    bind rules, rules
+    bind name, 'do-block'
+    bind pattern
+      pattern-pair
+        pattern-reference('do-statement')
+        pattern-many
+          pattern-pair
+            pattern-reference('do-separator')
+            pattern-reference('do-statement')
+
+  flex do-branches, like list, like text
+    make list
+
+  do-branches.push('do-bind-statement')
+  do-branches.push('do-let-statement')
+  do-branches.push('do-return-statement')
+  do-branches.push('do-expression-statement')
+
+  add-rule
+    bind rules, rules
+    bind name, 'do-statement'
+    bind pattern, pattern-references(do-branches)
+
+  add-rule
+    bind rules, rules
+    bind name, 'bind-arrow'
+    bind pattern
+      pattern-either
+        pattern-literal('←')
+        pattern-literal('<-')
+
+  flex do-bind-items, like list, like lean-pattern
+    make list
+
+  do-bind-items.push(pattern-reference('inline-or-indented-space'))
+  do-bind-items.push(pattern-keyword('let'))
+  do-bind-items.push(pattern-reference('inline-gap'))
+  do-bind-items.push(pattern-reference('binder-name'))
+  do-bind-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-space')
+        pattern-reference('type-annotation')
+  do-bind-items.push(pattern-reference('space'))
+  do-bind-items.push(pattern-reference('bind-arrow'))
+  do-bind-items.push(pattern-reference('space'))
+  do-bind-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'do-bind-statement'
+    bind pattern, pattern-sequence(do-bind-items)
+
+  flex do-let-items, like list, like lean-pattern
+    make list
+
+  do-let-items.push(pattern-reference('inline-or-indented-space'))
+  do-let-items.push(pattern-keyword('let'))
+  do-let-items.push(pattern-reference('inline-gap'))
+  do-let-items.push(pattern-reference('binder-name'))
+  do-let-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-space')
+        pattern-reference('type-annotation')
+  do-let-items.push(pattern-reference('space'))
+  do-let-items.push(pattern-literal(':='))
+  do-let-items.push(pattern-reference('space'))
+  do-let-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'do-let-statement'
+    bind pattern, pattern-sequence(do-let-items)
+
+  flex do-return-items, like list, like lean-pattern
+    make list
+
+  do-return-items.push(pattern-reference('inline-or-indented-space'))
+  do-return-items.push(pattern-keyword('return'))
+  do-return-items.push(pattern-reference('inline-gap'))
+  do-return-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'do-return-statement'
+    bind pattern, pattern-sequence(do-return-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'do-expression-statement'
+    bind pattern
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-reference('expression')
+
+  # tactic block
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-separator'
+    bind pattern
+      pattern-either
+        pattern-reference('let-semicolon-separator')
+        pattern-reference('indented-newline')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-block'
+    bind pattern
+      pattern-pair
+        pattern-reference('tactic-entry')
+        pattern-many
+          pattern-pair
+            pattern-reference('tactic-separator')
+            pattern-reference('tactic-entry')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-entry'
+    bind pattern
+      pattern-pair
+        pattern-reference('inline-or-indented-space')
+        pattern-reference('tactic-statement')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-bullet-entry'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('inline-or-indented-space')
+        bind second, pattern-not(pattern-literal('·'))
+        bind third, pattern-reference('tactic-statement')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-bullet-block'
+    bind pattern
+      pattern-pair
+        pattern-reference('tactic-bullet-entry')
+        pattern-many
+          pattern-pair
+            pattern-reference('tactic-separator')
+            pattern-reference('tactic-bullet-entry')
+
+  flex tactic-branches, like list, like text
+    make list
+
+  tactic-branches.push('tactic-focus-bullet')
+  tactic-branches.push('tactic-case-branch')
+  tactic-branches.push('tactic-intro')
+  tactic-branches.push('tactic-exact')
+  tactic-branches.push('tactic-apply')
+  tactic-branches.push('tactic-rewrite')
+  tactic-branches.push('tactic-simp')
+  tactic-branches.push('tactic-cases')
+  tactic-branches.push('tactic-induction')
+  tactic-branches.push('tactic-rcases')
+  tactic-branches.push('tactic-obtain')
+  tactic-branches.push('tactic-have')
+  tactic-branches.push('tactic-calc')
+  tactic-branches.push('tactic-named')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-statement'
+    bind pattern, pattern-references(tactic-branches)
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-focus-bullet'
+    bind pattern
+      pattern-pair
+        pattern-literal('·')
+        pattern-reference('tactic-bullet-block')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-case-entry'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('inline-or-indented-space')
+        bind second
+          pattern-not
+            pattern-either
+              pattern-keyword('case')
+              pattern-literal('·')
+        bind third, pattern-reference('tactic-statement')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-case-block'
+    bind pattern
+      pattern-pair
+        pattern-reference('tactic-case-entry')
+        pattern-many
+          pattern-pair
+            pattern-reference('tactic-separator')
+            pattern-reference('tactic-case-entry')
+
+  flex case-branch-items, like list, like lean-pattern
+    make list
+
+  case-branch-items.push(pattern-keyword('case'))
+  case-branch-items.push(pattern-reference('inline-gap'))
+  case-branch-items.push(pattern-reference('identifier'))
+  case-branch-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('binder-name')
+  case-branch-items.push(pattern-reference('space'))
+  case-branch-items.push(pattern-reference('arrow-fat'))
+  case-branch-items.push(pattern-reference('tactic-case-block'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-case-branch'
+    bind pattern, pattern-sequence(case-branch-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-intro'
+    bind pattern
+      pattern-pair
+        pattern-either
+          pattern-keyword('intros')
+          pattern-keyword('intro')
+        pattern-many
+          pattern-pair
+            pattern-reference('inline-gap')
+            pattern-reference('binder-name')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-exact'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('exact')
+        bind second, pattern-reference('inline-gap')
+        bind third, pattern-reference('expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-apply'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('apply')
+        bind second, pattern-reference('inline-gap')
+        bind third, pattern-reference('expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'rewrite-keyword'
+    bind pattern
+      pattern-either
+        pattern-keyword('rewrite')
+        pattern-keyword('rw')
+
+  add-rule
+    bind rules, rules
+    bind name, 'reverse-arrow'
+    bind pattern
+      pattern-either
+        pattern-literal('←')
+        pattern-literal('<-')
+
+  add-rule
+    bind rules, rules
+    bind name, 'rewrite-rule'
+    bind pattern
+      pattern-pair
+        pattern-optional
+          pattern-pair
+            pattern-reference('reverse-arrow')
+            pattern-reference('inline-space')
+        pattern-reference('expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'location-clause'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('at')
+        bind second, pattern-reference('inline-gap')
+        bind third
+          pattern-either
+            pattern-literal('*')
+            pattern-reference('identifier')
+
+  flex rewrite-items, like list, like lean-pattern
+    make list
+
+  rewrite-items.push(pattern-reference('rewrite-keyword'))
+  rewrite-items.push(pattern-reference('inline-space'))
+  rewrite-items.push(pattern-literal('['))
+  rewrite-items.push(pattern-reference('space'))
+  rewrite-items.push(comma-separated-pattern('rewrite-rule'))
+  rewrite-items.push(pattern-reference('space'))
+  rewrite-items.push(pattern-literal(']'))
+  rewrite-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('location-clause')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-rewrite'
+    bind pattern, pattern-sequence(rewrite-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'simp-only-flag'
+    bind pattern, pattern-keyword('only')
+
+  flex simp-bracket-part, like list, like lean-pattern
+    make list
+
+  simp-bracket-part.push(pattern-reference('inline-space'))
+  simp-bracket-part.push(pattern-literal('['))
+  simp-bracket-part.push(pattern-reference('space'))
+  simp-bracket-part.push(pattern-optional(comma-separated-pattern('rewrite-rule')))
+  simp-bracket-part.push(pattern-reference('space'))
+  simp-bracket-part.push(pattern-literal(']'))
+
+  flex simp-items, like list, like lean-pattern
+    make list
+
+  simp-items.push(pattern-keyword('simp'))
+  simp-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('simp-only-flag')
+  simp-items.push(pattern-optional(pattern-sequence(simp-bracket-part)))
+  simp-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('location-clause')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-simp'
+    bind pattern, pattern-sequence(simp-items)
+
+  flex with-names-part, like list, like lean-pattern
+    make list
+
+  with-names-part.push(pattern-reference('inline-gap'))
+  with-names-part.push(pattern-keyword('with'))
+  with-names-part.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('binder-name')
+
+  flex cases-items, like list, like lean-pattern
+    make list
+
+  cases-items.push(pattern-keyword('cases'))
+  cases-items.push(pattern-reference('inline-gap'))
+  cases-items.push(pattern-reference('expression'))
+  cases-items.push(pattern-optional(pattern-sequence(with-names-part)))
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-cases'
+    bind pattern, pattern-sequence(cases-items)
+
+  flex induction-items, like list, like lean-pattern
+    make list
+
+  induction-items.push(pattern-keyword('induction'))
+  induction-items.push(pattern-reference('inline-gap'))
+  induction-items.push(pattern-reference('expression'))
+  induction-items.push(pattern-optional(pattern-sequence(with-names-part)))
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-induction'
+    bind pattern, pattern-sequence(induction-items)
+
+  flex rcases-stop, like list, like text
+    make list
+
+  rcases-stop.push('--')
+  rcases-stop.push(':')
+  rcases-stop.push('\n')
+  rcases-stop.push('\r')
+  rcases-stop.push(';')
+
+  add-rule
+    bind rules, rules
+    bind name, 'rcases-pattern-rune'
+    bind pattern
+      pattern-pair
+        pattern-not(pattern-literals(rcases-stop))
+        pattern-reference('any-rune')
+
+  add-rule
+    bind rules, rules
+    bind name, 'rcases-pattern'
+    bind pattern, pattern-some(pattern-reference('rcases-pattern-rune'))
+
+  flex rcases-items, like list, like lean-pattern
+    make list
+
+  rcases-items.push(pattern-keyword('rcases'))
+  rcases-items.push(pattern-reference('inline-gap'))
+  rcases-items.push(pattern-reference('expression'))
+  rcases-items.push(pattern-reference('inline-gap'))
+  rcases-items.push(pattern-keyword('with'))
+  rcases-items.push(pattern-reference('inline-gap'))
+  rcases-items.push(pattern-reference('rcases-pattern'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-rcases'
+    bind pattern, pattern-sequence(rcases-items)
+
+  flex obtain-items, like list, like lean-pattern
+    make list
+
+  obtain-items.push(pattern-keyword('obtain'))
+  obtain-items.push(pattern-reference('inline-gap'))
+  obtain-items.push(pattern-reference('rcases-pattern'))
+  obtain-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-space')
+        pattern-reference('type-annotation')
+  obtain-items.push(pattern-reference('space'))
+  obtain-items.push(pattern-literal(':='))
+  obtain-items.push(pattern-reference('space'))
+  obtain-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-obtain'
+    bind pattern, pattern-sequence(obtain-items)
+
+  flex tactic-have-items, like list, like lean-pattern
+    make list
+
+  tactic-have-items.push(pattern-keyword('have'))
+  tactic-have-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('binder-name')
+  tactic-have-items.push
+    pattern-optional
+      pattern-pair
+        pattern-reference('inline-space')
+        pattern-reference('type-annotation')
+  tactic-have-items.push(pattern-reference('space'))
+  tactic-have-items.push(pattern-literal(':='))
+  tactic-have-items.push(pattern-reference('space'))
+  tactic-have-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-have'
+    bind pattern, pattern-sequence(tactic-have-items)
+
+  flex calc-rel-branches, like list, like lean-pattern
+    make list
+
+  calc-rel-branches.push(pattern-literal('≤'))
+  calc-rel-branches.push(pattern-literal('<='))
+  calc-rel-branches.push(pattern-literal('≥'))
+  calc-rel-branches.push(pattern-literal('>='))
+  calc-rel-branches.push(pattern-literal('↔'))
+  calc-rel-branches.push(pattern-literal('<->'))
+  calc-rel-branches.push(pattern-literal('→'))
+  calc-rel-branches.push(pattern-literal('->'))
+  calc-rel-branches.push(pattern-reference('single-equals-operator'))
+  calc-rel-branches.push(pattern-reference('single-less-operator'))
+  calc-rel-branches.push(pattern-reference('single-greater-operator'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'calc-relation'
+    bind pattern, pattern-choice(calc-rel-branches)
+
+  flex calc-step-items, like list, like lean-pattern
+    make list
+
+  calc-step-items.push(pattern-reference('inline-or-indented-space'))
+  calc-step-items.push(pattern-optional(pattern-reference('cons-expression')))
+  calc-step-items.push(pattern-reference('inline-or-indented-space'))
+  calc-step-items.push(pattern-reference('calc-relation'))
+  calc-step-items.push(pattern-reference('space'))
+  calc-step-items.push(pattern-reference('expression'))
+  calc-step-items.push(pattern-reference('space'))
+  calc-step-items.push(pattern-literal(':='))
+  calc-step-items.push(pattern-reference('space'))
+  calc-step-items.push(pattern-reference('expression'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'calc-step'
+    bind pattern, pattern-sequence(calc-step-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-calc'
+    bind pattern
+      pattern-triple
+        bind first, pattern-keyword('calc')
+        bind second, pattern-reference('calc-step')
+        bind third
+          pattern-many
+            pattern-pair
+              pattern-reference('indented-newline')
+              pattern-reference('calc-step')
+
+  flex tactic-named-items, like list, like lean-pattern
+    make list
+
+  tactic-named-items.push(pattern-not(pattern-reference('reserved-expression-stop')))
+  tactic-named-items.push(pattern-not(pattern-reference('where-field-start')))
+  tactic-named-items.push(pattern-reference('qualified-name'))
+  tactic-named-items.push
+    pattern-many
+      pattern-pair
+        pattern-reference('inline-gap')
+        pattern-reference('postfix-expression')
+
+  add-rule
+    bind rules, rules
+    bind name, 'tactic-named'
+    bind pattern, pattern-sequence(tactic-named-items)
+
+  back true
+
+# ---- Lexical, Identifier, Literal, Comment, and Trivia Rules ----
+
+task add-lexical-and-trivia-rules, mark private
+  take rules, like list, like lean-peg-rule
+  like boolean
+
+  # reserved keyword stop sets
+  flex decl-stop-words, like list, like text
+    make list
+
+  decl-stop-words.push('where')
+  decl-stop-words.push('deriving')
+  decl-stop-words.push('extends')
+  decl-stop-words.push('with')
+
+  add-rule
+    bind rules, rules
+    bind name, 'reserved-declaration-stop'
+    bind pattern, pattern-keywords(decl-stop-words)
+
+  flex expr-stop-words, like list, like text
+    make list
+
+  expr-stop-words.push('then')
+  expr-stop-words.push('else')
+  expr-stop-words.push('with')
+  expr-stop-words.push('where')
+  expr-stop-words.push('in')
+  expr-stop-words.push('deriving')
+  expr-stop-words.push('from')
+  expr-stop-words.push('end')
+  expr-stop-words.push('def')
+  expr-stop-words.push('theorem')
+  expr-stop-words.push('lemma')
+  expr-stop-words.push('axiom')
+  expr-stop-words.push('opaque')
+  expr-stop-words.push('abbrev')
+  expr-stop-words.push('example')
+  expr-stop-words.push('inductive')
+  expr-stop-words.push('structure')
+  expr-stop-words.push('class')
+  expr-stop-words.push('instance')
+  expr-stop-words.push('import')
+  expr-stop-words.push('open')
+  expr-stop-words.push('namespace')
+  expr-stop-words.push('section')
+  expr-stop-words.push('variable')
+  expr-stop-words.push('universe')
+  expr-stop-words.push('attribute')
+  expr-stop-words.push('set_option')
+  expr-stop-words.push('export')
+  expr-stop-words.push('private')
+  expr-stop-words.push('protected')
+  expr-stop-words.push('noncomputable')
+  expr-stop-words.push('partial')
+  expr-stop-words.push('unsafe')
+  expr-stop-words.push('public')
+
+  add-rule
+    bind rules, rules
+    bind name, 'reserved-expression-stop'
+    bind pattern, pattern-keywords(expr-stop-words)
+
+  # identifiers
+  add-rule
+    bind rules, rules
+    bind name, 'qualified-name'
+    bind pattern
+      pattern-pair
+        pattern-reference('identifier-segment')
+        pattern-many
+          pattern-pair
+            pattern-literal('.')
+            pattern-reference('identifier-segment')
+
+  add-rule
+    bind rules, rules
+    bind name, 'identifier'
+    bind pattern, pattern-reference('identifier-segment')
+
+  add-rule
+    bind rules, rules
+    bind name, 'identifier-segment'
+    bind pattern
+      pattern-either
+        pattern-reference('guillemet-identifier')
+        pattern-reference('plain-identifier')
+
+  add-rule
+    bind rules, rules
+    bind name, 'guillemet-identifier'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal('«')
+        bind second
+          pattern-many
+            pattern-pair
+              pattern-not(pattern-literal('»'))
+              pattern-reference('any-rune')
+        bind third, pattern-literal('»')
+
+  add-rule
+    bind rules, rules
+    bind name, 'plain-identifier'
+    bind pattern
+      pattern-pair
+        pattern-reference('identifier-start')
+        pattern-many(pattern-reference('identifier-continue'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'hole-token'
+    bind pattern
+      pattern-pair
+        pattern-literal('_')
+        pattern-not(pattern-reference('identifier-continue'))
+
+  flex ident-start-branches, like list, like lean-pattern
+    make list
+
+  ident-start-branches.push(pattern-range(0x0061, 0x007a))
+  ident-start-branches.push(pattern-range(0x0041, 0x005a))
+  ident-start-branches.push(pattern-literal('_'))
+  ident-start-branches.push(pattern-range(0x00c0, 0x00d6))
+  ident-start-branches.push(pattern-range(0x00d8, 0x00f6))
+  ident-start-branches.push(pattern-range(0x00f8, 0x024f))
+  ident-start-branches.push(pattern-range(0x0370, 0x03ff))
+  ident-start-branches.push(pattern-range(0x1f00, 0x1fff))
+  ident-start-branches.push(pattern-range(0x2100, 0x214f))
+  ident-start-branches.push(pattern-range(0x1d400, 0x1d7ff))
+
+  add-rule
+    bind rules, rules
+    bind name, 'identifier-start'
+    bind pattern, pattern-choice(ident-start-branches)
+
+  add-rule
+    bind rules, rules
+    bind name, 'identifier-bang'
+    bind pattern
+      pattern-pair
+        pattern-literal('!')
+        pattern-not(pattern-literal('='))
+
+  flex ident-cont-branches, like list, like lean-pattern
+    make list
+
+  ident-cont-branches.push(pattern-reference('identifier-start'))
+  ident-cont-branches.push(pattern-reference('digit'))
+  ident-cont-branches.push(pattern-literal('\''))
+  ident-cont-branches.push(pattern-literal('?'))
+  ident-cont-branches.push(pattern-reference('identifier-bang'))
+  ident-cont-branches.push(pattern-range(0x2080, 0x209f))
+  ident-cont-branches.push(pattern-range(0x2070, 0x207a))
+
+  add-rule
+    bind rules, rules
+    bind name, 'identifier-continue'
+    bind pattern, pattern-choice(ident-cont-branches)
+
+  # string, character, and numeric literals
+  add-rule
+    bind rules, rules
+    bind name, 'string-escape'
+    bind pattern
+      pattern-pair
+        pattern-literal('\\')
+        pattern-reference('any-rune')
+
+  flex str-stop-chars, like list, like text
+    make list
+
+  str-stop-chars.push('"')
+  str-stop-chars.push('\\')
+
+  add-rule
+    bind rules, rules
+    bind name, 'string-rune'
+    bind pattern
+      pattern-pair
+        pattern-not(pattern-literals(str-stop-chars))
+        pattern-reference('any-rune')
+
+  add-rule
+    bind rules, rules
+    bind name, 'string-literal'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal('"')
+        bind second
+          pattern-many
+            pattern-either
+              pattern-reference('string-escape')
+              pattern-reference('string-rune')
+        bind third, pattern-literal('"')
+
+  flex char-stop-chars, like list, like text
+    make list
+
+  char-stop-chars.push('\'')
+  char-stop-chars.push('\\')
+  char-stop-chars.push('\n')
+
+  add-rule
+    bind rules, rules
+    bind name, 'character-rune'
+    bind pattern
+      pattern-pair
+        pattern-not(pattern-literals(char-stop-chars))
+        pattern-reference('any-rune')
+
+  add-rule
+    bind rules, rules
+    bind name, 'character-literal'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal('\'')
+        bind second
+          pattern-either
+            pattern-reference('string-escape')
+            pattern-reference('character-rune')
+        bind third, pattern-literal('\'')
+
+  add-rule
+    bind rules, rules
+    bind name, 'digit'
+    bind pattern, pattern-range(0x0030, 0x0039)
+
+  flex hex-branches, like list, like lean-pattern
+    make list
+
+  hex-branches.push(pattern-reference('digit'))
+  hex-branches.push(pattern-range(0x0041, 0x0046))
+  hex-branches.push(pattern-range(0x0061, 0x0066))
+
+  add-rule
+    bind rules, rules
+    bind name, 'hex-digit'
+    bind pattern, pattern-choice(hex-branches)
+
+  add-rule
+    bind rules, rules
+    bind name, 'decimal-digits'
+    bind pattern, pattern-some(pattern-reference('digit'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'hex-literal'
+    bind pattern
+      pattern-pair
+        pattern-either(pattern-literal('0x'), pattern-literal('0X'))
+        pattern-some(pattern-reference('hex-digit'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'binary-literal'
+    bind pattern
+      pattern-pair
+        pattern-either(pattern-literal('0b'), pattern-literal('0B'))
+        pattern-some(pattern-either(pattern-literal('0'), pattern-literal('1')))
+
+  add-rule
+    bind rules, rules
+    bind name, 'float-literal'
+    bind pattern
+      pattern-triple
+        bind first, pattern-reference('decimal-digits')
+        bind second, pattern-literal('.')
+        bind third, pattern-reference('decimal-digits')
+
+  flex num-branches, like list, like text
+    make list
+
+  num-branches.push('hex-literal')
+  num-branches.push('binary-literal')
+  num-branches.push('float-literal')
+  num-branches.push('decimal-digits')
+
+  add-rule
+    bind rules, rules
+    bind name, 'number-literal'
+    bind pattern, pattern-references(num-branches)
+
+  # comments and layout-aware trivia
+  add-rule
+    bind rules, rules
+    bind name, 'any-rune'
+    bind pattern, pattern-range(0x0001, 0x10ffff)
+
+  flex nl-stop-chars, like list, like text
+    make list
+
+  nl-stop-chars.push('\n')
+  nl-stop-chars.push('\r')
+
+  add-rule
+    bind rules, rules
+    bind name, 'non-newline-rune'
+    bind pattern
+      pattern-pair
+        pattern-not(pattern-literals(nl-stop-chars))
+        pattern-reference('any-rune')
+
+  add-rule
+    bind rules, rules
+    bind name, 'line-comment'
+    bind pattern
+      pattern-pair
+        pattern-literal('--')
+        pattern-many(pattern-reference('non-newline-rune'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'block-comment-rune'
+    bind pattern
+      pattern-pair
+        pattern-not(pattern-literal('-/'))
+        pattern-reference('any-rune')
+
+  add-rule
+    bind rules, rules
+    bind name, 'nested-block-comment'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal('/-')
+        bind second, pattern-many(pattern-reference('block-comment-part'))
+        bind third, pattern-literal('-/')
+
+  add-rule
+    bind rules, rules
+    bind name, 'block-comment-part'
+    bind pattern
+      pattern-either
+        pattern-reference('nested-block-comment')
+        pattern-reference('block-comment-rune')
+
+  add-rule
+    bind rules, rules
+    bind name, 'documentation-comment'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal('/--')
+        bind second, pattern-many(pattern-reference('block-comment-part'))
+        bind third, pattern-literal('-/')
+
+  add-rule
+    bind rules, rules
+    bind name, 'module-documentation-comment'
+    bind pattern
+      pattern-triple
+        bind first, pattern-literal('/-!')
+        bind second, pattern-many(pattern-reference('block-comment-part'))
+        bind third, pattern-literal('-/')
+
+  flex plain-block-not, like list, like text
+    make list
+
+  plain-block-not.push('-')
+  plain-block-not.push('!')
+
+  flex block-comment-items, like list, like lean-pattern
+    make list
+
+  block-comment-items.push(pattern-literal('/-'))
+  block-comment-items.push(pattern-not(pattern-literals(plain-block-not)))
+  block-comment-items.push(pattern-many(pattern-reference('block-comment-part')))
+  block-comment-items.push(pattern-literal('-/'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'block-comment'
+    bind pattern, pattern-sequence(block-comment-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'horizontal-space-rune'
+    bind pattern
+      pattern-either
+        pattern-literal(' ')
+        pattern-literal('\t')
+
+  flex nl-seq-values, like list, like text
+    make list
+
+  nl-seq-values.push('\r\n')
+  nl-seq-values.push('\n')
+  nl-seq-values.push('\r')
+
+  add-rule
+    bind rules, rules
+    bind name, 'newline-sequence'
+    bind pattern, pattern-literals(nl-seq-values)
+
+  add-rule
+    bind rules, rules
+    bind name, 'inline-trivia'
+    bind pattern
+      pattern-either
+        pattern-reference('horizontal-space-rune')
+        pattern-reference('block-comment')
+
+  add-rule
+    bind rules, rules
+    bind name, 'inline-space'
+    bind pattern, pattern-many(pattern-reference('inline-trivia'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'inline-gap'
+    bind pattern
+      pattern-pair
+        pattern-reference('inline-trivia')
+        pattern-reference('inline-space')
+
+  flex blank-line-unit, like list, like lean-pattern
+    make list
+
+  blank-line-unit.push(pattern-reference('inline-space'))
+  blank-line-unit.push(pattern-optional(pattern-reference('line-comment')))
+  blank-line-unit.push(pattern-reference('newline-sequence'))
+
+  flex indented-nl-items, like list, like lean-pattern
+    make list
+
+  indented-nl-items.push(pattern-some(pattern-sequence(blank-line-unit)))
+  indented-nl-items.push(pattern-reference('horizontal-space-rune'))
+  indented-nl-items.push(pattern-reference('inline-space'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'indented-newline'
+    bind pattern, pattern-sequence(indented-nl-items)
+
+  add-rule
+    bind rules, rules
+    bind name, 'arg-gap'
+    bind pattern
+      pattern-either
+        pattern-reference('indented-newline')
+        pattern-reference('inline-gap')
+
+  add-rule
+    bind rules, rules
+    bind name, 'indented-or-inline-gap'
+    bind pattern
+      pattern-either
+        pattern-reference('indented-newline')
+        pattern-reference('inline-gap')
+
+  add-rule
+    bind rules, rules
+    bind name, 'inline-or-indented-space'
+    bind pattern
+      pattern-either
+        pattern-reference('indented-newline')
+        pattern-reference('inline-space')
+
+  flex plain-trivia-branches, like list, like text
+    make list
+
+  plain-trivia-branches.push('horizontal-space-rune')
+  plain-trivia-branches.push('newline-sequence')
+  plain-trivia-branches.push('line-comment')
+  plain-trivia-branches.push('block-comment')
+
+  add-rule
+    bind rules, rules
+    bind name, 'plain-trivia'
+    bind pattern, pattern-references(plain-trivia-branches)
+
+  add-rule
+    bind rules, rules
+    bind name, 'plain-space'
+    bind pattern, pattern-many(pattern-reference('plain-trivia'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'plain-gap'
+    bind pattern
+      pattern-pair
+        pattern-reference('plain-trivia')
+        pattern-reference('plain-space')
+
+  add-rule
+    bind rules, rules
+    bind name, 'space'
+    bind pattern, pattern-many(pattern-reference('plain-trivia'))
+
+  add-rule
+    bind rules, rules
+    bind name, 'top-level-space'
+    bind pattern
+      pattern-many
+        pattern-either
+          pattern-reference('horizontal-space-rune')
+          pattern-reference('newline-sequence')
+
+  back true
+
+# ---- Public Rule Table & Engine Constructors ----
+
+task build-lean-peg-rules, mark private
+  like list, like lean-peg-rule
+
+  flex rules, like list, like lean-peg-rule
+    make list
+
+  add-top-level-rules(rules)
+  add-declaration-rules(rules)
+  add-binder-and-level-rules(rules)
+  add-expression-rules(rules)
+  add-do-and-tactic-rules(rules)
+  add-lexical-and-trivia-rules(rules)
+  back rules
+
+# Build the lookahead-enabled Packrat PEG engine for Lean 4 files.
+task make-lean-peg-engine
+  like lean-peg-engine
+
+  back
+    build-lean-peg-engine
+      bind start-rule, 'lean-file'
+      bind rules, build-lean-peg-rules()
+      bind maximum-memo-entries, 524288
+
+# Build the lookahead-enabled Packrat PEG engine for standalone Lean 4 expressions.
+task make-lean-expression-peg-engine
+  like lean-peg-engine
+
+  back
+    build-lean-peg-engine
+      bind start-rule, 'lean-expression-document'
+      bind rules, build-lean-peg-rules()
+      bind maximum-memo-entries, 131072
+
+# ---- Projection to Standard `@fate/grammar/engine` ----
+
+task project-lean-pattern
+  mark private
+  # roam-reason: structural recursion over finite grammar pattern tree
+  mark roam
+  take pattern, like lean-pattern
+  like grammar-pattern
+
+  sift pattern
+    case lean-match-literal
+      take value
+      back make match-literal, bind value, value
+    case lean-match-range
+      take minimum-code
+      take maximum-code
+
+      back
+        make match-range
+          bind minimum-code, minimum-code
+          bind maximum-code, maximum-code
+    case lean-match-reference
+      take rule-name
+      back make match-reference, bind rule-name, rule-name
+    case lean-match-optional
+      take inner
+      back make match-optional, bind inner, project-lean-pattern(inner)
+    case lean-match-repeat
+      take inner
+      take minimum-count
+
+      back
+        make match-repeat
+          bind inner, project-lean-pattern(inner)
+          bind minimum-count, minimum-count
+    case lean-match-not
+      back make match-literal, bind value, ''
+    case lean-match-sequence
+      take items
+      flex projected, like list, like grammar-pattern
+        make list
+
+      walk items
+        take item
+
+        projected.push(project-lean-pattern(item))
+
+      back make match-sequence, bind items, projected
+    case lean-match-choice
+      take branches
+      flex projected, like list, like grammar-pattern
+        make list
+
+      walk branches
+        take branch
+
+        projected.push(project-lean-pattern(branch))
+
+      back make match-choice, bind branches, projected
+
+# Build a standard `@fate/grammar/engine` projection of the Lean 4
+# rule table for cross-grammar tooling and static zero-left-recursion
+# verification.
+task make-lean-grammar-engine
+  like grammar-engine
+
+  flex projected-rules, like list, like grammar-rule
+    make list
+
+  walk build-lean-peg-rules()
+    take rule
+
+    projected-rules.push
+      make grammar-rule
+        bind name, rule.name
+        bind pattern, project-lean-pattern(rule.pattern)
+
+  back
+    make-grammar-engine
+      bind start-rule, 'lean-file'
+      bind rules, projected-rules
+      bind maximum-memo-entries, 524288

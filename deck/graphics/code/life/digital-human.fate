@@ -1,0 +1,695 @@
+# Unified Living Human Character Kernel (`@tool/graphics/life/digital-human`):
+#   - Parametric human morphology bridging skeletal proportions, multi-layer
+#     skin melanin/hemoglobin optics, and Marschner strand hair pigmentation
+#   - Weighted feature-distance locomotion motion matching (`idle`, `walk`,
+#     `sprint`, `climb`, `swim`, `crouch`) with linear-time database lookup
+#   - XPBD cloth and hair strand aerodynamics with wet-mass capillary loading
+#     and Marschner longitudinal specular cuticle shift
+#   - FACS facial rig driven directly by 24-dimensional PanPhon/IPA
+#     articulatory feature cues with raised-cosine coarticulation blending
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find sine
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/life/skin-optics
+  find evaluate-human-skin-optics
+  find human-skin-parameters
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+firm pi-constant, 3.141592653589793
+firm default-coarticulation-window-seconds, 0.045
+
+# Parametric anatomical, optical, and strand-hair morphology of a digital human.
+form human-body-morphology
+  link height-meters, like float
+  link shoulder-width-meters, like float
+  link age-years, like float
+  link melanin-fraction, like float
+  link hemoglobin-fraction, like float
+  link hair-strand-count, like number
+  link hair-melanin-eumelanin, like float
+  link hair-melanin-pheomelanin, like float
+  link wetness-fraction, like float
+
+# Indexed locomotion pose sample inside a motion-matching database.
+form motion-clip-pose
+  link clip-name, like text
+  link locomotion-kind, like text
+  link speed-meters-per-second, like float
+  link turn-rate-radians-per-second, like float
+  link left-foot-phase, like float
+  link right-foot-phase, like float
+  link pelvis-height-meters, like float
+  link spine-pitch-radians, like float
+
+# Desired locomotion target supplied each frame to the motion matcher.
+form motion-query
+  link desired-speed-meters-per-second, like float
+  link desired-turn-rate-radians-per-second, like float
+  link slope-radians, like float
+  link in-water, like boolean
+  link crouching, like boolean
+
+# FACS and articulatory facial rig weights plus ocular gaze state.
+form facs-facial-state
+  link jaw-open, like float
+  link lip-round, like float
+  link lip-stretch, like float
+  link lip-funnel, like float
+  link lip-close-bilabial, like float
+  link lip-bite-labiodental, like float
+  link tongue-tip-alveolar, like float
+  link tongue-body-high, like float
+  link tongue-body-back, like float
+  link velum-nasal-open, like float
+  link brow-raise, like float
+  link eye-blink-left, like float
+  link eye-blink-right, like float
+  link gaze-yaw-radians, like float
+  link gaze-pitch-radians, like float
+
+# Timed PanPhon/IPA articulatory feature vector driving direct lip-sync.
+form ipa-articulatory-cue
+  link ipa-symbol, like text
+  link start-seconds, like float
+  link duration-seconds, like float
+  link syllabic, like float
+  link labial, like float
+  link round, like float
+  link high, like float
+  link low, like float
+  link back, like float
+  link coronal, like float
+  link nasal, like float
+  link velaric-click, like float
+  link constricted-glottis, like float
+
+# XPBD cloth and Marschner strand-hair aerodynamic and wetness response.
+form cloth-strand-dynamics
+  link wind-deflection-meters, like float
+  link gravity-sag-meters, like float
+  link wet-mass-multiplier, like float
+  link hair-specular-shift-radians, like float
+
+# Complete per-frame evaluated living human state for rendering and physics.
+form digital-human-frame
+  link position, like vector-3
+  link yaw-radians, like float
+  link matched-pose, like motion-clip-pose
+  link facial-state, like facs-facial-state
+  link cloth-hair, like cloth-strand-dynamics
+  link skin-sss-radius-millimeters, like float
+  link eye-saccade-active, like boolean
+
+task clamp-unit
+  mark private
+  take value, like float
+  like float
+
+  back
+    clamp-float
+      bind value
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task positive-feature
+  mark private
+  take value, like float
+  like float
+
+  back clamp-unit(value)
+
+task maximum-float
+  mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float
+  mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task smooth-cosine-step
+  mark private
+  take edge-start, like float
+  take edge-end, like float
+  take sample-value, like float
+  like float
+
+  case is-maximum(sample-value, edge-start)
+    back 0.0
+
+  case is-minimum(sample-value, edge-end)
+    back 1.0
+
+  firm span, subtract(edge-end, edge-start)
+
+  case is-maximum(span, 0.000001)
+    back 1.0
+
+  firm fraction, divide(subtract(sample-value, edge-start), span)
+
+  back multiply(0.5, subtract(1.0, cosine(multiply(pi-constant, fraction))))
+
+task make-clip-pose
+  mark private
+  take clip-name, like text
+  take locomotion-kind, like text
+  take speed-meters-per-second, like float
+  take turn-rate-radians-per-second, like float
+  take left-foot-phase, like float
+  take right-foot-phase, like float
+  take pelvis-height-meters, like float
+  take spine-pitch-radians, like float
+  like motion-clip-pose
+
+  back
+    make motion-clip-pose
+      bind clip-name
+      bind locomotion-kind
+      bind speed-meters-per-second
+      bind turn-rate-radians-per-second
+      bind left-foot-phase
+      bind right-foot-phase
+      bind pelvis-height-meters
+      bind spine-pitch-radians
+
+task compute-pose-distance-cost
+  mark private
+  take clip, like motion-clip-pose
+  take query, like motion-query
+  like float
+
+  flex mode-penalty, 0.0
+  firm is-swim, is-equal(clip.locomotion-kind, 'swim')
+  firm is-crouch, is-equal(clip.locomotion-kind, 'crouch')
+  firm is-climb, is-equal(clip.locomotion-kind, 'climb')
+  firm is-idle, is-equal(clip.locomotion-kind, 'idle')
+
+  fork
+    case query.in-water
+      case not(is-swim)
+        save mode-penalty, add(mode-penalty, 1000.0)
+    miss
+      case is-swim
+        save mode-penalty, add(mode-penalty, 1000.0)
+
+      fork
+        case query.crouching
+          case not(is-crouch)
+            save mode-penalty, add(mode-penalty, 500.0)
+        miss
+          case is-crouch
+            save mode-penalty, add(mode-penalty, 500.0)
+
+          firm is-steep-incline, is-above(query.slope-radians, 0.45)
+
+          fork
+            case is-steep-incline
+              case not(is-climb)
+                save mode-penalty, add(mode-penalty, 120.0)
+            miss
+              case is-climb
+                save mode-penalty, add(mode-penalty, 80.0)
+
+              firm near-standstill, is-maximum(absolute(query.desired-speed-meters-per-second), 0.15)
+
+              case near-standstill
+                case not(is-idle)
+                  save mode-penalty, add(mode-penalty, 4.0)
+
+  firm speed-delta, subtract(clip.speed-meters-per-second, query.desired-speed-meters-per-second)
+  firm turn-delta, subtract(clip.turn-rate-radians-per-second, query.desired-turn-rate-radians-per-second)
+  firm target-pitch, multiply(0.55, maximum-float(query.slope-radians, 0.0))
+  firm pitch-delta, subtract(clip.spine-pitch-radians, target-pitch)
+
+  firm speed-cost, multiply(2.5, multiply(speed-delta, speed-delta))
+  firm turn-cost, multiply(1.4, multiply(turn-delta, turn-delta))
+  firm pitch-cost, multiply(1.2, multiply(pitch-delta, pitch-delta))
+
+  back add(mode-penalty, add(speed-cost, add(turn-cost, pitch-cost)))
+
+task evaluate-cue-coarticulation-weight
+  mark private
+  take cue, like ipa-articulatory-cue
+  take time-seconds, like float
+  take coarticulation-window-seconds, like float
+  like float
+
+  firm safe-duration, maximum-float(cue.duration-seconds, 0.001)
+  firm safe-window, maximum-float(coarticulation-window-seconds, 0.001)
+  firm cue-end, add(cue.start-seconds, safe-duration)
+  firm inner-ramp, minimum-float(safe-window, multiply(0.5, safe-duration))
+  firm rise-start, subtract(cue.start-seconds, safe-window)
+  firm rise-end, add(cue.start-seconds, inner-ramp)
+  firm fall-start, subtract(cue-end, inner-ramp)
+  firm fall-end, add(cue-end, safe-window)
+  firm outside-window, or(is-maximum(time-seconds, rise-start), is-minimum(time-seconds, fall-end))
+
+  case outside-window
+    back 0.0
+
+  firm rise-weight
+    smooth-cosine-step
+      bind edge-start, rise-start
+      bind edge-end, rise-end
+      bind sample-value, time-seconds
+  firm fall-progress
+    smooth-cosine-step
+      bind edge-start, fall-start
+      bind edge-end, fall-end
+      bind sample-value, time-seconds
+  firm fall-weight, subtract(1.0, fall-progress)
+
+  back multiply(rise-weight, fall-weight)
+
+task compute-blink-pulse
+  mark private
+  take time-seconds, like float
+  like float
+
+  firm blink-wave, cosine(multiply(time-seconds, 1.65))
+
+  back
+    smooth-cosine-step
+      bind edge-start, 0.985
+      bind edge-end, 0.999
+      bind sample-value, blink-wave
+
+task is-eye-saccade-active
+  mark private
+  take time-seconds, like float
+  like boolean
+
+  firm saccade-wave, absolute(sine(multiply(time-seconds, 7.85)))
+
+  back is-above(saccade-wave, 0.96)
+
+# Construct a baseline adult digital human morphology (1.74 m, Fitzpatrick III).
+task make-default-human-morphology
+  like human-body-morphology
+
+  back
+    make human-body-morphology
+      bind height-meters, 1.74
+      bind shoulder-width-meters, 0.43
+      bind age-years, 28.0
+      bind melanin-fraction, 0.045
+      bind hemoglobin-fraction, 0.022
+      bind hair-strand-count, 100000
+      bind hair-melanin-eumelanin, 0.68
+      bind hair-melanin-pheomelanin, 0.14
+      bind wetness-fraction, 0.0
+
+# Build the default multi-mode locomotion database covering idle, walk, sprint,
+# climb, swim, and crouch clips with left and right turning variants.
+task default-motion-pose-database
+  like list motion-clip-pose
+
+  flex clips, make list
+
+  clips.push
+    make-clip-pose
+      bind clip-name, 'idle-neutral'
+      bind locomotion-kind, 'idle'
+      bind speed-meters-per-second, 0.0
+      bind turn-rate-radians-per-second, 0.0
+      bind left-foot-phase, 0.0
+      bind right-foot-phase, 0.0
+      bind pelvis-height-meters, 0.96
+      bind spine-pitch-radians, 0.02
+    make-clip-pose
+      bind clip-name, 'idle-turn-left'
+      bind locomotion-kind, 'idle'
+      bind speed-meters-per-second, 0.05
+      bind turn-rate-radians-per-second, 1.1
+      bind left-foot-phase, 0.25
+      bind right-foot-phase, 0.75
+      bind pelvis-height-meters, 0.95
+      bind spine-pitch-radians, 0.03
+    make-clip-pose
+      bind clip-name, 'idle-turn-right'
+      bind locomotion-kind, 'idle'
+      bind speed-meters-per-second, 0.05
+      bind turn-rate-radians-per-second, -1.1
+      bind left-foot-phase, 0.75
+      bind right-foot-phase, 0.25
+      bind pelvis-height-meters, 0.95
+      bind spine-pitch-radians, 0.03
+    make-clip-pose
+      bind clip-name, 'walk-forward'
+      bind locomotion-kind, 'walk'
+      bind speed-meters-per-second, 1.4
+      bind turn-rate-radians-per-second, 0.0
+      bind left-foot-phase, 0.0
+      bind right-foot-phase, 0.5
+      bind pelvis-height-meters, 0.92
+      bind spine-pitch-radians, 0.07
+    make-clip-pose
+      bind clip-name, 'walk-turn-left'
+      bind locomotion-kind, 'walk'
+      bind speed-meters-per-second, 1.35
+      bind turn-rate-radians-per-second, 1.25
+      bind left-foot-phase, 0.15
+      bind right-foot-phase, 0.65
+      bind pelvis-height-meters, 0.91
+      bind spine-pitch-radians, 0.09
+    make-clip-pose
+      bind clip-name, 'walk-turn-right'
+      bind locomotion-kind, 'walk'
+      bind speed-meters-per-second, 1.35
+      bind turn-rate-radians-per-second, -1.25
+      bind left-foot-phase, 0.65
+      bind right-foot-phase, 0.15
+      bind pelvis-height-meters, 0.91
+      bind spine-pitch-radians, 0.09
+    make-clip-pose
+      bind clip-name, 'sprint-forward'
+      bind locomotion-kind, 'sprint'
+      bind speed-meters-per-second, 5.8
+      bind turn-rate-radians-per-second, 0.0
+      bind left-foot-phase, 0.0
+      bind right-foot-phase, 0.5
+      bind pelvis-height-meters, 0.85
+      bind spine-pitch-radians, 0.28
+    make-clip-pose
+      bind clip-name, 'sprint-bank-left'
+      bind locomotion-kind, 'sprint'
+      bind speed-meters-per-second, 5.4
+      bind turn-rate-radians-per-second, 1.6
+      bind left-foot-phase, 0.2
+      bind right-foot-phase, 0.7
+      bind pelvis-height-meters, 0.83
+      bind spine-pitch-radians, 0.3
+    make-clip-pose
+      bind clip-name, 'sprint-bank-right'
+      bind locomotion-kind, 'sprint'
+      bind speed-meters-per-second, 5.4
+      bind turn-rate-radians-per-second, -1.6
+      bind left-foot-phase, 0.7
+      bind right-foot-phase, 0.2
+      bind pelvis-height-meters, 0.83
+      bind spine-pitch-radians, 0.3
+    make-clip-pose
+      bind clip-name, 'crouch-idle'
+      bind locomotion-kind, 'crouch'
+      bind speed-meters-per-second, 0.0
+      bind turn-rate-radians-per-second, 0.0
+      bind left-foot-phase, 0.0
+      bind right-foot-phase, 0.0
+      bind pelvis-height-meters, 0.62
+      bind spine-pitch-radians, 0.36
+    make-clip-pose
+      bind clip-name, 'crouch-walk'
+      bind locomotion-kind, 'crouch'
+      bind speed-meters-per-second, 0.85
+      bind turn-rate-radians-per-second, 0.0
+      bind left-foot-phase, 0.0
+      bind right-foot-phase, 0.5
+      bind pelvis-height-meters, 0.64
+      bind spine-pitch-radians, 0.34
+    make-clip-pose
+      bind clip-name, 'climb-incline'
+      bind locomotion-kind, 'climb'
+      bind speed-meters-per-second, 0.95
+      bind turn-rate-radians-per-second, 0.0
+      bind left-foot-phase, 0.1
+      bind right-foot-phase, 0.6
+      bind pelvis-height-meters, 0.88
+      bind spine-pitch-radians, 0.46
+    make-clip-pose
+      bind clip-name, 'swim-tread'
+      bind locomotion-kind, 'swim'
+      bind speed-meters-per-second, 0.15
+      bind turn-rate-radians-per-second, 0.0
+      bind left-foot-phase, 0.25
+      bind right-foot-phase, 0.75
+      bind pelvis-height-meters, 0.55
+      bind spine-pitch-radians, 0.18
+    make-clip-pose
+      bind clip-name, 'swim-freestyle'
+      bind locomotion-kind, 'swim'
+      bind speed-meters-per-second, 1.55
+      bind turn-rate-radians-per-second, 0.0
+      bind left-foot-phase, 0.0
+      bind right-foot-phase, 0.5
+      bind pelvis-height-meters, 0.46
+      bind spine-pitch-radians, 1.38
+
+  back clips
+
+# Select the lowest-cost locomotion clip in a single linear pass over the
+# motion-matching database given desired speed, turn rate, slope, water, and crouch.
+task match-locomotion-pose
+  take database, like list motion-clip-pose
+  take query, like motion-query
+  like motion-clip-pose
+
+  case is-equal(database.length, 0)
+    back
+      make-clip-pose
+        bind clip-name, 'idle-neutral'
+        bind locomotion-kind, 'idle'
+        bind speed-meters-per-second, 0.0
+        bind turn-rate-radians-per-second, 0.0
+        bind left-foot-phase, 0.0
+        bind right-foot-phase, 0.0
+        bind pelvis-height-meters, 0.96
+        bind spine-pitch-radians, 0.02
+
+  flex best-pose, database.get(0)
+  flex best-cost, compute-pose-distance-cost(best-pose, query)
+
+  walk database
+    take candidate
+
+    firm candidate-cost, compute-pose-distance-cost(candidate, query)
+
+    case is-below(candidate-cost, best-cost)
+      save best-cost, candidate-cost
+      save best-pose, candidate
+
+  back best-pose
+
+# Evaluate smooth cosine-coarticulated FACS facial rig targets from timed
+# 24-dimensional PanPhon/IPA articulatory cues at a target timestamp.
+task evaluate-ipa-viseme-at-time
+  take cues, like list ipa-articulatory-cue
+  take time-seconds, like float
+  take coarticulation-window-seconds, like float
+  like facs-facial-state
+
+  flex total-weight, 0.0
+  flex jaw-open-sum, 0.0
+  flex lip-round-sum, 0.0
+  flex lip-stretch-sum, 0.0
+  flex lip-funnel-sum, 0.0
+  flex lip-close-bilabial-sum, 0.0
+  flex lip-bite-labiodental-sum, 0.0
+  flex tongue-tip-alveolar-sum, 0.0
+  flex tongue-body-high-sum, 0.0
+  flex tongue-body-back-sum, 0.0
+  flex velum-nasal-open-sum, 0.0
+  flex brow-raise-sum, 0.0
+
+  walk cues
+    take cue
+
+    firm cue-weight
+      evaluate-cue-coarticulation-weight
+        bind cue
+        bind time-seconds
+        bind coarticulation-window-seconds
+
+    case is-above(cue-weight, 0.0)
+      firm syllabic-active, positive-feature(cue.syllabic)
+      firm non-syllabic, subtract(1.0, syllabic-active)
+      firm labial-active, positive-feature(cue.labial)
+      firm round-active, positive-feature(cue.round)
+      firm high-active, positive-feature(cue.high)
+      firm low-active, positive-feature(cue.low)
+      firm back-active, positive-feature(cue.back)
+      firm coronal-active, positive-feature(cue.coronal)
+      firm nasal-active, positive-feature(cue.nasal)
+      firm velaric-active, positive-feature(cue.velaric-click)
+      firm glottal-active, positive-feature(cue.constricted-glottis)
+
+      firm labiodental-factor, add(multiply(coronal-active, 0.65), multiply(glottal-active, 0.55))
+      firm cue-lip-bite, clamp-unit(multiply(labial-active, multiply(non-syllabic, labiodental-factor)))
+      firm bilabial-unrounded, subtract(1.0, multiply(0.8, round-active))
+      firm bilabial-non-bite, subtract(1.0, cue-lip-bite)
+      firm cue-lip-close, clamp-unit(multiply(labial-active, multiply(non-syllabic, multiply(bilabial-unrounded, bilabial-non-bite))))
+
+      firm vowel-aperture, add(multiply(0.1, syllabic-active), multiply(0.08, multiply(syllabic-active, subtract(1.0, high-active))))
+      firm low-jaw, add(multiply(0.78, low-active), multiply(0.28, velaric-active))
+      firm raw-jaw, subtract(add(vowel-aperture, low-jaw), multiply(0.9, cue-lip-close))
+      firm cue-jaw-open, clamp-unit(raw-jaw)
+
+      firm cue-lip-round, clamp-unit(multiply(0.92, round-active))
+      firm round-funnel, add(multiply(0.65, round-active), multiply(0.25, multiply(high-active, round-active)))
+      firm cue-lip-funnel, clamp-unit(add(round-funnel, multiply(0.35, velaric-active)))
+
+      firm front-unrounded, multiply(syllabic-active, multiply(subtract(1.0, round-active), subtract(1.0, back-active)))
+      firm vowel-stretch, multiply(front-unrounded, add(multiply(0.75, high-active), 0.2))
+      firm cue-lip-stretch, clamp-unit(add(vowel-stretch, multiply(0.18, multiply(coronal-active, non-syllabic))))
+
+      firm cue-tongue-tip, clamp-unit(add(multiply(0.85, coronal-active), multiply(0.15, velaric-active)))
+      firm cue-tongue-high, clamp-unit(add(multiply(0.9, high-active), multiply(0.25, velaric-active)))
+      firm cue-tongue-back, clamp-unit(add(multiply(0.92, back-active), multiply(0.65, velaric-active)))
+      firm cue-velum-open, clamp-unit(multiply(0.95, nasal-active))
+      firm cue-brow-raise, clamp-unit(add(multiply(0.32, glottal-active), add(multiply(0.22, velaric-active), multiply(0.1, syllabic-active))))
+
+      save total-weight, add(total-weight, cue-weight)
+      save jaw-open-sum, add(jaw-open-sum, multiply(cue-weight, cue-jaw-open))
+      save lip-round-sum, add(lip-round-sum, multiply(cue-weight, cue-lip-round))
+      save lip-stretch-sum, add(lip-stretch-sum, multiply(cue-weight, cue-lip-stretch))
+      save lip-funnel-sum, add(lip-funnel-sum, multiply(cue-weight, cue-lip-funnel))
+      save lip-close-bilabial-sum, add(lip-close-bilabial-sum, multiply(cue-weight, cue-lip-close))
+      save lip-bite-labiodental-sum, add(lip-bite-labiodental-sum, multiply(cue-weight, cue-lip-bite))
+      save tongue-tip-alveolar-sum, add(tongue-tip-alveolar-sum, multiply(cue-weight, cue-tongue-tip))
+      save tongue-body-high-sum, add(tongue-body-high-sum, multiply(cue-weight, cue-tongue-high))
+      save tongue-body-back-sum, add(tongue-body-back-sum, multiply(cue-weight, cue-tongue-back))
+      save velum-nasal-open-sum, add(velum-nasal-open-sum, multiply(cue-weight, cue-velum-open))
+      save brow-raise-sum, add(brow-raise-sum, multiply(cue-weight, cue-brow-raise))
+
+  firm divisor, maximum-float(total-weight, 1.0)
+  firm blink-value, compute-blink-pulse(time-seconds)
+  firm gaze-yaw, multiply(0.06, sine(multiply(time-seconds, 0.95)))
+  firm gaze-pitch, multiply(0.035, cosine(multiply(time-seconds, 0.65)))
+
+  back
+    make facs-facial-state
+      bind jaw-open, clamp-unit(divide(jaw-open-sum, divisor))
+      bind lip-round, clamp-unit(divide(lip-round-sum, divisor))
+      bind lip-stretch, clamp-unit(divide(lip-stretch-sum, divisor))
+      bind lip-funnel, clamp-unit(divide(lip-funnel-sum, divisor))
+      bind lip-close-bilabial, clamp-unit(divide(lip-close-bilabial-sum, divisor))
+      bind lip-bite-labiodental, clamp-unit(divide(lip-bite-labiodental-sum, divisor))
+      bind tongue-tip-alveolar, clamp-unit(divide(tongue-tip-alveolar-sum, divisor))
+      bind tongue-body-high, clamp-unit(divide(tongue-body-high-sum, divisor))
+      bind tongue-body-back, clamp-unit(divide(tongue-body-back-sum, divisor))
+      bind velum-nasal-open, clamp-unit(divide(velum-nasal-open-sum, divisor))
+      bind brow-raise, clamp-unit(divide(brow-raise-sum, divisor))
+      bind eye-blink-left, blink-value
+      bind eye-blink-right, blink-value
+      bind gaze-yaw-radians, gaze-yaw
+      bind gaze-pitch-radians, gaze-pitch
+
+# Evaluate XPBD cloth and strand-hair aerodynamic deflection, wet capillary
+# mass loading, static gravity sag, and Marschner longitudinal cuticle shift.
+task evaluate-hair-and-cloth-response
+  take morphology, like human-body-morphology
+  take wind-speed-meters-per-second, like float
+  take character-speed-meters-per-second, like float
+  take wetness, like float
+  like cloth-strand-dynamics
+
+  firm effective-wetness, clamp-unit(maximum-float(wetness, morphology.wetness-fraction))
+  firm wet-mass-multiplier, add(1.0, multiply(1.45, effective-wetness))
+
+  firm relative-speed, add(absolute(wind-speed-meters-per-second), multiply(0.85, absolute(character-speed-meters-per-second)))
+  firm aerodynamic-pressure, multiply(relative-speed, relative-speed)
+  firm height-scale, divide(maximum-float(morphology.height-meters, 0.8), 1.74)
+  firm drape-length-meters, multiply(0.28, height-scale)
+  firm drag-stiffness, multiply(28.0, wet-mass-multiplier)
+  firm wind-deflection-meters, multiply(drape-length-meters, divide(aerodynamic-pressure, add(aerodynamic-pressure, drag-stiffness)))
+
+  firm normalized-strand-density
+    clamp-float
+      bind value, divide(to-decimal(morphology.hair-strand-count), 100000.0)
+      bind minimum-value, 0.4
+      bind maximum-value, 1.8
+  firm density-scale, add(0.85, multiply(0.15, normalized-strand-density))
+  firm gravity-sag-meters, multiply(0.045, multiply(wet-mass-multiplier, density-scale))
+
+  # Marschner primary R-lobe cuticle tilt (-3 to -4 deg dry, flattened by water film)
+  firm base-cuticle-tilt, add(0.052, multiply(0.018, clamp-unit(morphology.hair-melanin-pheomelanin)))
+  firm wet-film-damping, subtract(1.0, multiply(0.55, effective-wetness))
+  firm hair-specular-shift-radians, multiply(subtract(0.0, base-cuticle-tilt), wet-film-damping)
+
+  back
+    make cloth-strand-dynamics
+      bind wind-deflection-meters
+      bind gravity-sag-meters
+      bind wet-mass-multiplier
+      bind hair-specular-shift-radians
+
+# Advance one complete digital human frame by coupling locomotion motion matching,
+# 24-dim PanPhon/IPA lip-sync, XPBD cloth and hair dynamics, and spectral skin SSS.
+task step-digital-human-frame
+  take morphology, like human-body-morphology
+  take database, like list motion-clip-pose
+  take query, like motion-query
+  take ipa-cues, like list ipa-articulatory-cue
+  take time-seconds, like float
+  take wind-speed-meters-per-second, like float
+  take position, like vector-3
+  take yaw-radians, like float
+  like digital-human-frame
+
+  firm matched-pose, match-locomotion-pose(database, query)
+  firm facial-state
+    evaluate-ipa-viseme-at-time
+      bind cues, ipa-cues
+      bind time-seconds
+      bind coarticulation-window-seconds, default-coarticulation-window-seconds
+  firm cloth-hair
+    evaluate-hair-and-cloth-response
+      bind morphology
+      bind wind-speed-meters-per-second
+      bind character-speed-meters-per-second, matched-pose.speed-meters-per-second
+      bind wetness, morphology.wetness-fraction
+
+  firm age-thinning
+    clamp-float
+      bind value, subtract(0.095, multiply(0.0004, maximum-float(subtract(morphology.age-years, 25.0), 0.0)))
+      bind minimum-value, 0.065
+      bind maximum-value, 0.11
+  firm skin-parameters
+    make human-skin-parameters
+      bind melanin-fraction, morphology.melanin-fraction
+      bind hemoglobin-fraction, morphology.hemoglobin-fraction
+      bind oxygen-saturation, 0.85
+      bind epidermal-thickness-millimeters, age-thinning
+      bind sebum-oiliness, 0.35
+      bind sweat-film-fraction, clamp-unit(morphology.wetness-fraction)
+      bind blush-response, 0.0
+      bind cold-vasoconstriction, 0.0
+      bind contact-pressure-kilopascals, 0.0
+      bind pore-depth-millimeters, 85.0
+      bind vellus-hair-density, 0.45
+
+  firm skin-optics, evaluate-human-skin-optics(skin-parameters)
+  firm eye-saccade-active, is-eye-saccade-active(time-seconds)
+
+  back
+    make digital-human-frame
+      bind position
+      bind yaw-radians
+      bind matched-pose
+      bind facial-state
+      bind cloth-hair
+      bind skin-sss-radius-millimeters, skin-optics.sss-mean-free-path-red-millimeters
+      bind eye-saccade-active

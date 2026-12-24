@@ -1,0 +1,961 @@
+# Exhaustive verification suite for `term/slab` v1 (`deck/grammar/code/blob/slab/`):
+# - Static validation of `mine.term` and `mint.term` (`parse-mint-module`,
+#   `validate-mint-module`, 1-to-1 rule coverage).
+# - Minimum empty 144-byte `.slab` container and wire magic/alignment checks.
+# - Positive round-trips for all 12 normative chunk encodings (`0..=11`),
+#   `all_null`, `all_inherited`, Prefix-Coded String Pool (incl. UTF-8 boundaries),
+#   2-phase Shared Column Dictionary promotion, outer Zstd framing, and WebGPU
+#   zero-copy alignment.
+# - Zone Map min/max pruning, Split-Block Bloom filter pruning, and selective column reads.
+# - Canonical Profile determinism (`bytes-equals(encode-1, encode-2)`).
+# - Adversarial fail-closed security tests (corrupt magic, bad header/metadata/chunk/footer
+#   XXH64, truncated buffers, non-zero reserved byte, `all_null` with `nullable == 0`,
+#   reserved encoding tag `12`, and Zstd skippable frame injection).
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find unsigned-shift-right
+
+load @fate/base/boolean
+  find and
+  find not
+  find or
+
+load @fate/base/bytes
+  find allocate
+  find byte-at-or
+  find bytes
+  find concat
+  find equals, name bytes-equals
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-byte-list
+
+load @fate/base/file/blocking
+  find read, name read-file-text
+
+load @fate/base/float/bits
+  find float-high-word
+  find float-low-word
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+  find none
+  find some
+
+load @fate/base/text
+  find contains
+
+load @fate/grammar/mint
+  find parse-mint-module
+  find validate-mint-module
+
+load @fate/test
+  find test
+  find want
+
+load ../../deck/grammar/code/blob/format/common
+  find compute-xxh64
+  find make-word-64
+  find read-u32-le
+  find read-u64-le
+  find word-64
+  find word-64-equal
+  find word-64-from-number
+  find word-64-to-safe-number
+
+load ../../deck/grammar/code/blob/slab/base
+  find decode-slab
+  find default-slab-encode-options
+  find encode-slab
+  find encode-slab-canonical
+  find make-slab-boolean
+  find make-slab-bytes
+  find make-slab-column-input
+  find make-slab-float
+  find make-slab-inherited
+  find make-slab-integer
+  find make-slab-null
+  find make-slab-signed
+  find make-slab-text
+  find make-slab-vector
+  find make-slab-wavelet-tile
+  find make-slab-word
+  find query-slab-equals
+  find read-slab-column
+  find slab-boolean
+  find slab-bytes
+  find slab-cell-value
+  find slab-column-input
+  find slab-encode-options
+  find slab-float
+  find slab-integer
+  find slab-null
+  find slab-text
+  find slab-vector
+  find word-64-from-signed
+  find word-64-to-signed-safe
+
+# ---- Local Test Helpers ----
+
+task write-u32-into-octets, mark private
+  take octets, like list, like number
+  take offset, like number
+  take value, like number
+
+  octets.set(offset, bitwise-and(value, 255))
+  octets.set(add(offset, 1), bitwise-and(unsigned-shift-right(value, 8), 255))
+  octets.set(add(offset, 2), bitwise-and(unsigned-shift-right(value, 16), 255))
+  octets.set(add(offset, 3), bitwise-and(unsigned-shift-right(value, 24), 255))
+
+task write-word-64-into-octets, mark private
+  take octets, like list, like number
+  take offset, like number
+  take value, like word-64
+
+  write-u32-into-octets(octets, offset, value.low)
+  write-u32-into-octets(octets, add(offset, 4), value.high)
+
+# Recompute `metadata_xxh64`, `header_xxh64`, and `full_slab_xxh64` after an adversarial wire edit
+# so tests prove structural validators fail closed independently of checksums.
+task reseal-slab-checksums, mark private
+  take mutated, like bytes
+  like bytes
+
+  flex octets, to-byte-list(mutated)
+  firm total-len, octets.length
+  firm col-count, add(octets.get(10), multiply(octets.get(11), 256))
+  firm grp-count, read-u32-le(mutated, 12)
+  firm meta-end, add(128, add(multiply(col-count, 48), multiply(multiply(col-count, grp-count), 40)))
+  firm step-one, from-byte-list(octets)
+  firm meta-hash, compute-xxh64(bytes-slice(step-one, 128, meta-end))
+
+  write-word-64-into-octets(octets, 104, meta-hash)
+
+  firm step-two, from-byte-list(octets)
+  firm hdr-hash, compute-xxh64(bytes-slice(step-two, 0, 120))
+
+  write-word-64-into-octets(octets, 120, hdr-hash)
+
+  firm step-three, from-byte-list(octets)
+  firm full-hash, compute-xxh64(bytes-slice(step-three, 0, subtract(total-len, 16)))
+
+  write-word-64-into-octets(octets, subtract(total-len, 8), full-hash)
+
+  back from-byte-list(octets)
+
+task extract-signed-int, mark private
+  take cell, like slab-cell-value
+  like number
+
+  sift cell
+    case slab-integer
+      take value
+      back word-64-to-signed-safe(value)
+    miss
+      back -999999999
+
+task extract-unsigned-int, mark private
+  take cell, like slab-cell-value
+  like number
+
+  sift cell
+    case slab-integer
+      take value
+      back word-64-to-safe-number(value)
+    miss
+      back -1
+
+task extract-float-value, mark private
+  take cell, like slab-cell-value
+  like float
+
+  sift cell
+    case slab-float
+      take value
+      back value
+    miss
+      back 0.0
+
+task extract-text-value, mark private
+  take cell, like slab-cell-value
+  like text
+
+  sift cell
+    case slab-text
+      take value
+      back value
+    miss
+      back ''
+
+task extract-boolean-value, mark private
+  take cell, like slab-cell-value
+  like boolean
+
+  sift cell
+    case slab-boolean
+      take value
+      back value
+    miss
+      back false
+
+task extract-bytes-value, mark private
+  take cell, like slab-cell-value
+  like bytes
+
+  sift cell
+    case slab-bytes
+      take value
+      back value
+    miss
+      back allocate(0)
+
+task is-cell-null, mark private
+  take cell, like slab-cell-value
+  like boolean
+
+  sift cell
+    case slab-null
+      back true
+    miss
+      back false
+
+# ---- 1. Static Verification of `mine.term` + `mint.term` ----
+
+test 'slab mine.term and mint.term pass static validation with 1-to-1 rule parity'
+  firm mine-source, read-file-text('deck/grammar/code/blob/slab/mine.term')
+  firm mint-source, read-file-text('deck/grammar/code/blob/slab/mint.term')
+
+  want contains(mine-source, 'mark stream')
+  want contains(mine-source, 'mark emit')
+  want contains(mine-source, 'mark seek')
+  want contains(mine-source, 'tree ')
+  want contains(mine-source, 'fuse ')
+  want contains(mine-source, 'mine bits')
+  want contains(mine-source, 'mine check')
+  want contains(mine-source, 'mine at,')
+  want contains(mine-source, 'mine list,')
+  want contains(mine-source, 'mine maybe')
+  want contains(mine-source, 'mine mark,')
+  want contains(mine-source, 'mine let,')
+  want contains(mine-source, 'mine skip')
+  want not(contains(mine-source, 'mark draft'))
+
+  # Every mint rule matches a `mine <rule>` in `mine.term`.
+  want contains(mine-source, 'mine slab-header')
+  want contains(mine-source, 'mine slab-column-descriptor')
+  want contains(mine-source, 'mine slab-chunk-entry')
+  want contains(mine-source, 'mine slab-zone-entry')
+  want contains(mine-source, 'mine slab-bloom-descriptor')
+  want contains(mine-source, 'mine slab-bloom-table')
+  want contains(mine-source, 'mine slab-column-dictionary-descriptor')
+  want contains(mine-source, 'mine slab-column-dictionary-table')
+  want contains(mine-source, 'mine slab-string-pool-header')
+  want contains(mine-source, 'mine slab-footer')
+  want contains(mine-source, 'mine slab-file')
+
+  firm parsed, parse-mint-module(mint-source)
+
+  want parsed.is-okay()
+
+  sift parsed.value
+    case some
+      take module
+      firm diagnostics, validate-mint-module(module)
+      want is-equal(diagnostics.length, 0)
+    case none
+      want false
+
+# ---- 2. Minimum 144-Byte Empty `.slab` Container ----
+
+test 'empty 0-column canonical slab produces exact 144-byte SLAB/BALS file and decodes cleanly'
+  flex empty-columns, like list, like slab-column-input
+    make list
+
+  firm encoded, encode-slab-canonical(empty-columns, 0)
+
+  want is-equal(bytes-length(encoded), 144)
+  # SLAB magic at 0..4
+  want is-equal(byte-at-or(encoded, 0, 0), 83)
+  want is-equal(byte-at-or(encoded, 1, 0), 76)
+  want is-equal(byte-at-or(encoded, 2, 0), 65)
+  want is-equal(byte-at-or(encoded, 3, 0), 66)
+  # BALS magic at 128..132
+  want is-equal(byte-at-or(encoded, 128, 0), 66)
+  want is-equal(byte-at-or(encoded, 129, 0), 65)
+  want is-equal(byte-at-or(encoded, 130, 0), 76)
+  want is-equal(byte-at-or(encoded, 131, 0), 83)
+
+  firm decoded, decode-slab(encoded)
+
+  want decoded.valid
+
+  sift decoded.document
+    case some
+      take doc
+      want is-equal(doc.header.column-count, 0)
+      want is-equal(doc.header.group-count, 0)
+      want is-equal(word-64-to-safe-number(doc.header.total-rows), 0)
+    case none
+      want false
+
+# ---- 3. All 12 Normative Chunk Encodings (`0..=11`) + `all_null` + String Pool ----
+
+test 'round-trip encodings 0..7 and 9 (raw, constant, rle_bp, miniblock_*, dict_bitpack, byte_stream_split, all_null, string pool)'
+  # Build 12 rows across columns explicitly exercising each encoding ID.
+  flex raw-vals, like list, like slab-cell-value
+    make list
+  flex const-vals, like list, like slab-cell-value
+    make list
+  flex rle-vals, like list, like slab-cell-value
+    make list
+  flex bp-vals, like list, like slab-cell-value
+    make list
+  flex for-vals, like list, like slab-cell-value
+    make list
+  flex delta-vals, like list, like slab-cell-value
+    make list
+  flex delta2-vals, like list, like slab-cell-value
+    make list
+  flex dict-vals, like list, like slab-cell-value
+    make list
+  flex bss-vals, like list, like slab-cell-value
+    make list
+  flex null-vals, like list, like slab-cell-value
+    make list
+  flex str-vals, like list, like slab-cell-value
+    make list
+  flex bool-vals, like list, like slab-cell-value
+    make list
+
+  # Row 0..7: RLE identical run of 8 (`7`), rows 8..11: varying bit-packed tail (`1, 2, 3, 4`).
+  flex idx, 0
+
+  walk case, is-below(idx, 12)
+    raw-vals.push(make-slab-integer(add(1000, multiply(idx, 7))))
+    const-vals.push(make-slab-integer(42))
+
+    fork
+      case is-below(idx, 8)
+        rle-vals.push(make-slab-integer(7))
+      miss
+        rle-vals.push(make-slab-integer(subtract(idx, 7)))
+
+    bp-vals.push(make-slab-integer(multiply(idx, 3)))
+    for-vals.push(make-slab-signed(add(-500, multiply(idx, 5))))
+    delta-vals.push(make-slab-signed(add(100000, multiply(idx, 10))))
+    delta2-vals.push(make-slab-signed(add(multiply(idx, idx), multiply(idx, 2))))
+
+    fork
+      case is-equal(modulo(idx, 3), 0)
+        dict-vals.push(make-slab-bytes(from-text('granite')))
+      case is-equal(modulo(idx, 3), 1)
+        dict-vals.push(make-slab-bytes(from-text('basalt')))
+      miss
+        dict-vals.push(make-slab-bytes(from-text('andesite')))
+
+    bss-vals.push(make-slab-integer(add(65536, multiply(idx, 257))))
+    null-vals.push(make-slab-null())
+
+    fork
+      case is-equal(modulo(idx, 4), 0)
+        str-vals.push(make-slab-text('Quercus kelloggii'))
+      case is-equal(modulo(idx, 4), 1)
+        str-vals.push(make-slab-text('Quercus garryana'))
+      case is-equal(modulo(idx, 4), 2)
+        str-vals.push(make-slab-text('Quercus chrysolepis'))
+      miss
+        str-vals.push(make-slab-text('Café Shasta'))
+
+    bool-vals.push(make-slab-boolean(is-equal(modulo(idx, 2), 0)))
+    save idx, add(idx, 1)
+
+  flex col-raw, make-slab-column-input('raw_u32', 5, false, raw-vals)
+  save col-raw.forced-encoding, 0
+  save col-raw.forced-outer-codec, 0
+
+  flex col-const, make-slab-column-input('const_u32', 5, false, const-vals)
+  save col-const.forced-encoding, 1
+  save col-const.forced-outer-codec, 0
+
+  flex col-rle, make-slab-column-input('rle_u32', 5, false, rle-vals)
+  save col-rle.forced-encoding, 2
+  save col-rle.forced-outer-codec, 0
+
+  flex col-bp, make-slab-column-input('bp_u32', 5, false, bp-vals)
+  save col-bp.forced-encoding, 3
+  save col-bp.forced-outer-codec, 0
+
+  flex col-for, make-slab-column-input('for_i32', 6, false, for-vals)
+  save col-for.forced-encoding, 4
+  save col-for.forced-outer-codec, 0
+
+  flex col-delta, make-slab-column-input('delta_i64', 8, false, delta-vals)
+  save col-delta.forced-encoding, 5
+  save col-delta.forced-outer-codec, 0
+
+  flex col-delta2, make-slab-column-input('delta2_i64', 8, false, delta2-vals)
+  save col-delta2.forced-encoding, 6
+  save col-delta2.forced-outer-codec, 0
+
+  flex col-dict, make-slab-column-input('dict_varbytes', 13, false, dict-vals)
+  save col-dict.forced-encoding, 7
+  save col-dict.forced-outer-codec, 0
+
+  flex col-bss, make-slab-column-input('bss_u32', 5, false, bss-vals)
+  save col-bss.forced-encoding, 9
+  save col-bss.forced-outer-codec, 0
+
+  firm col-all-null, make-slab-column-input('all_null_u32', 5, true, null-vals)
+
+  flex col-str, make-slab-column-input('species_name', 12, false, str-vals)
+  save col-str.forced-encoding, 3
+  save col-str.forced-outer-codec, 0
+
+  flex col-bool, make-slab-column-input('is_native', 0, false, bool-vals)
+  save col-bool.forced-encoding, 0
+  save col-bool.forced-outer-codec, 0
+
+  flex columns, like list, like slab-column-input
+    make list
+  columns.push(col-raw)
+  columns.push(col-const)
+  columns.push(col-rle)
+  columns.push(col-bp)
+  columns.push(col-for)
+  columns.push(col-delta)
+  columns.push(col-delta2)
+  columns.push(col-dict)
+  columns.push(col-bss)
+  columns.push(col-all-null)
+  columns.push(col-str)
+  columns.push(col-bool)
+
+  firm encoded, encode-slab-canonical(columns, 0)
+  firm decoded, decode-slab(encoded)
+
+  want decoded.valid
+
+  sift decoded.document
+    case some
+      take doc
+      want is-equal(doc.columns.length, 12)
+      want is-equal(doc.chunk-entries.get(0).encoding, 0)
+      want is-equal(doc.chunk-entries.get(1).encoding, 1)
+      # Constant matching canonical default_scalar_bits occupies 0 bytes on disk!
+      want is-equal(word-64-to-safe-number(doc.chunk-entries.get(1).stored-length), 0)
+      want is-equal(doc.chunk-entries.get(2).encoding, 2)
+      want is-equal(doc.chunk-entries.get(3).encoding, 3)
+      want is-equal(doc.chunk-entries.get(4).encoding, 4)
+      want is-equal(doc.chunk-entries.get(5).encoding, 5)
+      want is-equal(doc.chunk-entries.get(6).encoding, 6)
+      want is-equal(doc.chunk-entries.get(7).encoding, 7)
+      want is-equal(doc.chunk-entries.get(8).encoding, 9)
+      # all_null flag == 2, stored_length == 0
+      want is-equal(doc.chunk-entries.get(9).chunk-flags, 2)
+      want is-equal(word-64-to-safe-number(doc.chunk-entries.get(9).stored-length), 0)
+
+      # Verify exact decoded values across all 12 rows.
+      save idx, 0
+
+      walk case, is-below(idx, 12)
+        want is-equal(extract-unsigned-int(doc.columns.get(0).values.get(idx)), add(1000, multiply(idx, 7)))
+        want is-equal(extract-unsigned-int(doc.columns.get(1).values.get(idx)), 42)
+        want is-equal(extract-unsigned-int(doc.columns.get(3).values.get(idx)), multiply(idx, 3))
+        want is-equal(extract-signed-int(doc.columns.get(4).values.get(idx)), add(-500, multiply(idx, 5)))
+        want is-equal(extract-signed-int(doc.columns.get(5).values.get(idx)), add(100000, multiply(idx, 10)))
+        want is-equal(extract-signed-int(doc.columns.get(6).values.get(idx)), add(multiply(idx, idx), multiply(idx, 2)))
+        want is-equal(extract-unsigned-int(doc.columns.get(8).values.get(idx)), add(65536, multiply(idx, 257)))
+        want is-cell-null(doc.columns.get(9).values.get(idx))
+        want is-equal(extract-boolean-value(doc.columns.get(11).values.get(idx)), is-equal(modulo(idx, 2), 0))
+        save idx, add(idx, 1)
+
+      want is-equal(extract-unsigned-int(doc.columns.get(2).values.get(0)), 7)
+      want is-equal(extract-unsigned-int(doc.columns.get(2).values.get(7)), 7)
+      want is-equal(extract-unsigned-int(doc.columns.get(2).values.get(8)), 1)
+      want is-equal(extract-unsigned-int(doc.columns.get(2).values.get(11)), 4)
+
+      want bytes-equals(extract-bytes-value(doc.columns.get(7).values.get(0)), from-text('granite'))
+      want bytes-equals(extract-bytes-value(doc.columns.get(7).values.get(1)), from-text('basalt'))
+      want bytes-equals(extract-bytes-value(doc.columns.get(7).values.get(2)), from-text('andesite'))
+
+      want is-equal(extract-text-value(doc.columns.get(10).values.get(0)), 'Quercus kelloggii')
+      want is-equal(extract-text-value(doc.columns.get(10).values.get(1)), 'Quercus garryana')
+      want is-equal(extract-text-value(doc.columns.get(10).values.get(2)), 'Quercus chrysolepis')
+      want is-equal(extract-text-value(doc.columns.get(10).values.get(3)), 'Café Shasta')
+    case none
+      want false
+
+# ---- 4. Encoding 10 (`alp_float`) Bit-Exact Geospatial & Botanical Floats ----
+
+test 'alp_float (encoding 10) achieves bit-exact round-trip on geospatial coordinates, elevations, and exceptions'
+  flex coords, like list, like slab-cell-value
+    make list
+
+  coords.push(make-slab-float(41.4092))
+  coords.push(make-slab-float(-122.1949))
+  coords.push(make-slab-float(4321.8))
+  coords.push(make-slab-float(41.4105))
+  coords.push(make-slab-float(-122.1901))
+  coords.push(make-slab-float(1234.5))
+  coords.push(make-slab-float(3.141592653589793))
+  coords.push(make-slab-float(0.0))
+
+  flex col-alp, make-slab-column-input('shasta_coords', 11, false, coords)
+  save col-alp.forced-encoding, 10
+  save col-alp.forced-outer-codec, 0
+
+  flex cols, like list, like slab-column-input
+    make list
+  cols.push(col-alp)
+
+  firm encoded, encode-slab-canonical(cols, 0)
+  firm decoded, decode-slab(encoded)
+
+  want decoded.valid
+
+  sift decoded.document
+    case some
+      take doc
+      want is-equal(doc.chunk-entries.get(0).encoding, 10)
+      firm out-vals, doc.columns.get(0).values
+      want is-equal(out-vals.length, 8)
+
+      flex idx, 0
+
+      walk case, is-below(idx, 8)
+        firm expected-f, extract-float-value(coords.get(idx))
+        firm actual-f, extract-float-value(out-vals.get(idx))
+        want is-equal(float-high-word(actual-f), float-high-word(expected-f))
+        want is-equal(float-low-word(actual-f), float-low-word(expected-f))
+        save idx, add(idx, 1)
+    case none
+      want false
+
+# ---- 5. Encoding 11 (`wavelet_cdf53`) Lossless 2D Tile Round-Trip (Even & Odd Dimensions) ----
+
+test 'wavelet_cdf53 (encoding 11) achieves exact lossless Le Gall 5/3 round-trip on 4x4 and odd 5x5 terrain tiles'
+  # 5x5 odd elevation tile (`i16`, 25 samples, 2 lifting levels, deadband = 0).
+  flex tile-vals, like list, like slab-cell-value
+    make list
+  flex r, 0
+
+  walk case, is-below(r, 5)
+    flex c, 0
+
+    walk case, is-below(c, 5)
+      firm elev, add(add(1200, multiply(r, 37)), subtract(multiply(c, 19), multiply(r, c)))
+      tile-vals.push(make-slab-signed(elev))
+      save c, add(c, 1)
+
+    save r, add(r, 1)
+
+  flex col-wave, make-slab-column-input('elevation_tile', 4, false, tile-vals)
+  save col-wave.forced-encoding, 11
+  save col-wave.forced-outer-codec, 0
+  firm tile-option
+    make some
+      bind value, make-slab-wavelet-tile(5, 5, 2, 0)
+  save col-wave.wavelet-tile, tile-option
+
+  flex cols, like list, like slab-column-input
+    make list
+  cols.push(col-wave)
+
+  firm encoded, encode-slab-canonical(cols, 0)
+  firm decoded, decode-slab(encoded)
+
+  want decoded.valid
+
+  sift decoded.document
+    case some
+      take doc
+      want is-equal(doc.chunk-entries.get(0).encoding, 11)
+      firm out-vals, doc.columns.get(0).values
+      want is-equal(out-vals.length, 25)
+
+      flex idx, 0
+
+      walk case, is-below(idx, 25)
+        want is-equal(extract-signed-int(out-vals.get(idx)), extract-signed-int(tile-vals.get(idx)))
+        save idx, add(idx, 1)
+    case none
+      want false
+
+# ---- 6. Encoding 8 (`sparse_inherit`) + `all_inherited` Topological Parent Resolution ----
+
+test 'sparse_inherit (encoding 8) resolves topological parent chains, null inheritance, and sentinel defaults'
+  # Parent column (column 0, u32):
+  #   row 0: 0xFFFFFFFF (sentinel -> default_scalar_bits = 777)
+  #   row 1: 0 (inherits row 0)
+  #   row 2: 1 (2-hop chain -> row 0)
+  #   row 3: 0xFFFFFFFF (explicit present 900)
+  #   row 4: 3 (inherits row 3 = 900)
+  #   row 5: 3 (explicit null)
+  #   row 6: 5 (inherits null from row 5 -> null!)
+  flex parent-vals, like list, like slab-cell-value
+    make list
+
+  parent-vals.push(make-slab-word(make-word-64(0, 4294967295)))
+  parent-vals.push(make-slab-integer(0))
+  parent-vals.push(make-slab-integer(1))
+  parent-vals.push(make-slab-word(make-word-64(0, 4294967295)))
+  parent-vals.push(make-slab-integer(3))
+  parent-vals.push(make-slab-integer(3))
+  parent-vals.push(make-slab-integer(5))
+
+  flex child-vals, like list, like slab-cell-value
+    make list
+
+  child-vals.push(make-slab-inherited())
+  child-vals.push(make-slab-inherited())
+  child-vals.push(make-slab-inherited())
+  child-vals.push(make-slab-integer(900))
+  child-vals.push(make-slab-inherited())
+  child-vals.push(make-slab-null())
+  child-vals.push(make-slab-inherited())
+
+  flex all-inh-vals, like list, like slab-cell-value
+    make list
+  flex idx, 0
+
+  walk case, is-below(idx, 7)
+    all-inh-vals.push(make-slab-inherited())
+    save idx, add(idx, 1)
+
+  firm col-parent, make-slab-column-input('parent_id', 5, false, parent-vals)
+
+  flex col-child, make-slab-column-input('biome_code', 5, true, child-vals)
+  save col-child.parent-column-index, 0
+  save col-child.default-scalar-bits, make-word-64(0, 777)
+  save col-child.forced-encoding, 8
+
+  flex col-all-inh, make-slab-column-input('default_tag', 5, false, all-inh-vals)
+  save col-all-inh.parent-column-index, 0
+  save col-all-inh.default-scalar-bits, make-word-64(0, 555)
+
+  flex cols, like list, like slab-column-input
+    make list
+  cols.push(col-parent)
+  cols.push(col-child)
+  cols.push(col-all-inh)
+
+  firm encoded, encode-slab-canonical(cols, 0)
+  firm decoded, decode-slab(encoded)
+
+  want decoded.valid
+
+  sift decoded.document
+    case some
+      take doc
+      want is-equal(doc.chunk-entries.get(1).encoding, 8)
+      want is-equal(doc.chunk-entries.get(2).chunk-flags, 4)
+      firm child-out, doc.columns.get(1).values
+      want is-equal(extract-unsigned-int(child-out.get(0)), 777)
+      want is-equal(extract-unsigned-int(child-out.get(1)), 777)
+      want is-equal(extract-unsigned-int(child-out.get(2)), 777)
+      want is-equal(extract-unsigned-int(child-out.get(3)), 900)
+      want is-equal(extract-unsigned-int(child-out.get(4)), 900)
+      want is-cell-null(child-out.get(5))
+      want is-cell-null(child-out.get(6))
+
+      firm inh-out, doc.columns.get(2).values
+      want is-equal(extract-unsigned-int(inh-out.get(0)), 555)
+      want is-equal(extract-unsigned-int(inh-out.get(6)), 555)
+    case none
+      want false
+
+# ---- 7. Shared Column Dictionary 2-Phase Promotion & Outer Zstd + Zero-Copy ----
+
+test '2-phase shared column dictionary promotion activates across multi-group dict_bitpack chunks'
+  # Long repeated var_bytes values across 3 row groups (rows_per_group = 4, 12 rows total)
+  # so sharing the dictionary across all 3 chunks strictly saves bytes over 3 inline dicts!
+  flex repeated, like list, like slab-cell-value
+    make list
+  flex idx, 0
+
+  walk case, is-below(idx, 12)
+    fork
+      case is-equal(modulo(idx, 2), 0)
+        repeated.push(make-slab-bytes(from-text('subalpine-conifer-montane-watershed-zone-alpha')))
+      miss
+        repeated.push(make-slab-bytes(from-text('volcanic-andesite-meadow-riparian-corridor-beta')))
+
+    save idx, add(idx, 1)
+
+  flex col-shared, make-slab-column-input('watershed_class', 13, false, repeated)
+  save col-shared.forced-encoding, 7
+  save col-shared.forced-outer-codec, 0
+
+  flex cols, like list, like slab-column-input
+    make list
+  cols.push(col-shared)
+
+  firm encoded, encode-slab-canonical(cols, 4)
+  firm decoded, decode-slab(encoded)
+
+  want decoded.valid
+
+  sift decoded.document
+    case some
+      take doc
+      want doc.header.flags.has-column-dictionaries
+      want is-equal(doc.column-dictionary-descriptors.length, 1)
+      want is-equal(doc.columns.get(0).values.length, 12)
+      want bytes-equals(extract-bytes-value(doc.columns.get(0).values.get(0)), from-text('subalpine-conifer-montane-watershed-zone-alpha'))
+      want bytes-equals(extract-bytes-value(doc.columns.get(0).values.get(11)), from-text('volcanic-andesite-meadow-riparian-corridor-beta'))
+    case none
+      want false
+
+test 'outer RFC 8878 Zstd compression and WebGPU zero-copy 4-byte padding round-trip cleanly'
+  flex vals, like list, like slab-cell-value
+    make list
+  flex idx, 0
+
+  walk case, is-below(idx, 16)
+    vals.push(make-slab-integer(add(100, modulo(idx, 4))))
+    save idx, add(idx, 1)
+
+  flex col-zstd, make-slab-column-input('zstd_u32', 5, false, vals)
+  save col-zstd.forced-encoding, 0
+  save col-zstd.forced-outer-codec, 1
+
+  flex cols-z, like list, like slab-column-input
+    make list
+  cols-z.push(col-zstd)
+
+  firm enc-z, encode-slab-canonical(cols-z, 0)
+  firm dec-z, decode-slab(enc-z)
+
+  want dec-z.valid
+
+  sift dec-z.document
+    case some
+      take doc
+      want is-equal(doc.chunk-entries.get(0).outer-codec, 1)
+      want is-equal(extract-unsigned-int(doc.columns.get(0).values.get(15)), 103)
+    case none
+      want false
+
+  # WebGPU zero-copy aligned mode with 3 f16 elements (6 bytes -> padded to 8 bytes % 4 == 0).
+  flex f16-vals, like list, like slab-cell-value
+    make list
+  f16-vals.push(make-slab-float(1.5))
+  f16-vals.push(make-slab-float(2.25))
+  f16-vals.push(make-slab-float(-0.5))
+
+  flex col-f16, make-slab-column-input('weights_f16', 9, false, f16-vals)
+  save col-f16.forced-encoding, 0
+  save col-f16.forced-outer-codec, 0
+
+  flex cols-zc, like list, like slab-column-input
+    make list
+  cols-zc.push(col-f16)
+
+  flex zc-opts, default-slab-encode-options()
+  save zc-opts.zero-copy-aligned, true
+  save zc-opts.alignment-shift, 8
+
+  firm enc-zc, encode-slab(cols-zc, zc-opts)
+  firm dec-zc, decode-slab(enc-zc)
+
+  want dec-zc.valid
+
+  sift dec-zc.document
+    case some
+      take doc
+      want doc.header.flags.zero-copy-aligned
+      want is-equal(word-64-to-safe-number(doc.chunk-entries.get(0).stored-length), 8)
+      want is-equal(extract-float-value(doc.columns.get(0).values.get(0)), 1.5)
+      want is-equal(extract-float-value(doc.columns.get(0).values.get(1)), 2.25)
+      want is-equal(extract-float-value(doc.columns.get(0).values.get(2)), -0.5)
+    case none
+      want false
+
+# ---- 8. Zone-Map & Split-Block Bloom Pruning + Selective Read + Determinism ----
+
+test 'zone map and split-block bloom filter prune non-matching groups and canonical encoding is deterministic'
+  # 3 row groups of 4 rows each:
+  #   Group 0: [10, 12, 14, 90]   (min=10, max=90; 50 is inside range -> Bloom prunes!)
+  #   Group 1: [200, 202, 204, 206] (min=200, max=206)
+  #   Group 2: [500, 502, 504, 506] (min=500, max=506)
+  flex nums, like list, like slab-cell-value
+    make list
+  nums.push(make-slab-integer(10))
+  nums.push(make-slab-integer(12))
+  nums.push(make-slab-integer(14))
+  nums.push(make-slab-integer(90))
+  nums.push(make-slab-integer(200))
+  nums.push(make-slab-integer(202))
+  nums.push(make-slab-integer(204))
+  nums.push(make-slab-integer(206))
+  nums.push(make-slab-integer(500))
+  nums.push(make-slab-integer(502))
+  nums.push(make-slab-integer(504))
+  nums.push(make-slab-integer(506))
+
+  flex tags, like list, like slab-cell-value
+    make list
+  tags.push(make-slab-text('oak'))
+  tags.push(make-slab-text('oak'))
+  tags.push(make-slab-text('pine'))
+  tags.push(make-slab-text('pine'))
+  tags.push(make-slab-text('cedar'))
+  tags.push(make-slab-text('cedar'))
+  tags.push(make-slab-text('fir'))
+  tags.push(make-slab-text('fir'))
+  tags.push(make-slab-text('lupine'))
+  tags.push(make-slab-text('lupine'))
+  tags.push(make-slab-text('sage'))
+  tags.push(make-slab-text('sage'))
+
+  flex cols, like list, like slab-column-input
+    make list
+  cols.push(make-slab-column-input('parcel_id', 5, false, nums))
+  cols.push(make-slab-column-input('plant_genus', 12, false, tags))
+
+  firm encoded-one, encode-slab-canonical(cols, 4)
+  firm encoded-two, encode-slab-canonical(cols, 4)
+
+  # Strict Canonical Profile determinism: byte-for-byte identical!
+  want bytes-equals(encoded-one, encoded-two)
+
+  # Zone Map pruning: query `204` skips Group 0 and Group 2, scans only Group 1.
+  firm q-hit, query-slab-equals(encoded-one, 0, make-slab-integer(204))
+
+  want q-hit.valid
+  want is-equal(q-hit.groups-pruned-zone, 2)
+  want is-equal(q-hit.groups-scanned, 1)
+  want is-equal(q-hit.matching-rows.length, 1)
+  want is-equal(q-hit.matching-rows.get(0), 6)
+
+  # Bloom filter pruning: query `50` falls inside Group 0 `[10..90]` (Zone Map does not prune Group 0,
+  # prunes Groups 1 and 2), and Split-Block Bloom filter prunes Group 0!
+  firm q-bloom-skip, query-slab-equals(encoded-one, 0, make-slab-integer(50))
+
+  want q-bloom-skip.valid
+  want is-equal(q-bloom-skip.groups-pruned-zone, 2)
+  want is-equal(q-bloom-skip.groups-pruned-bloom, 1)
+  want is-equal(q-bloom-skip.groups-scanned, 0)
+  want is-equal(q-bloom-skip.matching-rows.length, 0)
+
+  # String Pool equality query: present `'fir'` hits rows 6 and 7; absent `'cactus'` prunes all 3 groups.
+  firm q-str-hit, query-slab-equals(encoded-one, 1, make-slab-text('fir'))
+
+  want q-str-hit.valid
+  want is-equal(q-str-hit.matching-rows.length, 2)
+  want is-equal(q-str-hit.matching-rows.get(0), 6)
+  want is-equal(q-str-hit.matching-rows.get(1), 7)
+
+  firm q-str-miss, query-slab-equals(encoded-one, 1, make-slab-text('cactus'))
+
+  want q-str-miss.valid
+  want is-equal(q-str-miss.groups-scanned, 0)
+  want is-equal(q-str-miss.matching-rows.length, 0)
+
+  # Selective single-column read returns exact values for column 1.
+  firm col-read, read-slab-column(encoded-one, 1)
+
+  want col-read.valid
+  want is-equal(col-read.values.length, 12)
+  want is-equal(extract-text-value(col-read.values.get(8)), 'lupine')
+
+# ---- 9. Adversarial Fail-Closed Security & Corruption Suite ----
+
+test 'decoder fails closed on corrupt magic, checksums, truncation, reserved bytes, illegal all_null, invalid encoding, and Zstd skippable frame'
+  flex vals, like list, like slab-cell-value
+    make list
+  vals.push(make-slab-integer(11))
+  vals.push(make-slab-integer(22))
+  vals.push(make-slab-integer(33))
+  vals.push(make-slab-integer(44))
+
+  flex col-plain, make-slab-column-input('metric', 5, false, vals)
+  save col-plain.forced-encoding, 0
+  save col-plain.forced-outer-codec, 0
+
+  flex cols, like list, like slab-column-input
+    make list
+  cols.push(col-plain)
+
+  firm valid-slab, encode-slab-canonical(cols, 0)
+
+  want decode-slab(valid-slab).valid
+
+  # 1. Truncated buffer (< 144 bytes).
+  want not(decode-slab(bytes-slice(valid-slab, 0, 100)).valid)
+
+  # 2. Corrupt SLAB header magic.
+  flex bad-magic, to-byte-list(valid-slab)
+  bad-magic.set(0, 88)
+  want not(decode-slab(from-byte-list(bad-magic)).valid)
+
+  # 3. Corrupt BALS footer magic.
+  flex bad-footer, to-byte-list(valid-slab)
+  bad-footer.set(subtract(bad-footer.length, 16), 88)
+  want not(decode-slab(from-byte-list(bad-footer)).valid)
+
+  # 4. Corrupt header_xxh64.
+  flex bad-hdr-hash, to-byte-list(valid-slab)
+  bad-hdr-hash.set(120, bitwise-or(bad-hdr-hash.get(120), 1))
+  case is-equal(bad-hdr-hash.get(120), byte-at-or(valid-slab, 120, 0))
+    bad-hdr-hash.set(120, 0)
+  want not(decode-slab(from-byte-list(bad-hdr-hash)).valid)
+
+  # 5. Corrupt chunk data byte (with footer rehashed -> fails chunk_xxh64!).
+  firm chunk-off, word-64-to-safe-number(read-u64-le(valid-slab, 176))
+  flex bad-chunk, to-byte-list(valid-slab)
+  bad-chunk.set(chunk-off, add(modulo(bad-chunk.get(chunk-off), 250), 1))
+  firm bad-chunk-bytes, from-byte-list(bad-chunk)
+  firm bad-chunk-rehashed, reseal-slab-checksums(bad-chunk-bytes)
+  want not(decode-slab(bad-chunk-rehashed).valid)
+
+  # 6. Non-zero reserved byte at header offset 9 (even with valid resealed checksums!).
+  flex bad-reserved, to-byte-list(valid-slab)
+  bad-reserved.set(9, 1)
+  want not(decode-slab(reseal-slab-checksums(from-byte-list(bad-reserved))).valid)
+
+  # 7. Illegal `all_null == 1` chunk flag on a `nullable == 0` column (resealed checksums!).
+  # Chunk index starts at `128 + 1 * 48 = 176`; `chunk_flags` is at `176 + 27 = 203`.
+  flex bad-all-null, to-byte-list(valid-slab)
+  bad-all-null.set(203, 2)
+  want not(decode-slab(reseal-slab-checksums(from-byte-list(bad-all-null))).valid)
+
+  # 8. Invalid reserved encoding ID `12` in chunk index (`176 + 24 = 200`, resealed checksums!).
+  flex bad-enc, to-byte-list(valid-slab)
+  bad-enc.set(200, 12)
+  want not(decode-slab(reseal-slab-checksums(from-byte-list(bad-enc))).valid)
+
+  # 9. Zstd skippable frame (`0x184D2A50` LE = [80, 42, 77, 24]) in a Zstd chunk (resealed!).
+  flex col-z, make-slab-column-input('z_metric', 5, false, vals)
+  save col-z.forced-encoding, 0
+  save col-z.forced-outer-codec, 1
+
+  flex cols-z, like list, like slab-column-input
+    make list
+  cols-z.push(col-z)
+
+  firm valid-z, encode-slab-canonical(cols-z, 0)
+  want decode-slab(valid-z).valid
+
+  firm z-chunk-off, word-64-to-safe-number(read-u64-le(valid-z, 176))
+  firm z-stored-len, word-64-to-safe-number(read-u64-le(valid-z, 184))
+  flex bad-z, to-byte-list(valid-z)
+  bad-z.set(z-chunk-off, 80)
+  bad-z.set(add(z-chunk-off, 1), 42)
+  bad-z.set(add(z-chunk-off, 2), 77)
+  bad-z.set(add(z-chunk-off, 3), 24)
+
+  # Update chunk_xxh64 (`176 + 32 = 208`) and reseal metadata/header/footer so ONLY the
+  # single-frame Zstd skippable-frame guard catches it!
+  firm bad-z-step1, from-byte-list(bad-z)
+  firm skippable-hash, compute-xxh64(bytes-slice(bad-z-step1, z-chunk-off, add(z-chunk-off, z-stored-len)))
+  write-word-64-into-octets(bad-z, 208, skippable-hash)
+
+  want not(decode-slab(reseal-slab-checksums(from-byte-list(bad-z))).valid)

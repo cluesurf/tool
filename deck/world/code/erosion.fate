@@ -1,0 +1,749 @@
+# Pure-Term Coupled Hydraulic Stream-Power, Thermal Talus Slump, and Glacial
+# U-Valley Erosion Solver with Declarative `lace` WGSL and Metal-3 Compute
+# Kernels (`@tool/world/erosion`).
+#
+# Implements:
+#   - Deterministic O(iterations * width * height) CPU solver coupling:
+#       1. Steepest-descent D8 water flux routing and Whipple-Tucker
+#          stream-power bedrock incision (`dH = -K * A^0.5 * S / hardness`)
+#       2. Alluvial sediment transport and low-slope / basin deposition
+#       3. Conservative thermal talus relaxation above `tan(talus-angle)`
+#       4. Glacial ice-abrasion U-valley carving above `glacial-snowline-meters`
+#       5. Strict fail-closed NaN/Inf stability verification on every step
+#   - Declarative `lace` emitters generating ping-pong WebGPU WGSL
+#     (`@compute @workgroup_size(8, 8, 1)`) and Apple Metal-3 MSL
+#     (`kernel void coupled_erosion_step`) compute shaders
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find pi
+  find square-root
+  find tangent
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+# Physical solver parameters for coupled hydraulic, thermal, and glacial erosion.
+form erosion-parameters
+  link iterations, like number
+  link cell-size-meters, like float
+  link timestep-years, like float
+  link stream-power-k, like float
+  link thermal-talus-angle-degrees, like float
+  link thermal-rate, like float
+  link glacial-snowline-meters, like float
+  link glacial-erosion-rate, like float
+  link sediment-deposition-rate, like float
+  link sea-level-meters, like float
+
+# Coupled erosion outputs, sediment/glacial thickness fields, and stability flag.
+form erosion-result
+  link width, like number
+  link height, like number
+  link elevation-meters, like list float
+  link sediment-depth-meters, like list float
+  link glacial-carve-depth-meters, like list float
+  link iterations-completed, like number
+  link total-eroded-volume-cubic-meters, like float
+  link stable, like boolean
+
+form steepest-descent-step, mark hide
+  link target-index, like number
+  link slope, like float
+  link drop-meters, like float
+
+# Earth-calibrated default parameters scaled for `cell-size-meters`.
+task default-erosion-parameters
+  take cell-size-meters, like float
+  like erosion-parameters
+
+  flex safe-cell-size, cell-size-meters
+
+  case is-maximum(safe-cell-size, 0.5)
+    save safe-cell-size, 30.0
+
+  back
+    make erosion-parameters
+      bind iterations, 32
+      bind cell-size-meters, safe-cell-size
+      bind timestep-years, 250.0
+      bind stream-power-k, 0.000045
+      bind thermal-talus-angle-degrees, 34.0
+      bind thermal-rate, 0.22
+      bind glacial-snowline-meters, 2600.0
+      bind glacial-erosion-rate, 0.00042
+      bind sediment-deposition-rate, 0.28
+      bind sea-level-meters, 0.0
+
+task clamp-non-negative, mark private
+  take value, like float
+  take ceiling, like float
+  like float
+
+  case is-below(value, 0.0)
+    back 0.0
+  case is-above(value, ceiling)
+    back ceiling
+  back value
+
+task clamp-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+  back value
+
+task sample-float-or, mark private
+  take values, like list float
+  take index, like number
+  take fallback, like float
+  like float
+
+  firm in-range
+    and
+      is-minimum(index, 0)
+      is-below(index, values.length)
+
+  case in-range
+    back values.get(index)
+  back fallback
+
+task clone-float-list, mark private
+  take source, like list float
+  like list float
+
+  flex copy, like list float
+    make list
+  flex index, 0
+
+  walk case, is-below(index, source.length)
+    copy.push(source.get(index))
+    save index, add(index, 1)
+
+  back copy
+
+task parameters-are-finite, mark private
+  take parameters, like erosion-parameters
+  like boolean
+
+  firm geometry-valid
+    and
+      and(is-finite(parameters.cell-size-meters), is-above(parameters.cell-size-meters, 0.0))
+      and(is-finite(parameters.timestep-years), is-minimum(parameters.timestep-years, 0.0))
+      and(is-finite(parameters.stream-power-k), is-minimum(parameters.stream-power-k, 0.0))
+      is-finite(parameters.sea-level-meters)
+  firm mechanics-valid
+    and
+      and(is-finite(parameters.thermal-talus-angle-degrees), and(is-above(parameters.thermal-talus-angle-degrees, 0.5), is-below(parameters.thermal-talus-angle-degrees, 89.5)))
+      and(is-finite(parameters.thermal-rate), is-minimum(parameters.thermal-rate, 0.0))
+      and(is-finite(parameters.glacial-snowline-meters), and(is-finite(parameters.glacial-erosion-rate), is-minimum(parameters.glacial-erosion-rate, 0.0)))
+      and(is-finite(parameters.sediment-deposition-rate), is-minimum(parameters.sediment-deposition-rate, 0.0))
+
+  back and(geometry-valid, mechanics-valid)
+
+task neighbor-offset-column, mark private
+  take direction, like number
+  like number
+
+  sift direction
+    case 0
+    case 1
+    case 7
+      back 1
+    case 3
+    case 4
+    case 5
+      back -1
+    miss
+      back 0
+
+task neighbor-offset-row, mark private
+  take direction, like number
+  like number
+
+  sift direction
+    case 5
+    case 6
+    case 7
+      back 1
+    case 1
+    case 2
+    case 3
+      back -1
+    miss
+      back 0
+
+task neighbor-step-distance, mark private
+  take direction, like number
+  take cell-size-meters, like float
+  like float
+
+  sift direction
+    case 1
+    case 3
+    case 5
+    case 7
+      back multiply(cell-size-meters, 1.4142135623730951)
+    miss
+      back cell-size-meters
+
+task find-steepest-descent, mark private
+  take width, like number
+  take height, like number
+  take column, like number
+  take row, like number
+  take elevation-meters, like list float
+  take cell-size-meters, like float
+  like steepest-descent-step
+
+  firm center-height, elevation-meters.get(add(multiply(row, width), column))
+  flex best-target, -1
+  flex best-slope, 0.0
+  flex best-drop, 0.0
+  flex direction, 0
+
+  walk case, is-below(direction, 8)
+    firm neighbor-column, add(column, neighbor-offset-column(direction))
+    firm neighbor-row, add(row, neighbor-offset-row(direction))
+    firm in-bounds, and(and(is-minimum(neighbor-column, 0), is-below(neighbor-column, width)), and(is-minimum(neighbor-row, 0), is-below(neighbor-row, height)))
+
+    case in-bounds
+      firm neighbor-index, add(multiply(neighbor-row, width), neighbor-column)
+      firm drop, subtract(center-height, elevation-meters.get(neighbor-index))
+
+      case is-above(drop, 0.0)
+        firm candidate-slope, divide(drop, neighbor-step-distance(direction, cell-size-meters))
+
+        case is-above(candidate-slope, best-slope)
+          save best-slope, candidate-slope
+          save best-drop, drop
+          save best-target, neighbor-index
+
+    save direction, add(direction, 1)
+
+  back
+    make steepest-descent-step
+      bind target-index, best-target
+      bind slope, best-slope
+      bind drop-meters, best-drop
+
+# Run the deterministic coupled hydraulic, thermal, and glacial erosion solver.
+# Every iteration verifies finite stability across all cells and halts fail-closed
+# with `stable = false` if any non-finite or divergent value is encountered.
+task run-coupled-erosion
+  take width, like number
+  take height, like number
+  take elevation-meters, like list float
+  take bedrock-hardness, like list float
+  take rainfall-meters-per-year, like list float
+  take parameters, like erosion-parameters
+  like erosion-result
+
+  flex current-elevation, like list float
+    make list
+  flex sediment-depth, like list float
+    make list
+  flex glacial-carve-depth, like list float
+    make list
+  firm invalid-dimensions
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      not(parameters-are-finite(parameters))
+
+  case invalid-dimensions
+    back
+      make erosion-result
+        bind width, 0
+        bind height, 0
+        bind elevation-meters, current-elevation
+        bind sediment-depth-meters, sediment-depth
+        bind glacial-carve-depth-meters, glacial-carve-depth
+        bind iterations-completed, 0
+        bind total-eroded-volume-cubic-meters, 0.0
+        bind stable, false
+
+  firm total-cells, multiply(width, height)
+  firm cell-area, multiply(parameters.cell-size-meters, parameters.cell-size-meters)
+  firm talus-slope, tangent(divide(multiply(parameters.thermal-talus-angle-degrees, pi()), 180.0))
+  firm thermal-gain, clamp-non-negative(parameters.thermal-rate, 0.45)
+  firm deposition-gain, clamp-non-negative(parameters.sediment-deposition-rate, 0.9)
+  flex current-hardness, like list float
+    make list
+  flex current-rainfall, like list float
+    make list
+  flex water-flux, like list float
+    make list
+  flex suspended-sediment, like list float
+    make list
+  flex initial-stable, true
+  flex initial-index, 0
+
+  walk case, is-below(initial-index, total-cells)
+    firm elevation-sample
+      sample-float-or
+        bind values, elevation-meters
+        bind index, initial-index
+        bind fallback, 0.0
+    firm hardness-sample
+      sample-float-or
+        bind values, bedrock-hardness
+        bind index, initial-index
+        bind fallback, 0.5
+    firm rainfall-sample
+      sample-float-or
+        bind values, rainfall-meters-per-year
+        bind index, initial-index
+        bind fallback, 0.8
+    firm sample-valid, and(is-finite(elevation-sample), and(is-finite(hardness-sample), is-finite(rainfall-sample)))
+
+    case not(sample-valid)
+      save initial-stable, false
+
+    firm clamped-hardness
+      clamp-float
+        bind value, hardness-sample
+        bind minimum-value, 0.15
+        bind maximum-value, 2.0
+    firm clamped-rainfall, clamp-non-negative(rainfall-sample, 25.0)
+    current-elevation.push(elevation-sample)
+    current-hardness.push(clamped-hardness)
+    current-rainfall.push(clamped-rainfall)
+    sediment-depth.push(0.0)
+    glacial-carve-depth.push(0.0)
+    water-flux.push(multiply(clamped-rainfall, cell-area))
+    suspended-sediment.push(0.0)
+    save initial-index, add(initial-index, 1)
+
+  case not(initial-stable)
+    back
+      make erosion-result
+        bind width, width
+        bind height, height
+        bind elevation-meters, current-elevation
+        bind sediment-depth-meters, sediment-depth
+        bind glacial-carve-depth-meters, glacial-carve-depth
+        bind iterations-completed, 0
+        bind total-eroded-volume-cubic-meters, 0.0
+        bind stable, false
+
+  flex iterations-completed, 0
+  flex total-eroded-volume, 0.0
+  flex is-stable, true
+  flex step-index, 0
+
+  walk case, and(is-below(step-index, parameters.iterations), is-stable)
+    flex next-water, like list float
+      make list
+    flex next-suspended, like list float
+      make list
+    flex target-indices, like list number
+      make list
+    flex slopes, like list float
+      make list
+    flex drops, like list float
+      make list
+    flex prepare-index, 0
+
+    walk case, is-below(prepare-index, total-cells)
+      next-water.push(multiply(current-rainfall.get(prepare-index), cell-area))
+      next-suspended.push(0.0)
+      save prepare-index, add(prepare-index, 1)
+
+    # Pass 1: Steepest-descent D8 direction and downhill water flux routing.
+    flex row, 0
+
+    walk case, is-below(row, height)
+      flex column, 0
+
+      walk case, is-below(column, width)
+        firm cell-index, add(multiply(row, width), column)
+        firm descent
+          find-steepest-descent
+            bind width, width
+            bind height, height
+            bind column, column
+            bind row, row
+            bind elevation-meters, current-elevation
+            bind cell-size-meters, parameters.cell-size-meters
+        target-indices.push(descent.target-index)
+        slopes.push(descent.slope)
+        drops.push(descent.drop-meters)
+
+        case is-minimum(descent.target-index, 0)
+          next-water.set(descent.target-index, add(next-water.get(descent.target-index), multiply(water-flux.get(cell-index), 0.85)))
+
+        save column, add(column, 1)
+
+      save row, add(row, 1)
+
+    # Pass 2: Stream-power bedrock incision and alluvial sediment deposition.
+    flex hydraulic-elevation, clone-float-list(current-elevation)
+    flex cell-index, 0
+
+    walk case, is-below(cell-index, total-cells)
+      firm cell-height, current-elevation.get(cell-index)
+      firm target-index, target-indices.get(cell-index)
+      firm slope, slopes.get(cell-index)
+      firm incoming-sediment, suspended-sediment.get(cell-index)
+      firm can-incise, and(is-above(cell-height, parameters.sea-level-meters), and(is-minimum(target-index, 0), is-above(slope, 0.002)))
+
+      fork
+        case can-incise
+          flex flux, next-water.get(cell-index)
+
+          case is-below(flux, cell-area)
+            save flux, cell-area
+
+          firm power-term, multiply(parameters.stream-power-k, multiply(square-root(flux), multiply(slope, parameters.timestep-years)))
+          firm incision, clamp-non-negative(divide(power-term, current-hardness.get(cell-index)), multiply(drops.get(cell-index), 0.45))
+          hydraulic-elevation.set(cell-index, subtract(hydraulic-elevation.get(cell-index), incision))
+          save total-eroded-volume, add(total-eroded-volume, multiply(incision, cell-area))
+          flex carried, add(incoming-sediment, incision)
+
+          case is-below(slope, 0.035)
+            firm deposit, multiply(carried, multiply(deposition-gain, subtract(1.0, divide(slope, 0.035))))
+            hydraulic-elevation.set(cell-index, add(hydraulic-elevation.get(cell-index), deposit))
+            sediment-depth.set(cell-index, add(sediment-depth.get(cell-index), deposit))
+            save carried, subtract(carried, deposit)
+
+          next-suspended.set(target-index, add(next-suspended.get(target-index), carried))
+        miss
+          case is-above(incoming-sediment, 0.0)
+            firm basin-deposit, multiply(incoming-sediment, deposition-gain)
+            hydraulic-elevation.set(cell-index, add(hydraulic-elevation.get(cell-index), basin-deposit))
+            sediment-depth.set(cell-index, add(sediment-depth.get(cell-index), basin-deposit))
+            next-suspended.set(cell-index, add(next-suspended.get(cell-index), subtract(incoming-sediment, basin-deposit)))
+
+      save cell-index, add(cell-index, 1)
+
+    # Pass 3: Conservative thermal talus relaxation when slope exceeds repose angle.
+    flex thermal-elevation, clone-float-list(hydraulic-elevation)
+    save row, 0
+
+    walk case, is-below(row, height)
+      flex column, 0
+
+      walk case, is-below(column, width)
+        firm index-now, add(multiply(row, width), column)
+        firm center-height, hydraulic-elevation.get(index-now)
+        flex recipient-indices, like list number
+          make list
+        flex recipient-excesses, like list float
+          make list
+        flex total-excess, 0.0
+        flex maximum-excess, 0.0
+        flex direction, 0
+
+        walk case, is-below(direction, 8)
+          firm neighbor-column, add(column, neighbor-offset-column(direction))
+          firm neighbor-row, add(row, neighbor-offset-row(direction))
+          firm in-bounds, and(and(is-minimum(neighbor-column, 0), is-below(neighbor-column, width)), and(is-minimum(neighbor-row, 0), is-below(neighbor-row, height)))
+
+          case in-bounds
+            firm neighbor-index, add(multiply(neighbor-row, width), neighbor-column)
+            firm distance, neighbor-step-distance(direction, parameters.cell-size-meters)
+            firm excess, subtract(subtract(center-height, hydraulic-elevation.get(neighbor-index)), multiply(talus-slope, distance))
+
+            case is-above(excess, 0.0)
+              recipient-indices.push(neighbor-index)
+              recipient-excesses.push(excess)
+              save total-excess, add(total-excess, excess)
+
+              case is-above(excess, maximum-excess)
+                save maximum-excess, excess
+
+          save direction, add(direction, 1)
+
+        case is-above(total-excess, 0.0)
+          firm slump-amount, multiply(thermal-gain, multiply(0.5, maximum-excess))
+          thermal-elevation.set(index-now, subtract(thermal-elevation.get(index-now), slump-amount))
+          save total-eroded-volume, add(total-eroded-volume, multiply(slump-amount, cell-area))
+          flex recipient-cursor, 0
+
+          walk case, is-below(recipient-cursor, recipient-indices.length)
+            firm target-cell, recipient-indices.get(recipient-cursor)
+            firm share, multiply(slump-amount, divide(recipient-excesses.get(recipient-cursor), total-excess))
+            thermal-elevation.set(target-cell, add(thermal-elevation.get(target-cell), share))
+            sediment-depth.set(target-cell, add(sediment-depth.get(target-cell), share))
+            save recipient-cursor, add(recipient-cursor, 1)
+
+        save column, add(column, 1)
+
+      save row, add(row, 1)
+
+    # Pass 4: Glacial ice-abrasion U-valley carving and lateral widening above snowline.
+    flex final-elevation, like list float
+      make list
+    save row, 0
+
+    walk case, is-below(row, height)
+      flex column, 0
+
+      walk case, is-below(column, width)
+        firm index-now, add(multiply(row, width), column)
+        firm cell-height, thermal-elevation.get(index-now)
+        flex updated-height, cell-height
+
+        case is-above(cell-height, parameters.glacial-snowline-meters)
+          firm snow-excess, subtract(cell-height, parameters.glacial-snowline-meters)
+          firm ice-depth, clamp-non-negative(divide(snow-excess, 600.0), 1.5)
+          firm precipitation-supply
+            clamp-float
+              bind value, divide(current-rainfall.get(index-now), 0.8)
+              bind minimum-value, 0.2
+              bind maximum-value, 2.0
+          flex west-column, subtract(column, 1)
+          flex east-column, add(column, 1)
+          flex south-row, subtract(row, 1)
+          flex north-row, add(row, 1)
+
+          case is-below(west-column, 0)
+            save west-column, 0
+          case is-minimum(east-column, width)
+            save east-column, subtract(width, 1)
+          case is-below(south-row, 0)
+            save south-row, 0
+          case is-minimum(north-row, height)
+            save north-row, subtract(height, 1)
+
+          firm cardinal-horizontal, add(thermal-elevation.get(add(multiply(row, width), west-column)), thermal-elevation.get(add(multiply(row, width), east-column)))
+          firm cardinal-vertical, add(thermal-elevation.get(add(multiply(south-row, width), column)), thermal-elevation.get(add(multiply(north-row, width), column)))
+          firm concavity, clamp-non-negative(divide(subtract(divide(add(cardinal-horizontal, cardinal-vertical), 4.0), cell-height), 25.0), 1.25)
+          firm abrasion-drive, multiply(square-root(add(slopes.get(index-now), 0.02)), add(1.0, concavity))
+          firm computed-carve, divide(multiply(parameters.glacial-erosion-rate, multiply(multiply(ice-depth, precipitation-supply), multiply(abrasion-drive, parameters.timestep-years))), current-hardness.get(index-now))
+          firm glacial-carve, clamp-non-negative(computed-carve, multiply(snow-excess, 0.35))
+          save updated-height, subtract(cell-height, glacial-carve)
+          glacial-carve-depth.set(index-now, add(glacial-carve-depth.get(index-now), glacial-carve))
+          save total-eroded-volume, add(total-eroded-volume, multiply(glacial-carve, cell-area))
+
+        final-elevation.push(updated-height)
+        save column, add(column, 1)
+
+      save row, add(row, 1)
+
+    # Pass 5: Fail-closed NaN / Inf / divergence stability guard across every cell.
+    save cell-index, 0
+
+    walk case, is-below(cell-index, total-cells)
+      firm check-elevation, final-elevation.get(cell-index)
+      firm cell-valid, and(and(is-finite(check-elevation), is-below(absolute(check-elevation), 1000000000.0)), and(is-finite(sediment-depth.get(cell-index)), is-finite(glacial-carve-depth.get(cell-index))))
+
+      case not(cell-valid)
+        save is-stable, false
+
+      save cell-index, add(cell-index, 1)
+
+    case is-stable
+      save current-elevation, final-elevation
+      save water-flux, next-water
+      save suspended-sediment, next-suspended
+      save iterations-completed, add(iterations-completed, 1)
+
+    save step-index, add(step-index, 1)
+
+  back
+    make erosion-result
+      bind width, width
+      bind height, height
+      bind elevation-meters, current-elevation
+      bind sediment-depth-meters, sediment-depth
+      bind glacial-carve-depth-meters, glacial-carve-depth
+      bind iterations-completed, iterations-completed
+      bind total-eroded-volume-cubic-meters, total-eroded-volume
+      bind stable, is-stable
+
+task format-shader-float, mark private
+  take value, like float
+  like text
+
+  firm rendered, '{value}'
+  firm has-decimal
+    or
+      contains(rendered, '.')
+      contains(rendered, 'e')
+      contains(rendered, 'E')
+
+  case has-decimal
+    back rendered
+  back '{rendered}.0'
+
+# ---- Declarative `lace` Shader Sub-Templates (Zero Hardcoded Indents) ----
+
+lace shader-line, mark private
+  take content, like text
+  '{content}'
+  line
+
+lace shader-open, mark private
+  take header, like text
+  '{header} '
+  bytes 123
+  line
+
+lace shader-close, mark private
+  take suffix, like text
+  bytes 125
+  '{suffix}'
+  line
+
+lace shader-guard, mark private
+  take condition, like text
+  take action, like text
+  'if ({condition}) '
+  bytes 123
+  ' {action} '
+  bytes 125
+  line
+
+# Declarative `lace` WebGPU WGSL ping-pong compute shader template.
+lace coupled-erosion-wgsl, mark private
+  take parameters, like erosion-parameters
+
+  firm talus-tan, format-shader-float(tangent(divide(multiply(parameters.thermal-talus-angle-degrees, pi()), 180.0)))
+
+  lace shader-line('// Generated by @tool/world/erosion (WebGPU WGSL coupled erosion step)')
+  lace shader-open('struct ErosionUniforms')
+  indent
+    lace shader-line('width: u32, height: u32, cellSizeMeters: f32, timestepYears: f32,')
+    lace shader-line('streamPowerK: f32, talusTan: f32, thermalRate: f32, glacialSnowlineMeters: f32,')
+    lace shader-line('glacialErosionRate: f32, sedimentDepositionRate: f32, seaLevelMeters: f32, padding: f32,')
+  lace shader-close(';')
+  lace shader-line('const DEFAULT_CELL_SIZE: f32 = {format-shader-float(parameters.cell-size-meters)}; const DEFAULT_TIMESTEP_YEARS: f32 = {format-shader-float(parameters.timestep-years)};')
+  lace shader-line('const DEFAULT_STREAM_POWER_K: f32 = {format-shader-float(parameters.stream-power-k)}; const DEFAULT_TALUS_TAN: f32 = {talus-tan};')
+  lace shader-line('const DEFAULT_THERMAL_RATE: f32 = {format-shader-float(parameters.thermal-rate)}; const DEFAULT_SNOWLINE_METERS: f32 = {format-shader-float(parameters.glacial-snowline-meters)};')
+  lace shader-line('const DEFAULT_GLACIAL_RATE: f32 = {format-shader-float(parameters.glacial-erosion-rate)}; const DEFAULT_DEPOSITION_RATE: f32 = {format-shader-float(parameters.sediment-deposition-rate)};')
+  lace shader-line('const DEFAULT_SEA_LEVEL_METERS: f32 = {format-shader-float(parameters.sea-level-meters)};')
+  lace shader-line('@group(0) @binding(0) var<uniform> params: ErosionUniforms; @group(0) @binding(1) var<storage, read> heightIn: array<f32>;')
+  lace shader-line('@group(0) @binding(2) var<storage, read_write> heightOut: array<f32>; @group(0) @binding(3) var<storage, read> sedimentIn: array<f32>;')
+  lace shader-line('@group(0) @binding(4) var<storage, read_write> sedimentOut: array<f32>; @group(0) @binding(5) var<storage, read> hardnessBuf: array<f32>;')
+  lace shader-line('@group(0) @binding(6) var<storage, read> rainfallBuf: array<f32>; @group(0) @binding(7) var<storage, read_write> glacialOut: array<f32>;')
+  lace shader-line('@compute @workgroup_size(8, 8, 1)')
+  lace shader-open('fn coupled_erosion_step(@builtin(global_invocation_id) gid: vec3<u32>)')
+  indent
+    lace shader-guard('gid.x >= params.width || gid.y >= params.height', 'return;')
+    lace shader-line('let w = i32(params.width); let h = i32(params.height); let cx = i32(gid.x); let cy = i32(gid.y); let idx = u32(cy * w + cx);')
+    lace shader-line('let cellSize = max(params.cellSizeMeters, 0.5); let diagSize = cellSize * 1.41421356;')
+    lace shader-line('let centerH = heightIn[idx]; let hardness = clamp(hardnessBuf[idx], 0.15, 2.0); let rain = clamp(rainfallBuf[idx], 0.0, 25.0);')
+    lace shader-line('var steepestSlope: f32 = 0.0; var steepestDrop: f32 = 0.0; var thermalDelta: f32 = 0.0; var neighborSum: f32 = 0.0; var neighborCount: f32 = 0.0;')
+    lace shader-open('for (var dy: i32 = -1; dy <= 1; dy = dy + 1)')
+    indent
+      lace shader-line('let ny = clamp(cy + dy, 0, h - 1);')
+      lace shader-open('for (var dx: i32 = -1; dx <= 1; dx = dx + 1)')
+      indent
+        lace shader-guard('dx == 0 && dy == 0', 'continue;')
+        lace shader-line('let nx = clamp(cx + dx, 0, w - 1); let nh = heightIn[u32(ny * w + nx)]; let dist = select(cellSize, diagSize, dx != 0 && dy != 0);')
+        lace shader-line('let diff = centerH - nh; let slope = diff / dist;')
+        lace shader-guard('slope > steepestSlope', 'steepestSlope = slope; steepestDrop = diff;')
+        lace shader-line('let excess = diff - params.talusTan * dist; let uphillExcess = (-diff) - params.talusTan * dist;')
+        lace shader-guard('excess > 0.0', 'thermalDelta -= excess * params.thermalRate * 0.125;')
+        lace shader-guard('uphillExcess > 0.0', 'thermalDelta += uphillExcess * params.thermalRate * 0.125;')
+        lace shader-guard('dx == 0 || dy == 0', 'neighborSum += nh; neighborCount += 1.0;')
+      lace shader-close('')
+    lace shader-close('')
+    lace shader-line('let area = max(rain * cellSize * cellSize, cellSize * cellSize); var incise: f32 = 0.0;')
+    lace shader-guard('centerH > params.seaLevelMeters && steepestSlope > 0.002', 'incise = clamp((params.streamPowerK * sqrt(area) * steepestSlope * params.timestepYears) / hardness, 0.0, steepestDrop * 0.45);')
+    lace shader-line('var sed = sedimentIn[idx]; var deposit: f32 = 0.0;')
+    lace shader-guard('steepestSlope < 0.035 || centerH <= params.seaLevelMeters', 'deposit = sed * clamp(params.sedimentDepositionRate, 0.0, 0.9); sed = max(sed - deposit, 0.0);')
+    lace shader-guard('steepestSlope >= 0.035 && centerH > params.seaLevelMeters', 'sed = sed + incise;')
+    lace shader-line('var glacialCarve: f32 = 0.0;')
+    lace shader-open('if (centerH > params.glacialSnowlineMeters)')
+    indent
+      lace shader-line('let snowExcess = centerH - params.glacialSnowlineMeters; let iceDepth = clamp(snowExcess / 600.0, 0.0, 1.5); let precip = clamp(rain / 0.8, 0.2, 2.0);')
+      lace shader-line('let widen = 1.0 + clamp(max((neighborSum / max(neighborCount, 1.0)) - centerH, 0.0) / 25.0, 0.0, 1.25);')
+      lace shader-line('glacialCarve = clamp((params.glacialErosionRate * iceDepth * precip * sqrt(steepestSlope + 0.02) * widen * params.timestepYears) / hardness, 0.0, snowExcess * 0.35);')
+    lace shader-close('')
+    lace shader-line('let nextH = centerH - incise + deposit + thermalDelta - glacialCarve; let finiteMask = (nextH == nextH) && (abs(nextH) < 1e9);')
+    lace shader-line('heightOut[idx] = select(centerH, nextH, finiteMask); sedimentOut[idx] = select(sedimentIn[idx], max(sed + max(thermalDelta, 0.0), 0.0), finiteMask);')
+    lace shader-line('glacialOut[idx] = select(glacialOut[idx], glacialOut[idx] + glacialCarve, finiteMask);')
+  lace shader-close('')
+
+# Emit a ping-pong WebGPU WGSL compute shader for coupled hydraulic, thermal,
+# and glacial erosion steps.
+task emit-coupled-erosion-wgsl
+  take parameters, like erosion-parameters
+  like text
+
+  back lace coupled-erosion-wgsl(parameters)
+
+# Declarative `lace` Apple Metal-3 MSL ping-pong compute shader template.
+lace coupled-erosion-msl, mark private
+  take parameters, like erosion-parameters
+
+  firm talus-tan, format-shader-float(tangent(divide(multiply(parameters.thermal-talus-angle-degrees, pi()), 180.0)))
+
+  lace shader-line('// Generated by @tool/world/erosion (Apple Metal-3 MSL coupled erosion step)')
+  lace shader-line('#include <metal_stdlib>')
+  lace shader-line('using namespace metal;')
+  lace shader-open('struct ErosionUniforms')
+  indent
+    lace shader-line('uint width; uint height; float cellSizeMeters; float timestepYears;')
+    lace shader-line('float streamPowerK; float talusTan; float thermalRate; float glacialSnowlineMeters;')
+    lace shader-line('float glacialErosionRate; float sedimentDepositionRate; float seaLevelMeters; float padding;')
+  lace shader-close(';')
+  lace shader-line('constant float DEFAULT_CELL_SIZE = {format-shader-float(parameters.cell-size-meters)}f; constant float DEFAULT_TIMESTEP_YEARS = {format-shader-float(parameters.timestep-years)}f;')
+  lace shader-line('constant float DEFAULT_STREAM_POWER_K = {format-shader-float(parameters.stream-power-k)}f; constant float DEFAULT_TALUS_TAN = {talus-tan}f;')
+  lace shader-line('constant float DEFAULT_THERMAL_RATE = {format-shader-float(parameters.thermal-rate)}f; constant float DEFAULT_SNOWLINE_METERS = {format-shader-float(parameters.glacial-snowline-meters)}f;')
+  lace shader-line('constant float DEFAULT_GLACIAL_RATE = {format-shader-float(parameters.glacial-erosion-rate)}f; constant float DEFAULT_DEPOSITION_RATE = {format-shader-float(parameters.sediment-deposition-rate)}f;')
+  lace shader-line('constant float DEFAULT_SEA_LEVEL_METERS = {format-shader-float(parameters.sea-level-meters)}f;')
+  lace shader-line('kernel void coupled_erosion_step(')
+  indent
+    lace shader-line('constant ErosionUniforms& params [[buffer(0)]],')
+    lace shader-line('device const float* heightIn [[buffer(1)]], device float* heightOut [[buffer(2)]],')
+    lace shader-line('device const float* sedimentIn [[buffer(3)]], device float* sedimentOut [[buffer(4)]],')
+    lace shader-line('device const float* hardnessBuf [[buffer(5)]], device const float* rainfallBuf [[buffer(6)]],')
+    lace shader-open('device float* glacialOut [[buffer(7)]], uint2 gid [[thread_position_in_grid]])')
+    lace shader-guard('gid.x >= params.width || gid.y >= params.height', 'return;')
+    lace shader-line('const int w = int(params.width); const int h = int(params.height); const int cx = int(gid.x); const int cy = int(gid.y); const uint idx = uint(cy * w + cx);')
+    lace shader-line('const float cellSize = max(params.cellSizeMeters, 0.5f); const float diagSize = cellSize * 1.41421356f;')
+    lace shader-line('const float centerH = heightIn[idx]; const float hardness = clamp(hardnessBuf[idx], 0.15f, 2.0f); const float rain = clamp(rainfallBuf[idx], 0.0f, 25.0f);')
+    lace shader-line('float steepestSlope = 0.0f; float steepestDrop = 0.0f; float thermalDelta = 0.0f; float neighborSum = 0.0f; float neighborCount = 0.0f;')
+    lace shader-open('for (int dy = -1; dy <= 1; ++dy)')
+    indent
+      lace shader-line('const int ny = clamp(cy + dy, 0, h - 1);')
+      lace shader-open('for (int dx = -1; dx <= 1; ++dx)')
+      indent
+        lace shader-guard('dx == 0 && dy == 0', 'continue;')
+        lace shader-line('const int nx = clamp(cx + dx, 0, w - 1); const float nh = heightIn[uint(ny * w + nx)]; const float dist = (dx != 0 && dy != 0) ? diagSize : cellSize;')
+        lace shader-line('const float diff = centerH - nh; const float slope = diff / dist;')
+        lace shader-guard('slope > steepestSlope', 'steepestSlope = slope; steepestDrop = diff;')
+        lace shader-line('const float excess = diff - params.talusTan * dist; const float uphillExcess = (-diff) - params.talusTan * dist;')
+        lace shader-guard('excess > 0.0f', 'thermalDelta -= excess * params.thermalRate * 0.125f;')
+        lace shader-guard('uphillExcess > 0.0f', 'thermalDelta += uphillExcess * params.thermalRate * 0.125f;')
+        lace shader-guard('dx == 0 || dy == 0', 'neighborSum += nh; neighborCount += 1.0f;')
+      lace shader-close('')
+    lace shader-close('')
+    lace shader-line('const float area = max(rain * cellSize * cellSize, cellSize * cellSize); float incise = 0.0f;')
+    lace shader-guard('centerH > params.seaLevelMeters && steepestSlope > 0.002f', 'incise = clamp((params.streamPowerK * sqrt(area) * steepestSlope * params.timestepYears) / hardness, 0.0f, steepestDrop * 0.45f);')
+    lace shader-line('float sed = sedimentIn[idx]; float deposit = 0.0f;')
+    lace shader-guard('steepestSlope < 0.035f || centerH <= params.seaLevelMeters', 'deposit = sed * clamp(params.sedimentDepositionRate, 0.0f, 0.9f); sed = max(sed - deposit, 0.0f);')
+    lace shader-guard('steepestSlope >= 0.035f && centerH > params.seaLevelMeters', 'sed = sed + incise;')
+    lace shader-line('float glacialCarve = 0.0f;')
+    lace shader-open('if (centerH > params.glacialSnowlineMeters)')
+    indent
+      lace shader-line('const float snowExcess = centerH - params.glacialSnowlineMeters; const float iceDepth = clamp(snowExcess / 600.0f, 0.0f, 1.5f); const float precip = clamp(rain / 0.8f, 0.2f, 2.0f);')
+      lace shader-line('const float widen = 1.0f + clamp(max((neighborSum / max(neighborCount, 1.0f)) - centerH, 0.0f) / 25.0f, 0.0f, 1.25f);')
+      lace shader-line('glacialCarve = clamp((params.glacialErosionRate * iceDepth * precip * sqrt(steepestSlope + 0.02f) * widen * params.timestepYears) / hardness, 0.0f, snowExcess * 0.35f);')
+    lace shader-close('')
+    lace shader-line('const float nextH = centerH - incise + deposit + thermalDelta - glacialCarve; const bool finiteMask = isfinite(nextH) && (fabs(nextH) < 1e9f);')
+    lace shader-line('heightOut[idx] = finiteMask ? nextH : centerH; sedimentOut[idx] = finiteMask ? max(sed + max(thermalDelta, 0.0f), 0.0f) : sedimentIn[idx];')
+    lace shader-line('glacialOut[idx] = finiteMask ? (glacialOut[idx] + glacialCarve) : glacialOut[idx];')
+  lace shader-close('')
+
+# Emit a ping-pong Apple Metal-3 MSL compute shader for coupled hydraulic,
+# thermal, and glacial erosion steps.
+task emit-coupled-erosion-msl
+  take parameters, like erosion-parameters
+  like text
+
+  back lace coupled-erosion-msl(parameters)

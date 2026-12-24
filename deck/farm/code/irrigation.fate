@@ -1,0 +1,630 @@
+# Mass-balance verified irrigation ledger, FAO-56 Penman-Monteith
+# reference evapotranspiration, precision scale and water supply
+# primitives, and fail-closed hardware-independent safety
+# interlocks (leak, clog, dry-run, freeze, daily allowance, and
+# sensor fault) for `@tool/farm`.
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load ./climate
+  find clamp-float
+  find maximum-float
+  find minimum-float
+  find saturation-vapor-pressure-kpa
+
+# Explicit valid vs invalid physical mass reading in grams.
+form mass-reading
+  case valid
+    link grams, like float
+    link acquired-nanoseconds, like number
+  case invalid
+    link reason, like text
+    link acquired-nanoseconds, like number
+
+# Precision weighing scale with tare offset and latest sample state.
+form scale-device, mark shared
+  link scale-identifier, like text
+  link tare-offset-grams, like float
+  link latest-reading, like mass-reading
+
+# Pressurized water supply line with live telemetry and valve state.
+form water-supply, mark shared
+  link supply-identifier, like text
+  link volume-liters, like float
+  link flow-liters-per-second, like float
+  link pressure-pascals, like float
+  link valve-open, like boolean
+  link minimum-safe-pressure-pascals, like float
+
+# Requested irrigation dose for one plant from one water source.
+form dose-goal
+  link plant-identifier, like text
+  link source-identifier, like text
+  link target-grams, like float
+  link maximum-source-grams, like float
+
+# Conservation-of-mass disposition assigned to every irrigation dose.
+form dose-disposition
+  case accepted
+  case review-balance
+  case review-retention
+
+# Operator reconciliation classification clearing a review interlock.
+form reconciliation-kind
+  case accounted
+  case unmeasurable
+
+# Immutable receipt recording physical mass balance for one
+# irrigation dose.
+form dose-receipt
+  link receipt-identifier, like text
+  link plant-identifier, like text
+  link source-identifier, like text
+  link source-loss-grams, like float
+  link retained-grams, like float
+  link drain-grams, like float
+  link unexplained-grams, like float
+  link disposition, like dose-disposition
+  link reconciled, like boolean
+  link reconciliation-kind, like maybe, like reconciliation-kind
+  link reconciliation-note, like text
+
+# Durable irrigation ledger tracking receipts and per-plant
+# review interlocks.
+form irrigation-ledger, mark shared
+  link receipts, like list, like dose-receipt
+  link interlocked-plants
+    like hash
+      like text
+      like text
+  link balance-tolerance-grams, like float
+  link minimum-retention-fraction, like float
+  link maximum-retention-fraction, like float
+  link next-sequence, like number
+
+# Irrigation zone hydraulic specification and daily budget.
+form irrigation-zone
+  link zone-identifier, like text
+  link expected-flow-liters-per-minute, like float
+  link maximum-daily-liters, like float
+  link delivered-today-liters, like float
+  link target-moisture-percent, like float
+  link minimum-temperature-celsius, like float
+
+# Live hydraulic, reservoir, soil, and sensor health telemetry
+# for one irrigation cycle evaluation.
+form irrigation-telemetry
+  link measured-flow-liters-per-minute, like float
+  link soil-moisture-percent, like float
+  link reservoir-level-percent, like float
+  link pipe-temperature-celsius, like float
+  link valve-currently-open, like boolean
+  link sensor-valid, like boolean
+
+# Fail-closed safety interlock fault classification.
+form irrigation-fault
+  case none
+  case invalid-sensor
+  case freeze-protection
+  case dry-run-reservoir
+  case leak-detected
+  case clog-detected
+  case daily-allowance-reached
+
+# Hardware-independent valve and pump actuation decision with
+# explicit critical fault evidence.
+form irrigation-decision
+  link zone-identifier, like text
+  link master-valve-open, like boolean
+  link zone-valve-open, like boolean
+  link pump-enabled, like boolean
+  link critical-alert, like boolean
+  link fault, like irrigation-fault
+  link alert-message, like text
+  link recommended-liters, like float
+
+# Create a precision scale starting with zero tare offset and an
+# initial reading.
+task make-scale-device
+  take scale-identifier, like text
+  take initial-reading, like mass-reading
+  like scale-device
+
+  back
+    make scale-device
+      bind scale-identifier, scale-identifier
+      bind tare-offset-grams, 0.0
+      bind latest-reading, initial-reading
+
+# Tare the scale using the current valid mass reading; rejects
+# invalid readings.
+task tare-scale
+  take scale, like scale-device
+  like result
+    like float
+    like text
+
+  sift scale.latest-reading
+    case valid
+      save scale.tare-offset-grams, scale.latest-reading.grams
+      back
+        make okay
+          bind value, scale.tare-offset-grams
+    case invalid
+      back
+        make error
+          bind value, 'cannot tare scale while reading is invalid'
+
+# Read net grams relative to tare offset; preserves invalid
+# reading errors without returning zero.
+task read-net-grams
+  take scale, like scale-device
+  like result
+    like float
+    like text
+
+  sift scale.latest-reading
+    case valid
+      back
+        make okay
+          bind value, subtract(scale.latest-reading.grams, scale.tare-offset-grams)
+    case invalid
+      back
+        make error
+          bind value, scale.latest-reading.reason
+
+# Create a water supply manifold with initial tank volume and
+# pressure.
+task make-water-supply
+  take supply-identifier, like text
+  take volume-liters, like float
+  take pressure-pascals, like float
+  take minimum-safe-pressure-pascals, like float
+  like water-supply
+
+  back
+    make water-supply
+      bind supply-identifier, supply-identifier
+      bind volume-liters, volume-liters
+      bind flow-liters-per-second, 0.0
+      bind pressure-pascals, pressure-pascals
+      bind valve-open, false
+      bind minimum-safe-pressure-pascals, minimum-safe-pressure-pascals
+
+# Open a water supply valve only when line pressure and volume
+# are sufficient.
+task open-water-valve
+  take supply, like water-supply
+  take target-flow-liters-per-second, like float
+  like result
+    like boolean
+    like text
+
+  case is-below(supply.pressure-pascals, supply.minimum-safe-pressure-pascals)
+    back
+      make error
+        bind value, 'water supply pressure below minimum safe threshold'
+
+  case is-maximum(supply.volume-liters, 0.0)
+    back
+      make error
+        bind value, 'water supply reservoir depleted'
+
+  save supply.valve-open, true
+  save supply.flow-liters-per-second, target-flow-liters-per-second
+  back
+    make okay
+      bind value, true
+
+# Close a water supply valve and zero active flow.
+task close-water-valve
+  take supply, like water-supply
+  take elapsed-seconds, like float
+  like float
+
+  flex dispensed-liters, 0.0
+
+  case supply.valve-open
+    save dispensed-liters, multiply(supply.flow-liters-per-second, elapsed-seconds)
+
+    case is-above(dispensed-liters, supply.volume-liters)
+      save dispensed-liters, supply.volume-liters
+
+    save supply.volume-liters, subtract(supply.volume-liters, dispensed-liters)
+
+  save supply.valve-open, false
+  save supply.flow-liters-per-second, 0.0
+  back dispensed-liters
+
+# Create an irrigation ledger with physical mass-balance
+# tolerances.
+task make-irrigation-ledger
+  take balance-tolerance-grams, like float
+  take minimum-retention-fraction, like float
+  take maximum-retention-fraction, like float
+  like irrigation-ledger
+
+  flex receipts, like list, like dose-receipt
+    make list
+
+  flex interlocked-plants, make hash
+
+  back
+    make irrigation-ledger
+      bind receipts, receipts
+      bind interlocked-plants, interlocked-plants
+      bind balance-tolerance-grams, balance-tolerance-grams
+      bind minimum-retention-fraction, minimum-retention-fraction
+      bind maximum-retention-fraction, maximum-retention-fraction
+      bind next-sequence, 1
+
+# Dispense and verify an irrigation dose using independent
+# source-loss, pot-retention, and runoff-drain scale
+# measurements. Locks the plant behind a reconciliation
+# interlock whenever mass balance or retention falls outside
+# tolerances.
+task dispense-irrigation-dose
+  take ledger, like irrigation-ledger
+  take goal, like dose-goal
+  take source-loss-reading, like mass-reading
+  take retained-reading, like mass-reading
+  take drain-reading, like mass-reading
+  like result
+    like dose-receipt
+    like text
+
+  case ledger.interlocked-plants.has(goal.plant-identifier)
+    back
+      make error
+        bind value, 'plant locked by unreconciled irrigation anomaly interlock'
+
+  case
+    or
+      is-maximum(goal.target-grams, 0.0)
+      is-maximum(goal.maximum-source-grams, 0.0)
+
+    back
+      make error
+        bind value, 'dose target and maximum source grams must be positive'
+
+  flex source-loss-grams, 0.0
+  flex retained-grams, 0.0
+  flex drain-grams, 0.0
+
+  sift source-loss-reading
+    case valid
+      save source-loss-grams, source-loss-reading.grams
+    case invalid
+      back
+        make error
+          bind value, 'invalid source scale reading: {source-loss-reading.reason}'
+
+  sift retained-reading
+    case valid
+      save retained-grams, retained-reading.grams
+    case invalid
+      back
+        make error
+          bind value, 'invalid plant retention scale reading: {retained-reading.reason}'
+
+  sift drain-reading
+    case valid
+      save drain-grams, drain-reading.grams
+    case invalid
+      back
+        make error
+          bind value, 'invalid drain pan scale reading: {drain-reading.reason}'
+
+  case is-above(source-loss-grams, goal.maximum-source-grams)
+    back
+      make error
+        bind value, 'source loss exceeded maximum-source-grams safety cap'
+
+  firm accounted-grams, add(retained-grams, drain-grams)
+  firm unexplained-grams, subtract(source-loss-grams, accounted-grams)
+  firm retention-fraction, divide(retained-grams, goal.target-grams)
+
+  flex disposition, make dose-disposition.accepted
+
+  fork
+    case is-above(absolute(unexplained-grams), ledger.balance-tolerance-grams)
+      save disposition, make dose-disposition.review-balance
+    miss
+      case
+        or
+          is-below(retention-fraction, ledger.minimum-retention-fraction)
+          is-above(retention-fraction, ledger.maximum-retention-fraction)
+
+        save disposition, make dose-disposition.review-retention
+
+  firm receipt-identifier, 'dose-{ledger.next-sequence}'
+  firm no-reconciliation, like maybe, like reconciliation-kind
+    make none
+
+  save ledger.next-sequence, add(ledger.next-sequence, 1)
+
+  firm receipt
+    make dose-receipt
+      bind receipt-identifier, receipt-identifier
+      bind plant-identifier, goal.plant-identifier
+      bind source-identifier, goal.source-identifier
+      bind source-loss-grams, source-loss-grams
+      bind retained-grams, retained-grams
+      bind drain-grams, drain-grams
+      bind unexplained-grams, unexplained-grams
+      bind disposition, disposition
+      bind reconciled, false
+      bind reconciliation-kind, no-reconciliation
+      bind reconciliation-note, ''
+
+  ledger.receipts.push(receipt)
+
+  sift disposition
+    case accepted
+      save ledger.next-sequence, ledger.next-sequence
+    case review-balance
+      ledger.interlocked-plants.set(goal.plant-identifier, receipt-identifier)
+    case review-retention
+      ledger.interlocked-plants.set(goal.plant-identifier, receipt-identifier)
+
+  back
+    make okay
+      bind value, receipt
+
+# Reconcile a flagged dose receipt as `accounted` or
+# `unmeasurable`, clearing the plant's irrigation interlock once
+# recorded.
+task reconcile-irrigation-dose
+  take ledger, like irrigation-ledger
+  take receipt-identifier, like text
+  take kind, like reconciliation-kind
+  take operator-note, like text
+  like result
+    like dose-receipt
+    like text
+
+  case is-absent(operator-note)
+    back
+      make error
+        bind value, 'operator note is required to reconcile an irrigation anomaly'
+
+  flex index, 0
+
+  walk case, is-below(index, ledger.receipts.length)
+    firm existing, ledger.receipts.get(index)
+
+    case is-equal(existing.receipt-identifier, receipt-identifier)
+      firm updated
+        make dose-receipt
+          bind receipt-identifier, existing.receipt-identifier
+          bind plant-identifier, existing.plant-identifier
+          bind source-identifier, existing.source-identifier
+          bind source-loss-grams, existing.source-loss-grams
+          bind retained-grams, existing.retained-grams
+          bind drain-grams, existing.drain-grams
+          bind unexplained-grams, existing.unexplained-grams
+          bind disposition, existing.disposition
+          bind reconciled, true
+          bind reconciliation-kind
+            make some
+              bind value, kind
+          bind reconciliation-note, operator-note
+
+      ledger.receipts.set(index, updated)
+      ledger.interlocked-plants.remove(existing.plant-identifier)
+      back
+        make okay
+          bind value, updated
+
+    save index, add(index, 1)
+
+  back
+    make error
+      bind value, 'dose receipt identifier not found'
+
+# Query full irrigation dose history for a specific plant
+# identifier.
+task irrigation-history-for-plant
+  take ledger, like irrigation-ledger
+  take plant-identifier, like text
+  like list, like dose-receipt
+
+  flex matches, like list, like dose-receipt
+    make list
+
+  walk ledger.receipts
+    take receipt
+
+    case is-equal(receipt.plant-identifier, plant-identifier)
+      matches.push(receipt)
+
+  back matches
+
+# Compute daily FAO-56 Penman-Monteith grass reference
+# evapotranspiration (ET0) in millimeters per day from air
+# temperature (C), relative humidity (%), wind speed at 2 m
+# height (m/s), and solar radiation (MJ/m^2/day).
+task compute-evapotranspiration
+  take temperature-celsius, like float
+  take relative-humidity-percent, like float
+  take wind-speed-meters-per-second, like float
+  take solar-radiation-megajoules-per-square-meter, like float
+  like float
+
+  firm safe-humidity
+    clamp-float
+      bind value, relative-humidity-percent
+      bind minimum-value, 0.0
+      bind maximum-value, 100.0
+
+  firm safe-wind, maximum-float(0.0, wind-speed-meters-per-second)
+  firm safe-radiation, maximum-float(0.0, solar-radiation-megajoules-per-square-meter)
+  firm saturation-kpa, saturation-vapor-pressure-kpa(temperature-celsius)
+  firm actual-kpa, multiply(saturation-kpa, divide(safe-humidity, 100.0))
+  firm vapor-deficit, subtract(saturation-kpa, actual-kpa)
+  firm denominator-temperature, add(temperature-celsius, 237.3)
+  firm slope-delta, divide(multiply(4098.0, saturation-kpa), multiply(denominator-temperature, denominator-temperature))
+  firm psychrometric-constant, 0.0665
+  firm net-radiation, maximum-float(0.0, subtract(multiply(0.77, safe-radiation), 2.45))
+
+  firm radiation-term, multiply(multiply(0.408, slope-delta), net-radiation)
+  firm kelvin-temperature, maximum-float(1.0, add(temperature-celsius, 273.0))
+
+  firm aerodynamic-term
+    multiply
+      multiply(psychrometric-constant, divide(900.0, kelvin-temperature))
+      multiply(safe-wind, vapor-deficit)
+
+  firm denominator
+    add
+      slope-delta
+      multiply(psychrometric-constant, add(1.0, multiply(0.34, safe-wind)))
+
+  back maximum-float(0.0, divide(add(radiation-term, aerodynamic-term), denominator))
+
+# Build a fail-closed shutdown irrigation decision for an active
+# safety fault.
+task make-fault-decision
+  mark private
+  take zone-identifier, like text
+  take fault, like irrigation-fault
+  take alert-message, like text
+  like irrigation-decision
+
+  back
+    make irrigation-decision
+      bind zone-identifier, zone-identifier
+      bind master-valve-open, false
+      bind zone-valve-open, false
+      bind pump-enabled, false
+      bind critical-alert, true
+      bind fault, fault
+      bind alert-message, alert-message
+      bind recommended-liters, 0.0
+
+# Evaluate an irrigation cycle with fail-closed safety
+# interlocks: invalid sensor, freeze protection (<= 1.5 C or
+# below zone minimum), dry-run reservoir (< 10%), leak detection
+# (> 140% expected flow or uncommanded flow while closed), clog
+# detection (< 50% expected flow while open), and daily water
+# allowance cap (>= maximum daily liters).
+task evaluate-irrigation-cycle
+  take zone, like irrigation-zone
+  take telemetry, like irrigation-telemetry
+  like irrigation-decision
+
+  case not(telemetry.sensor-valid)
+    firm sensor-fault, make irrigation-fault.invalid-sensor
+    back
+      make-fault-decision
+        bind zone-identifier, zone.zone-identifier
+        bind fault, sensor-fault
+        bind alert-message, 'sensor telemetry invalid: master valve shut fail-closed'
+
+  firm freeze-limit, maximum-float(1.5, zone.minimum-temperature-celsius)
+
+  case is-maximum(telemetry.pipe-temperature-celsius, freeze-limit)
+    firm freeze-fault, make irrigation-fault.freeze-protection
+    back
+      make-fault-decision
+        bind zone-identifier, zone.zone-identifier
+        bind fault, freeze-fault
+        bind alert-message, 'pipe freeze threshold reached: master valve shut fail-closed'
+
+  case is-below(telemetry.reservoir-level-percent, 10.0)
+    firm dry-fault, make irrigation-fault.dry-run-reservoir
+    back
+      make-fault-decision
+        bind zone-identifier, zone.zone-identifier
+        bind fault, dry-fault
+        bind alert-message, 'reservoir below 10 percent: pump dry-run protection shut master valve'
+
+  firm expected-flow, maximum-float(0.01, zone.expected-flow-liters-per-minute)
+  firm leak-threshold, multiply(expected-flow, 1.40)
+
+  firm leak-condition
+    or
+      is-above(telemetry.measured-flow-liters-per-minute, leak-threshold)
+      and
+        not(telemetry.valve-currently-open)
+        is-above(telemetry.measured-flow-liters-per-minute, 0.25)
+
+  case leak-condition
+    firm leak-fault, make irrigation-fault.leak-detected
+    back
+      make-fault-decision
+        bind zone-identifier, zone.zone-identifier
+        bind fault, leak-fault
+        bind alert-message, 'flow exceeded leak threshold: master valve shut fail-closed'
+
+  firm clog-threshold, multiply(expected-flow, 0.50)
+
+  case
+    and
+      telemetry.valve-currently-open
+      is-below(telemetry.measured-flow-liters-per-minute, clog-threshold)
+
+    firm clog-fault, make irrigation-fault.clog-detected
+    back
+      make-fault-decision
+        bind zone-identifier, zone.zone-identifier
+        bind fault, clog-fault
+        bind alert-message, 'flow dropped below 50 percent while open: clog interlock shut master valve'
+
+  case is-minimum(zone.delivered-today-liters, zone.maximum-daily-liters)
+    firm cap-fault, make irrigation-fault.daily-allowance-reached
+    back
+      make-fault-decision
+        bind zone-identifier, zone.zone-identifier
+        bind fault, cap-fault
+        bind alert-message, 'daily water allowance reached: master valve shut fail-closed'
+
+  firm no-fault, make irrigation-fault.none
+  firm remaining-liters, maximum-float(0.0, subtract(zone.maximum-daily-liters, zone.delivered-today-liters))
+
+  case is-below(telemetry.soil-moisture-percent, zone.target-moisture-percent)
+    firm moisture-deficit, subtract(zone.target-moisture-percent, telemetry.soil-moisture-percent)
+    firm deficit-scale
+      clamp-float
+        bind value, divide(moisture-deficit, maximum-float(5.0, zone.target-moisture-percent))
+        bind minimum-value, 0.2
+        bind maximum-value, 1.0
+
+    firm desired-pulse, multiply(multiply(expected-flow, 10.0), deficit-scale)
+    firm dose-liters, minimum-float(remaining-liters, desired-pulse)
+
+    back
+      make irrigation-decision
+        bind zone-identifier, zone.zone-identifier
+        bind master-valve-open, true
+        bind zone-valve-open, true
+        bind pump-enabled, true
+        bind critical-alert, false
+        bind fault, no-fault
+        bind alert-message, ''
+        bind recommended-liters, dose-liters
+
+  back
+    make irrigation-decision
+      bind zone-identifier, zone.zone-identifier
+      bind master-valve-open, false
+      bind zone-valve-open, false
+      bind pump-enabled, false
+      bind critical-alert, false
+      bind fault, no-fault
+      bind alert-message, ''
+      bind recommended-liters, 0.0

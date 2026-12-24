@@ -1,0 +1,1209 @@
+# Native Rust HTTP/1.1 + streaming + WebSocket transport via
+# `./runtime/rust-http.rs` over `hyper::server::conn::http1`
+# (`.with_upgrades()`), `tokio::net::TcpListener` (`LocalSet` on
+# a current-thread runtime so Term's single-threaded
+# `Rc`/`RefCell` router and async handlers run directly with
+# zero thread-hopping), counted wire-byte `PAYLOAD_TOO_LARGE`
+# enforcement, bounded `tokio::sync::mpsc::channel` +
+# `tokio::sync::Semaphore` (`OwnedSemaphorePermit`),
+# `http_body_util::StreamBody`, `hyper::upgrade::on`, and
+# `tokio_tungstenite::WebSocketStream::from_raw_socket`. Matches
+# the exact uniform `request`, `response`, `headers`,
+# multi-value `extra-headers`, streaming `stream-producer`, and
+# WebSocket upgrade contract of `native/node/serve` and
+# `native/cloudflare/serve`. All route matching stays in the
+# shared trie router (`../../http` `handle-request`) and all
+# answer classification stays in `../answer-kind`.
+bind rust-http, name 'global:rust-http'
+
+load @tool/network/http/http
+  find server
+  find async-server
+  find request
+  find response
+  find header-pair
+  find dispatch-route
+  find dispatch-async-route
+  find all-response-headers
+  find stream-writer
+  find stream-producer
+  find stream-close
+  find upstream-fetch
+  find body-limits
+  find default-body-limits
+  find resolve-body-limits
+  find is-text-content-type
+  find parse-urlencoded-pairs
+  find pairs-to-hash
+  find drain, name http-drain
+  find drain-outcome
+  find drain-report
+  find running-server
+  find make-managed-running-server
+
+load @tool/display/dom/native/rust/html
+  find with-render-scope
+
+load @tool/network/http/logging
+  find begin-http-request-scope
+  find end-http-request-scope
+  find make-http-log-error
+
+load @fate/base/log/event
+  find no-log-error
+
+load @fate/base/network/http
+  find open-exchange
+  find read-exchange
+  find cancel-exchange
+
+load @tool/network/http/websocket
+  find websocket-socket
+  find websocket-handler
+  find find-websocket-handler
+  find is-websocket-origin-allowed
+  find dispatch-websocket-message
+  find dispatch-websocket-binary
+  find dispatch-websocket-close
+  find dispatch-websocket-error
+
+load ./websocket
+  find open-rust-websocket
+
+load @tool/network/http/native/answer-kind
+  find answer-path-extension
+  find answer-is-tree-code
+  find answer-is-html
+  find answer-has-type
+  find answer-given-type
+  find answer-is-redirect
+  find asset-type
+  find asset-is-binary
+
+load @tool/network/http/native/security
+  find is-safe-upstream-url
+  find is-safe-redirect-location
+
+load @fate/base/list
+  find list
+  find push
+
+load @fate/base/hash
+  find hash
+  find set
+  find has
+  find keys
+  find get-or
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/bytes
+  find from-text
+  find to-text
+  find to-base64
+  find from-base64
+
+# Wire-level HTTP response handed from Term back to the hyper 1
+# writer. When `stream` is `some`, hyper emits a live chunked
+# `StreamBody` instead of a buffered `Full` body, invoking
+# `on-complete` once when the stream ends.
+form wire-response
+  link status, like u16
+  link headers, like list, like header-pair
+  link body, like bytes
+  link omit-body, like boolean
+
+  link stream, like maybe, like stream-producer
+    fall make none
+
+  link on-complete, like maybe, like task, like void
+    fall make none
+
+# Run a hyper 1 + tokio async HTTP/1.1 server bound to
+# `host:port`, enforcing counted wire-byte body limits (`413`),
+# passing raw query strings and raw wire bytes to Term,
+# streaming chunked bodies via bounded
+# `tokio::sync::mpsc::channel`
+#
+# + `tokio::sync::Semaphore` permits (`OwnedSemaphorePermit`),
+# handling WebSocket upgrades via `hyper::upgrade::on` +
+# `tokio_tungstenite::WebSocketStream::from_raw_socket`, and
+# stopping cleanly on Ctrl-C.
+task rust-http-listen
+  take host, like text
+  take port, like u16
+  take resolve-maximum-wire-bytes
+    like task
+      take method, like text
+      take path, like text
+      like number
+  take dispatch
+    like task
+      mark async
+      take method, like text
+      take path, like text
+      take raw-query, like text
+      take remote-address, like text
+      take raw-url, like text
+      take headers
+        like hash
+          like text
+          like text
+      take body, like bytes
+      like wire-response
+  take start-stream
+    like task
+      mark async
+      take producer, like stream-producer
+      take write-fn
+        like task
+          take chunk, like text
+          like void
+      take write-async-fn
+        like task
+          mark async
+          take chunk, like text
+          like boolean
+      take flush-fn, like task, like void
+      take close-fn, like task, like void
+      take on-close-fn
+        like task
+          take handler, like task, like void
+          like void
+      like void
+  take ws-handlers, like list, like websocket-handler
+  take match-ws
+    like task
+      take handlers, like list, like websocket-handler
+      take path, like text
+      like maybe, like websocket-handler
+  take make-ws-req
+    like task
+      take method, like text
+      take path, like text
+      take raw-query, like text
+      take remote-address, like text
+      take raw-url, like text
+      take headers
+        like hash
+          like text
+          like text
+      like request
+  take ws-check-origin
+    like task
+      take upgrade, like websocket-handler
+      take req, like request
+      like boolean
+  take ws-open
+    like task
+      take upgrade, like websocket-handler
+      take req, like request
+      take send-text-fn
+        like task
+          take data, like text
+          like void
+      take send-bytes-fn
+        like task
+          take data, like bytes
+          like void
+      take close-fn
+        like task
+          take code, like number
+          take reason, like text
+          like void
+      like websocket-socket
+  take ws-text
+    like task
+      take sock, like websocket-socket
+      take data, like text
+      like void
+  take ws-bin
+    like task
+      take sock, like websocket-socket
+      take data, like bytes
+      like void
+  take ws-close
+    like task
+      take sock, like websocket-socket
+      take code, like number
+      take reason, like text
+      like void
+  take ws-err
+    like task
+      take sock, like websocket-socket
+      take message, like text
+      like void
+  like void
+
+  fork
+    mark unsafe
+    rust-http.listen host
+      port
+      resolve-maximum-wire-bytes
+      dispatch
+      start-stream
+      ws-handlers
+      match-ws
+      make-ws-req
+      ws-check-origin
+      ws-open
+      ws-text
+      ws-bin
+      ws-close
+      ws-err
+
+  halt take
+    take problem
+
+    read problem
+
+# Merge `second` headers over `first` without mutating either
+# map.
+task merge-headers, mark private
+  take first
+    like hash
+      like text
+      like text
+  take second
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex out, make hash
+
+  walk keys(first)
+    take site, name key
+
+    set(out, key, get-or(first, key, ''))
+
+  walk keys(second)
+    take site, name key
+
+    set(out, key, get-or(second, key, ''))
+
+  back out
+
+# Build a single-entry header map.
+task single-header, mark private
+  take name, like text
+  take value, like text
+  like hash
+    like text
+    like text
+
+  flex out, make hash
+
+  set(out, read(name), value)
+  back out
+
+# Flatten a response's `headers` map followed by all
+# `extra-headers` pairs into wire order.
+task collect-wire-headers, mark private
+  take base-headers
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  like list, like header-pair
+
+  flex out, like list, like header-pair
+    make list
+
+  walk keys(base-headers)
+    take site, name key
+
+    call push
+      bind list, out
+      bind item
+        make header-pair
+          bind name, key
+          bind value, get-or(base-headers, key, '')
+
+  walk extra
+    take site, name pair
+
+    call push
+      bind list, out
+      bind item, pair
+
+  back out
+
+# Fetch an upstream resource via `@fate/base/network/http`
+# (`reqwest` on Rust), preserving exact upstream status and safe
+# end-to-end headers, suppressing the body on HEAD, and mapping
+# timeouts/outages to 504/502.
+task fetch-rust-upstream
+  mark private
+  mark async
+  take target-url, like text
+  take upstream-method, like text
+  take timeout-ms, like number
+  take maximum-decoded-bytes, like number
+  take is-head, like boolean
+  take given
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  like wire-response
+
+  case not(is-safe-upstream-url(target-url))
+    firm err-headers
+      single-header('content-type', 'text/plain; charset=utf-8')
+
+    flex no-extra, like list, like header-pair
+      make list
+
+    back
+      make wire-response
+        bind status, 403
+        bind headers, collect-wire-headers(err-headers, no-extra)
+        bind body, from-text('forbidden upstream url')
+        bind omit-body, is-head
+
+  flex request-method, upstream-method
+
+  case is-head
+    save request-method, 'HEAD'
+
+  flex empty-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  flex failed-status, 0
+  flex upstream-status, 502
+  flex upstream-headers, make hash
+  flex upstream-bytes, from-text('')
+
+  fork
+    mark unsafe
+    firm exchange
+      call open-exchange
+        bind method, request-method
+        bind url, target-url
+        bind body, from-text('')
+        bind header, empty-headers
+        bind timeout, timeout-ms
+        bind redirect, 'manual'
+        wait true
+
+    save upstream-status, exchange.status
+
+    firm safe-names
+      make list
+        'content-type'
+        'etag'
+        'cache-control'
+        'last-modified'
+        'vary'
+        'content-disposition'
+        'accept-ranges'
+        'content-range'
+        'expires'
+
+    walk safe-names
+      take site, name header-name
+
+      case has(exchange.headers, header-name)
+        set upstream-headers
+          header-name
+          get-or(exchange.headers, header-name, '')
+
+    case not(has(upstream-headers, 'content-type'))
+      set(upstream-headers, 'content-type', 'application/octet-stream')
+
+    fork
+      case is-head
+        cancel-exchange(exchange)
+      miss
+        save upstream-bytes
+          read-exchange(exchange, maximum-decoded-bytes, wait true)
+
+  halt take
+    take problem
+
+    fork
+      case is-equal(problem.form, 'timeout')
+        save failed-status, 504
+      miss
+        save failed-status, 502
+
+  case is-unequal(failed-status, 0)
+    flex message, 'Bad Gateway'
+
+    case is-equal(failed-status, 504)
+      save message, 'Gateway Timeout'
+
+    firm err-headers
+      single-header('content-type', 'text/plain; charset=utf-8')
+
+    flex no-extra, like list, like header-pair
+      make list
+
+    back
+      make wire-response
+        bind status, failed-status
+        bind headers, collect-wire-headers(err-headers, no-extra)
+        bind body, from-text(message)
+        bind omit-body, is-head
+
+  firm merged, merge-headers(upstream-headers, given)
+
+  back
+    make wire-response
+      bind status, upstream-status
+      bind headers, collect-wire-headers(merged, extra)
+      bind body, upstream-bytes
+      bind omit-body, is-head
+
+# Convert a uniform Term `response` into a `wire-response`
+# matching Node and Cloudflare answer classification, including
+# typed upstream fetches and deferred stream completion
+# callbacks.
+task build-wire-response
+  mark private
+  mark async
+  take method, like text
+  take path, like text
+  take answer, like response
+  take maximum-decoded-bytes, like number
+  take on-complete, like maybe, like task, like void
+    fall make none
+  like wire-response
+
+  firm out, answer.body
+  firm code, answer.status
+  firm given, answer.headers
+  firm extra, answer.extra-headers
+  firm is-head, is-equal(method, 'HEAD')
+
+  # streaming response (live SSE, chunked streaming SSR, or
+  # custom producer)
+  sift answer.stream
+    case some
+      back
+        make wire-response
+          bind status, read code
+          bind headers, collect-wire-headers(given, extra)
+          bind body, from-text('')
+          bind omit-body, is-head
+          bind stream, answer.stream
+          bind on-complete, on-complete
+
+    case none
+      read code
+
+  # typed upstream fetch response (replacing status == 1 proxy
+  # sentinel)
+  sift answer.upstream
+    case some
+      take spec
+
+      back
+        call fetch-rust-upstream
+          bind target-url, spec.url
+          bind upstream-method, spec.method
+          bind timeout-ms, spec.timeout-milliseconds
+          bind maximum-decoded-bytes, maximum-decoded-bytes
+          bind is-head, is-head
+          bind given, given
+          bind extra, extra
+          wait true
+
+    case none
+      read code
+
+  # pre-encoded raw wire bytes (for example gzip-compressed
+  # response bodies from `compress-middleware`)
+  sift answer.body-bytes
+    case some
+      take raw-bytes
+
+      back
+        make wire-response
+          bind status, read code
+          bind headers, collect-wire-headers(given, extra)
+          bind body, raw-bytes
+          bind omit-body, is-head
+    case none
+      read code
+
+  firm redirect, answer-is-redirect(read code)
+  firm proxied, is-equal(read(code), 1)
+  firm extension, answer-path-extension(path)
+  firm asset-content-type, asset-type(extension)
+
+  # tree/code binary wire body
+  case
+    and
+      answer-is-tree-code(answer-given-type(given))
+      not(proxied)
+      not(redirect)
+
+    firm sent
+      merge-headers(given, single-header('Vary', 'Accept-Encoding'))
+
+    back
+      make wire-response
+        bind status, read code
+        bind headers, collect-wire-headers(sent, extra)
+        bind body, from-base64(out)
+        bind omit-body, is-head
+
+  # handler explicitly set Content-Type
+  case
+    and
+      answer-has-type(given)
+      not(proxied)
+      not(and(redirect, is-present(out)))
+
+    back
+      make wire-response
+        bind status, read code
+        bind headers, collect-wire-headers(given, extra)
+        bind body, from-text(out)
+        bind omit-body, is-head
+
+  # migration fallback for legacy status-1 proxy producers
+  case and(proxied, is-present(out))
+    back
+      call fetch-rust-upstream
+        bind target-url, out
+        bind upstream-method, 'GET'
+        bind timeout-ms, 30000
+        bind maximum-decoded-bytes, maximum-decoded-bytes
+        bind is-head, is-head
+        bind given, given
+        bind extra, extra
+        wait true
+
+  # 3xx redirect with target URL in body, preserving handler
+  # headers and extra multi-value headers (e.g. Set-Cookie)
+  case and(redirect, is-present(out))
+    case not(is-safe-redirect-location(out))
+      back
+        make wire-response
+          bind status, 400
+          bind headers
+            collect-wire-headers
+              single-header('Content-Type', 'text/plain; charset=utf-8')
+              extra
+          bind body, from-text('invalid redirect location')
+          bind omit-body, is-head
+
+    firm sent, merge-headers(given, single-header('Location', out))
+
+    back
+      make wire-response
+        bind status, read code
+        bind headers, collect-wire-headers(sent, extra)
+        bind body, from-text('')
+        bind omit-body, true
+
+  # static asset inferred by path extension. Only treat 2xx
+  # payloads as base64-encoded binary assets so 404/error text
+  # responses on `.png`/`.wasm` paths are never corrupted.
+  firm is-success-status
+    and
+      is-minimum(read(code), 200)
+      is-below(read(code), 300)
+
+  case
+    and
+      is-present(asset-content-type)
+      is-success-status
+
+    firm sent
+      merge-headers(single-header('Content-Type', asset-content-type), given)
+
+    fork
+      case asset-is-binary(extension)
+        back
+          make wire-response
+            bind status, read code
+            bind headers, collect-wire-headers(sent, extra)
+            bind body, from-base64(out)
+            bind omit-body, is-head
+      miss
+        back
+          make wire-response
+            bind status, read code
+            bind headers, collect-wire-headers(sent, extra)
+            bind body, from-text(out)
+            bind omit-body, is-head
+
+  # HTML body auto-detection
+  case answer-is-html(out)
+    firm sent
+      merge-headers single-header('Content-Type', 'text/html; charset=UTF-8')
+        given
+
+    back
+      make wire-response
+        bind status, read code
+        bind headers, collect-wire-headers(sent, extra)
+        bind body, from-text(out)
+        bind omit-body, is-head
+
+  # fallback plain/text or custom body
+  back
+    make wire-response
+      bind status, read code
+      bind headers, collect-wire-headers(given, extra)
+      bind body, from-text(out)
+      bind omit-body, is-head
+
+# Run a Term `stream-producer` against the bounded Rust hyper
+# channel callbacks, closing cleanly on exception.
+task run-rust-stream
+  mark private
+  mark async
+  mark roam
+  take producer, like stream-producer
+  take write-fn
+    like task
+      take chunk, like text
+      like void
+  take write-async-fn
+    like task
+      mark async
+      take chunk, like text
+      like boolean
+  take flush-fn, like task, like void
+  take close-fn, like task, like void
+  take on-close-fn
+    like task
+      take handler, like task, like void
+      like void
+  like void
+
+  firm writer
+    make stream-writer
+      bind write, write-fn
+      bind write-async, write-async-fn
+      bind flush, flush-fn
+      bind close, close-fn
+      bind on-close, on-close-fn
+      bind closed, false
+
+  on-close-fn
+    task sync-closed
+      like void
+
+      save writer.closed, true
+
+  fork
+    mark unsafe
+    producer.start writer, wait true
+
+  halt take
+    take problem
+
+    read problem
+    stream-close(writer)
+
+# Build a Term `request` for an incoming WebSocket upgrade
+# handshake.
+task build-ws-request, mark private
+  take method, like text
+  take path, like text
+  take raw-query, like text
+  take remote-address, like text
+  take raw-url, like text
+  take headers
+    like hash
+      like text
+      like text
+  like request
+
+  firm query-pairs, parse-urlencoded-pairs(raw-query)
+  firm query, pairs-to-hash(query-pairs)
+
+  back
+    make request
+      bind method, method
+      bind path, path
+      bind body, ''
+      bind headers, headers
+      bind query, query
+      bind query-pairs, query-pairs
+      bind remote-address, remote-address
+      bind raw-url, raw-url
+
+# Start the native Rust HTTP/1.1 server on `0.0.0.0:port`.
+task serve
+  take server, like server
+  take port, like u16
+
+  serve-host(server, '0.0.0.0', port)
+
+# Start the native Rust HTTP/1.1 server bound explicitly to
+# `host:port` (for example `'127.0.0.1'` for private metrics or
+# internal listeners).
+task serve-on
+  take server, like server
+  take host, like text
+  take port, like u16
+
+  serve-host(server, host, port)
+
+# Start the native Rust HTTP/1.1 + WebSocket server on
+# `0.0.0.0:port`.
+task serve-with-websockets
+  take server, like server
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+
+  serve-host-with-websockets(server, '0.0.0.0', port, ws-handlers)
+
+# Live control handle returned by `rust-http-spawn-managed` so
+# `serve-managed` stops accepting new connections, awaits active
+# in-flight requests up to a deadline, and force-closes sockets.
+form rust-managed-handle, mark shared
+  link bound-port, like number
+  link control, like dynamic
+
+task rust-http-spawn-managed, mark private
+  take host, like text
+  take port, like u16
+  take resolve-maximum-wire-bytes
+    like task
+      take method, like text
+      take path, like text
+      like number
+  take dispatch
+    like task
+      mark async
+      take method, like text
+      take path, like text
+      take raw-query, like text
+      take remote-address, like text
+      take raw-url, like text
+      take headers
+        like hash
+          like text
+          like text
+      take body, like bytes
+      like wire-response
+  like rust-managed-handle
+
+  flex control, like dynamic
+    host
+
+  flex actual-port, 0
+
+  fork
+    mark unsafe
+    save control
+      rust-http.spawn-managed host, port, resolve-maximum-wire-bytes, dispatch
+
+    save actual-port, rust-http.managed-port(control)
+
+  halt take
+    take problem
+
+    read problem
+
+  back
+    make rust-managed-handle
+      bind bound-port, actual-port
+      bind control, control
+
+task rust-managed-stop-accepting, mark private
+  take handle, like rust-managed-handle
+  like void
+
+  fork
+    mark unsafe
+    rust-http.managed-stop-accepting(handle.control)
+
+  halt take
+    take problem
+
+    read problem
+
+task rust-managed-wait-idle
+  mark private
+  mark async
+  take handle, like rust-managed-handle
+  take deadline-milliseconds, like number
+  like boolean
+
+  flex out, true
+
+  fork
+    mark unsafe
+    save out
+      rust-http.managed-wait-idle handle.control
+        deadline-milliseconds
+        wait true
+
+  halt take
+    take problem
+
+    read problem
+
+  back out
+
+task rust-managed-force-close, mark private
+  take handle, like rust-managed-handle
+  like void
+
+  fork
+    mark unsafe
+    rust-http.managed-force-close(handle.control)
+
+  halt take
+    take problem
+
+    read problem
+
+# Construct a managed `running-server` handle for a Rust HTTP
+# server on `port` supporting real graceful shutdown and
+# `drain(running, deadline-milliseconds)`.
+task serve-managed
+  take server, like server
+  take port, like u16
+  like running-server
+
+  back serve-managed-on(server, '0.0.0.0', port)
+
+# Construct a managed `running-server` handle for a Rust HTTP
+# server bound explicitly to `host:port` supporting real
+# graceful shutdown and `drain(running, deadline-milliseconds)`.
+task serve-managed-on
+  take server, like server
+  take host, like text
+  take port, like u16
+  like running-server
+
+  firm handle
+    rust-http-spawn-managed host, port
+      task resolve-managed-limit
+        take method, like text
+        take path, like text
+        like number
+
+        back resolve-body-limits(server, method, path).maximum-wire-bytes
+      task dispatch-managed, mark async
+        take method, like text
+        take path, like text
+        take raw-query, like text
+        take remote-address, like text
+        take raw-url, like text
+        take headers
+          like hash
+            like text
+            like text
+        take body-bytes, like bytes
+        like wire-response
+
+        firm query-pairs, parse-urlencoded-pairs(raw-query)
+
+        firm req
+          make request
+            bind method, method
+            bind path, path
+            bind body, to-text(body-bytes)
+            bind headers, headers
+            bind query, pairs-to-hash(query-pairs)
+            bind query-pairs, query-pairs
+            bind body-bytes, body-bytes
+            bind remote-address, remote-address
+            bind raw-url, raw-url
+
+        firm answer
+          with-render-scope
+            task render-managed-route, mark async
+              like response
+
+              back dispatch-route(server, req)
+            wait true
+
+        firm limits, resolve-body-limits(server, method, path)
+
+        back
+          build-wire-response method
+            path
+            answer
+            limits.maximum-decoded-bytes
+            make none
+            wait true
+
+  back
+    make-managed-running-server
+      bind port, handle.bound-port
+      bind stop-accepting
+        task stop-rust-accepting
+          like void
+
+          rust-managed-stop-accepting(handle)
+      bind wait-idle
+        task wait-rust-idle, mark async
+          take deadline-milliseconds, like number
+          like boolean
+
+          back rust-managed-wait-idle(handle, deadline-milliseconds, wait true)
+      bind force-close
+        task force-rust-close
+          like void
+
+          rust-managed-force-close(handle)
+
+# Start a native Rust HTTP/1.1 server for an `async-server`
+# router whose `async-route` handlers use `mark async` directly.
+task serve-async-routes
+  take server, like async-server
+  take host, like text
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+    fall make list
+
+  call serve-async-host
+    bind host, read host
+    bind port, port
+    bind ws-handlers, ws-handlers
+    bind limits, server.body-limits
+    bind handler
+      task dispatch-async-router, mark async
+        take req, like request
+        like response
+
+        back dispatch-async-route(server, req, wait true)
+
+# Gracefully drain a managed Rust HTTP server up to
+# `deadline-milliseconds`.
+task drain, mark async
+  take running, like running-server
+  take deadline-milliseconds, like number
+  like drain-report
+
+  back http-drain(running, deadline-milliseconds, wait true)
+
+# Start the native Rust HTTP/1.1 server on an explicit `host`
+# and `port`.
+task serve-host
+  take server, like server
+  take host, like text
+  take port, like u16
+
+  flex no-ws, like list, like websocket-handler
+    make list
+
+  serve-host-with-websockets(server, read(host), port, no-ws)
+
+# Start the native Rust HTTP/1.1 + WebSocket server on an
+# explicit `host` and `port`. Uses `dispatch-route` once so
+# explicit `HEAD` handlers are never retried as `GET` when they
+# intentionally return 404, and resolves immutable per-route
+# `body-limits` for every request without mutable global state.
+task serve-host-with-websockets
+  take server, like server
+  take host, like text
+  take port, like u16
+  take ws-handlers, like list, like websocket-handler
+
+  call serve-async-host-with-limits
+    bind host, read host
+    bind port, port
+    bind ws-handlers, ws-handlers
+    bind resolve-limits
+      task resolve-server-route-limits
+        take method, like text
+        take path, like text
+        like body-limits
+
+        back resolve-body-limits(server, method, path)
+    bind handler
+      task dispatch-sync-router, mark async
+        take req, like request
+        like response
+
+        back dispatch-route(server, req)
+
+# Start an async Tokio + hyper 1 HTTP/1.1 server on `host:port`
+# dispatching every request to async `handler`, supporting raw
+# byte-preserving bodies, bounded live streamed responses, typed
+# upstream fetches, immutable server body limits, and
+# `tokio-tungstenite` WebSocket upgrades on `ws-handlers`.
+task serve-async-host
+  take host, like text
+  take port, like u16
+  take handler
+    like task
+      mark async
+      take req, like request
+      like response
+  take ws-handlers, like list, like websocket-handler
+  take limits, like body-limits
+    fall default-body-limits()
+
+  call serve-async-host-with-limits
+    bind host, read host
+    bind port, port
+    bind handler, handler
+    bind ws-handlers, ws-handlers
+    bind resolve-limits
+      task resolve-static-limits
+        take method, like text
+        take path, like text
+        like body-limits
+
+        read method
+        read path
+
+        back limits
+
+task serve-async-host-with-limits, mark private
+  take host, like text
+  take port, like u16
+  take handler
+    like task
+      mark async
+      take req, like request
+      like response
+  take ws-handlers, like list, like websocket-handler
+  take resolve-limits
+    like task
+      take method, like text
+      take path, like text
+      like body-limits
+
+  call rust-http-listen
+    bind host, read host
+    bind port, port
+    bind resolve-maximum-wire-bytes
+      task resolve-wire-limit
+        take method, like text
+        take path, like text
+        like number
+
+        firm resolved, resolve-limits(method, path)
+        back resolved.maximum-wire-bytes
+    bind dispatch
+      task on-incoming, mark async
+        take method, like text
+        take path, like text
+        take raw-query, like text
+        take remote-address, like text
+        take raw-url, like text
+        take headers
+          like hash
+            like text
+            like text
+        take body-bytes, like bytes
+        like wire-response
+
+        firm limits, resolve-limits(method, path)
+        firm query-pairs, parse-urlencoded-pairs(raw-query)
+        firm query, pairs-to-hash(query-pairs)
+        firm content-type, get-or(headers, 'content-type', '')
+        flex body-text, ''
+
+        fork
+          case answer-is-tree-code(content-type)
+            save body-text, to-base64(body-bytes)
+          case is-text-content-type(content-type)
+            save body-text, to-text(body-bytes)
+
+        firm req
+          make request
+            bind method, method
+            bind path, path
+            bind body, body-text
+            bind headers, headers
+            bind query, query
+            bind query-pairs, query-pairs
+            bind body-bytes, body-bytes
+            bind remote-address, remote-address
+            bind raw-url, raw-url
+
+        firm request-scope, begin-http-request-scope(headers)
+
+        flex answer
+          make response
+            bind status, 500
+            bind body, 'internal error'
+
+        flex failure, no-log-error()
+
+        fork
+          mark unsafe
+          save answer
+            with-render-scope
+              task run-scoped-rust-handler, mark async
+                like response
+
+                back handler(req, wait true)
+              wait true
+
+        halt take
+          take problem
+
+          save failure
+            make some
+              bind value
+                make-http-log-error(problem.form, problem.code, problem.note)
+
+        sift answer.stream
+          case some
+            take producer
+
+            read producer
+
+            firm stream-status, answer.status
+
+            firm finish-scope
+              make some
+                bind value
+                  task complete-rust-stream-scope
+                    like void
+
+                    end-http-request-scope request-scope
+                      method
+                      path
+                      stream-status
+                      headers
+                      failure
+
+            back
+              build-wire-response method
+                path
+                answer
+                limits.maximum-decoded-bytes
+                finish-scope
+                wait true
+
+          case none
+            firm wire
+              build-wire-response method
+                path
+                answer
+                limits.maximum-decoded-bytes
+                make none
+                wait true
+
+            end-http-request-scope request-scope
+              method
+              path
+              wire.status
+              headers
+              failure
+
+            back wire
+    bind start-stream, run-rust-stream
+    bind ws-handlers, ws-handlers
+    bind match-ws, find-websocket-handler
+    bind make-ws-req, build-ws-request
+    bind ws-check-origin, is-websocket-origin-allowed
+    bind ws-open, open-rust-websocket
+    bind ws-text, dispatch-websocket-message
+    bind ws-bin, dispatch-websocket-binary
+    bind ws-close, dispatch-websocket-close
+    bind ws-err, dispatch-websocket-error

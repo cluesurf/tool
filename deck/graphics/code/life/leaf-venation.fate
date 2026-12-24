@@ -1,0 +1,719 @@
+# Deterministic Runions Space-Colonized Leaf Venation Generator
+# (`@tool/graphics/life/leaf-venation`):
+#   - Places deterministic quasi-random auxin hormone sources inside a
+#     parametric leaf blade contour (elliptic, lanceolate, cordate, palmate)
+#   - Runs iterative Runions et al. (2005) closest-vein auxin attraction and
+#     bifurcating vein segment growth until auxins are consumed
+#   - Accumulates hierarchical vein radii bottom-up via Murray's Law:
+#     `r_parent^3 = sum(r_child^3)` so veins thicken strictly toward petiole
+#   - Evaluates continuous thickness, vein-ridge surface normal, and backlit
+#     translucency at any normalized blade coordinate `(u, v)`
+mark stable
+
+load @fate/base/float
+  find absolute
+  find exponent
+  find pi
+  find power
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+# Parametric leaf blade outline family.
+form leaf-contour-shape
+  case contour-elliptic
+  case contour-lanceolate
+  case contour-cordate
+  case contour-palmate-lobe
+
+# Configuration for deterministic Runions space-colonized leaf
+# venation.
+form leaf-venation-specification
+  link shape, like leaf-contour-shape
+  link length-meters, like float
+  link maximum-width-meters, like float
+  link auxin-count, like number
+  link attraction-distance-meters, like float
+  link kill-distance-meters, like float
+  link segment-step-meters, like float
+  link maximum-iterations, like number
+  link murray-exponent, like float
+  link terminal-vein-radius-meters, like float
+  link lamina-base-thickness-meters, like float
+  link seed, like number
+
+# Auxin hormone source positioned in the leaf blade plane
+# (meters).
+form auxin-point
+  link position-x-meters, like float
+  link position-y-meters, like float
+  link active, like boolean
+
+# Hierarchical vascular vein node inside the leaf blade.
+form vein-node
+  link node-index, like number
+  link parent-index, like number
+  link order, like number
+  link position-x-meters, like float
+  link position-y-meters, like float
+  link radius-meters, like float
+  link child-count, like number
+
+# Vascular vein segment connecting a parent vein node to a child
+# vein node.
+form vein-segment
+  link start-node-index, like number
+  link end-node-index, like number
+  link start-x-meters, like float
+  link start-y-meters, like float
+  link end-x-meters, like float
+  link end-y-meters, like float
+  link start-radius-meters, like float
+  link end-radius-meters, like float
+  link order, like number
+
+# Complete generated leaf vascular network with Murray's-law
+# radii.
+form leaf-venation-network
+  link specification, like leaf-venation-specification
+  link nodes, like list, like vein-node
+  link segments, like list, like vein-segment
+  link auxin-initial-count, like number
+  link auxin-consumed-count, like number
+  link iterations-executed, like number
+  link petiole-radius-meters, like float
+
+# Surface thickness, normal, and optical translucency sampled at
+# `(u, v)`.
+form leaf-surface-sample
+  link inside-blade, like boolean
+  link thickness-meters, like float
+  link normal, like vector-3
+  link translucency, like float
+  link vein-distance-meters, like float
+  link nearest-vein-radius-meters, like float
+
+# Default physically calibrated Runions leaf venation
+# specification.
+task make-default-leaf-venation-specification
+  take shape, like leaf-contour-shape
+  like leaf-venation-specification
+
+  back
+    make leaf-venation-specification
+      bind shape, shape
+      bind length-meters, 0.09
+      bind maximum-width-meters, 0.048
+      bind auxin-count, 64
+      bind attraction-distance-meters, 0.026
+      bind kill-distance-meters, 0.0055
+      bind segment-step-meters, 0.0038
+      bind maximum-iterations, 48
+      bind murray-exponent, 3.0
+      bind terminal-vein-radius-meters, 0.00014
+      bind lamina-base-thickness-meters, 0.00026
+      bind seed, 42
+
+# Evaluate half-width (meters) of the leaf contour at
+# longitudinal fraction `fraction-v in [0.0, 1.0]` from petiole
+# base (0) to blade apex (1).
+task evaluate-leaf-half-width
+  take shape, like leaf-contour-shape
+  take fraction-v, like float
+  take maximum-width-meters, like float
+  like float
+
+  case
+    or
+      is-maximum(fraction-v, 0.0)
+      is-minimum(fraction-v, 1.0)
+
+    back 0.0
+
+  firm half-maximum, multiply(maximum-width-meters, 0.5)
+
+  sift shape
+    case contour-elliptic
+      firm profile, power(sine(multiply(pi(), fraction-v)), 0.78)
+      back multiply(half-maximum, profile)
+
+    case contour-lanceolate
+      firm profile
+        multiply 2.18
+          multiply(power(fraction-v, 0.52), power(subtract(1.0, fraction-v), 1.18))
+
+      firm clamped
+        clamp-float
+          bind value, profile
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      back multiply(half-maximum, clamped)
+
+    case contour-cordate
+      firm base-lobe
+        exponent(multiply(-5.5, power(subtract(fraction-v, 0.16), 2.0)))
+
+      firm taper, power(subtract(1.0, fraction-v), 0.72)
+
+      firm profile
+        clamp-float
+          bind value, multiply(taper, add(0.68, multiply(0.55, base-lobe)))
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      back multiply(half-maximum, profile)
+
+    case contour-palmate-lobe
+      firm profile
+        multiply 2.35
+          multiply(power(fraction-v, 0.72), power(subtract(1.0, fraction-v), 0.92))
+
+      firm clamped
+        clamp-float
+          bind value, profile
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      back multiply(half-maximum, multiply(0.68, clamped))
+
+# Check whether planar leaf coordinate `(x, y)` lies strictly
+# inside the blade.
+task is-inside-leaf-contour
+  take specification, like leaf-venation-specification
+  take position-x-meters, like float
+  take position-y-meters, like float
+  like boolean
+
+  case
+    or
+      is-below(position-y-meters, 0.0)
+      is-above(position-y-meters, specification.length-meters)
+
+    back false
+
+  firm fraction-v, divide(position-y-meters, specification.length-meters)
+
+  firm half-width
+    evaluate-leaf-half-width
+      bind shape, specification.shape
+      bind fraction-v, fraction-v
+      bind maximum-width-meters, specification.maximum-width-meters
+
+  back is-maximum(absolute(position-x-meters), half-width)
+
+# Fractional part of a non-negative float for deterministic
+# low-discrepancy R2 quasi-random sequences (zero PRNG
+# nondeterminism).
+task fractional-part, mark private
+  take value, like float
+  like float
+
+  back subtract(value, round-down(value))
+
+# Generate deterministic low-discrepancy auxin points inside the
+# leaf blade.
+task generate-deterministic-auxin-points
+  take specification, like leaf-venation-specification
+  like list, like auxin-point
+
+  flex target-count, specification.auxin-count
+
+  case is-below(target-count, 4)
+    save target-count, 4
+
+  # Canonical 2D plastic-constant R2 sequence constants
+  # (0.754877666, 0.569840291).
+  firm alpha-one, 0.7548776662466927
+  firm alpha-two, 0.5698402909980532
+  firm seed-offset, multiply(to-decimal(specification.seed), 0.137931)
+
+  flex auxins, like list, like auxin-point
+    make list
+
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, target-count)
+    firm step, to-decimal(add(sample-index, 1))
+    firm u-raw, fractional-part(add(seed-offset, multiply(step, alpha-one)))
+
+    firm v-raw
+      fractional-part
+        add(multiply(seed-offset, 1.618), multiply(step, alpha-two))
+
+    # Keep auxins cleanly inside the blade away from the razor
+    # margin.
+    firm fraction-v, add(0.06, multiply(0.88, v-raw))
+
+    firm half-width
+      evaluate-leaf-half-width
+        bind shape, specification.shape
+        bind fraction-v, fraction-v
+        bind maximum-width-meters, specification.maximum-width-meters
+
+    firm position-x
+      multiply subtract(multiply(u-raw, 2.0), 1.0), multiply(half-width, 0.90)
+
+    firm position-y, multiply(fraction-v, specification.length-meters)
+
+    auxins.push
+      make auxin-point
+        bind position-x-meters, position-x
+        bind position-y-meters, position-y
+        bind active, true
+
+    save sample-index, add(sample-index, 1)
+
+  back auxins
+
+# Generate a bifurcating leaf venation network via deterministic
+# Runions space colonization and bottom-up Murray's-law radius
+# accumulation (`r^3 = sum(r_c^3)`).
+task generate-leaf-venation
+  take specification, like leaf-venation-specification
+  like leaf-venation-network
+
+  firm auxins, generate-deterministic-auxin-points(specification)
+  firm initial-auxin-count, auxins.length
+
+  flex active-flags, like list, like boolean
+    make list
+
+  flex init-auxin, 0
+
+  walk case, is-below(init-auxin, initial-auxin-count)
+    active-flags.push(true)
+
+    save init-auxin, add(init-auxin, 1)
+
+  # Seed petiole base node (0) and initial basal midrib tip (1).
+  flex node-parents, like list, like number
+    make list
+
+  flex node-orders, like list, like number
+    make list
+
+  flex node-x, like list, like float
+    make list
+
+  flex node-y, like list, like float
+    make list
+
+  flex node-children, like list, like number
+    make list
+
+  node-parents.push(-1)
+  node-orders.push(0)
+  node-x.push(0.0)
+  node-y.push(0.0)
+  node-children.push(1)
+  node-parents.push(0)
+  node-orders.push(0)
+  node-x.push(0.0)
+  node-y.push(specification.segment-step-meters)
+  node-children.push(0)
+
+  firm attraction-squared
+    multiply specification.attraction-distance-meters
+      specification.attraction-distance-meters
+
+  firm kill-squared
+    multiply specification.kill-distance-meters
+      specification.kill-distance-meters
+
+  firm minimum-duplicate-squared
+    multiply multiply(specification.segment-step-meters, 0.35)
+      multiply(specification.segment-step-meters, 0.35)
+
+  flex iteration, 0
+  flex keep-growing, true
+
+  walk case
+    and
+      keep-growing
+      is-below(iteration, specification.maximum-iterations)
+
+    firm current-node-count, node-x.length
+
+    flex sum-dx, like list, like float
+      make list
+
+    flex sum-dy, like list, like float
+      make list
+
+    flex attractor-counts, like list, like number
+      make list
+
+    flex reset-index, 0
+
+    walk case, is-below(reset-index, current-node-count)
+      sum-dx.push(0.0)
+      sum-dy.push(0.0)
+      attractor-counts.push(0)
+
+      save reset-index, add(reset-index, 1)
+
+    # Match each active auxin to its single nearest vein node.
+    flex auxin-index, 0
+
+    walk case, is-below(auxin-index, initial-auxin-count)
+      case active-flags.get(auxin-index)
+        firm auxin, auxins.get(auxin-index)
+        flex nearest-index, -1
+        flex nearest-distance-squared, 1000000.0
+        flex node-scan, 0
+
+        walk case, is-below(node-scan, current-node-count)
+          firm dx, subtract(auxin.position-x-meters, node-x.get(node-scan))
+          firm dy, subtract(auxin.position-y-meters, node-y.get(node-scan))
+          firm distance-squared, add(multiply(dx, dx), multiply(dy, dy))
+
+          case is-below(distance-squared, nearest-distance-squared)
+            save nearest-distance-squared, distance-squared
+            save nearest-index, node-scan
+
+          save node-scan, add(node-scan, 1)
+
+        case is-minimum(nearest-index, 0)
+          fork
+            case is-maximum(nearest-distance-squared, kill-squared)
+              active-flags.set(auxin-index, false)
+            case is-maximum(nearest-distance-squared, attraction-squared)
+              firm distance, square-root(nearest-distance-squared)
+
+              case is-above(distance, 0.0000001)
+                firm dx
+                  divide subtract(auxin.position-x-meters, node-x.get(nearest-index))
+                    distance
+
+                firm dy
+                  divide subtract(auxin.position-y-meters, node-y.get(nearest-index))
+                    distance
+
+                sum-dx.set(nearest-index, add(sum-dx.get(nearest-index), dx))
+                sum-dy.set(nearest-index, add(sum-dy.get(nearest-index), dy))
+
+                attractor-counts.set nearest-index
+                  add(attractor-counts.get(nearest-index), 1)
+
+      save auxin-index, add(auxin-index, 1)
+
+    # Spawn new child vein segments from attracted vein nodes.
+    flex spawned-count, 0
+    flex grow-index, 0
+
+    walk case, is-below(grow-index, current-node-count)
+      case is-above(attractor-counts.get(grow-index), 0)
+        firm vx, sum-dx.get(grow-index)
+        firm vy, sum-dy.get(grow-index)
+        firm magnitude, square-root(add(multiply(vx, vx), multiply(vy, vy)))
+
+        case is-above(magnitude, 0.000001)
+          firm next-x
+            add node-x.get(grow-index)
+              multiply(divide(vx, magnitude), specification.segment-step-meters)
+
+          firm next-y
+            add node-y.get(grow-index)
+              multiply(divide(vy, magnitude), specification.segment-step-meters)
+
+          firm inside
+            is-inside-leaf-contour
+              bind specification, specification
+              bind position-x-meters, next-x
+              bind position-y-meters, next-y
+
+          case inside
+            flex too-close, false
+            flex check-index, 0
+
+            walk case, is-below(check-index, node-x.length)
+              firm cdx, subtract(next-x, node-x.get(check-index))
+              firm cdy, subtract(next-y, node-y.get(check-index))
+              firm cdist-sq, add(multiply(cdx, cdx), multiply(cdy, cdy))
+
+              case is-below(cdist-sq, minimum-duplicate-squared)
+                save too-close, true
+
+              save check-index, add(check-index, 1)
+
+            case not(too-close)
+              firm parent-existing-children, node-children.get(grow-index)
+              firm parent-order, node-orders.get(grow-index)
+              flex next-order, parent-order
+
+              case is-above(parent-existing-children, 0)
+                save next-order, add(parent-order, 1)
+
+              node-parents.push(grow-index)
+              node-orders.push(next-order)
+              node-x.push(next-x)
+              node-y.push(next-y)
+              node-children.push(0)
+              node-children.set(grow-index, add(parent-existing-children, 1))
+
+              save spawned-count, add(spawned-count, 1)
+
+      save grow-index, add(grow-index, 1)
+
+    save iteration, add(iteration, 1)
+
+    case is-equal(spawned-count, 0)
+      save keep-growing, false
+
+  # Count consumed auxins.
+  flex consumed-count, 0
+  flex count-auxin, 0
+
+  walk case, is-below(count-auxin, initial-auxin-count)
+    case not(active-flags.get(count-auxin))
+      save consumed-count, add(consumed-count, 1)
+
+    save count-auxin, add(count-auxin, 1)
+
+  # Bottom-up Murray's-law vein radius accumulation
+  # (`r_parent^k = sum(r_child^k)`). Every child is appended
+  # strictly after its parent, so reverse index order is an
+  # exact single-pass topological post-order.
+  firm total-nodes, node-x.length
+
+  firm murray-exponent
+    clamp-float
+      bind value, specification.murray-exponent
+      bind minimum-value, 2.0
+      bind maximum-value, 3.5
+
+  firm inverse-murray, divide(1.0, murray-exponent)
+
+  flex power-sums, like list, like float
+    make list
+
+  flex radii, like list, like float
+    make list
+
+  flex init-radius, 0
+
+  walk case, is-below(init-radius, total-nodes)
+    power-sums.push(0.0)
+    radii.push(specification.terminal-vein-radius-meters)
+
+    save init-radius, add(init-radius, 1)
+
+  flex reverse-index, subtract(total-nodes, 1)
+
+  walk case, is-minimum(reverse-index, 0)
+    flex radius, specification.terminal-vein-radius-meters
+
+    case is-above(node-children.get(reverse-index), 0)
+      save radius, power(power-sums.get(reverse-index), inverse-murray)
+
+    radii.set(reverse-index, radius)
+
+    firm parent-index, node-parents.get(reverse-index)
+
+    case is-minimum(parent-index, 0)
+      power-sums.set parent-index
+        add(power-sums.get(parent-index), power(radius, murray-exponent))
+
+    save reverse-index, subtract(reverse-index, 1)
+
+  # Materialize immutable `vein-node` and `vein-segment` lists.
+  flex nodes, like list, like vein-node
+    make list
+
+  flex segments, like list, like vein-segment
+    make list
+
+  flex build-index, 0
+
+  walk case, is-below(build-index, total-nodes)
+    firm parent-index, node-parents.get(build-index)
+
+    nodes.push
+      make vein-node
+        bind node-index, build-index
+        bind parent-index, parent-index
+        bind order, node-orders.get(build-index)
+        bind position-x-meters, node-x.get(build-index)
+        bind position-y-meters, node-y.get(build-index)
+        bind radius-meters, radii.get(build-index)
+        bind child-count, node-children.get(build-index)
+
+    case is-minimum(parent-index, 0)
+      segments.push
+        make vein-segment
+          bind start-node-index, parent-index
+          bind end-node-index, build-index
+          bind start-x-meters, node-x.get(parent-index)
+          bind start-y-meters, node-y.get(parent-index)
+          bind end-x-meters, node-x.get(build-index)
+          bind end-y-meters, node-y.get(build-index)
+          bind start-radius-meters, radii.get(parent-index)
+          bind end-radius-meters, radii.get(build-index)
+          bind order, node-orders.get(build-index)
+
+    save build-index, add(build-index, 1)
+
+  back
+    make leaf-venation-network
+      bind specification, specification
+      bind nodes, nodes
+      bind segments, segments
+      bind auxin-initial-count, initial-auxin-count
+      bind auxin-consumed-count, consumed-count
+      bind iterations-executed, iteration
+      bind petiole-radius-meters, radii.get(0)
+
+# Sample physical leaf thickness, perturbed vein-ridge normal,
+# and backlit translucency at normalized blade coordinates
+# `u in [-1.0, 1.0]`, `v in [0.0, 1.0]`.
+task sample-leaf-surface
+  take network, like leaf-venation-network
+  take coordinate-u, like float
+  take coordinate-v, like float
+  like leaf-surface-sample
+
+  firm specification, network.specification
+
+  firm clamped-v
+    clamp-float
+      bind value, coordinate-v
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm half-width
+    evaluate-leaf-half-width
+      bind shape, specification.shape
+      bind fraction-v, clamped-v
+      bind maximum-width-meters, specification.maximum-width-meters
+
+  firm position-x, multiply(coordinate-u, half-width)
+  firm position-y, multiply(clamped-v, specification.length-meters)
+
+  firm inside
+    and
+      is-above(half-width, 0.000001)
+      is-maximum(absolute(coordinate-u), 1.0)
+
+  case not(inside)
+    back
+      make leaf-surface-sample
+        bind inside-blade, false
+        bind thickness-meters, 0.0
+        bind normal
+          make vector-3
+            bind x, 0.0
+            bind y, 0.0
+            bind z, 1.0
+        bind translucency, 0.0
+        bind vein-distance-meters, 1.0
+        bind nearest-vein-radius-meters, 0.0
+
+  # Find exact closest point across all vein segments.
+  flex best-distance, 1000.0
+  flex best-radius, specification.terminal-vein-radius-meters
+  flex best-grad-x, 0.0
+  flex best-grad-y, 0.0
+  flex segment-index, 0
+
+  walk case, is-below(segment-index, network.segments.length)
+    firm segment, network.segments.get(segment-index)
+    firm ab-x, subtract(segment.end-x-meters, segment.start-x-meters)
+    firm ab-y, subtract(segment.end-y-meters, segment.start-y-meters)
+    firm ab-len-sq, add(multiply(ab-x, ab-x), multiply(ab-y, ab-y))
+    firm ap-x, subtract(position-x, segment.start-x-meters)
+    firm ap-y, subtract(position-y, segment.start-y-meters)
+    flex raw-t, 0.0
+
+    case is-above(ab-len-sq, 0.0000000001)
+      save raw-t
+        divide(add(multiply(ap-x, ab-x), multiply(ap-y, ab-y)), ab-len-sq)
+
+    firm clamped-t
+      clamp-float
+        bind value, raw-t
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    firm closest-x, add(segment.start-x-meters, multiply(ab-x, clamped-t))
+    firm closest-y, add(segment.start-y-meters, multiply(ab-y, clamped-t))
+    firm diff-x, subtract(position-x, closest-x)
+    firm diff-y, subtract(position-y, closest-y)
+
+    firm distance
+      square-root(add(multiply(diff-x, diff-x), multiply(diff-y, diff-y)))
+
+    case is-below(distance, best-distance)
+      save best-distance, distance
+
+      firm radius-span
+        subtract(segment.end-radius-meters, segment.start-radius-meters)
+
+      save best-radius
+        add(segment.start-radius-meters, multiply(radius-span, clamped-t))
+
+      case is-above(distance, 0.0000001)
+        save best-grad-x, divide(diff-x, distance)
+        save best-grad-y, divide(diff-y, distance)
+
+    save segment-index, add(segment-index, 1)
+
+  # Raised abaxial vein ridge profile & Beer-Lambert optical
+  # translucency.
+  firm ridge-width, multiply(best-radius, 2.2)
+  flex safe-ridge-width, ridge-width
+
+  case is-below(safe-ridge-width, 0.0001)
+    save safe-ridge-width, 0.0001
+
+  firm normalized-distance, divide(best-distance, safe-ridge-width)
+
+  firm ridge-gaussian
+    exponent
+      multiply(-1.0, multiply(normalized-distance, normalized-distance))
+
+  firm vein-relief, multiply(best-radius, multiply(1.85, ridge-gaussian))
+
+  firm total-thickness
+    add(specification.lamina-base-thickness-meters, vein-relief)
+
+  # Derivative of the Gaussian vein ridge perturbs the leaf
+  # surface normal.
+  firm slope-magnitude
+    multiply divide(multiply(2.0, vein-relief), safe-ridge-width)
+      normalized-distance
+
+  firm raw-normal
+    make vector-3
+      bind x, multiply(best-grad-x, slope-magnitude)
+      bind y, multiply(best-grad-y, slope-magnitude)
+      bind z, 1.0
+
+  firm unit-normal, raw-normal.normalize()
+
+  # Thinner inter-veinal mesophyll transmits strongly; thick
+  # lignified veins attenuate transmitted light exponentially.
+  firm optical-depth, multiply(total-thickness, 1850.0)
+
+  firm translucency
+    clamp-float
+      bind value, exponent(multiply(-1.0, optical-depth))
+      bind minimum-value, 0.02
+      bind maximum-value, 0.95
+
+  back
+    make leaf-surface-sample
+      bind inside-blade, true
+      bind thickness-meters, total-thickness
+      bind normal, unit-normal
+      bind translucency, translucency
+      bind vein-distance-meters, best-distance
+      bind nearest-vein-radius-meters, best-radius

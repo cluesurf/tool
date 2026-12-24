@@ -1,0 +1,776 @@
+# Allowlist-only rich HTML & URL sanitizer (DOMPurify-style
+# defensive tokenizer) and cross-OS secret vault / keychain
+# interface.
+#
+# HTML sanitizer guarantees:
+# - Strips dangerous raw-text elements (`script`, `style`,
+#   `iframe`, `object`, `embed`, `noscript`) INCLUDING their
+#   inner contents.
+# - Strips HTML comments, processing instructions, all `on*`
+#   event handler attributes, and any tag or attribute not
+#   present in the explicit allowlist.
+# - Decodes numeric decimal/hex HTML entities inside `href`/`src`
+#   URLs before validating the URL scheme so obfuscated payloads
+#   like `j&#x61;vascript:alert(1)` or `&#106;avascript:` are
+#   unconditionally rejected.
+mark unstable
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find length, name bytes-length
+  find byte-at-or
+  find slice, name bytes-slice
+
+load @fate/base/rune
+  find rune-to-text
+
+load @fate/base/text
+  find trim
+  find to-lower-case
+  find starts-with
+  find index-of
+  find substring
+  find rune-count
+  find replace-all
+
+load @fate/base/text/number
+  find parse-integer
+
+# Allowlist policy governing `sanitize-html`.
+form html-sanitize-options
+  link allowed-tags, like list, like text
+  link allowed-attributes
+    like hash
+      like text
+      like list, like text
+  link allowed-url-schemes, like list, like text
+
+# Default safe rich-text allowlist policy (`p`, `br`, `b`, `i`,
+# `em`, `strong`, `code`, `pre`, `ul`, `ol`, `li`, `blockquote`,
+# `h1`..`h4`, `a[href,title]`, `span`).
+task default-rich-text-policy
+  like html-sanitize-options
+
+  flex tags, like list, like text
+    make list
+  tags.push('p')
+  tags.push('br')
+  tags.push('b')
+  tags.push('i')
+  tags.push('em')
+  tags.push('strong')
+  tags.push('code')
+  tags.push('pre')
+  tags.push('ul')
+  tags.push('ol')
+  tags.push('li')
+  tags.push('blockquote')
+  tags.push('h1')
+  tags.push('h2')
+  tags.push('h3')
+  tags.push('h4')
+  tags.push('a')
+  tags.push('span')
+
+  flex attrs
+    like hash
+      like text
+      like list, like text
+    make hash
+  flex anchor-attrs, like list, like text
+    make list
+  anchor-attrs.push('href')
+  anchor-attrs.push('title')
+  attrs.set('a', anchor-attrs)
+
+  flex schemes, like list, like text
+    make list
+  schemes.push('https')
+  schemes.push('http')
+  schemes.push('mailto')
+
+  back
+    make html-sanitize-options
+      bind allowed-tags, tags
+      bind allowed-attributes, attrs
+      bind allowed-url-schemes, schemes
+
+# Escape HTML special characters for safe text or attribute
+# output.
+task escape-html-value, mark private
+  take raw, like text
+  like text
+
+  flex out, replace-all(raw, '&', '&amp;')
+  save out, replace-all(out, '<', '&lt;')
+  save out, replace-all(out, '>', '&gt;')
+  save out, replace-all(out, '"', '&quot;')
+  save out, replace-all(out, '\'', '&#39;')
+  back out
+
+task find-byte-from, mark private
+  take source, like bytes
+  take target, like number
+  take start, like number
+  take limit, like number
+  like number
+
+  flex index, start
+
+  walk case, is-below(index, limit)
+    case is-equal(byte-at-or(source, index, -1), target)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task find-comment-end-from, mark private
+  take source, like bytes
+  take start, like number
+  take limit, like number
+  like number
+
+  flex index, start
+
+  walk case, is-below(add(index, 2), limit)
+    case
+      and
+        is-equal(byte-at-or(source, index, -1), 45)
+        is-equal(byte-at-or(source, add(index, 1), -1), 45)
+        is-equal(byte-at-or(source, add(index, 2), -1), 62)
+
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+# Decode basic HTML numeric/named entities in a URL string before
+# scheme inspection so entity-obfuscated `javascript:` URLs can
+# never slip through.
+task decode-url-entities, mark private
+  take raw, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(raw)
+  firm len, bytes-length(raw-bytes)
+  flex parts, like list, like text
+    make list
+
+  flex span-start, 0
+  flex pos, 0
+
+  walk case, is-below(pos, len)
+    firm code, byte-at-or(raw-bytes, pos, 0)
+
+    fork
+      case is-equal(code, 38)
+        firm search-limit
+          fork
+            case is-below(add(pos, 11), len)
+              add(pos, 11)
+            miss
+              len
+        firm semi-abs, find-byte-from(raw-bytes, 59, add(pos, 1), search-limit)
+        flex decoded, false
+
+        case is-minimum(semi-abs, 0)
+          firm semi, subtract(semi-abs, pos)
+
+          case and(is-above(semi, 2), is-maximum(semi, 10))
+            firm entity, to-lower-case(bytes-to-text(bytes-slice(raw-bytes, add(pos, 1), semi-abs)))
+
+            fork
+              case starts-with(entity, '#x')
+                flex cp, 0
+                flex ok, false
+
+                fork
+                  mark unsafe
+                  save cp, parse-integer(substring(entity, 2), 16)
+                  save ok, true
+                halt take
+                  take problem
+                  read problem
+
+                case and(ok, is-above(cp, 0), is-maximum(cp, 1114111))
+                  case is-below(span-start, pos)
+                    parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
+                  parts.push(rune-to-text(cp))
+                  save pos, add(semi-abs, 1)
+                  save span-start, pos
+                  save decoded, true
+              case starts-with(entity, '#')
+                flex cp, 0
+                flex ok, false
+
+                fork
+                  mark unsafe
+                  save cp, parse-integer(substring(entity, 1), 10)
+                  save ok, true
+                halt take
+                  take problem
+                  read problem
+
+                case and(ok, is-above(cp, 0), is-maximum(cp, 1114111))
+                  case is-below(span-start, pos)
+                    parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
+                  parts.push(rune-to-text(cp))
+                  save pos, add(semi-abs, 1)
+                  save span-start, pos
+                  save decoded, true
+              case is-equal(entity, 'colon')
+                case is-below(span-start, pos)
+                  parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
+                parts.push(':')
+                save pos, add(semi-abs, 1)
+                save span-start, pos
+                save decoded, true
+              case is-equal(entity, 'tab')
+                case is-below(span-start, pos)
+                  parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
+                parts.push('\t')
+                save pos, add(semi-abs, 1)
+                save span-start, pos
+                save decoded, true
+              case is-equal(entity, 'newline')
+                case is-below(span-start, pos)
+                  parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
+                parts.push('\n')
+                save pos, add(semi-abs, 1)
+                save span-start, pos
+                save decoded, true
+
+        case not(decoded)
+          save pos, add(pos, 1)
+      miss
+        save pos, add(pos, 1)
+
+  case is-equal(span-start, 0)
+    back raw
+
+  case is-below(span-start, len)
+    parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, len)))
+
+  back parts.join('')
+
+# Strip ASCII control characters and whitespace from a decoded
+# URL before checking scheme prefix (browsers ignore embedded
+# tabs/newlines inside `java\tscript:`).
+task strip-url-control-chars, mark private
+  take raw, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(raw)
+  firm len, bytes-length(raw-bytes)
+  flex parts, like list, like text
+    make list
+
+  flex span-start, 0
+  flex pos, 0
+
+  walk case, is-below(pos, len)
+    firm code, byte-at-or(raw-bytes, pos, 0)
+
+    case is-maximum(code, 32)
+      case is-below(span-start, pos)
+        parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
+
+      save span-start, add(pos, 1)
+
+    save pos, add(pos, 1)
+
+  case is-equal(span-start, 0)
+    back raw
+
+  case is-below(span-start, len)
+    parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, len)))
+
+  back parts.join('')
+
+# Validate a URL against `allowed-schemes`, permitting relative
+# URLs (`/path`, `#anchor`, `./page`) while blocking protocol-
+# relative `//evil.com`, control characters, and dangerous
+# schemes (`javascript:`, `vbscript:`, `data:`).
+task sanitize-url
+  take unsafe-url, like text
+  take allowed-schemes, like list, like text
+    fall default-rich-text-policy().allowed-url-schemes
+  like maybe, like text
+
+  firm trimmed, trim(unsafe-url)
+
+  case is-absent(trimmed)
+    back make none
+
+  firm decoded, decode-url-entities(trimmed)
+  firm compact-lower, to-lower-case(strip-url-control-chars(decoded))
+
+  case is-absent(compact-lower)
+    back make none
+
+  # Block protocol-relative URLs (`//evil.com`).
+  case starts-with(compact-lower, '//')
+    back make none
+
+  firm colon-pos, index-of(compact-lower, ':')
+  firm slash-pos, index-of(compact-lower, '/')
+  firm query-pos, index-of(compact-lower, '?')
+  firm hash-pos, index-of(compact-lower, '#')
+
+  # Relative path/query/fragment without a scheme before `/`, `?`, `#`.
+  flex has-scheme, is-minimum(colon-pos, 0)
+
+  case and(has-scheme, is-minimum(slash-pos, 0), is-below(slash-pos, colon-pos))
+    save has-scheme, false
+  case and(has-scheme, is-minimum(query-pos, 0), is-below(query-pos, colon-pos))
+    save has-scheme, false
+  case and(has-scheme, is-minimum(hash-pos, 0), is-below(hash-pos, colon-pos))
+    save has-scheme, false
+
+  case not(has-scheme)
+    back make some, bind value, trimmed
+
+  firm scheme, substring(compact-lower, 0, colon-pos)
+
+  walk allowed-schemes
+    take allowed
+    case is-equal(to-lower-case(trim(allowed)), scheme)
+      back make some, bind value, trimmed
+
+  back make none
+
+# Whether a tag name is a raw-text / executable container whose
+# entire inner body must be dropped when not allowlisted.
+task is-drop-content-tag, mark private
+  take tag-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(tag-name, 'script')
+      is-equal(tag-name, 'style')
+      is-equal(tag-name, 'iframe')
+      is-equal(tag-name, 'object')
+      is-equal(tag-name, 'embed')
+      is-equal(tag-name, 'noscript')
+
+# Whether an HTML tag is a void element that carries no closing tag.
+task is-void-html-tag, mark private
+  take tag-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(tag-name, 'br')
+      is-equal(tag-name, 'hr')
+      is-equal(tag-name, 'img')
+
+# Whether a rune code is ASCII whitespace.
+task is-html-space, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-equal(code, 32)
+      is-equal(code, 9)
+      is-equal(code, 10)
+      is-equal(code, 13)
+      is-equal(code, 12)
+
+# Parse and sanitize attributes inside an opening tag body
+# (after the tag name), emitting only allowlisted attributes with
+# sanitized URLs on `href`/`src` and properly escaped values.
+task sanitize-tag-attributes, mark private
+  take tag-name, like text
+  take raw-attrs, like text
+  take options, like html-sanitize-options
+  like text
+
+  case not(options.allowed-attributes.has(tag-name))
+    back ''
+
+  firm permitted, options.allowed-attributes.get(tag-name)
+  flex permitted-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk permitted
+    take permitted-name
+    permitted-set.set(permitted-name, true)
+
+  firm raw-bytes, bytes-from-text(raw-attrs)
+  firm len, bytes-length(raw-bytes)
+  flex out, like list, like text
+    make list
+
+  flex pos, 0
+
+  walk case, is-below(pos, len)
+    walk case, and(is-below(pos, len), is-html-space(byte-at-or(raw-bytes, pos, 0)))
+      save pos, add(pos, 1)
+
+    fork
+      case is-minimum(pos, len)
+        save pos, len
+      miss
+        firm name-start, pos
+
+        walk case
+          and
+            is-below(pos, len)
+            not(is-html-space(byte-at-or(raw-bytes, pos, 0)))
+            is-unequal(byte-at-or(raw-bytes, pos, 0), 61)
+            is-unequal(byte-at-or(raw-bytes, pos, 0), 47)
+
+          save pos, add(pos, 1)
+
+        firm attr-name, to-lower-case(bytes-to-text(bytes-slice(raw-bytes, name-start, pos)))
+
+        walk case, and(is-below(pos, len), is-html-space(byte-at-or(raw-bytes, pos, 0)))
+          save pos, add(pos, 1)
+
+        flex attr-value, ''
+
+        case and(is-below(pos, len), is-equal(byte-at-or(raw-bytes, pos, 0), 61))
+          save pos, add(pos, 1)
+
+          walk case, and(is-below(pos, len), is-html-space(byte-at-or(raw-bytes, pos, 0)))
+            save pos, add(pos, 1)
+
+          case is-below(pos, len)
+            firm quote-code, byte-at-or(raw-bytes, pos, 0)
+
+            fork
+              case or(is-equal(quote-code, 34), is-equal(quote-code, 39))
+                save pos, add(pos, 1)
+                firm val-start, pos
+
+                walk case
+                  and
+                    is-below(pos, len)
+                    is-unequal(byte-at-or(raw-bytes, pos, 0), quote-code)
+
+                  save pos, add(pos, 1)
+
+                save attr-value, bytes-to-text(bytes-slice(raw-bytes, val-start, pos))
+
+                case is-below(pos, len)
+                  save pos, add(pos, 1)
+              miss
+                firm val-start, pos
+
+                walk case
+                  and
+                    is-below(pos, len)
+                    not(is-html-space(byte-at-or(raw-bytes, pos, 0)))
+
+                  save pos, add(pos, 1)
+
+                save attr-value, bytes-to-text(bytes-slice(raw-bytes, val-start, pos))
+
+        case and(is-present(attr-name), not(starts-with(attr-name, 'on')), permitted-set.has(attr-name))
+          fork
+            case or(is-equal(attr-name, 'href'), is-equal(attr-name, 'src'))
+              sift sanitize-url(attr-value, options.allowed-url-schemes)
+                case some
+                  take safe-url
+                  out.push(' {attr-name}="{escape-html-value(safe-url)}"')
+                case none
+                  code 0
+            miss
+              out.push(' {attr-name}="{escape-html-value(attr-value)}"')
+
+        case is-equal(pos, name-start)
+          save pos, add(pos, 1)
+
+  back out.join('')
+
+# Sanitize untrusted HTML strictly against `options`, stripping
+# executable tags/contents, comments, event handlers, and unsafe
+# URLs while preserving safe allowlisted markup in O(N) over UTF-8 bytes.
+task sanitize-html
+  take unsafe-html, like text
+  take options, like html-sanitize-options
+    fall default-rich-text-policy()
+  like text
+
+  flex allowed-tag-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk options.allowed-tags
+    take allowed-tag
+    allowed-tag-set.set(allowed-tag, true)
+
+  firm html-bytes, bytes-from-text(unsafe-html)
+  firm len, bytes-length(html-bytes)
+  flex output, like list, like text
+    make list
+
+  flex pos, 0
+  flex drop-tag, ''
+
+  walk case, is-below(pos, len)
+    firm tag-start, find-byte-from(html-bytes, 60, pos, len)
+
+    fork
+      case is-below(tag-start, 0)
+        case is-absent(drop-tag)
+          output.push(escape-html-value(bytes-to-text(bytes-slice(html-bytes, pos, len))))
+
+        save pos, len
+      miss
+        case and(is-above(tag-start, pos), is-absent(drop-tag))
+          output.push(escape-html-value(bytes-to-text(bytes-slice(html-bytes, pos, tag-start))))
+
+        firm after-lt-pos, add(tag-start, 1)
+        firm is-comment
+          and
+            is-below(add(after-lt-pos, 2), len)
+            is-equal(byte-at-or(html-bytes, after-lt-pos, 0), 33)
+            is-equal(byte-at-or(html-bytes, add(after-lt-pos, 1), 0), 45)
+            is-equal(byte-at-or(html-bytes, add(after-lt-pos, 2), 0), 45)
+
+        # Strip HTML comments `<!-- ... -->`.
+        fork
+          case is-comment
+            firm comment-end, find-comment-end-from(html-bytes, add(after-lt-pos, 3), len)
+
+            fork
+              case is-below(comment-end, 0)
+                save pos, len
+              miss
+                save pos, add(comment-end, 3)
+          miss
+            firm gt-pos, find-byte-from(html-bytes, 62, after-lt-pos, len)
+
+            fork
+              case is-below(gt-pos, 0)
+                save pos, len
+              miss
+                firm raw-inside, trim(bytes-to-text(bytes-slice(html-bytes, after-lt-pos, gt-pos)))
+                save pos, add(gt-pos, 1)
+
+                case is-present(raw-inside)
+                  firm is-closing, starts-with(raw-inside, '/')
+                  flex body, raw-inside
+
+                  case is-closing
+                    save body, trim(substring(raw-inside, 1))
+
+                  # Split tag name from attribute text over UTF-8 bytes.
+                  firm body-bytes, bytes-from-text(body)
+                  firm body-len, bytes-length(body-bytes)
+                  flex name-end, 0
+
+                  walk case
+                    and
+                      is-below(name-end, body-len)
+                      not(is-html-space(byte-at-or(body-bytes, name-end, 0)))
+                      is-unequal(byte-at-or(body-bytes, name-end, 0), 47)
+
+                    save name-end, add(name-end, 1)
+
+                  firm tag-name, to-lower-case(bytes-to-text(bytes-slice(body-bytes, 0, name-end)))
+                  firm attr-part, bytes-to-text(bytes-slice(body-bytes, name-end, body-len))
+
+                  fork
+                    case is-present(drop-tag)
+                      case and(is-closing, is-equal(tag-name, drop-tag))
+                        save drop-tag, ''
+                    miss
+                      fork
+                        case and(not(is-closing), is-drop-content-tag(tag-name), not(allowed-tag-set.has(tag-name)))
+                          save drop-tag, tag-name
+                        miss
+                          case allowed-tag-set.has(tag-name)
+                            fork
+                              case is-closing
+                                case not(is-void-html-tag(tag-name))
+                                  output.push('</{tag-name}>')
+                              miss
+                                firm clean-attrs, sanitize-tag-attributes(tag-name, attr-part, options)
+                                output.push('<{tag-name}{clean-attrs}>')
+
+  back output.join('')
+
+# Supported operating-system secret vault / keychain providers.
+form vault-backend-kind
+  case vault-macos-keychain
+  case vault-linux-secret-service
+  case vault-windows-credential-locker
+  case vault-memory
+
+# Failure returned by secret vault operations.
+form vault-error
+  case vault-unavailable
+    link reason, like text
+  case vault-access-denied
+    link reason, like text
+  case vault-invalid-key
+    link reason, like text
+
+# Cross-OS secret vault handle wrapping OS keychain/credential
+# stores or an explicit in-memory test vault behind uniform
+# receiver methods (`get`, `set`, `remove`, `has`).
+form secret-vault, mark shared
+  link backend, like vault-backend-kind
+  link read-secret
+    like task
+      take service, like text
+      take account, like text
+      like result
+        like maybe, like bytes
+        like vault-error
+  link write-secret
+    like task
+      take service, like text
+      take account, like text
+      take secret, like bytes
+      like result
+        like boolean
+        like vault-error
+  link delete-secret
+    like task
+      take service, like text
+      take account, like text
+      like result
+        like boolean
+        like vault-error
+
+  # Fetch a secret for `(service, account)`.
+  task get
+    take self
+    take service, like text
+    take account, like text
+    like result
+      like maybe, like bytes
+      like vault-error
+
+    case or(is-equal(trim(service), ''), is-equal(trim(account), ''))
+      back
+        make error
+          bind value
+            make vault-invalid-key, bind reason, 'empty-service-or-account'
+
+    back call self.read-secret, trim(service), trim(account)
+
+  # Store or overwrite a secret for `(service, account)`.
+  task set
+    take self
+    take service, like text
+    take account, like text
+    take secret, like bytes
+    like result
+      like boolean
+      like vault-error
+
+    case or(is-equal(trim(service), ''), is-equal(trim(account), ''))
+      back
+        make error
+          bind value
+            make vault-invalid-key, bind reason, 'empty-service-or-account'
+
+    back call self.write-secret, trim(service), trim(account), secret
+
+  # Delete a secret for `(service, account)`.
+  task remove
+    take self
+    take service, like text
+    take account, like text
+    like result
+      like boolean
+      like vault-error
+
+    case or(is-equal(trim(service), ''), is-equal(trim(account), ''))
+      back
+        make error
+          bind value
+            make vault-invalid-key, bind reason, 'empty-service-or-account'
+
+    back call self.delete-secret, trim(service), trim(account)
+
+# Composite vault key preventing service/account boundary collisions.
+task vault-composite-key, mark private
+  take service, like text
+  take account, like text
+  like text
+
+  back '{rune-count(service)}:{service}|{account}'
+
+# Create an explicit in-memory `secret-vault` for tests and local
+# development.
+task make-memory-secret-vault
+  like secret-vault
+
+  flex entries
+    like hash
+      like text
+      like bytes
+    make hash
+
+  back
+    make secret-vault
+      bind backend, make vault-memory
+      bind read-secret
+        task read-mem
+          take service, like text
+          take account, like text
+          like result
+            like maybe, like bytes
+            like vault-error
+
+          firm k, vault-composite-key(service, account)
+          fork
+            case entries.has(k)
+              back
+                make okay
+                  bind value
+                    make some, bind value, entries.get(k)
+            miss
+              back make okay, bind value, make none
+      bind write-secret
+        task write-mem
+          take service, like text
+          take account, like text
+          take secret, like bytes
+          like result
+            like boolean
+            like vault-error
+
+          entries.set(vault-composite-key(service, account), secret)
+          back make okay, bind value, true
+      bind delete-secret
+        task delete-mem
+          take service, like text
+          take account, like text
+          like result
+            like boolean
+            like vault-error
+
+          firm k, vault-composite-key(service, account)
+          case not(entries.has(k))
+            back make okay, bind value, false
+          entries.remove(k)
+          back make okay, bind value, true

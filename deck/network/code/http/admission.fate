@@ -1,0 +1,592 @@
+# HTTP admission control (`503` + `Retry-After`), `Server-Timing` header
+# accumulator, request-ID generator/propagator, and `X-Forwarded-Host` /
+# edge-IP normalizer for `@tool/network/http`.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find to-text, name bytes-to-text
+
+load @fate/base/byte-builder
+  find make-byte-builder
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find encode
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find index-of
+  find split
+  find to-lower-case
+  find trim
+
+load @fate/base/uuid
+  find version4
+
+load @tool/network/http/http
+  find request
+  find response
+  find set-header
+
+load @tool/network/http/middleware
+  find http-middleware
+
+# Concurrency cap and retry hint for an in-flight admission controller.
+form admission-options
+  link maximum-in-flight, like number
+    fall 256
+  link retry-after-seconds, like number
+    fall 1
+
+# Outcome of attempting to admit one incoming HTTP request.
+form admission-ticket
+  link accepted, like boolean
+  link in-flight, like number
+  link maximum-in-flight, like number
+  link retry-after-seconds, like number
+
+# Mutable shared in-flight request admission controller.
+form admission-controller, mark shared
+  link options, like admission-options
+  link in-flight, like number
+  link total-accepted, like number
+  link total-rejected, like number
+  link peak-in-flight, like number
+
+# One RFC 7231 / W3C `Server-Timing` metric entry.
+form server-timing-entry
+  link metric, like text
+  link duration-milliseconds, like maybe float
+    fall make none
+  link description, like maybe text
+    fall make none
+
+# Per-request mutable accumulator for `Server-Timing` metrics.
+form server-timing-collector, mark shared
+  link entries, like list server-timing-entry
+
+# Normalized edge proxy and correlation metadata extracted from a request.
+form forwarded-client-context
+  link host, like text
+  link protocol, like text
+  link client-address, like text
+  link request-identifier, like text
+
+# Machine-readable JSON payload returned on HTTP 503 overload shedding.
+form admission-overloaded-body
+  link code, like text
+  link message, like text
+  link retry-after-seconds, like number
+
+# Return default admission options (256 concurrent requests, 1s retry hint).
+task default-admission-options
+  like admission-options
+
+  back
+    make admission-options
+      bind maximum-in-flight, 256
+      bind retry-after-seconds, 1
+
+# Create a new `admission-controller`.
+task make-admission-controller
+  take options, like admission-options
+    fall default-admission-options()
+  like admission-controller
+
+  flex maximum-in-flight, options.maximum-in-flight
+
+  case is-below(maximum-in-flight, 1)
+    save maximum-in-flight, 1
+
+  flex retry-after-seconds, options.retry-after-seconds
+
+  case is-below(retry-after-seconds, 1)
+    save retry-after-seconds, 1
+
+  firm normalized
+    make admission-options
+      bind maximum-in-flight
+      bind retry-after-seconds
+
+  back
+    make admission-controller
+      bind options, normalized
+      bind in-flight, 0
+      bind total-accepted, 0
+      bind total-rejected, 0
+      bind peak-in-flight, 0
+
+# Attempt to claim one in-flight slot before executing a handler.
+task try-admit-request
+  take controller, like admission-controller
+  like admission-ticket
+
+  case is-minimum(controller.in-flight, controller.options.maximum-in-flight)
+    save controller.total-rejected, add(controller.total-rejected, 1)
+    back
+      make admission-ticket
+        bind accepted, false
+        bind in-flight, controller.in-flight
+        bind maximum-in-flight, controller.options.maximum-in-flight
+        bind retry-after-seconds, controller.options.retry-after-seconds
+
+  save controller.in-flight, add(controller.in-flight, 1)
+  save controller.total-accepted, add(controller.total-accepted, 1)
+
+  case is-above(controller.in-flight, controller.peak-in-flight)
+    save controller.peak-in-flight, controller.in-flight
+
+  back
+    make admission-ticket
+      bind accepted, true
+      bind in-flight, controller.in-flight
+      bind maximum-in-flight, controller.options.maximum-in-flight
+      bind retry-after-seconds, 0
+
+# Release one previously admitted in-flight slot.
+task release-admission
+  take controller, like admission-controller
+
+  case is-above(controller.in-flight, 0)
+    save controller.in-flight, subtract(controller.in-flight, 1)
+
+# Build a `503 Service Unavailable` JSON response with `Retry-After`.
+task make-overloaded-response
+  take retry-after-seconds, like number
+    fall 1
+  like response
+
+  flex clean-retry, retry-after-seconds
+
+  case is-below(clean-retry, 1)
+    save clean-retry, 1
+
+  firm body-text
+    encode
+      make admission-overloaded-body
+        bind code, 'server-overloaded'
+        bind message, 'server concurrency limit reached'
+        bind retry-after-seconds, clean-retry
+
+  flex headers, like hash text text
+    make hash
+
+  headers.set('content-type', 'application/json; charset=utf-8')
+  headers.set('cache-control', 'no-store')
+  headers.set('x-content-type-options', 'nosniff')
+  headers.set('retry-after', '{clean-retry}')
+
+  back
+    make response
+      bind status, 503
+      bind body, body-text
+      bind headers
+
+# ---- Server-Timing Header Accumulator ----
+
+# Sanitize a `Server-Timing` metric token to safe RFC 7230 token bytes.
+task sanitize-timing-token, mark private
+  take raw-value, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(trim(raw-value))
+  firm total, bytes-length(raw-bytes)
+  firm builder, make-byte-builder()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      byte-at-or
+        bind value, raw-bytes
+        bind index
+        bind fallback, 0
+    firm is-lower, and(is-minimum(octet, 97), is-maximum(octet, 122))
+    firm is-upper, and(is-minimum(octet, 65), is-maximum(octet, 90))
+    firm is-digit, and(is-minimum(octet, 48), is-maximum(octet, 57))
+    firm is-symbol
+      or
+        is-equal(octet, 45)
+        is-equal(octet, 46)
+        is-equal(octet, 95)
+
+    case or(is-lower, is-upper, is-digit, is-symbol)
+      builder.append-byte(octet)
+
+    save index, add(index, 1)
+
+  back bytes-to-text(builder.finish())
+
+# Sanitize a `Server-Timing` quoted description value (strips quotes and control bytes).
+task sanitize-timing-description, mark private
+  take raw-value, like text
+  like text
+
+  firm raw-bytes, bytes-from-text(trim(raw-value))
+  firm total, bytes-length(raw-bytes)
+  firm builder, make-byte-builder()
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      byte-at-or
+        bind value, raw-bytes
+        bind index
+        bind fallback, 0
+    firm is-printable, and(is-minimum(octet, 32), is-below(octet, 127))
+    firm is-safe, and(is-printable, is-unequal(octet, 34), is-unequal(octet, 92))
+
+    case is-safe
+      builder.append-byte(octet)
+
+    save index, add(index, 1)
+
+  back bytes-to-text(builder.finish())
+
+# Create an empty `server-timing-collector`.
+task make-server-timing-collector
+  like server-timing-collector
+
+  flex entries, like list server-timing-entry
+    make list
+
+  back
+    make server-timing-collector
+      bind entries
+
+# Append one metric to `collector`. Empty or invalid metric tokens are ignored.
+task record-server-timing
+  take collector, like server-timing-collector
+  take metric, like text
+  take duration-milliseconds, like maybe float
+    fall make none
+  take description, like maybe text
+    fall make none
+
+  firm clean-metric, sanitize-timing-token(metric)
+
+  case is-absent(clean-metric)
+    back
+
+  flex clean-description, like maybe text
+    make none
+
+  sift description
+    case some
+      take raw-description
+      firm cleaned, sanitize-timing-description(raw-description)
+
+      case is-present(cleaned)
+        save clean-description
+          make some
+            bind value, cleaned
+    case none
+      save clean-description, make none
+
+  collector.entries.push
+    make server-timing-entry
+      bind metric, clean-metric
+      bind duration-milliseconds
+      bind description, clean-description
+
+# Declarative `lace` formatter for W3C `Server-Timing` header values.
+lace server-timing-header
+  take entries, like list server-timing-entry
+
+  walk entries
+    take entry
+    join ', '
+    '{entry.metric}'
+    sift entry.duration-milliseconds
+      case some
+        take duration
+        ';dur={duration}'
+      case none
+        ''
+    sift entry.description
+      case some
+        take detail
+        ';desc="{detail}"'
+      case none
+        ''
+
+# Format all recorded metrics as a W3C `Server-Timing` header value.
+task format-server-timing-header
+  take collector, like server-timing-collector
+  like text
+
+  case is-equal(collector.entries.length, 0)
+    back ''
+
+  back lace server-timing-header(collector.entries)
+
+# Attach `Server-Timing` to `incoming-response` when at least one metric was recorded.
+task attach-server-timing
+  take incoming-response, like response
+  take collector, like server-timing-collector
+  like response
+
+  firm formatted, format-server-timing-header(collector)
+
+  case is-absent(formatted)
+    back incoming-response
+
+  back
+    set-header
+      bind res, incoming-response
+      bind name, 'Server-Timing'
+      bind value, formatted
+
+# ---- Request Identifier and Edge Proxy Normalizers ----
+
+# Strip control characters and whitespace from an untrusted header token, capping length.
+task sanitize-header-token, mark private
+  take raw-value, like text
+  take maximum-bytes, like number
+  like text
+
+  firm raw-bytes, bytes-from-text(trim(raw-value))
+  firm total, bytes-length(raw-bytes)
+  firm builder, make-byte-builder()
+  flex index, 0
+  flex written, 0
+
+  walk case, and(is-below(index, total), is-below(written, maximum-bytes))
+    firm octet
+      byte-at-or
+        bind value, raw-bytes
+        bind index
+        bind fallback, 0
+
+    case and(is-above(octet, 32), is-below(octet, 127))
+      builder.append-byte(octet)
+      save written, add(written, 1)
+
+    save index, add(index, 1)
+
+  back bytes-to-text(builder.finish())
+
+# Extract a sanitized incoming `X-Request-Id` / `X-Correlation-Id`, or generate a UUIDv4.
+task resolve-request-identifier
+  take incoming-request, like request
+  like text
+
+  sift incoming-request.header('x-request-id')
+    case some
+      take raw-value
+      firm cleaned, sanitize-header-token(raw-value, 128)
+
+      case is-present(cleaned)
+        back cleaned
+    case none
+      firm no-request-header, 0
+
+  sift incoming-request.header('x-correlation-id')
+    case some
+      take raw-value
+      firm cleaned, sanitize-header-token(raw-value, 128)
+
+      case is-present(cleaned)
+        back cleaned
+    case none
+      firm no-correlation-header, 0
+
+  back version4()
+
+# Attach `X-Request-Id` to an outgoing HTTP `response`.
+task attach-request-identifier
+  take incoming-response, like response
+  take request-identifier, like text
+  like response
+
+  case is-absent(request-identifier)
+    back incoming-response
+
+  back
+    set-header
+      bind res, incoming-response
+      bind name, 'X-Request-Id'
+      bind value, request-identifier
+
+# Take the first comma-delimited entry from a multi-hop forwarded header.
+task first-forwarded-entry, mark private
+  take raw-header, like text
+  like text
+
+  firm parts, split(raw-header, ',')
+
+  case is-equal(parts.length, 0)
+    back ''
+
+  back trim(parts.get(0))
+
+# Validate and normalize a host header value (`example.com` or `example.com:8443`).
+task clean-host-value, mark private
+  take raw-host, like text
+  like text
+
+  firm candidate, to-lower-case(sanitize-header-token(first-forwarded-entry(raw-host), 253))
+
+  case is-absent(candidate)
+    back ''
+
+  case
+    or
+      is-minimum(index-of(candidate, '/'), 0)
+      is-minimum(index-of(candidate, '@'), 0)
+      is-minimum(index-of(candidate, '?'), 0)
+      is-minimum(index-of(candidate, '#'), 0)
+
+    back ''
+
+  back candidate
+
+# Normalize `X-Forwarded-Host` (falling back to `Host`, then `fallback-host`).
+task normalize-forwarded-host
+  take incoming-request, like request
+  take fallback-host, like text
+    fall ''
+  like text
+
+  sift incoming-request.header('x-forwarded-host')
+    case some
+      take raw-forwarded
+      firm cleaned, clean-host-value(raw-forwarded)
+
+      case is-present(cleaned)
+        back cleaned
+    case none
+      firm no-forwarded-host, 0
+
+  sift incoming-request.header('host')
+    case some
+      take raw-host
+      firm cleaned, clean-host-value(raw-host)
+
+      case is-present(cleaned)
+        back cleaned
+    case none
+      firm no-host-header, 0
+
+  back clean-host-value(fallback-host)
+
+# Normalize the originating client IP across Cloudflare, proxy, and direct headers.
+task normalize-edge-address
+  take incoming-request, like request
+  like text
+
+  sift incoming-request.header('cf-connecting-ip')
+    case some
+      take raw-address
+      firm cleaned, sanitize-header-token(first-forwarded-entry(raw-address), 64)
+
+      case is-present(cleaned)
+        back cleaned
+    case none
+      firm no-cloudflare-ip, 0
+
+  sift incoming-request.header('true-client-ip')
+    case some
+      take raw-address
+      firm cleaned, sanitize-header-token(first-forwarded-entry(raw-address), 64)
+
+      case is-present(cleaned)
+        back cleaned
+    case none
+      firm no-true-client-ip, 0
+
+  sift incoming-request.header('x-forwarded-for')
+    case some
+      take raw-chain
+      firm cleaned, sanitize-header-token(first-forwarded-entry(raw-chain), 64)
+
+      case is-present(cleaned)
+        back cleaned
+    case none
+      firm no-forwarded-for, 0
+
+  sift incoming-request.header('x-real-ip')
+    case some
+      take raw-address
+      firm cleaned, sanitize-header-token(first-forwarded-entry(raw-address), 64)
+
+      case is-present(cleaned)
+        back cleaned
+    case none
+      firm no-real-ip, 0
+
+  back sanitize-header-token(incoming-request.remote-address, 64)
+
+# Normalize `X-Forwarded-Proto` to `'https'` or `'http'`.
+task normalize-forwarded-protocol
+  take incoming-request, like request
+  like text
+
+  sift incoming-request.header('x-forwarded-proto')
+    case some
+      take raw-protocol
+      firm cleaned, to-lower-case(first-forwarded-entry(raw-protocol))
+
+      case is-equal(cleaned, 'https')
+        back 'https'
+      case is-equal(cleaned, 'http')
+        back 'http'
+    case none
+      firm no-forwarded-proto, 0
+
+  back 'http'
+
+# Extract normalized host, protocol, client address, and request ID from `incoming-request`.
+task extract-forwarded-client-context
+  take incoming-request, like request
+  take fallback-host, like text
+    fall ''
+  like forwarded-client-context
+
+  back
+    make forwarded-client-context
+      bind host, normalize-forwarded-host(incoming-request, fallback-host)
+      bind protocol, normalize-forwarded-protocol(incoming-request)
+      bind client-address, normalize-edge-address(incoming-request)
+      bind request-identifier, resolve-request-identifier(incoming-request)
+
+# Middleware enforcing in-flight admission control (`503` + `Retry-After`) and
+# attaching `X-Request-Id` on every response while releasing slots safely via `risk / hook end`.
+task admission-middleware
+  take controller, like admission-controller
+  like http-middleware
+
+  back
+    make http-middleware
+      bind run
+        task run-admission, mark async
+          take incoming-request, like request
+          take next
+            like task
+              mark async
+              take incoming, like request
+              like response
+          like response
+
+          firm request-identifier, resolve-request-identifier(incoming-request)
+          firm ticket, try-admit-request(controller)
+
+          case not(ticket.accepted)
+            firm overloaded, make-overloaded-response(ticket.retry-after-seconds)
+            back attach-request-identifier(overloaded, request-identifier)
+
+          risk
+            firm downstream, next(incoming-request, wait true)
+            back attach-request-identifier(downstream, request-identifier)
+
+            hook end
+              release-admission(controller)

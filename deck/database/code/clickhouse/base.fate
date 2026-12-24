@@ -1,0 +1,130 @@
+# ClickHouse HTTP connection configuration, URL builder, and
+# `MergeTree` table DDL helper.
+mark stable
+
+load @fate/base/exception
+  find defect
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/text
+  find replace-all
+  find rune-code-at
+  find rune-count
+  find trim
+
+# Connection configuration for a ClickHouse HTTP interface endpoint.
+form clickhouse-connection
+  link host, like text
+    fall '127.0.0.1'
+  link port, like number
+    fall 8123
+  link database, like text
+    fall 'default'
+  link username, like text
+    fall 'default'
+  link password, like text
+    fall ''
+  link use-tls, like boolean
+    fall false
+
+# Backtick-quote a ClickHouse identifier with double-backtick escaping.
+task quote-clickhouse-table-identifier, mark private
+  take name, like text
+  like text
+
+  firm escaped, replace-all(name, '`', '``')
+  back '`{escaped}`'
+
+# Build an HTTP or HTTPS ClickHouse endpoint URL from a
+# `clickhouse-connection`.
+task build-clickhouse-http-url
+  take connection, like clickhouse-connection
+  like text
+
+  flex scheme, 'http'
+
+  case connection.use-tls
+    save scheme, 'https'
+
+  firm origin, '{scheme}://{connection.host}:{connection.port}'
+
+  case is-present(connection.database)
+    back '{origin}/?database={connection.database}'
+
+  back '{origin}/'
+
+# Validate a ClickHouse `PARTITION BY` expression so only safe
+# identifier and function characters (`A-Za-z0-9_(), `) are allowed.
+task validate-partition-expression, mark private
+  take raw, like text
+  like text
+
+  firm trimmed, trim(raw)
+  firm total, rune-count(trimmed)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code, rune-code-at(trimmed, index)
+    firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+    firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-punct
+      or
+        is-equal(code, 95)
+        is-equal(code, 40)
+        is-equal(code, 41)
+        is-equal(code, 44)
+        is-equal(code, 32)
+
+    case
+      not
+        or
+          is-upper
+          is-lower
+          is-digit
+          is-punct
+
+      halt defect
+        bind thing, 'partition-by'
+        bind expected, 'safe ClickHouse partition expression'
+
+    save index, add(index, 1)
+
+  back trimmed
+
+# Build a ClickHouse `CREATE TABLE IF NOT EXISTS ... ENGINE =
+# MergeTree()` statement.
+task merge-tree-table-sql
+  take table-name, like text
+  take columns-sql, like text
+  take order-by-columns, like list, like text
+  take partition-by, like text
+    fall ''
+  like text
+
+  firm quoted-table, quote-clickhouse-table-identifier(table-name)
+  flex quoted-order, like list, like text
+    make list
+
+  walk order-by-columns
+    take column-name
+
+    quoted-order.push(quote-clickhouse-table-identifier(column-name))
+
+  flex order-clause, 'ORDER BY tuple()'
+
+  case is-above(quoted-order.length, 0)
+    firm joined-order, join(quoted-order, ', ')
+    save order-clause, 'ORDER BY ({joined-order})'
+
+  flex partition-clause, ''
+
+  case is-unequal(trim(partition-by), '')
+    firm safe-partition, validate-partition-expression(partition-by)
+    save partition-clause, ' PARTITION BY {safe-partition}'
+
+  firm head, 'CREATE TABLE IF NOT EXISTS {quoted-table} ({columns-sql})'
+  back '{head} ENGINE = MergeTree(){partition-clause} {order-clause}'

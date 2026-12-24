@@ -1,0 +1,844 @@
+# Exact Priority-Flood Monotonic Hydrology (Barnes 2014, O(N log N) Binary
+# Min-Heap), Hydraulic-Geometry River/Delta Carver, 3D Non-Heightfield Feature
+# Synthesizer, and Anisotropic Least-Cost Settlement & Road Siter for `@tool/world`.
+mark stable
+
+load @fate/base/bit
+  find unsigned-shift-right
+
+load @fate/base/float
+  find absolute
+  find power
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Monotonic watershed hydrology grid guaranteed to contain zero uphill river edges.
+form hydrology-grid
+  link width, like number
+  link height, like number
+  link filled-elevation-meters, like list float
+  link flow-direction, like list number
+  link flow-accumulation, like list float
+  link river-width-meters, like list float
+  link river-depth-meters, like list float
+  link lake-mask, like list boolean
+  link delta-mask, like list boolean
+  link uphill-edge-count, like number
+
+# Non-heightfield 3D geomorphological feature for the sparse voxel brick layer.
+form three-dimensional-feature
+  link kind, like text
+  link center-x, like float
+  link center-y, like float
+  link elevation-meters, like float
+  link radius-meters, like float
+  link height-meters, like float
+
+# Geomorphologically sited settlement anchor (`harbor`, `confluence`, `pass`, `oasis`).
+form settlement-site
+  link name, like text
+  link kind, like text
+  link grid-x, like number
+  link grid-y, like number
+  link elevation-meters, like float
+  link suitability-score, like float
+
+# Directed step along an anisotropic least-cost road polyline.
+form road-segment
+  link from-x, like number
+  link from-y, like number
+  link to-x, like number
+  link to-y, like number
+  link cost, like float
+  link is-bridge, like boolean
+
+form heap-entry
+  mark hide
+  link cell-index, like number
+  link priority, like float
+
+form binary-min-heap
+  mark hide
+  mark shared
+  link entries, like list heap-entry
+
+form grid-bounds
+  mark hide
+  link width, like number
+  link height, like number
+
+# ---- Shared Pure-Term Binary Min-Heap (O(log N) Push and Pop) ----
+
+task make-binary-min-heap, mark private
+  like binary-min-heap
+
+  flex entries, like list heap-entry
+    make list
+
+  back
+    make binary-min-heap
+      bind entries
+
+task make-heap-entry, mark private
+  take cell-index, like number
+  take priority, like float
+  like heap-entry
+
+  back
+    make heap-entry
+      bind cell-index
+      bind priority
+
+task heap-push, mark private
+  take heap, like binary-min-heap
+  take entry, like heap-entry
+
+  heap.entries.push(entry)
+  flex current, subtract(heap.entries.length, 1)
+
+  walk case, is-above(current, 0)
+    firm parent-index, unsigned-shift-right(subtract(current, 1), 1)
+    firm current-entry, heap.entries.get(current)
+    firm parent-entry, heap.entries.get(parent-index)
+    fork
+      case is-below(current-entry.priority, parent-entry.priority)
+        heap.entries.set(current, parent-entry)
+        heap.entries.set(parent-index, current-entry)
+        save current, parent-index
+      miss
+        save current, 0
+
+task heap-pop, mark private
+  take heap, like binary-min-heap
+  like heap-entry
+
+  firm top-entry, heap.entries.get(0)
+  firm last-entry, heap.entries.pop()
+  firm remaining, heap.entries.length
+
+  case is-above(remaining, 0)
+    heap.entries.set(0, last-entry)
+    flex current, 0
+    flex settled, false
+
+    walk case, not(settled)
+      firm left-index, add(multiply(current, 2), 1)
+      firm right-index, add(left-index, 1)
+      flex smallest, current
+      case and(is-below(left-index, remaining), is-below(heap.entries.get(left-index).priority, heap.entries.get(smallest).priority))
+        save smallest, left-index
+      case and(is-below(right-index, remaining), is-below(heap.entries.get(right-index).priority, heap.entries.get(smallest).priority))
+        save smallest, right-index
+      fork
+        case is-equal(smallest, current)
+          save settled, true
+        miss
+          firm swap-entry, heap.entries.get(current)
+          heap.entries.set(current, heap.entries.get(smallest))
+          heap.entries.set(smallest, swap-entry)
+          save current, smallest
+
+  back top-entry
+
+# ---- D8 Grid Indexing and Math Helpers ----
+
+task clamp, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+  back value
+
+task direction-offset-x, mark private
+  take direction, like number
+  like number
+
+  case or(is-equal(direction, 1), is-equal(direction, 2), is-equal(direction, 8))
+    back 1
+  case or(is-equal(direction, 4), is-equal(direction, 5), is-equal(direction, 6))
+    back -1
+  back 0
+
+task direction-offset-y, mark private
+  take direction, like number
+  like number
+
+  case or(is-equal(direction, 6), is-equal(direction, 7), is-equal(direction, 8))
+    back 1
+  case or(is-equal(direction, 2), is-equal(direction, 3), is-equal(direction, 4))
+    back -1
+  back 0
+
+task opposite-direction, mark private
+  take direction, like number
+  like number
+
+  case is-maximum(direction, 4)
+    back add(direction, 4)
+  back subtract(direction, 4)
+
+task direction-step-distance, mark private
+  take direction, like number
+  like float
+
+  case or(is-equal(direction, 2), is-equal(direction, 4), is-equal(direction, 6), is-equal(direction, 8))
+    back 1.4142135623730951
+  back 1.0
+
+task grid-row-of, mark private
+  take cell-index, like number
+  take width, like number
+  like number
+
+  back to-number(round-down(divide(to-decimal(cell-index), to-decimal(width))))
+
+task make-grid-bounds, mark private
+  take width, like number
+  take height, like number
+  like grid-bounds
+
+  back
+    make grid-bounds
+      bind width
+      bind height
+
+task interior-neighbor-offset, mark private
+  take direction, like number
+  take width, like number
+  like number
+
+  back add(multiply(direction-offset-y(direction), width), direction-offset-x(direction))
+
+task neighbor-of, mark private
+  take bounds, like grid-bounds
+  take cell-index, like number
+  take direction, like number
+  like number
+
+  firm row, grid-row-of(cell-index, bounds.width)
+  firm column, subtract(cell-index, multiply(row, bounds.width))
+  firm next-column, add(column, direction-offset-x(direction))
+  firm next-row, add(row, direction-offset-y(direction))
+  case or(is-below(next-column, 0), is-minimum(next-column, bounds.width), is-below(next-row, 0), is-minimum(next-row, bounds.height))
+    back -1
+  back add(multiply(next-row, bounds.width), next-column)
+
+# ---- Exact Barnes (2014) Priority-Flood Monotonic Hydrology ----
+
+# Run exact O(N log N) Priority-Flood depression filling with strict positive
+# gradient epsilon, guaranteeing zero uphill flow edges across arbitrary terrain,
+# followed by topological rainfall-weighted discharge accumulation, hydraulic
+# river width/depth carving, lake masks, and coastal delta detection.
+task solve-monotonic-hydrology
+  take width, like number
+  take height, like number
+  take elevation-meters, like list float
+  take annual-precipitation-millimeters, like list float
+  take sea-level-meters, like float
+  take cell-size-meters, like float
+  like hydrology-grid
+
+  firm total-cells, multiply(width, height)
+  flex filled-elevation, like list float
+    make list
+  flex flow-direction, like list number
+    make list
+  flex flow-accumulation, like list float
+    make list
+  flex river-width, like list float
+    make list
+  flex river-depth, like list float
+    make list
+  flex lake-mask, like list boolean
+    make list
+  flex delta-mask, like list boolean
+    make list
+
+  case or(is-maximum(width, 0), is-maximum(height, 0), is-below(elevation-meters.length, total-cells))
+    back
+      make hydrology-grid
+        bind width, 0
+        bind height, 0
+        bind filled-elevation-meters, filled-elevation
+        bind flow-direction
+        bind flow-accumulation
+        bind river-width-meters, river-width
+        bind river-depth-meters, river-depth
+        bind lake-mask
+        bind delta-mask
+        bind uphill-edge-count, 0
+
+  firm bounds, make-grid-bounds(width, height)
+  flex visited, like list boolean
+    make list
+  flex processing-order, like list number
+    make list
+  firm heap, make-binary-min-heap()
+  firm safe-cell-size, clamp(cell-size-meters, 1.0, 1000000.0)
+  firm runoff-scale, divide(multiply(multiply(safe-cell-size, safe-cell-size), 0.42), 31557600000.0)
+  flex total-land-runoff, 0.0
+  flex land-cell-count, 0
+  flex row, 0
+  # Step 1: Seed ocean and domain-boundary outlets into the binary min-heap.
+  walk case, is-below(row, height)
+    flex column, 0
+    walk case, is-below(column, width)
+      firm cell-index, add(multiply(row, width), column)
+      firm raw-elevation, elevation-meters.get(cell-index)
+      firm is-boundary, or(is-equal(column, 0), is-equal(row, 0), is-equal(add(column, 1), width), is-equal(add(row, 1), height))
+      firm is-ocean, is-maximum(raw-elevation, sea-level-meters)
+      flex local-discharge, 0.0
+      case not(is-ocean)
+        flex rain-millimeters, 800.0
+        case is-below(cell-index, annual-precipitation-millimeters.length)
+          save rain-millimeters, clamp(annual-precipitation-millimeters.get(cell-index), 0.0, 20000.0)
+        save local-discharge, multiply(rain-millimeters, runoff-scale)
+        save total-land-runoff, add(total-land-runoff, local-discharge)
+        save land-cell-count, add(land-cell-count, 1)
+      filled-elevation.push(raw-elevation)
+      flow-direction.push(0)
+      flow-accumulation.push(local-discharge)
+      river-width.push(0.0)
+      river-depth.push(0.0)
+      lake-mask.push(false)
+      delta-mask.push(false)
+      fork
+        case or(is-ocean, is-boundary)
+          visited.push(true)
+          heap-push(heap, make-heap-entry(cell-index, raw-elevation))
+        miss
+          visited.push(false)
+      save column, add(column, 1)
+    save row, add(row, 1)
+
+  # Step 2: Priority-Flood expansion with strict epsilon gradient (0.001 m).
+  walk case, is-above(heap.entries.length, 0)
+    firm current, heap-pop(heap)
+    firm cell-index, current.cell-index
+    firm cell-elevation, filled-elevation.get(cell-index)
+    processing-order.push(cell-index)
+    flex direction, 1
+
+    walk case, is-maximum(direction, 8)
+      firm neighbor-index
+        neighbor-of
+          bind bounds
+          bind cell-index
+          bind direction
+      case and(is-minimum(neighbor-index, 0), not(visited.get(neighbor-index)))
+        visited.set(neighbor-index, true)
+        firm raw-neighbor, elevation-meters.get(neighbor-index)
+        firm minimum-filled, add(cell-elevation, 0.001)
+        flex next-elevation, raw-neighbor
+        case is-maximum(raw-neighbor, minimum-filled)
+          save next-elevation, minimum-filled
+          case is-above(minimum-filled, add(raw-neighbor, 0.01))
+            lake-mask.set(neighbor-index, true)
+        filled-elevation.set(neighbor-index, next-elevation)
+        flow-direction.set(neighbor-index, opposite-direction(direction))
+        heap-push(heap, make-heap-entry(neighbor-index, next-elevation))
+      save direction, add(direction, 1)
+
+  # Step 3: Refine interior D8 directions to steepest strictly-downhill filled slope.
+  flex refine-index, 0
+  walk case, is-below(refine-index, total-cells)
+    firm current-direction, flow-direction.get(refine-index)
+    case is-above(current-direction, 0)
+      firm center-elevation, filled-elevation.get(refine-index)
+      flex best-direction, current-direction
+      flex best-slope, 0.0
+      flex direction, 1
+      walk case, is-maximum(direction, 8)
+        firm neighbor-index, add(refine-index, interior-neighbor-offset(direction, width))
+        firm drop, subtract(center-elevation, filled-elevation.get(neighbor-index))
+        case is-above(drop, 0.0)
+          firm slope, divide(drop, direction-step-distance(direction))
+          case is-above(slope, best-slope)
+            save best-slope, slope
+            save best-direction, direction
+        save direction, add(direction, 1)
+      flow-direction.set(refine-index, best-direction)
+    save refine-index, add(refine-index, 1)
+
+  # Step 4: Reverse topological sweep (O(N)) accumulating rainfall-weighted discharge.
+  flex reverse-cursor, subtract(processing-order.length, 1)
+  walk case, is-minimum(reverse-cursor, 0)
+    firm cell-index, processing-order.get(reverse-cursor)
+    firm direction, flow-direction.get(cell-index)
+    case is-above(direction, 0)
+      firm target-index, add(cell-index, interior-neighbor-offset(direction, width))
+      flow-accumulation.set(target-index, add(flow-accumulation.get(target-index), flow-accumulation.get(cell-index)))
+    save reverse-cursor, subtract(reverse-cursor, 1)
+
+  # Step 5: Hydraulic-geometry river width (`2.6 Q^0.5`) and depth (`0.34 Q^0.4`),
+  # coastal delta masks, and exact runtime uphill-edge audit.
+  flex mean-cell-runoff, 0.01
+  case is-above(land-cell-count, 0)
+    save mean-cell-runoff, divide(total-land-runoff, to-decimal(land-cell-count))
+  firm delta-threshold, multiply(mean-cell-runoff, 5.0)
+  flex uphill-edges, 0
+  flex audit-index, 0
+  walk case, is-below(audit-index, total-cells)
+    firm raw-elevation, elevation-meters.get(audit-index)
+    firm discharge, flow-accumulation.get(audit-index)
+    firm direction, flow-direction.get(audit-index)
+    case and(is-above(raw-elevation, sea-level-meters), is-above(discharge, 0.0))
+      river-width.set(audit-index, multiply(2.6, power(discharge, 0.5)))
+      river-depth.set(audit-index, multiply(0.34, power(discharge, 0.4)))
+    case is-above(direction, 0)
+      firm target-index, add(audit-index, interior-neighbor-offset(direction, width))
+      case is-minimum(filled-elevation.get(target-index), filled-elevation.get(audit-index))
+        save uphill-edges, add(uphill-edges, 1)
+      case and(is-above(raw-elevation, sea-level-meters), is-maximum(raw-elevation, add(sea-level-meters, 35.0)), is-minimum(discharge, delta-threshold))
+        firm drains-to-ocean, is-maximum(elevation-meters.get(target-index), sea-level-meters)
+        firm local-grade, divide(subtract(filled-elevation.get(audit-index), filled-elevation.get(target-index)), safe-cell-size)
+        case or(drains-to-ocean, is-below(local-grade, 0.03))
+          delta-mask.set(audit-index, true)
+    save audit-index, add(audit-index, 1)
+
+  back
+    make hydrology-grid
+      bind width
+      bind height
+      bind filled-elevation-meters, filled-elevation
+      bind flow-direction
+      bind flow-accumulation
+      bind river-width-meters, river-width
+      bind river-depth-meters, river-depth
+      bind lake-mask
+      bind delta-mask
+      bind uphill-edge-count, uphill-edges
+
+# ---- 3D Non-Heightfield Geomorphological Feature Synthesizer ----
+
+# Extract non-heightfield 3D features (`sea-arch`, `overhang-cliff`, `karst-cave`,
+# `waterfall-grotto`, and optional `floating-island`) in O(W * H) for the sparse
+# 3D voxel brick layer.
+task detect-three-dimensional-features
+  take width, like number
+  take height, like number
+  take elevation-meters, like list float
+  take flow-accumulation, like list float
+  take bedrock-hardness, like list float
+  take sea-level-meters, like float
+  take allow-floating-islands, like boolean
+  like list three-dimensional-feature
+
+  flex features, like list three-dimensional-feature
+    make list
+  firm total-cells, multiply(width, height)
+  case or(is-below(width, 3), is-below(height, 3), is-below(elevation-meters.length, total-cells))
+    back features
+
+  flex flow-total, 0.0
+  flex flow-samples, 0
+  flex scan-index, 0
+  walk case, is-below(scan-index, total-cells)
+    case is-below(scan-index, flow-accumulation.length)
+      firm sample-flow, flow-accumulation.get(scan-index)
+      case is-above(sample-flow, 0.0)
+        save flow-total, add(flow-total, sample-flow)
+        save flow-samples, add(flow-samples, 1)
+    save scan-index, add(scan-index, 1)
+
+  flex mean-flow, 0.05
+  case is-above(flow-samples, 0)
+    save mean-flow, divide(flow-total, to-decimal(flow-samples))
+  firm waterfall-threshold, multiply(mean-flow, 2.5)
+  flex row, 1
+  walk case, is-below(row, subtract(height, 1))
+    flex column, 1
+    walk case, is-below(column, subtract(width, 1))
+      firm cell-index, add(multiply(row, width), column)
+      firm elevation, elevation-meters.get(cell-index)
+      case is-above(elevation, sea-level-meters)
+        flex flow, 0.0
+        case is-below(cell-index, flow-accumulation.length)
+          save flow, flow-accumulation.get(cell-index)
+        flex hardness, 0.5
+        case is-below(cell-index, bedrock-hardness.length)
+          save hardness, bedrock-hardness.get(cell-index)
+        flex maximum-drop, 0.0
+        flex ocean-neighbors, 0
+        flex is-local-peak, true
+        flex direction, 1
+        walk case, is-maximum(direction, 8)
+          firm neighbor-elevation, elevation-meters.get(add(cell-index, interior-neighbor-offset(direction, width)))
+          firm drop, subtract(elevation, neighbor-elevation)
+          case is-above(drop, maximum-drop)
+            save maximum-drop, drop
+          case is-maximum(neighbor-elevation, sea-level-meters)
+            save ocean-neighbors, add(ocean-neighbors, 1)
+          case is-above(neighbor-elevation, elevation)
+            save is-local-peak, false
+          save direction, add(direction, 1)
+
+        firm above-sea, subtract(elevation, sea-level-meters)
+        firm center-x, to-decimal(column)
+        firm center-y, to-decimal(row)
+        flex terrain-kind, ''
+        flex terrain-radius, 0.0
+        flex terrain-height, 0.0
+        fork
+          case and(is-minimum(flow, waterfall-threshold), is-above(flow, 0.02), is-minimum(maximum-drop, 18.0))
+            save terrain-kind, 'waterfall-grotto'
+            save terrain-radius, clamp(add(6.0, multiply(maximum-drop, 0.25)), 6.0, 45.0)
+            save terrain-height, maximum-drop
+          case and(is-minimum(ocean-neighbors, 2), is-above(above-sea, 8.0), is-below(above-sea, 95.0), is-minimum(hardness, 0.45))
+            save terrain-kind, 'sea-arch'
+            save terrain-radius, clamp(add(8.0, multiply(above-sea, 0.3)), 8.0, 40.0)
+            save terrain-height, clamp(multiply(above-sea, 0.75), 6.0, 50.0)
+          case and(is-minimum(maximum-drop, 35.0), is-minimum(hardness, 0.65))
+            save terrain-kind, 'overhang-cliff'
+            save terrain-radius, clamp(add(10.0, multiply(maximum-drop, 0.2)), 10.0, 60.0)
+            save terrain-height, maximum-drop
+          case and(is-minimum(hardness, 0.2), is-maximum(hardness, 0.48), is-above(above-sea, 25.0), is-minimum(maximum-drop, 8.0), is-above(flow, 0.002))
+            save terrain-kind, 'karst-cave'
+            save terrain-radius, clamp(add(12.0, multiply(subtract(0.5, hardness), 60.0)), 12.0, 48.0)
+            save terrain-height, clamp(add(8.0, multiply(maximum-drop, 0.5)), 8.0, 36.0)
+          miss
+            save terrain-radius, 0.0
+
+        case is-above(terrain-radius, 0.0)
+          features.push
+            make three-dimensional-feature
+              bind kind, terrain-kind
+              bind center-x
+              bind center-y
+              bind elevation-meters, elevation
+              bind radius-meters, terrain-radius
+              bind height-meters, terrain-height
+
+        case and(allow-floating-islands, is-local-peak, is-above(above-sea, 600.0), or(is-minimum(hardness, 0.7), is-minimum(maximum-drop, 30.0)))
+          features.push
+            make three-dimensional-feature
+              bind kind, 'floating-island'
+              bind center-x
+              bind center-y
+              bind elevation-meters, add(elevation, 120.0)
+              bind radius-meters, clamp(add(25.0, multiply(maximum-drop, 0.5)), 25.0, 120.0)
+              bind height-meters, clamp(add(30.0, multiply(maximum-drop, 0.6)), 30.0, 140.0)
+      save column, add(column, 1)
+    save row, add(row, 1)
+
+  back features
+
+# ---- Geomorphological Settlement Siter (O(N + K log K) Binary Heap Ranking) ----
+
+task settlement-label-for-kind, mark private
+  take kind, like text
+  take ordinal, like number
+  like text
+
+  sift kind
+    case 'harbor'
+      back 'Harbor {ordinal}'
+    case 'confluence'
+      back 'Confluence {ordinal}'
+    case 'pass'
+      back 'Pass {ordinal}'
+    miss
+      back 'Oasis {ordinal}'
+
+# Score and select well-spaced geomorphological settlement sites (`harbor`,
+# `confluence`, `pass`, `oasis`) from elevation and solved monotonic hydrology.
+task site-settlements-and-roads
+  take width, like number
+  take height, like number
+  take elevation-meters, like list float
+  take hydrology, like hydrology-grid
+  take sea-level-meters, like float
+  take maximum-settlements, like number
+  like list settlement-site
+
+  flex selected, like list settlement-site
+    make list
+  firm total-cells, multiply(width, height)
+  firm invalid-input, or(is-below(width, 3), is-below(height, 3), is-maximum(maximum-settlements, 0), is-below(elevation-meters.length, total-cells), is-below(hydrology.flow-direction.length, total-cells))
+  case invalid-input
+    back selected
+
+  firm bounds, make-grid-bounds(width, height)
+  flex incoming-tributaries, like list number
+    make list
+  flex zero-index, 0
+  walk case, is-below(zero-index, total-cells)
+    incoming-tributaries.push(0)
+    save zero-index, add(zero-index, 1)
+
+  flex flow-index, 0
+  walk case, is-below(flow-index, total-cells)
+    firm direction, hydrology.flow-direction.get(flow-index)
+    case and(is-above(direction, 0), is-above(hydrology.flow-accumulation.get(flow-index), 0.0))
+      firm target-index
+        neighbor-of
+          bind bounds
+          bind cell-index, flow-index
+          bind direction
+      case is-minimum(target-index, 0)
+        incoming-tributaries.set(target-index, add(incoming-tributaries.get(target-index), 1))
+    save flow-index, add(flow-index, 1)
+
+  flex candidates, like list settlement-site
+    make list
+  firm candidate-heap, make-binary-min-heap()
+  flex row, 1
+  walk case, is-below(row, subtract(height, 1))
+    flex column, 1
+    walk case, is-below(column, subtract(width, 1))
+      firm cell-index, add(multiply(row, width), column)
+      firm elevation, elevation-meters.get(cell-index)
+      case and(is-above(elevation, sea-level-meters), not(hydrology.lake-mask.get(cell-index)))
+        firm west, elevation-meters.get(subtract(cell-index, 1))
+        firm east, elevation-meters.get(add(cell-index, 1))
+        firm south, elevation-meters.get(subtract(cell-index, width))
+        firm north, elevation-meters.get(add(cell-index, width))
+        flex maximum-relief, 0.0
+        flex ocean-neighbors, 0
+        flex lake-neighbors, 0
+        flex direction, 1
+        walk case, is-maximum(direction, 8)
+          firm neighbor-index, add(cell-index, interior-neighbor-offset(direction, width))
+          firm neighbor-elevation, elevation-meters.get(neighbor-index)
+          firm relief, absolute(subtract(elevation, neighbor-elevation))
+          case is-above(relief, maximum-relief)
+            save maximum-relief, relief
+          case is-maximum(neighbor-elevation, sea-level-meters)
+            save ocean-neighbors, add(ocean-neighbors, 1)
+          case hydrology.lake-mask.get(neighbor-index)
+            save lake-neighbors, add(lake-neighbors, 1)
+          save direction, add(direction, 1)
+
+        firm discharge, hydrology.flow-accumulation.get(cell-index)
+        firm tributaries, incoming-tributaries.get(cell-index)
+        firm above-sea, subtract(elevation, sea-level-meters)
+        flex best-kind, ''
+        flex best-score, 0.0
+        case and(is-minimum(ocean-neighbors, 1), is-maximum(ocean-neighbors, 5), is-below(maximum-relief, 24.0))
+          flex harbor-score, subtract(add(35.0, multiply(8.0, square-root(add(discharge, 0.1)))), multiply(maximum-relief, 0.8))
+          case hydrology.delta-mask.get(cell-index)
+            save harbor-score, add(harbor-score, 22.0)
+          case is-above(harbor-score, best-score)
+            save best-score, harbor-score
+            save best-kind, 'harbor'
+        case and(is-minimum(tributaries, 2), is-above(discharge, 0.0), is-below(maximum-relief, 28.0))
+          firm confluence-score, subtract(add(30.0, add(multiply(9.0, to-decimal(tributaries)), multiply(10.0, square-root(discharge)))), multiply(maximum-relief, 0.6))
+          case is-above(confluence-score, best-score)
+            save best-score, confluence-score
+            save best-kind, 'confluence'
+        firm east-west-saddle, and(is-above(west, add(elevation, 12.0)), is-above(east, add(elevation, 12.0)), is-below(north, subtract(elevation, 4.0)), is-below(south, subtract(elevation, 4.0)))
+        firm north-south-saddle, and(is-above(north, add(elevation, 12.0)), is-above(south, add(elevation, 12.0)), is-below(west, subtract(elevation, 4.0)), is-below(east, subtract(elevation, 4.0)))
+        case and(is-above(above-sea, 200.0), or(east-west-saddle, north-south-saddle))
+          firm pass-score, add(32.0, multiply(0.02, above-sea))
+          case is-above(pass-score, best-score)
+            save best-score, pass-score
+            save best-kind, 'pass'
+        case and(is-equal(ocean-neighbors, 0), is-below(maximum-relief, 14.0), or(is-above(lake-neighbors, 0), is-above(discharge, 0.0)))
+          firm oasis-score, add(add(18.0, multiply(6.0, to-decimal(lake-neighbors))), multiply(4.0, square-root(discharge)))
+          case is-above(oasis-score, best-score)
+            save best-score, oasis-score
+            save best-kind, 'oasis'
+        case is-above(best-score, 0.0)
+          firm candidate-index, candidates.length
+          candidates.push
+            make settlement-site
+              bind name, ''
+              bind kind, best-kind
+              bind grid-x, column
+              bind grid-y, row
+              bind elevation-meters, elevation
+              bind suitability-score, best-score
+          heap-push(candidate-heap, make-heap-entry(candidate-index, subtract(0.0, best-score)))
+      save column, add(column, 1)
+    save row, add(row, 1)
+
+  flex smaller-span, width
+  case is-below(height, smaller-span)
+    save smaller-span, height
+  flex minimum-spacing, unsigned-shift-right(smaller-span, 3)
+  case is-below(minimum-spacing, 2)
+    save minimum-spacing, 2
+  firm spacing-squared, multiply(minimum-spacing, minimum-spacing)
+
+  # Pop highest-scoring candidates lazily until `maximum-settlements` spaced sites are chosen.
+  walk case, and(is-above(candidate-heap.entries.length, 0), is-below(selected.length, maximum-settlements))
+    firm popped, heap-pop(candidate-heap)
+    firm candidate, candidates.get(popped.cell-index)
+    flex separated, true
+
+    walk selected
+      take existing
+
+      firm delta-x, subtract(candidate.grid-x, existing.grid-x)
+      firm delta-y, subtract(candidate.grid-y, existing.grid-y)
+      case is-below(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y)), spacing-squared)
+        save separated, false
+
+    case separated
+      selected.push
+        make settlement-site
+          bind name, settlement-label-for-kind(candidate.kind, add(selected.length, 1))
+          bind kind, candidate.kind
+          bind grid-x, candidate.grid-x
+          bind grid-y, candidate.grid-y
+          bind elevation-meters, candidate.elevation-meters
+          bind suitability-score, candidate.suitability-score
+
+  back selected
+
+# ---- Anisotropic Least-Cost A* Road Router (O(N log N) Binary Min-Heap) ----
+
+task anisotropic-step-cost, mark private
+  take from-elevation, like float
+  take to-elevation, like float
+  take step-distance, like float
+  take river-width, like float
+  take is-lake, like boolean
+  like float
+
+  firm elevation-delta, subtract(to-elevation, from-elevation)
+  firm grade, divide(absolute(elevation-delta), multiply(step-distance, 30.0))
+  firm grade-squared, multiply(grade, grade)
+  flex slope-multiplier, add(1.0, add(multiply(1.4, grade), multiply(4.0, grade-squared)))
+  case is-minimum(elevation-delta, 0.0)
+    save slope-multiplier, add(1.0, add(multiply(3.5, grade), multiply(8.0, grade-squared)))
+
+  flex water-penalty, 0.0
+  case is-minimum(river-width, 3.0)
+    save water-penalty, add(water-penalty, add(6.0, multiply(river-width, 0.85)))
+  case is-lake
+    save water-penalty, add(water-penalty, 25.0)
+  case is-maximum(to-elevation, 0.0)
+    save water-penalty, add(water-penalty, 40.0)
+  back add(multiply(step-distance, slope-multiplier), water-penalty)
+
+# Route an anisotropic least-cost road from `(start-x, start-y)` to `(goal-x, goal-y)`
+# using an O(N log N) binary min-heap A* search with uphill/downhill slope penalties
+# and river-crossing bridge detection.
+task route-least-cost-road
+  take width, like number
+  take height, like number
+  take elevation-meters, like list float
+  take hydrology, like hydrology-grid
+  take start-x, like number
+  take start-y, like number
+  take goal-x, like number
+  take goal-y, like number
+  like list road-segment
+
+  flex segments, like list road-segment
+    make list
+  firm total-cells, multiply(width, height)
+  firm invalid-grid, or(is-maximum(width, 0), is-maximum(height, 0), is-below(elevation-meters.length, total-cells), is-below(hydrology.river-width-meters.length, total-cells))
+  firm invalid-points, or(is-below(start-x, 0), is-minimum(start-x, width), is-below(start-y, 0), is-minimum(start-y, height), is-below(goal-x, 0), is-minimum(goal-x, width), is-below(goal-y, 0), is-minimum(goal-y, height))
+  case or(invalid-grid, invalid-points)
+    back segments
+
+  firm start-index, add(multiply(start-y, width), start-x)
+  firm goal-index, add(multiply(goal-y, width), goal-x)
+  case is-equal(start-index, goal-index)
+    back segments
+
+  firm bounds, make-grid-bounds(width, height)
+  flex cost-so-far, like list float
+    make list
+  flex parent-cell, like list number
+    make list
+  flex closed-cells, like list boolean
+    make list
+  flex initialize-index, 0
+  walk case, is-below(initialize-index, total-cells)
+    cost-so-far.push(1000000000000.0)
+    parent-cell.push(-1)
+    closed-cells.push(false)
+    save initialize-index, add(initialize-index, 1)
+
+  firm heap, make-binary-min-heap()
+  firm start-delta-x, to-decimal(subtract(goal-x, start-x))
+  firm start-delta-y, to-decimal(subtract(goal-y, start-y))
+  cost-so-far.set(start-index, 0.0)
+  heap-push(heap, make-heap-entry(start-index, square-root(add(multiply(start-delta-x, start-delta-x), multiply(start-delta-y, start-delta-y)))))
+  flex reached-goal, false
+  walk case, and(is-above(heap.entries.length, 0), not(reached-goal))
+    firm current, heap-pop(heap)
+    firm cell-index, current.cell-index
+    case not(closed-cells.get(cell-index))
+      closed-cells.set(cell-index, true)
+      fork
+        case is-equal(cell-index, goal-index)
+          save reached-goal, true
+        miss
+          firm current-cost, cost-so-far.get(cell-index)
+          firm current-elevation, elevation-meters.get(cell-index)
+          flex direction, 1
+          walk case, is-maximum(direction, 8)
+            firm neighbor-index
+              neighbor-of
+                bind bounds
+                bind cell-index
+                bind direction
+            case and(is-minimum(neighbor-index, 0), not(closed-cells.get(neighbor-index)))
+              firm step-cost
+                anisotropic-step-cost
+                  bind from-elevation, current-elevation
+                  bind to-elevation, elevation-meters.get(neighbor-index)
+                  bind step-distance, direction-step-distance(direction)
+                  bind river-width, hydrology.river-width-meters.get(neighbor-index)
+                  bind is-lake, hydrology.lake-mask.get(neighbor-index)
+              firm candidate-cost, add(current-cost, step-cost)
+              case is-below(candidate-cost, cost-so-far.get(neighbor-index))
+                cost-so-far.set(neighbor-index, candidate-cost)
+                parent-cell.set(neighbor-index, cell-index)
+                firm neighbor-row, grid-row-of(neighbor-index, width)
+                firm neighbor-column, subtract(neighbor-index, multiply(neighbor-row, width))
+                firm delta-x, to-decimal(subtract(goal-x, neighbor-column))
+                firm delta-y, to-decimal(subtract(goal-y, neighbor-row))
+                heap-push(heap, make-heap-entry(neighbor-index, add(candidate-cost, square-root(add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))))))
+            save direction, add(direction, 1)
+
+  case not(reached-goal)
+    back segments
+
+  flex reversed-cells, like list number
+    make list
+  flex cursor, goal-index
+  flex step-guard, 0
+  walk case, and(is-minimum(cursor, 0), is-below(step-guard, total-cells))
+    reversed-cells.push(cursor)
+    fork
+      case is-equal(cursor, start-index)
+        save cursor, -1
+      miss
+        save cursor, parent-cell.get(cursor)
+    save step-guard, add(step-guard, 1)
+
+  flex segment-cursor, subtract(reversed-cells.length, 1)
+  walk case, is-above(segment-cursor, 0)
+    firm from-index, reversed-cells.get(segment-cursor)
+    firm to-index, reversed-cells.get(subtract(segment-cursor, 1))
+    firm from-row, grid-row-of(from-index, width)
+    firm from-column, subtract(from-index, multiply(from-row, width))
+    firm to-row, grid-row-of(to-index, width)
+    firm to-column, subtract(to-index, multiply(to-row, width))
+    firm is-bridge, or(is-minimum(hydrology.river-width-meters.get(to-index), 3.0), hydrology.lake-mask.get(to-index), is-maximum(elevation-meters.get(to-index), 0.0))
+    segments.push
+      make road-segment
+        bind from-x, from-column
+        bind from-y, from-row
+        bind to-x, to-column
+        bind to-y, to-row
+        bind cost, subtract(cost-so-far.get(to-index), cost-so-far.get(from-index))
+        bind is-bridge
+    save segment-cursor, subtract(segment-cursor, 1)
+
+  back segments

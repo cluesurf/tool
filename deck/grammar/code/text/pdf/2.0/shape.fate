@@ -1,0 +1,1370 @@
+# Compiled AST shaper transforming `@fate/grammar/engine`
+# `grammar-match` trees produced by `./grammar.term` into typed
+# PDF 2.0 `pdf-object`, `pdf-indirect-object`, `pdf-xref-table`,
+# `pdf-trailer`, and `pdf-date` values. Handles UTF-8 BOM,
+# UTF-16BE BOM, PDFDocEncoding, octal/literal escapes,
+# odd-length hex strings, and `#XX` UTF-8 name decoding.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/boolean
+  find and
+  find not
+  find or
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find decode-utf8
+  find from-byte-list
+  find from-text
+  find length, name bytes-length
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find join
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find substring
+  find trim
+
+load @fate/base/text/number
+  find read-number
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/grammar/engine
+  find grammar-engine
+  find grammar-match
+  find run-grammar-engine
+
+load ./grammar
+  find make-pdf-date-grammar-engine
+
+load ./form
+  find pdf-array
+  find pdf-boolean
+  find pdf-date
+  find pdf-dictionary
+  find pdf-entry
+  find pdf-indirect-object
+  find pdf-integer
+  find pdf-name
+  find pdf-null
+  find pdf-object
+  find pdf-real
+  find pdf-reference
+  find pdf-string
+  find pdf-string-encoding
+  find pdf-trailer
+  find pdf-xref-entry
+  find pdf-xref-entry-kind
+  find pdf-xref-subsection
+  find pdf-xref-table
+
+# ---- Match-tree traversal helpers (mirroring `./mint.term`) ----
+
+task collect-named-into
+  mark private
+  mark roam
+  take node, like grammar-match
+  take target-rule, like text
+  take output, like list, like grammar-match
+  like boolean
+
+  walk node.children
+    take child
+
+    fork
+      case is-equal(child.rule-name, target-rule)
+        output.push(child)
+      case is-absent(child.rule-name)
+        collect-named-into
+          bind node, child
+          bind target-rule, target-rule
+          bind output, output
+
+  back true
+
+task collect-named, mark roam
+  take node, like grammar-match
+  take target-rule, like text
+  like list, like grammar-match
+
+  flex output, make list
+
+  collect-named-into
+    bind node, node
+    bind target-rule, target-rule
+    bind output, output
+
+  back output
+
+task find-first-named, mark roam
+  take node, like grammar-match
+  take target-rule, like text
+  like maybe, like grammar-match
+
+  firm matches, collect-named(node, target-rule)
+
+  case is-above(matches.length, 0)
+    back make some, bind value, matches.get(0)
+
+  back make none
+
+# ---- Numeric and hex conversion helpers ----
+
+task hex-nibble-value, mark roam
+  take code, like number
+  like number
+
+  fork
+    case and(is-minimum(code, 48), is-maximum(code, 57))
+      back subtract(code, 48)
+    case and(is-minimum(code, 65), is-maximum(code, 70))
+      back subtract(code, 55)
+    case and(is-minimum(code, 97), is-maximum(code, 102))
+      back subtract(code, 87)
+
+  back subtract(0, 1)
+
+task parse-pdf-integer-text, mark roam
+  take source, like text
+  like number
+
+  flex cleaned, trim(source)
+
+  case starts-with(cleaned, '+')
+    save cleaned, substring(cleaned, 1)
+
+  sift read-number(cleaned)
+    case some
+      take value, name number-value
+      back to-number(number-value)
+    case none
+      back 0
+
+task parse-pdf-real-text, mark roam
+  take source, like text
+  like float
+
+  flex cleaned, trim(source)
+
+  case starts-with(cleaned, '+')
+    save cleaned, substring(cleaned, 1)
+
+  firm parsed, read-number(cleaned)
+
+  sift parsed
+    case some
+      take value, name number-value
+      back number-value
+    case none
+      back to-decimal(parse-pdf-integer-text(cleaned))
+
+# ---- PDFDocEncoding, UTF-8 BOM, and UTF-16BE string decoders ----
+
+# Map PDFDocEncoding byte (0x00..0xFF) to its Unicode scalar
+# value per ISO 32000-2 Annex D.2.
+task pdf-doc-encoding-scalar, mark private
+  take octet, like number
+  like number
+
+  fork
+    case is-below(octet, 128)
+      back octet
+    case is-minimum(octet, 161)
+      back octet
+
+  sift octet
+    # Punctuation, dashes, and quotes (0x80..0x91)
+    case 128
+      back 8226
+    case 129
+      back 8224
+    case 130
+      back 8225
+    case 131
+      back 8230
+    case 132
+      back 8212
+    case 133
+      back 8211
+    case 134
+      back 402
+    case 135
+      back 8260
+    case 136
+      back 8249
+    case 137
+      back 8250
+    case 138
+      back 8722
+    case 139
+      back 8240
+
+    # Quotation marks, ligatures, and Latin letters (0x8C..0xA0)
+    case 140
+      back 8222
+    case 141
+      back 8220
+    case 142
+      back 8221
+    case 143
+      back 8216
+    case 144
+      back 8217
+    case 145
+      back 8218
+    case 146
+      back 8482
+    case 147
+      back 64257
+    case 148
+      back 64258
+    case 149
+      back 321
+    case 150
+      back 338
+
+    # Extended Latin uppercase/lowercase and Euro sign
+    case 151
+      back 352
+    case 152
+      back 376
+    case 153
+      back 381
+    case 154
+      back 305
+    case 155
+      back 322
+    case 156
+      back 339
+    case 157
+      back 353
+    case 158
+      back 382
+    case 160
+      back 8364
+    miss back octet
+
+# Decode UTF-16BE byte payload (starting at `start-index`) into
+# text, properly combining UTF-16 surrogate pairs.
+task decode-utf16-be-octets
+  mark private
+  mark roam
+  take octets, like list, like number
+  take start-index, like number
+  like text
+
+  firm total, octets.length
+
+  flex parts, make list
+  flex index, start-index
+
+  walk case, is-below(add(index, 1), total)
+    firm high-byte, octets.get(index)
+    firm low-byte, octets.get(add(index, 1))
+    firm unit, bitwise-or(shift-left(high-byte, 8), low-byte)
+    save index, add(index, 2)
+    fork
+      case
+        and
+          is-minimum(unit, 55296)
+          is-maximum(unit, 56319)
+          is-below(add(index, 1), total)
+
+        firm low-high, octets.get(index)
+        firm low-low, octets.get(add(index, 1))
+        firm second-unit, bitwise-or(shift-left(low-high, 8), low-low)
+
+        fork
+          case
+            and
+              is-minimum(second-unit, 56320)
+              is-maximum(second-unit, 57343)
+
+            firm high-ten, subtract(unit, 55296)
+            firm low-ten, subtract(second-unit, 56320)
+            firm scalar, add(65536, bitwise-or(shift-left(high-ten, 10), low-ten))
+
+            parts.push(rune-to-text(scalar))
+
+            save index, add(index, 2)
+          miss
+            parts.push(rune-to-text(unit))
+      miss
+        parts.push(rune-to-text(unit))
+
+  back join(parts, '')
+
+# Decode a PDF byte string into human-readable text, honoring
+# PDF 2.0 UTF-8 BOM (EF BB BF), UTF-16BE BOM (FE FF), and
+# PDFDocEncoding.
+task decode-pdf-text-bytes, mark roam
+  take raw-bytes, like bytes
+  like text
+
+  firm total, bytes-length(raw-bytes)
+
+  # PDF 2.0 UTF-8 BOM: 0xEF 0xBB 0xBF
+  case
+    and
+      is-minimum(total, 3)
+      is-equal(byte-at-or(raw-bytes, 0, 0), 239)
+      is-equal(byte-at-or(raw-bytes, 1, 0), 187)
+      is-equal(byte-at-or(raw-bytes, 2, 0), 191)
+
+    flex tail-octets, make list
+    flex index, 3
+
+    walk case, is-below(index, total)
+      tail-octets.push(byte-at-or(raw-bytes, index, 0))
+      save index, add(index, 1)
+
+    firm tail-bytes, from-byte-list(tail-octets)
+    firm utf8-result, decode-utf8(tail-bytes)
+
+    sift utf8-result
+      case some
+        take value, name decoded-utf8
+        back decoded-utf8
+      case none
+        true
+
+  # UTF-16BE BOM: 0xFE 0xFF
+  case
+    and
+      is-minimum(total, 2)
+      is-equal(byte-at-or(raw-bytes, 0, 0), 254)
+      is-equal(byte-at-or(raw-bytes, 1, 0), 255)
+
+    flex octets, make list
+    flex index, 0
+
+    walk case, is-below(index, total)
+      octets.push(byte-at-or(raw-bytes, index, 0))
+      save index, add(index, 1)
+
+    back decode-utf16-be-octets(octets, 2)
+
+  # Fallback: PDFDocEncoding
+  flex parts, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(raw-bytes, index, 0)
+    parts.push(rune-to-text(pdf-doc-encoding-scalar(octet)))
+    save index, add(index, 1)
+
+  back join(parts, '')
+
+task classify-pdf-string-encoding, mark roam
+  take raw-bytes, like bytes
+  take default-encoding, like pdf-string-encoding
+  like pdf-string-encoding
+
+  firm total, bytes-length(raw-bytes)
+
+  case
+    and
+      is-minimum(total, 3)
+      is-equal(byte-at-or(raw-bytes, 0, 0), 239)
+      is-equal(byte-at-or(raw-bytes, 1, 0), 187)
+      is-equal(byte-at-or(raw-bytes, 2, 0), 191)
+
+    back make utf-8-string
+  case
+    and
+      is-minimum(total, 2)
+      is-equal(byte-at-or(raw-bytes, 0, 0), 254)
+      is-equal(byte-at-or(raw-bytes, 1, 0), 255)
+
+    back make utf-16-be-string
+
+  back default-encoding
+
+# Decode a PDF literal string `(...)` token into raw octets,
+# resolving escapes (\n, \r, \t, \b, \f, \(, \), \\, octal \ddd,
+# line continuations) and normalizing unescaped CR / CRLF to LF
+# per ISO 32000-2 §7.3.4.2.
+task decode-utf8-low-octet, mark private
+  take raw, like bytes
+  take index, like number
+  like number
+
+  firm first, byte-at-or(raw, index, 0)
+
+  fork
+    case is-below(first, 128)
+      back first
+    case is-below(first, 224)
+      firm second, byte-at-or(raw, add(index, 1), 0)
+
+      back
+        bitwise-and
+          bitwise-or
+            shift-left(bitwise-and(first, 31), 6)
+            bitwise-and(second, 63)
+          255
+    case is-below(first, 240)
+      firm second, byte-at-or(raw, add(index, 1), 0)
+      firm third, byte-at-or(raw, add(index, 2), 0)
+
+      back
+        bitwise-and
+          bitwise-or
+            shift-left(bitwise-and(second, 63), 6)
+            bitwise-and(third, 63)
+          255
+    miss
+      firm third, byte-at-or(raw, add(index, 2), 0)
+      firm fourth, byte-at-or(raw, add(index, 3), 0)
+
+      back
+        bitwise-and
+          bitwise-or
+            shift-left(bitwise-and(third, 63), 6)
+            bitwise-and(fourth, 63)
+          255
+
+task utf8-sequence-width, mark private
+  take lead, like number
+  like number
+
+  fork
+    case is-below(lead, 128)
+      back 1
+    case is-below(lead, 224)
+      back 2
+    case is-below(lead, 240)
+      back 3
+    miss
+      back 4
+
+task decode-pdf-literal-bytes, mark roam
+  take token, like text
+  like bytes
+
+  firm raw, from-text(token)
+  firm total, bytes-length(raw)
+
+  case is-below(total, 2)
+    back from-byte-list(make list)
+
+  firm end-index, subtract(total, 1)
+
+  flex octets, make list
+  flex index, 1
+
+  walk case, is-below(index, end-index)
+    firm code, byte-at-or(raw, index, 0)
+
+    fork
+      case is-equal(code, 92)
+        save index, add(index, 1)
+
+        case is-below(index, end-index)
+          firm escaped, byte-at-or(raw, index, 0)
+
+          fork
+            case is-equal(escaped, 110)
+              octets.push(10)
+              save index, add(index, 1)
+            case is-equal(escaped, 114)
+              octets.push(13)
+              save index, add(index, 1)
+            case is-equal(escaped, 116)
+              octets.push(9)
+              save index, add(index, 1)
+            case is-equal(escaped, 98)
+              octets.push(8)
+              save index, add(index, 1)
+            case is-equal(escaped, 102)
+              octets.push(12)
+              save index, add(index, 1)
+            case is-equal(escaped, 13)
+              save index, add(index, 1)
+
+              case
+                and
+                  is-below(index, end-index)
+                  is-equal(byte-at-or(raw, index, 0), 10)
+
+                save index, add(index, 1)
+            case is-equal(escaped, 10)
+              save index, add(index, 1)
+            case
+              and
+                is-minimum(escaped, 48)
+                is-maximum(escaped, 55)
+
+              flex octal-value, subtract(escaped, 48)
+              flex octal-count, 1
+              save index, add(index, 1)
+
+              walk case
+                and
+                  is-below(octal-count, 3)
+                  is-below(index, end-index)
+                  is-minimum(byte-at-or(raw, index, 0), 48)
+                  is-maximum(byte-at-or(raw, index, 0), 55)
+
+                firm digit-code, byte-at-or(raw, index, 0)
+                save octal-value
+                  add(multiply(octal-value, 8), subtract(digit-code, 48))
+                save octal-count, add(octal-count, 1)
+                save index, add(index, 1)
+
+              octets.push(bitwise-and(octal-value, 255))
+            miss
+              octets.push(decode-utf8-low-octet(raw, index))
+              save index, add(index, utf8-sequence-width(escaped))
+      case is-equal(code, 13)
+        octets.push(10)
+        save index, add(index, 1)
+
+        case
+          and
+            is-below(index, end-index)
+            is-equal(byte-at-or(raw, index, 0), 10)
+
+          save index, add(index, 1)
+      miss
+        octets.push(decode-utf8-low-octet(raw, index))
+        save index, add(index, utf8-sequence-width(code))
+
+  back from-byte-list(octets)
+
+# Decode a PDF hex string `<...>` into raw octets, ignoring
+# embedded whitespace and padding an odd final hex digit with
+# trailing 0.
+task decode-pdf-hex-bytes, mark roam
+  take token, like text
+  like bytes
+
+  firm raw, from-text(token)
+  firm total, bytes-length(raw)
+
+  case is-below(total, 2)
+    back from-byte-list(make list)
+
+  firm end-index, subtract(total, 1)
+
+  flex nibbles, make list
+  flex index, 1
+
+  walk case, is-below(index, end-index)
+    firm code, byte-at-or(raw, index, 0)
+    firm nibble, hex-nibble-value(code)
+
+    case is-minimum(nibble, 0)
+      nibbles.push(nibble)
+
+    save index, add(index, 1)
+
+  flex octets, make list
+  firm nibble-count, nibbles.length
+  flex position, 0
+
+  walk case, is-below(position, nibble-count)
+    firm high-nibble, nibbles.get(position)
+    flex low-nibble, 0
+
+    case is-below(add(position, 1), nibble-count)
+      save low-nibble, nibbles.get(add(position, 1))
+
+    octets.push(bitwise-or(shift-left(high-nibble, 4), low-nibble))
+    save position, add(position, 2)
+
+  back from-byte-list(octets)
+
+# Decode a PDF name token `/...`, expanding `#XX` hex escapes
+# and interpreting the resulting bytes as UTF-8 per ISO 32000-2
+# §7.3.5.
+task decode-pdf-name-token, mark roam
+  take token, like text
+  like text
+
+  firm raw, from-text(token)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back ''
+
+  flex index, 0
+
+  case is-equal(byte-at-or(raw, 0, 0), 47)
+    save index, 1
+
+  flex octets, make list
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw, index, 0)
+
+    fork
+      case
+        and
+          is-equal(code, 35)
+          is-below(add(index, 2), total)
+
+        firm high-nibble, hex-nibble-value(byte-at-or(raw, add(index, 1), 0))
+        firm low-nibble, hex-nibble-value(byte-at-or(raw, add(index, 2), 0))
+
+        fork
+          case
+            and
+              is-minimum(high-nibble, 0)
+              is-minimum(low-nibble, 0)
+
+            octets.push(bitwise-or(shift-left(high-nibble, 4), low-nibble))
+            save index, add(index, 3)
+          miss
+            octets.push(35)
+            save index, add(index, 1)
+      miss
+        octets.push(code)
+        save index, add(index, 1)
+
+  firm raw-bytes, from-byte-list(octets)
+  firm utf8-result, decode-utf8(raw-bytes)
+
+  sift utf8-result
+    case some
+      take value, name decoded-name
+      back decoded-name
+    case none
+      back decode-pdf-text-bytes(raw-bytes)
+
+# ---- PDF `D:YYYYMMDDHHmmSSOHH'mm'` declarative date parser (ISO 32000-2 §7.9.4) ----
+
+firm date-engine-cache
+  like hash
+    like text
+    like grammar-engine
+  make hash
+
+task cached-date-engine
+  mark private
+  mark roam
+  like grammar-engine
+
+  case date-engine-cache.has('date')
+    back date-engine-cache.get('date')
+
+  firm engine, make-pdf-date-grammar-engine()
+
+  date-engine-cache.set('date', engine)
+  back engine
+
+task read-named-integer
+  mark private
+  mark roam
+  take node, like grammar-match
+  take rule-name, like text
+  take fallback, like number
+  like number
+
+  sift find-first-named(node, rule-name)
+    case some
+      take value, name matched
+      back parse-pdf-integer-text(matched.matched-text)
+    case none
+      back fallback
+
+task is-leap-year, mark private
+  take year, like number
+  like boolean
+
+  fork
+    case is-equal(modulo(year, 400), 0)
+      back true
+    case is-equal(modulo(year, 100), 0)
+      back false
+
+  back is-equal(modulo(year, 4), 0)
+
+task days-in-calendar-month, mark private
+  take year, like number
+  take month, like number
+  like number
+
+  sift month
+    case 2
+      case is-leap-year(year)
+        back 29
+
+      back 28
+    case 4
+      back 30
+    case 6
+      back 30
+    case 9
+      back 30
+    case 11
+      back 30
+    miss back 31
+
+task is-valid-pdf-date-fields, mark private
+  take year, like number
+  take month, like number
+  take day, like number
+  take hour, like number
+  take minute, like number
+  take second, like number
+  take timezone-hour, like number
+  take timezone-minute, like number
+  like boolean
+
+  case or(is-below(month, 1), is-above(month, 12))
+    back false
+  case
+    or
+      is-below(day, 1)
+      is-above(day, days-in-calendar-month(year, month))
+
+    back false
+  case or(is-below(hour, 0), is-above(hour, 23))
+    back false
+  case or(is-below(minute, 0), is-above(minute, 59))
+    back false
+  case or(is-below(second, 0), is-above(second, 59))
+    back false
+  case
+    or
+      is-below(timezone-hour, 0)
+      is-above(timezone-hour, 23)
+
+    back false
+  case
+    or
+      is-below(timezone-minute, 0)
+      is-above(timezone-minute, 59)
+
+    back false
+
+  back true
+
+task parse-pdf-date, mark roam
+  take source, like text
+  like maybe, like pdf-date
+
+  firm outcome, run-grammar-engine(cached-date-engine(), source)
+
+  sift outcome.value
+    case none
+      back make none
+
+    case some
+      take value, name root-match
+
+      case is-above(outcome.diagnostics.length, 0)
+        back make none
+
+      # Calendar date components
+      firm year
+        read-named-integer
+          bind node, root-match
+          bind rule-name, 'pdf-date-year'
+          bind fallback, 0
+      firm month
+        read-named-integer
+          bind node, root-match
+          bind rule-name, 'pdf-date-month'
+          bind fallback, 1
+      firm day
+        read-named-integer
+          bind node, root-match
+          bind rule-name, 'pdf-date-day'
+          bind fallback, 1
+
+      # Time-of-day components
+      firm hour
+        read-named-integer
+          bind node, root-match
+          bind rule-name, 'pdf-date-hour'
+          bind fallback, 0
+      firm minute
+        read-named-integer
+          bind node, root-match
+          bind rule-name, 'pdf-date-minute'
+          bind fallback, 0
+      firm second
+        read-named-integer
+          bind node, root-match
+          bind rule-name, 'pdf-date-second'
+          bind fallback, 0
+      flex relation, 'Z'
+      flex timezone-hour, 0
+      flex timezone-minute, 0
+
+      sift find-first-named(root-match, 'pdf-date-timezone')
+        case some
+          take value, name timezone-node
+
+          sift find-first-named(timezone-node, 'pdf-date-offset')
+            case some
+              take value, name offset-node
+
+              sift find-first-named(offset-node, 'number-sign')
+                case some
+                  take value, name sign-node
+                  save relation, trim(sign-node.matched-text)
+                case none
+                  true
+
+              save timezone-hour
+                read-named-integer
+                  bind node, offset-node
+                  bind rule-name, 'pdf-date-zone-hour'
+                  bind fallback, 0
+              save timezone-minute
+                read-named-integer
+                  bind node, offset-node
+                  bind rule-name, 'pdf-date-zone-minute'
+                  bind fallback, 0
+
+            case none
+              true
+
+        case none
+          true
+
+      firm valid-calendar
+        is-valid-pdf-date-fields
+          bind year, year
+          bind month, month
+          bind day, day
+          bind hour, hour
+          bind minute, minute
+          bind second, second
+          bind timezone-hour, timezone-hour
+          bind timezone-minute, timezone-minute
+
+      case not(valid-calendar)
+        back make none
+
+      back
+        make some
+          bind value
+            make pdf-date
+              bind year, year
+              bind month, month
+              bind day, day
+              bind hour, hour
+              bind minute, minute
+              bind second, second
+              bind timezone-relation, relation
+              bind timezone-hour, timezone-hour
+              bind timezone-minute, timezone-minute
+
+# ---- Dictionary lookup helpers ----
+
+task dictionary-lookup, mark roam
+  take entries, like list, like pdf-entry
+  take key, like text
+  like maybe, like pdf-object
+
+  walk entries
+    take entry
+
+    case is-equal(entry.key, key)
+      back make some, bind value, entry.value
+
+  back make none
+
+task dictionary-lookup-integer, mark roam
+  take entries, like list, like pdf-entry
+  take key, like text
+  like maybe, like number
+
+  firm found, dictionary-lookup(entries, key)
+
+  sift found
+    case some
+      take value, name found-object
+
+      sift found-object
+        case pdf-integer
+          take value, name integer-value
+          back make some, bind value, integer-value
+        miss back make none
+
+    case none
+      back make none
+
+task dictionary-lookup-name, mark roam
+  take entries, like list, like pdf-entry
+  take key, like text
+  like maybe, like text
+
+  firm found, dictionary-lookup(entries, key)
+
+  sift found
+    case some
+      take value, name found-object
+
+      sift found-object
+        case pdf-name
+          take value, name name-value
+          back make some, bind value, name-value
+        miss back make none
+
+    case none
+      back make none
+
+task dictionary-lookup-text, mark roam
+  take entries, like list, like pdf-entry
+  take key, like text
+  like maybe, like text
+
+  firm found, dictionary-lookup(entries, key)
+
+  sift found
+    case some
+      take value, name found-object
+
+      sift found-object
+        case pdf-string
+          take value, name text-value
+          back make some, bind value, text-value
+        case pdf-name
+          take value, name name-value
+          back make some, bind value, name-value
+        miss back make none
+
+    case none
+      back make none
+
+task dictionary-lookup-boolean, mark roam
+  take entries, like list, like pdf-entry
+  take key, like text
+  like maybe, like boolean
+
+  firm found, dictionary-lookup(entries, key)
+
+  sift found
+    case some
+      take value, name found-object
+
+      sift found-object
+        case pdf-boolean
+          take value, name boolean-value
+          back make some, bind value, boolean-value
+        miss back make none
+
+    case none
+      back make none
+
+# ---- Grammar-match AST shapers ----
+
+task shape-pdf-dictionary-entries, mark roam
+  take node, like grammar-match
+  like list, like pdf-entry
+
+  firm entry-nodes, collect-named(node, 'pdf-dictionary-entry')
+  flex entries, make list
+
+  walk entry-nodes
+    take entry-node
+    firm key-maybe, find-first-named(entry-node, 'pdf-name')
+    firm value-maybe, find-first-named(entry-node, 'pdf-object')
+
+    sift key-maybe
+      case some
+        take value, name key-node
+
+        sift value-maybe
+          case some
+            take value, name value-node
+            entries.push
+              make pdf-entry
+                bind key, decode-pdf-name-token(key-node.matched-text)
+                bind value, shape-pdf-object(value-node)
+
+          case none
+            true
+
+      case none
+        true
+
+  back entries
+
+task shape-pdf-object, mark roam
+  take node, like grammar-match
+  like pdf-object
+
+  firm rule, node.rule-name
+
+  fork
+    case is-equal(rule, 'pdf-object-root')
+      firm inner, find-first-named(node, 'pdf-object')
+
+      sift inner
+        case some
+          take value, name child
+          back shape-pdf-object(child)
+        case none
+          back make pdf-null
+    case
+      or
+        is-equal(rule, 'pdf-object')
+        is-equal(rule, 'pdf-direct-object')
+
+      firm dictionary-node, find-first-named(node, 'pdf-dictionary')
+
+      sift dictionary-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      firm array-node, find-first-named(node, 'pdf-array')
+
+      sift array-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      firm literal-node, find-first-named(node, 'pdf-literal-string')
+
+      sift literal-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      firm hex-node, find-first-named(node, 'pdf-hex-string')
+
+      sift hex-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      firm name-node, find-first-named(node, 'pdf-name')
+
+      sift name-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      firm boolean-node, find-first-named(node, 'pdf-boolean')
+
+      sift boolean-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      firm null-node, find-first-named(node, 'pdf-null')
+
+      sift null-node
+        case some
+          take value, name matched
+          back make pdf-null
+        case none
+          true
+
+      firm reference-node, find-first-named(node, 'pdf-indirect-reference')
+
+      sift reference-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      firm real-node, find-first-named(node, 'pdf-real')
+
+      sift real-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      firm integer-node, find-first-named(node, 'pdf-integer')
+
+      sift integer-node
+        case some
+          take value, name matched
+          back shape-pdf-object(matched)
+        case none
+          true
+
+      back make pdf-null
+    case is-equal(rule, 'pdf-dictionary')
+      back make pdf-dictionary, bind entries, shape-pdf-dictionary-entries(node)
+    case is-equal(rule, 'pdf-array')
+      firm item-nodes, collect-named(node, 'pdf-object')
+      flex items, make list
+      walk item-nodes
+        take item-node
+        items.push(shape-pdf-object(item-node))
+
+      back make pdf-array, bind items, items
+    case is-equal(rule, 'pdf-literal-string')
+      firm raw-bytes, decode-pdf-literal-bytes(node.matched-text)
+      firm encoding, classify-pdf-string-encoding(raw-bytes, make literal-string)
+
+      back
+        make pdf-string
+          bind value, decode-pdf-text-bytes(raw-bytes)
+          bind raw-bytes, raw-bytes
+          bind encoding, encoding
+    case is-equal(rule, 'pdf-hex-string')
+      firm raw-bytes, decode-pdf-hex-bytes(node.matched-text)
+      firm encoding, classify-pdf-string-encoding(raw-bytes, make hex-string)
+
+      back
+        make pdf-string
+          bind value, decode-pdf-text-bytes(raw-bytes)
+          bind raw-bytes, raw-bytes
+          bind encoding, encoding
+    case is-equal(rule, 'pdf-name')
+      back make pdf-name, bind value, decode-pdf-name-token(node.matched-text)
+    case is-equal(rule, 'pdf-boolean')
+      back make pdf-boolean, bind value, is-equal(trim(node.matched-text), 'true')
+    case is-equal(rule, 'pdf-null')
+      back make pdf-null
+    case is-equal(rule, 'pdf-indirect-reference')
+      firm numbers, collect-named(node, 'unsigned-integer')
+      flex object-number, 0
+      flex generation, 0
+
+      case is-minimum(numbers.length, 1)
+        save object-number, parse-pdf-integer-text(numbers.get(0).matched-text)
+
+      case is-minimum(numbers.length, 2)
+        save generation, parse-pdf-integer-text(numbers.get(1).matched-text)
+
+      back
+        make pdf-reference
+          bind object-number, object-number
+          bind generation, generation
+    case is-equal(rule, 'pdf-real')
+      back make pdf-real, bind value, parse-pdf-real-text(node.matched-text)
+    case is-equal(rule, 'pdf-integer')
+      back make pdf-integer, bind value, parse-pdf-integer-text(node.matched-text)
+
+  back make pdf-null
+
+task shape-pdf-indirect-object, mark roam
+  take node, like grammar-match
+  like pdf-indirect-object
+
+  firm numbers, collect-named(node, 'unsigned-integer')
+
+  flex object-number, 0
+  flex generation, 0
+
+  case is-minimum(numbers.length, 1)
+    save object-number, parse-pdf-integer-text(numbers.get(0).matched-text)
+
+  case is-minimum(numbers.length, 2)
+    save generation, parse-pdf-integer-text(numbers.get(1).matched-text)
+
+  firm value-maybe, find-first-named(node, 'pdf-object')
+  flex object-value, like pdf-object
+    make pdf-null
+
+  sift value-maybe
+    case some
+      take value, name value-node
+      save object-value, shape-pdf-object(value-node)
+    case none
+      true
+
+  back
+    make pdf-indirect-object
+      bind object-number, object-number
+      bind generation, generation
+      bind value, object-value
+
+task shape-pdf-trailer-from-entries, mark roam
+  take entries, like list, like pdf-entry
+  like pdf-trailer
+
+  flex size, 0
+  firm size-maybe, dictionary-lookup-integer(entries, 'Size')
+
+  sift size-maybe
+    case some
+      take value, name found-size
+      save size, found-size
+    case none
+      true
+
+  flex root-object, like pdf-object
+    make pdf-null
+  firm root-maybe, dictionary-lookup(entries, 'Root')
+
+  sift root-maybe
+    case some
+      take value, name found-root
+      save root-object, found-root
+    case none
+      true
+
+  firm previous, dictionary-lookup-integer(entries, 'Prev')
+  firm encrypt, dictionary-lookup(entries, 'Encrypt')
+  firm information, dictionary-lookup(entries, 'Info')
+
+  flex identifier-first, like maybe, like text
+    make none
+  flex identifier-second, like maybe, like text
+    make none
+  firm identifier-maybe, dictionary-lookup(entries, 'ID')
+
+  sift identifier-maybe
+    case some
+      take value, name identifier-object
+
+      sift identifier-object
+        case pdf-array
+          take items
+
+          case is-minimum(items.length, 1)
+            sift items.get(0)
+              case pdf-string
+                take value, name first-text
+                save identifier-first
+                  make some, bind value, first-text
+              miss true
+
+          case is-minimum(items.length, 2)
+            sift items.get(1)
+              case pdf-string
+                take value, name second-text
+                save identifier-second
+                  make some, bind value, second-text
+              miss true
+
+        miss true
+
+    case none
+      true
+
+  back
+    make pdf-trailer
+      bind size, size
+      bind root, root-object
+      bind previous, previous
+      bind encrypt, encrypt
+      bind information, information
+      bind identifier-first, identifier-first
+      bind identifier-second, identifier-second
+      bind entries, entries
+
+task shape-pdf-xref-table, mark roam
+  take node, like grammar-match
+  like pdf-xref-table
+
+  firm subsection-nodes, collect-named(node, 'pdf-xref-subsection')
+
+  flex subsections, make list
+  flex all-entries, make list
+  flex first-start, 0
+  flex has-start, false
+
+  walk subsection-nodes
+    take subsection-node
+    firm header-numbers, collect-named(subsection-node, 'unsigned-integer')
+    flex start-number, 0
+    flex count-number, 0
+
+    case is-minimum(header-numbers.length, 1)
+      save start-number, parse-pdf-integer-text(header-numbers.get(0).matched-text)
+
+    case is-minimum(header-numbers.length, 2)
+      save count-number, parse-pdf-integer-text(header-numbers.get(1).matched-text)
+
+    case not(has-start)
+      save first-start, start-number
+      save has-start, true
+
+    firm entry-nodes, collect-named(subsection-node, 'pdf-xref-entry')
+    flex section-entries, make list
+    flex entry-index, 0
+
+    walk entry-nodes
+      take entry-node
+      firm entry-numbers, collect-named(entry-node, 'unsigned-integer')
+      firm flag-maybe, find-first-named(entry-node, 'pdf-xref-flag')
+      flex entry-offset, 0
+      flex entry-generation, 0
+      flex in-use, false
+
+      case is-minimum(entry-numbers.length, 1)
+        save entry-offset, parse-pdf-integer-text(entry-numbers.get(0).matched-text)
+
+      case is-minimum(entry-numbers.length, 2)
+        save entry-generation
+          parse-pdf-integer-text(entry-numbers.get(1).matched-text)
+
+      sift flag-maybe
+        case some
+          take value, name flag-node
+          save in-use, is-equal(trim(flag-node.matched-text), 'n')
+        case none
+          true
+
+      flex entry-kind, like pdf-xref-entry-kind
+        make xref-free
+
+      case in-use
+        save entry-kind, make xref-in-use
+
+      firm shaped-entry
+        make pdf-xref-entry
+          bind object-number, add(start-number, entry-index)
+          bind offset, entry-offset
+          bind generation, entry-generation
+          bind in-use, in-use
+          bind kind, entry-kind
+          bind object-stream-number, 0
+          bind object-stream-index, 0
+
+      section-entries.push(shaped-entry)
+      all-entries.push(shaped-entry)
+
+      save entry-index, add(entry-index, 1)
+
+    subsections.push
+      make pdf-xref-subsection
+        bind start, start-number
+        bind count, count-number
+        bind entries, section-entries
+
+  back
+    make pdf-xref-table
+      bind start, first-start
+      bind entries, all-entries
+      bind subsections, subsections
+      bind is-stream, false

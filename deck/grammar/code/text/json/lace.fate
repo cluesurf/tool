@@ -1,0 +1,428 @@
+# Zero-copy `@fate/base/lace` JSON renderers (RFC 8259):
+#
+# - `render-json` / `render-json-into` -> compact streaming JSON
+#   into a `@fate/base/lace` `text-sink`
+# - `json-to-layout` / `render-json-pretty` / `render-json-pretty-into`
+#   -> Wadler-Lindig pretty-printed JSON adapting to `target-width`
+mark stable
+
+load @fate/base/boolean
+  find and
+  find not
+  find or
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find slice, name slice-bytes
+  find to-text
+
+load @fate/base/float
+  find to-decimal
+  find to-number
+
+load @fate/base/lace/layout
+  find layout-document
+  find layout-group
+  find layout-indent
+  find layout-join
+  find layout-sequence
+  find layout-soft
+  find layout-text
+  find layout-tight
+  find render-layout
+  find render-layout-into
+
+load @fate/base/lace/sink
+  find finish-text
+  find make-text-sink
+  find text-sink
+  find write-text
+
+load @fate/base/list
+  find list
+
+load ./form
+  find json-entry
+  find json-value
+
+task hex-nibble, mark private
+  take value, like number
+  like text
+
+  firm index, subtract(value, multiply(divide(value, 16), 16))
+
+  sift index
+    case 0
+      back '0'
+    case 1
+      back '1'
+    case 2
+      back '2'
+    case 3
+      back '3'
+    case 4
+      back '4'
+    case 5
+      back '5'
+    case 6
+      back '6'
+    case 7
+      back '7'
+    case 8
+      back '8'
+    case 9
+      back '9'
+    case 10
+      back 'a'
+    case 11
+      back 'b'
+    case 12
+      back 'c'
+    case 13
+      back 'd'
+    case 14
+      back 'e'
+    miss back 'f'
+
+# ---- Declarative `lace` JSON Emitters ----
+
+lace json-control-escape
+  take high-digit, like text
+  take low-digit, like text
+
+  '\\u00{high-digit}{low-digit}'
+
+lace json-boolean-text
+  take value, like boolean
+
+  fork
+    case value
+      'true'
+    miss
+      'false'
+
+lace json-entry-text
+  take key-json, like text
+  take value-json, like text
+
+  '{key-json}:{value-json}'
+
+lace json-array-text
+  take items, like list, like text
+
+  '['
+  walk items
+    take item
+    join ','
+    '{item}'
+  ']'
+
+lace json-object-text
+  take entries, like list, like text
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+  '{open-brace}'
+  walk entries
+    take entry
+    join ','
+    '{entry}'
+  '{close-brace}'
+
+task write-control-escape-into, mark private
+  take sink, like text-sink
+  take code, like number
+  like text-sink
+
+  firm high, divide(code, 16)
+  firm low, subtract(code, multiply(high, 16))
+
+  write-text(sink, lace json-control-escape(hex-nibble(high), hex-nibble(low)))
+  back sink
+
+# Stream an RFC 8259 quoted and escaped JSON string directly
+# into `sink`.
+task write-json-string-into
+  take sink, like text-sink
+  take value, like text
+  like text-sink
+
+  write-text(sink, '"')
+
+  firm raw, from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+  flex span-start, 0
+
+  walk case, is-below(index, total)
+    firm code, byte-at-or(raw, index, 0)
+    firm needs-escape
+      or
+        is-equal(code, 34)
+        is-equal(code, 92)
+        is-below(code, 32)
+
+    case needs-escape
+      case is-above(index, span-start)
+        write-text(sink, to-text(slice-bytes(raw, span-start, index)))
+
+      fork
+        case is-equal(code, 34)
+          write-text(sink, '\\"')
+        case is-equal(code, 92)
+          write-text(sink, '\\\\')
+        case is-equal(code, 8)
+          write-text(sink, '\\b')
+        case is-equal(code, 12)
+          write-text(sink, '\\f')
+        case is-equal(code, 10)
+          write-text(sink, '\\n')
+        case is-equal(code, 13)
+          write-text(sink, '\\r')
+        case is-equal(code, 9)
+          write-text(sink, '\\t')
+        miss
+          write-control-escape-into(sink, code)
+
+      save span-start, add(index, 1)
+
+    save index, add(index, 1)
+
+  fork
+    case is-equal(span-start, 0)
+      write-text(sink, value)
+    case is-below(span-start, total)
+      write-text(sink, to-text(slice-bytes(raw, span-start, total)))
+
+  write-text(sink, '"')
+  back sink
+
+task format-json-string, mark private
+  take value, like text
+  like text
+
+  firm sink, make-text-sink()
+
+  write-json-string-into(sink, value)
+  back finish-text(sink)
+
+# Format a JSON number deterministically across all backends so
+# whole values emit `42` rather than platform-dependent `42.0`
+# and non-finite IEEE 754 values emit `null` per RFC 8259.
+task format-json-number
+  take value, like float
+  like text
+
+  case not(is-equal(subtract(value, value), 0.0))
+    back 'null'
+
+  case
+    and
+      is-minimum(value, -9007199254740991.0)
+      is-maximum(value, 9007199254740991.0)
+      is-equal(value, to-decimal(to-number(value)))
+
+    firm whole, to-number(value)
+    back '{whole}'
+
+  back '{value}'
+
+# Stream a `json-value` in compact RFC 8259 form directly into
+# `sink`.
+task render-json-into, mark roam
+  take sink, like text-sink
+  take subject, like json-value
+  like text-sink
+
+  sift subject
+    case json-string
+      take value
+      write-json-string-into(sink, value)
+    case json-number
+      take value
+      write-text(sink, format-json-number(value))
+
+    case json-flag
+      take value
+      write-text(sink, lace json-boolean-text(value))
+
+    case json-blank
+      write-text(sink, 'null')
+
+    case json-array
+      take items
+      write-text(sink, '[')
+
+      flex first-item, true
+
+      walk items
+        take item
+
+        case not(first-item)
+          write-text(sink, ',')
+
+        render-json-into(sink, item)
+
+        save first-item, false
+
+      write-text(sink, ']')
+
+    case json-object
+      take entries
+      write-text(sink, '\{')
+
+      flex first-entry, true
+
+      walk entries
+        take entry
+
+        case not(first-entry)
+          write-text(sink, ',')
+
+        write-json-string-into(sink, entry.key)
+        write-text(sink, ':')
+        render-json-into(sink, entry.value)
+
+        save first-entry, false
+
+      write-text(sink, '\}')
+
+  back sink
+
+# Render a `json-value` as compact RFC 8259 JSON text.
+task render-json, mark roam
+  take subject, like json-value
+  like text
+
+  firm sink, make-text-sink()
+
+  render-json-into(sink, subject)
+  back finish-text(sink)
+
+# Build a Wadler-Lindig `layout-document` for `subject` so short
+# arrays and objects stay flat while wider structures break
+# cleanly across indented lines.
+task json-to-layout, mark roam
+  take subject, like json-value
+  like layout-document
+
+  sift subject
+    case json-string
+      take value
+      back layout-text(format-json-string(value))
+    case json-number
+      take value
+      back layout-text(format-json-number(value))
+    case json-flag
+      take value
+
+      case value
+        back layout-text('true')
+
+      back layout-text('false')
+    case json-blank
+      back layout-text('null')
+
+    case json-array
+      take items
+
+      case is-equal(items.length, 0)
+        back layout-text('[]')
+
+      flex item-documents, make list
+      walk items
+        take item
+        item-documents.push(json-to-layout(item))
+
+      flex separator-parts, make list
+
+      separator-parts.push(layout-text(','))
+      separator-parts.push(layout-soft())
+
+      flex inner-parts, make list
+
+      inner-parts.push(layout-tight())
+      inner-parts.push(layout-join(layout-sequence(separator-parts), item-documents))
+
+      flex outer-parts, make list
+
+      outer-parts.push(layout-text('['))
+      outer-parts.push(layout-indent(layout-sequence(inner-parts)))
+      outer-parts.push(layout-tight())
+      outer-parts.push(layout-text(']'))
+
+      back layout-group(layout-sequence(outer-parts))
+
+    case json-object
+      take entries
+
+      case is-equal(entries.length, 0)
+        back layout-text('\{\}')
+
+      flex entry-documents, make list
+
+      walk entries
+        take entry
+        flex pair-parts, make list
+
+        pair-parts.push(layout-text(format-json-string(entry.key)))
+        pair-parts.push(layout-text(': '))
+        pair-parts.push(json-to-layout(entry.value))
+        entry-documents.push(layout-sequence(pair-parts))
+
+      flex separator-parts, make list
+
+      separator-parts.push(layout-text(','))
+      separator-parts.push(layout-soft())
+
+      flex inner-parts, make list
+
+      inner-parts.push(layout-tight())
+      inner-parts.push(layout-join(layout-sequence(separator-parts), entry-documents))
+
+      flex outer-parts, make list
+
+      outer-parts.push(layout-text('\{'))
+      outer-parts.push(layout-indent(layout-sequence(inner-parts)))
+      outer-parts.push(layout-tight())
+      outer-parts.push(layout-text('\}'))
+
+      back layout-group(layout-sequence(outer-parts))
+
+# Stream pretty-printed JSON into `sink` fitting within
+# `target-width` columns.
+task render-json-pretty-into, mark roam
+  take sink, like text-sink
+  take subject, like json-value
+  take target-width, like number
+    fall 80
+  like text-sink
+
+  firm document, json-to-layout(subject)
+
+  render-layout-into
+    bind sink, sink
+    bind target, document
+    bind target-width, target-width
+
+  back sink
+
+# Render a `json-value` as pretty-printed JSON using
+# Wadler-Lindig layout fitting within `target-width` columns.
+task render-json-pretty, mark roam
+  take subject, like json-value
+  take target-width, like number
+    fall 80
+  take indent-unit, like text
+    fall '  '
+  like text
+
+  firm document, json-to-layout(subject)
+
+  back
+    render-layout
+      bind target, document
+      bind target-width, target-width
+      bind indent-unit, indent-unit

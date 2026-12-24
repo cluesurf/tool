@@ -1,0 +1,1828 @@
+# Pure native-Rust-safe PDF 2.0 stream filter codecs and
+# predictor transforms: ASCIIHexDecode/Encode,
+# ASCII85Decode/Encode, RunLengthDecode/Encode, LZWDecode,
+# FlateDecode/Encode (RFC 1950 zlib + RFC 1951 DEFLATE), TIFF
+# Predictor 2, PNG Predictors 10-15, and multi-filter pipeline
+# dispatch.
+mark stable
+
+load @fate/base/bit
+  find bitwise-and
+  find bitwise-or
+  find shift-left
+  find unsigned-shift-right
+
+load @fate/base/boolean
+  find and
+  find not
+  find or
+
+load @fate/base/byte-builder
+  find make-byte-builder
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-byte-list
+  find length, name bytes-length
+
+load @fate/base/gzip
+  find deflate-fixed-bytes
+
+load @fate/base/list
+  find list
+  find set
+
+load @fate/base/result
+  find error
+  find okay
+  find result
+
+load ./form
+  find pdf-filter-specification
+
+load ./shape
+  find hex-nibble-value
+
+# ---- Bit-stream helper for DEFLATE and LZW ----
+
+form stream-bit-cursor
+  mark hide
+  mark shared
+  link input, like bytes
+  link position, like number
+  link bit-buffer, like number
+  link bit-count, like number
+
+task make-bit-cursor, mark private
+  take input, like bytes
+  take start-position, like number
+  like stream-bit-cursor
+
+  back
+    make stream-bit-cursor
+      bind input, input
+      bind position, start-position
+      bind bit-buffer, 0
+      bind bit-count, 0
+
+task read-lsb-bits
+  mark private
+  mark roam
+  take cursor, like stream-bit-cursor
+  take count, like number
+  like number
+
+  firm total, bytes-length(cursor.input)
+
+  walk case, is-below(cursor.bit-count, count)
+    flex next-byte, 0
+    case is-below(cursor.position, total)
+      save next-byte, byte-at-or(cursor.input, cursor.position, 0)
+      save cursor.position, add(cursor.position, 1)
+    save cursor.bit-buffer
+      bitwise-or(cursor.bit-buffer, shift-left(next-byte, cursor.bit-count))
+    save cursor.bit-count, add(cursor.bit-count, 8)
+
+  firm mask, subtract(shift-left(1, count), 1)
+  firm value, bitwise-and(cursor.bit-buffer, mask)
+
+  save cursor.bit-buffer, unsigned-shift-right(cursor.bit-buffer, count)
+  save cursor.bit-count, subtract(cursor.bit-count, count)
+
+  back value
+
+task read-msb-bits
+  mark private
+  mark roam
+  take cursor, like stream-bit-cursor
+  take count, like number
+  like number
+
+  firm total, bytes-length(cursor.input)
+
+  walk case, is-below(cursor.bit-count, count)
+    case is-minimum(cursor.position, total)
+      back subtract(0, 1)
+    firm next-byte, byte-at-or(cursor.input, cursor.position, 0)
+    save cursor.position, add(cursor.position, 1)
+    save cursor.bit-buffer, bitwise-or(shift-left(cursor.bit-buffer, 8), next-byte)
+    save cursor.bit-count, add(cursor.bit-count, 8)
+
+  firm shift-amount, subtract(cursor.bit-count, count)
+  firm mask, subtract(shift-left(1, count), 1)
+  firm value, bitwise-and(unsigned-shift-right(cursor.bit-buffer, shift-amount), mask)
+
+  save cursor.bit-count, shift-amount
+  save cursor.bit-buffer
+    bitwise-and(cursor.bit-buffer, subtract(shift-left(1, shift-amount), 1))
+
+  back value
+
+# ---- ASCIIHexDecode / ASCIIHexEncode ----
+
+task hex-character-byte, mark private
+  take nibble, like number
+  like number
+
+  case is-below(nibble, 10)
+    back add(48, nibble)
+
+  back add(55, nibble)
+
+task ascii-hex-decode, mark roam
+  take input, like bytes
+  like result
+    like bytes
+    like text
+
+  firm total, bytes-length(input)
+
+  flex nibbles, make list
+  flex index, 0
+  flex finished, false
+
+  walk case, and(is-below(index, total), not(finished))
+    firm octet, byte-at-or(input, index, 0)
+    fork
+      case is-equal(octet, 62)
+        save finished, true
+      case
+        or
+          is-equal(octet, 32)
+          is-equal(octet, 9)
+          is-equal(octet, 10)
+          is-equal(octet, 12)
+          is-equal(octet, 13)
+          is-equal(octet, 0)
+
+        save index, add(index, 1)
+      miss
+        firm nibble, hex-nibble-value(octet)
+
+        case is-below(nibble, 0)
+          back make error, bind value, 'invalid ASCIIHex byte at offset {index}'
+
+        nibbles.push(nibble)
+
+        save index, add(index, 1)
+
+  flex output, make list
+  firm nibble-count, nibbles.length
+  flex position, 0
+
+  walk case, is-below(position, nibble-count)
+    firm high-nibble, nibbles.get(position)
+    flex low-nibble, 0
+    case is-below(add(position, 1), nibble-count)
+      save low-nibble, nibbles.get(add(position, 1))
+    output.push(bitwise-or(shift-left(high-nibble, 4), low-nibble))
+    save position, add(position, 2)
+
+  back make okay, bind value, from-byte-list(output)
+
+task ascii-hex-encode, mark roam
+  take input, like bytes
+  like bytes
+
+  firm total, bytes-length(input)
+
+  flex output, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(input, index, 0)
+    output.push(hex-character-byte(unsigned-shift-right(octet, 4)))
+    output.push(hex-character-byte(bitwise-and(octet, 15)))
+    save index, add(index, 1)
+
+  output.push(62)
+  back from-byte-list(output)
+
+# ---- ASCII85Decode / ASCII85Encode ----
+
+task ascii85-decode, mark roam
+  take input, like bytes
+  like result
+    like bytes
+    like text
+
+  firm total, bytes-length(input)
+
+  flex output, make list
+  flex group, make list
+  flex index, 0
+  flex finished, false
+
+  walk case, and(is-below(index, total), not(finished))
+    firm octet, byte-at-or(input, index, 0)
+    fork
+      case is-equal(octet, 126)
+        case
+          or
+            is-minimum(add(index, 1), total)
+            is-unequal(byte-at-or(input, add(index, 1), 0), 62)
+
+          back
+            make error, bind value, 'malformed ASCII85 EOD marker at offset {index}'
+
+        save finished, true
+      case
+        or
+          is-equal(octet, 32)
+          is-equal(octet, 9)
+          is-equal(octet, 10)
+          is-equal(octet, 12)
+          is-equal(octet, 13)
+          is-equal(octet, 0)
+
+        save index, add(index, 1)
+      case is-equal(octet, 122)
+        case is-above(group.length, 0)
+          back
+            make error
+              bind value, 'unexpected z inside ASCII85 group at offset {index}'
+
+        output.push(0)
+        output.push(0)
+        output.push(0)
+        output.push(0)
+
+        save index, add(index, 1)
+      case
+        and
+          is-minimum(octet, 33)
+          is-maximum(octet, 117)
+
+        group.push(subtract(octet, 33))
+
+        case is-equal(group.length, 5)
+          flex value, 0
+          flex digit-index, 0
+
+          walk case, is-below(digit-index, 5)
+            save value, add(multiply(value, 85), group.get(digit-index))
+            save digit-index, add(digit-index, 1)
+
+          case is-above(value, 4294967295)
+            back
+              make error
+                bind value, 'ASCII85 32-bit tuple overflow at offset {index}'
+
+          output.push(bitwise-and(unsigned-shift-right(value, 24), 255))
+          output.push(bitwise-and(unsigned-shift-right(value, 16), 255))
+          output.push(bitwise-and(unsigned-shift-right(value, 8), 255))
+          output.push(bitwise-and(value, 255))
+
+          save group, make list
+
+        save index, add(index, 1)
+      miss
+        back make error, bind value, 'invalid ASCII85 byte at offset {index}'
+
+  firm remaining, group.length
+
+  fork
+    case is-equal(remaining, 1)
+      back make error, bind value, 'truncated 1-character ASCII85 final group'
+    case is-above(remaining, 1)
+      flex padded-count, remaining
+
+      walk case, is-below(padded-count, 5)
+        group.push(84)
+        save padded-count, add(padded-count, 1)
+
+      flex value, 0
+      flex digit-index, 0
+
+      walk case, is-below(digit-index, 5)
+        save value, add(multiply(value, 85), group.get(digit-index))
+        save digit-index, add(digit-index, 1)
+
+      case is-above(value, 4294967295)
+        back make error, bind value, 'ASCII85 32-bit final tuple overflow'
+
+      firm emit-count, subtract(remaining, 1)
+
+      case is-minimum(emit-count, 1)
+        output.push(bitwise-and(unsigned-shift-right(value, 24), 255))
+
+      case is-minimum(emit-count, 2)
+        output.push(bitwise-and(unsigned-shift-right(value, 16), 255))
+
+      case is-minimum(emit-count, 3)
+        output.push(bitwise-and(unsigned-shift-right(value, 8), 255))
+
+  back make okay, bind value, from-byte-list(output)
+
+task encode-ascii85-word, mark private
+  take word, like number
+  take chunk-size, like number
+  take output, like list, like number
+  like boolean
+
+  case and(is-equal(chunk-size, 4), is-equal(word, 0))
+    output.push(122)
+    back true
+
+  flex digits, make list
+  flex quotient, word
+  flex step, 0
+
+  walk case, is-below(step, 5)
+    firm next-quotient, divide(quotient, 85)
+    firm remainder, subtract(quotient, multiply(next-quotient, 85))
+    digits.push(add(remainder, 33))
+    save quotient, next-quotient
+    save step, add(step, 1)
+
+  firm emit-count, add(chunk-size, 1)
+  flex emit-index, 0
+
+  walk case, is-below(emit-index, emit-count)
+    output.push(digits.get(subtract(4, emit-index)))
+    save emit-index, add(emit-index, 1)
+
+  back true
+
+task ascii85-encode, mark roam
+  take input, like bytes
+  like bytes
+
+  firm total, bytes-length(input)
+
+  flex output, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm remaining, subtract(total, index)
+    flex chunk-size, 4
+    case is-below(remaining, 4)
+      save chunk-size, remaining
+    firm byte-0, byte-at-or(input, index, 0)
+    flex byte-1, 0
+    flex byte-2, 0
+    flex byte-3, 0
+    case is-minimum(chunk-size, 2)
+      save byte-1, byte-at-or(input, add(index, 1), 0)
+    case is-minimum(chunk-size, 3)
+      save byte-2, byte-at-or(input, add(index, 2), 0)
+    case is-minimum(chunk-size, 4)
+      save byte-3, byte-at-or(input, add(index, 3), 0)
+    # Pack up to 4 bytes into one 32-bit big-endian word
+    firm word
+      add add(multiply(byte-0, 16777216), multiply(byte-1, 65536))
+        add(multiply(byte-2, 256), byte-3)
+    encode-ascii85-word
+      bind word, word
+      bind chunk-size, chunk-size
+      bind output, output
+    save index, add(index, chunk-size)
+
+  output.push(126)
+  output.push(62)
+
+  back from-byte-list(output)
+
+# ---- RunLengthDecode / RunLengthEncode ----
+
+task run-length-decode, mark roam
+  take input, like bytes
+  like result
+    like bytes
+    like text
+
+  firm total, bytes-length(input)
+
+  flex output, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm control, byte-at-or(input, index, 0)
+    save index, add(index, 1)
+    fork
+      case is-equal(control, 128)
+        back make okay, bind value, from-byte-list(output)
+      case is-below(control, 128)
+        firm literal-count, add(control, 1)
+
+        case is-above(add(index, literal-count), total)
+          back make error, bind value, 'truncated RunLength literal run'
+
+        flex step, 0
+
+        walk case, is-below(step, literal-count)
+          output.push(byte-at-or(input, add(index, step), 0))
+          save step, add(step, 1)
+
+        save index, add(index, literal-count)
+      miss
+        case is-minimum(index, total)
+          back make error, bind value, 'truncated RunLength repeat byte'
+
+        firm repeat-count, subtract(257, control)
+        firm repeated-byte, byte-at-or(input, index, 0)
+        save index, add(index, 1)
+        flex step, 0
+
+        walk case, is-below(step, repeat-count)
+          output.push(repeated-byte)
+          save step, add(step, 1)
+
+  back make okay, bind value, from-byte-list(output)
+
+task run-length-encode, mark roam
+  take input, like bytes
+  like bytes
+
+  firm total, bytes-length(input)
+
+  flex output, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm current, byte-at-or(input, index, 0)
+    flex repeat-count, 1
+    walk case
+      and
+        is-below(add(index, repeat-count), total)
+        is-below(repeat-count, 128)
+        is-equal(byte-at-or(input, add(index, repeat-count), 0), current)
+
+      save repeat-count, add(repeat-count, 1)
+    fork
+      case is-minimum(repeat-count, 3)
+        output.push(subtract(257, repeat-count))
+        output.push(current)
+
+        save index, add(index, repeat-count)
+      miss
+        firm literal-start, index
+        flex literal-count, 0
+        flex keep-scanning, true
+
+        walk case
+          and
+            keep-scanning
+            is-below(index, total)
+            is-below(literal-count, 128)
+
+          firm byte-here, byte-at-or(input, index, 0)
+          flex run-ahead, 1
+          walk case
+            and
+              is-below(add(index, run-ahead), total)
+              is-below(run-ahead, 3)
+              is-equal(byte-at-or(input, add(index, run-ahead), 0), byte-here)
+
+            save run-ahead, add(run-ahead, 1)
+          fork
+            case
+              and
+                is-minimum(run-ahead, 3)
+                is-above(literal-count, 0)
+
+              save keep-scanning, false
+            miss
+              save literal-count, add(literal-count, 1)
+              save index, add(index, 1)
+
+        output.push(subtract(literal-count, 1))
+
+        flex step, 0
+
+        walk case, is-below(step, literal-count)
+          output.push(byte-at-or(input, add(literal-start, step), 0))
+          save step, add(step, 1)
+
+  output.push(128)
+  back from-byte-list(output)
+
+# ---- LZWDecode (ISO 32000-2 §7.4.4.2, EarlyChange 1 default and 0) ----
+
+task make-lzw-table, mark private
+  like list, like list, like number
+
+  flex table, make list
+  flex code, 0
+
+  walk case, is-below(code, 258)
+    flex entry, make list
+    case is-below(code, 256)
+      entry.push(code)
+    table.push(entry)
+    save code, add(code, 1)
+
+  back table
+
+task lzw-code-width, mark private
+  take next-code, like number
+  take early-change, like number
+  like number
+
+  firm threshold, add(next-code, early-change)
+
+  fork
+    case is-below(threshold, 512)
+      back 9
+    case is-below(threshold, 1024)
+      back 10
+    case is-below(threshold, 2048)
+      back 11
+
+  back 12
+
+task lzw-decode, mark roam
+  take input, like bytes
+  take early-change, like number
+    fall 1
+  like result
+    like bytes
+    like text
+
+  firm cursor, make-bit-cursor(input, 0)
+
+  flex table, make-lzw-table()
+  flex output, make list
+  flex previous-code, subtract(0, 1)
+  flex finished, false
+
+  walk case, not(finished)
+    firm width, lzw-code-width(table.length, early-change)
+    firm code, read-msb-bits(cursor, width)
+    fork
+      case or(is-below(code, 0), is-equal(code, 257))
+        save finished, true
+      case is-equal(code, 256)
+        save table, make-lzw-table()
+        save previous-code, subtract(0, 1)
+      miss
+        firm table-size, table.length
+        flex decoded-entry, make list
+
+        fork
+          case is-below(code, table-size)
+            firm existing, table.get(code)
+
+            walk existing
+              take item
+              decoded-entry.push(item)
+          case
+            and
+              is-equal(code, table-size)
+              is-minimum(previous-code, 0)
+
+            firm prior, table.get(previous-code)
+
+            walk prior
+              take item
+              decoded-entry.push(item)
+
+            decoded-entry.push(prior.get(0))
+          miss
+            back make error, bind value, 'invalid LZW code {code}'
+
+        walk decoded-entry
+          take item
+          output.push(item)
+
+        case
+          and
+            is-minimum(previous-code, 0)
+            is-below(table.length, 4096)
+
+          firm prior-entry, table.get(previous-code)
+          flex combined, make list
+          walk prior-entry
+            take item
+            combined.push(item)
+
+          combined.push(decoded-entry.get(0))
+          table.push(combined)
+
+        save previous-code, code
+
+  back make okay, bind value, from-byte-list(output)
+
+# ---- FlateDecode / FlateEncode (RFC 1950 zlib + RFC 1951 DEFLATE) ----
+
+form huffman-decoder, mark hide
+  link counts, like list, like number
+  link symbols, like list, like number
+
+task build-huffman-decoder, mark private
+  take code-lengths, like list, like number
+  take symbol-count, like number
+  like huffman-decoder
+
+  flex counts, make list
+  flex bit-length, 0
+
+  walk case, is-below(bit-length, 16)
+    counts.push(0)
+    save bit-length, add(bit-length, 1)
+
+  flex symbol, 0
+
+  walk case, is-below(symbol, symbol-count)
+    firm length-value, code-lengths.get(symbol)
+    case
+      and
+        is-above(length-value, 0)
+        is-maximum(length-value, 15)
+
+      set(counts, length-value, add(counts.get(length-value), 1))
+    save symbol, add(symbol, 1)
+
+  flex offsets, make list
+  offsets.push(0)
+
+  flex running, 0
+  save bit-length, 1
+
+  walk case, is-below(bit-length, 16)
+    offsets.push(running)
+    save running, add(running, counts.get(bit-length))
+    save bit-length, add(bit-length, 1)
+
+  flex symbols, make list
+  flex fill-index, 0
+
+  walk case, is-below(fill-index, running)
+    symbols.push(0)
+    save fill-index, add(fill-index, 1)
+
+  save symbol, 0
+
+  walk case, is-below(symbol, symbol-count)
+    firm length-value, code-lengths.get(symbol)
+    case
+      and
+        is-above(length-value, 0)
+        is-maximum(length-value, 15)
+
+      firm slot, offsets.get(length-value)
+
+      set(symbols, slot, symbol)
+      set(offsets, length-value, add(slot, 1))
+    save symbol, add(symbol, 1)
+
+  back
+    make huffman-decoder
+      bind counts, counts
+      bind symbols, symbols
+
+task decode-huffman-symbol
+  mark private
+  mark roam
+  take cursor, like stream-bit-cursor
+  take decoder, like huffman-decoder
+  like number
+
+  flex code, 0
+  flex first-code, 0
+  flex table-index, 0
+  flex bit-length, 1
+
+  walk case, is-maximum(bit-length, 15)
+    save code, bitwise-or(shift-left(code, 1), read-lsb-bits(cursor, 1))
+    firm count, decoder.counts.get(bit-length)
+    case is-below(subtract(code, count), first-code)
+      back decoder.symbols.get(add(table-index, subtract(code, first-code)))
+    save table-index, add(table-index, count)
+    save first-code, shift-left(add(first-code, count), 1)
+    save bit-length, add(bit-length, 1)
+
+  back subtract(0, 1)
+
+task fixed-literal-decoder, mark private
+  like huffman-decoder
+
+  flex lengths, make list
+  flex symbol, 0
+
+  walk case, is-below(symbol, 288)
+    fork
+      case is-below(symbol, 144)
+        lengths.push(8)
+      case is-below(symbol, 256)
+        lengths.push(9)
+      case is-below(symbol, 280)
+        lengths.push(7)
+      miss
+        lengths.push(8)
+    save symbol, add(symbol, 1)
+
+  back build-huffman-decoder(lengths, 288)
+
+task fixed-distance-decoder, mark private
+  like huffman-decoder
+
+  flex lengths, make list
+  flex symbol, 0
+
+  walk case, is-below(symbol, 32)
+    lengths.push(5)
+    save symbol, add(symbol, 1)
+
+  back build-huffman-decoder(lengths, 32)
+
+task deflate-length-base, mark private
+  take code-index, like number
+  like number
+
+  sift code-index
+    case 0
+      back 3
+    case 1
+      back 4
+    case 2
+      back 5
+    case 3
+      back 6
+    case 4
+      back 7
+    case 5
+      back 8
+    case 6
+      back 9
+    case 7
+      back 10
+    case 8
+      back 11
+    case 9
+      back 13
+    case 10
+      back 15
+    case 11
+      back 17
+    case 12
+      back 19
+
+    # Multi-bit extra length bases (codes 13..28)
+    case 13
+      back 23
+    case 14
+      back 27
+    case 15
+      back 31
+    case 16
+      back 35
+    case 17
+      back 43
+    case 18
+      back 51
+    case 19
+      back 59
+    case 20
+      back 67
+
+    # High length bases (codes 21..28)
+    case 21
+      back 83
+    case 22
+      back 99
+    case 23
+      back 115
+    case 24
+      back 131
+    case 25
+      back 163
+    case 26
+      back 195
+    case 27
+      back 227
+    miss back 258
+
+task deflate-length-extra, mark private
+  take code-index, like number
+  like number
+
+  fork
+    case is-below(code-index, 8)
+      back 0
+    case is-equal(code-index, 28)
+      back 0
+
+  back divide(subtract(code-index, 4), 4)
+
+task deflate-distance-base, mark private
+  take code-index, like number
+  like number
+
+  sift code-index
+    case 0
+      back 1
+    case 1
+      back 2
+    case 2
+      back 3
+    case 3
+      back 4
+    case 4
+      back 5
+    case 5
+      back 7
+    case 6
+      back 9
+    case 7
+      back 13
+    case 8
+      back 17
+    case 9
+      back 25
+    case 10
+      back 33
+    case 11
+      back 49
+    case 12
+      back 65
+
+    # Larger distance bases (codes 13..29)
+    case 13
+      back 97
+    case 14
+      back 129
+    case 15
+      back 193
+    case 16
+      back 257
+    case 17
+      back 385
+    case 18
+      back 513
+    case 19
+      back 769
+    case 20
+      back 1025
+
+    # High distance bases (codes 21..29)
+    case 21
+      back 1537
+    case 22
+      back 2049
+    case 23
+      back 3073
+    case 24
+      back 4097
+    case 25
+      back 6145
+    case 26
+      back 8193
+    case 27
+      back 12289
+    case 28
+      back 16385
+    miss back 24577
+
+task deflate-distance-extra, mark private
+  take code-index, like number
+  like number
+
+  case is-below(code-index, 4)
+    back 0
+
+  back divide(subtract(code-index, 2), 2)
+
+task code-length-order-entry, mark private
+  take index, like number
+  like number
+
+  sift index
+    case 0
+      back 16
+    case 1
+      back 17
+    case 2
+      back 18
+    case 3
+      back 0
+    case 4
+      back 8
+    case 5
+      back 7
+    case 6
+      back 9
+    case 7
+      back 6
+    case 8
+      back 10
+    case 9
+      back 5
+    case 10
+      back 11
+
+    # Remaining code-length permutation order
+    case 11
+      back 4
+    case 12
+      back 12
+    case 13
+      back 3
+    case 14
+      back 13
+    case 15
+      back 2
+    case 16
+      back 14
+    case 17
+      back 1
+    miss back 15
+
+task inflate-huffman-block
+  mark private
+  mark roam
+  take cursor, like stream-bit-cursor
+  take literal-decoder, like huffman-decoder
+  take distance-decoder, like huffman-decoder
+  take output, like list, like number
+  like result
+    like boolean
+    like text
+
+  flex done, false
+
+  walk case, not(done)
+    firm symbol, decode-huffman-symbol(cursor, literal-decoder)
+    fork
+      case is-below(symbol, 0)
+        back make error, bind value, 'invalid DEFLATE literal/length Huffman code'
+      case is-below(symbol, 256)
+        output.push(symbol)
+      case is-equal(symbol, 256)
+        save done, true
+      miss
+        firm length-index, subtract(symbol, 257)
+
+        case is-above(length-index, 28)
+          back make error, bind value, 'invalid DEFLATE length symbol {symbol}'
+
+        firm match-length
+          add deflate-length-base(length-index)
+            read-lsb-bits(cursor, deflate-length-extra(length-index))
+        firm distance-symbol, decode-huffman-symbol(cursor, distance-decoder)
+
+        case
+          or
+            is-below(distance-symbol, 0)
+            is-above(distance-symbol, 29)
+
+          back
+            make error
+              bind value, 'invalid DEFLATE distance symbol {distance-symbol}'
+
+        firm distance
+          add deflate-distance-base(distance-symbol)
+            read-lsb-bits(cursor, deflate-distance-extra(distance-symbol))
+        firm current-size, output.length
+
+        case is-above(distance, current-size)
+          back
+            make error, bind value, 'DEFLATE back-reference distance exceeds output'
+
+        flex copied, 0
+
+        walk case, is-below(copied, match-length)
+          firm source-index, subtract(output.length, distance)
+          output.push(output.get(source-index))
+          save copied, add(copied, 1)
+
+  back make okay, bind value, true
+
+task verify-zlib-adler32, mark private
+  take input, like bytes
+  take cursor, like stream-bit-cursor
+  take output, like list, like number
+  like boolean
+
+  firm unused-bytes, divide(cursor.bit-count, 8)
+  firm trailer-offset, subtract(cursor.position, unused-bytes)
+  firm total, bytes-length(input)
+
+  case is-above(add(trailer-offset, 4), total)
+    back false
+
+  flex sum-a, 1
+  flex sum-b, 0
+  firm output-count, output.length
+  flex index, 0
+
+  walk case, is-below(index, output-count)
+    save sum-a, modulo(add(sum-a, output.get(index)), 65521)
+    save sum-b, modulo(add(sum-b, sum-a), 65521)
+    save index, add(index, 1)
+
+  firm expected-0, bitwise-and(unsigned-shift-right(sum-b, 8), 255)
+  firm expected-1, bitwise-and(sum-b, 255)
+  firm expected-2, bitwise-and(unsigned-shift-right(sum-a, 8), 255)
+  firm expected-3, bitwise-and(sum-a, 255)
+
+  back
+    and
+      is-equal(byte-at-or(input, trailer-offset, -1), expected-0)
+      is-equal(byte-at-or(input, add(trailer-offset, 1), -1), expected-1)
+      is-equal(byte-at-or(input, add(trailer-offset, 2), -1), expected-2)
+      is-equal(byte-at-or(input, add(trailer-offset, 3), -1), expected-3)
+
+task flate-decode, mark roam
+  take input, like bytes
+  like result
+    like bytes
+    like text
+
+  firm total, bytes-length(input)
+
+  case is-below(total, 2)
+    back make error, bind value, 'truncated zlib header in FlateDecode stream'
+
+  firm compression-method-flag, byte-at-or(input, 0, 0)
+  firm flags-byte, byte-at-or(input, 1, 0)
+  firm method, bitwise-and(compression-method-flag, 15)
+  firm check-word, add(multiply(compression-method-flag, 256), flags-byte)
+
+  flex start-offset, 2
+  flex has-zlib-header, false
+
+  fork
+    case
+      and
+        is-equal(method, 8)
+        is-equal(modulo(check-word, 31), 0)
+
+      save has-zlib-header, true
+
+      case is-unequal(bitwise-and(flags-byte, 32), 0)
+        save start-offset, 6
+    miss
+      # Allow raw DEFLATE streams without zlib header
+      save start-offset, 0
+
+  firm cursor, make-bit-cursor(input, start-offset)
+
+  flex output, make list
+  flex final-block, false
+
+  walk case, not(final-block)
+    firm is-final, read-lsb-bits(cursor, 1)
+    firm block-type, read-lsb-bits(cursor, 2)
+    save final-block, is-equal(is-final, 1)
+    fork
+      case is-equal(block-type, 0)
+        # Align to next byte boundary
+        firm unused-bytes, divide(cursor.bit-count, 8)
+        save cursor.position, subtract(cursor.position, unused-bytes)
+        save cursor.bit-buffer, 0
+        save cursor.bit-count, 0
+
+        case is-above(add(cursor.position, 4), total)
+          back make error, bind value, 'truncated stored DEFLATE block header'
+
+        firm block-length
+          add byte-at-or(input, cursor.position, 0)
+            multiply(byte-at-or(input, add(cursor.position, 1), 0), 256)
+        firm complement-length
+          add byte-at-or(input, add(cursor.position, 2), 0)
+            multiply(byte-at-or(input, add(cursor.position, 3), 0), 256)
+
+        case is-unequal(add(block-length, complement-length), 65535)
+          back
+            make error, bind value, 'corrupt stored DEFLATE block length complement'
+
+        save cursor.position, add(cursor.position, 4)
+
+        case is-above(add(cursor.position, block-length), total)
+          back make error, bind value, 'truncated stored DEFLATE block payload'
+
+        flex copied, 0
+
+        walk case, is-below(copied, block-length)
+          output.push(byte-at-or(input, add(cursor.position, copied), 0))
+          save copied, add(copied, 1)
+
+        save cursor.position, add(cursor.position, block-length)
+      case is-equal(block-type, 1)
+        firm block-result
+          inflate-huffman-block
+            bind cursor, cursor
+            bind literal-decoder, fixed-literal-decoder()
+            bind distance-decoder, fixed-distance-decoder()
+            bind output, output
+
+        sift block-result
+          case error
+            take value, name reason
+            back make error, bind value, reason
+          case okay
+            true
+      case is-equal(block-type, 2)
+        firm literal-count, add(read-lsb-bits(cursor, 5), 257)
+        firm distance-count, add(read-lsb-bits(cursor, 5), 1)
+        firm code-length-count, add(read-lsb-bits(cursor, 4), 4)
+        flex code-length-table, make list
+        flex init-index, 0
+
+        walk case, is-below(init-index, 19)
+          code-length-table.push(0)
+          save init-index, add(init-index, 1)
+
+        flex read-index, 0
+
+        walk case, is-below(read-index, code-length-count)
+          code-length-table.set code-length-order-entry(read-index)
+            read-lsb-bits(cursor, 3)
+          save read-index, add(read-index, 1)
+
+        firm meta-decoder, build-huffman-decoder(code-length-table, 19)
+        firm total-lengths, add(literal-count, distance-count)
+        flex all-lengths, make list
+
+        walk case, is-below(all-lengths.length, total-lengths)
+          firm code, decode-huffman-symbol(cursor, meta-decoder)
+          fork
+            case is-below(code, 0)
+              back
+                make error, bind value, 'invalid dynamic Huffman code-length symbol'
+            case is-below(code, 16)
+              all-lengths.push(code)
+            case is-equal(code, 16)
+              case is-equal(all-lengths.length, 0)
+                back
+                  make error
+                    bind value, 'DEFLATE code-length repeat with no prior length'
+
+              firm prior-length, all-lengths.get(subtract(all-lengths.length, 1))
+              firm repeat-count, add(read-lsb-bits(cursor, 2), 3)
+              flex step, 0
+
+              walk case, is-below(step, repeat-count)
+                all-lengths.push(prior-length)
+                save step, add(step, 1)
+            case is-equal(code, 17)
+              firm repeat-count, add(read-lsb-bits(cursor, 3), 3)
+              flex step, 0
+
+              walk case, is-below(step, repeat-count)
+                all-lengths.push(0)
+                save step, add(step, 1)
+            miss
+              firm repeat-count, add(read-lsb-bits(cursor, 7), 11)
+              flex step, 0
+
+              walk case, is-below(step, repeat-count)
+                all-lengths.push(0)
+                save step, add(step, 1)
+
+        flex literal-lengths, make list
+        flex literal-index, 0
+
+        walk case, is-below(literal-index, literal-count)
+          literal-lengths.push(all-lengths.get(literal-index))
+          save literal-index, add(literal-index, 1)
+
+        flex distance-lengths, make list
+        flex distance-index, 0
+
+        walk case, is-below(distance-index, distance-count)
+          distance-lengths.push all-lengths.get(add(literal-count, distance-index))
+          save distance-index, add(distance-index, 1)
+
+        firm block-result
+          inflate-huffman-block
+            bind cursor, cursor
+            bind literal-decoder
+              build-huffman-decoder(literal-lengths, literal-count)
+            bind distance-decoder
+              build-huffman-decoder(distance-lengths, distance-count)
+            bind output, output
+
+        sift block-result
+          case error
+            take value, name reason
+            back make error, bind value, reason
+          case okay
+            true
+      miss
+        back make error, bind value, 'reserved DEFLATE block type 3'
+
+  case has-zlib-header
+    firm checksum-ok
+      verify-zlib-adler32
+        bind input, input
+        bind cursor, cursor
+        bind output, output
+
+    case not(checksum-ok)
+      back make error, bind value, 'corrupt zlib Adler-32 checksum'
+
+  back make okay, bind value, from-byte-list(output)
+
+# Encode bytes as a genuine RFC 1950 zlib stream using
+# deterministic LZ77 + fixed-Huffman DEFLATE compression
+# (`@fate/base/gzip/deflate-fixed-bytes`) plus exact big-endian
+# Adler-32 checksum.
+task flate-encode, mark roam
+  take input, like bytes
+  like bytes
+
+  firm total, bytes-length(input)
+  firm compressed, deflate-fixed-bytes(input)
+  flex builder, make-byte-builder()
+
+  builder.reserve(add(bytes-length(compressed), 6))
+
+  # Standard zlib header (CM=8 DEFLATE, CINFO=7 32KiB window,
+  # FCHECK=28 -> 0x78 0x9C)
+  builder.append-byte(120)
+  builder.append-byte(156)
+  builder.append(compressed)
+
+  # Adler-32 checksum (big-endian)
+  flex sum-a, 1
+  flex sum-b, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    save sum-a, modulo(add(sum-a, byte-at-or(input, index, 0)), 65521)
+    save sum-b, modulo(add(sum-b, sum-a), 65521)
+    save index, add(index, 1)
+
+  builder.append-byte(bitwise-and(unsigned-shift-right(sum-b, 8), 255))
+  builder.append-byte(bitwise-and(sum-b, 255))
+  builder.append-byte(bitwise-and(unsigned-shift-right(sum-a, 8), 255))
+  builder.append-byte(bitwise-and(sum-a, 255))
+
+  back builder.finish()
+
+# ---- TIFF Predictor 2 and PNG Predictors 10-15 (ISO 32000-2 §7.4.4.4) ----
+
+task paeth-predictor, mark private
+  take left, like number
+  take above, like number
+  take upper-left, like number
+  like number
+
+  firm estimate, subtract(add(left, above), upper-left)
+  flex distance-left, subtract(estimate, left)
+
+  case is-below(distance-left, 0)
+    save distance-left, subtract(0, distance-left)
+
+  flex distance-above, subtract(estimate, above)
+
+  case is-below(distance-above, 0)
+    save distance-above, subtract(0, distance-above)
+
+  flex distance-upper-left, subtract(estimate, upper-left)
+
+  case is-below(distance-upper-left, 0)
+    save distance-upper-left, subtract(0, distance-upper-left)
+
+  fork
+    case
+      and
+        is-maximum(distance-left, distance-above)
+        is-maximum(distance-left, distance-upper-left)
+
+      back left
+    case is-maximum(distance-above, distance-upper-left)
+      back above
+
+  back upper-left
+
+task unfilter-png-byte, mark private
+  take filter-type, like number
+  take raw-octet, like number
+  take left-octet, like number
+  take above-octet, like number
+  take upper-left-octet, like number
+  like result
+    like number
+    like text
+
+  sift filter-type
+    case 0
+      back make okay, bind value, raw-octet
+    case 1
+      back make okay, bind value, bitwise-and(add(raw-octet, left-octet), 255)
+    case 2
+      back make okay, bind value, bitwise-and(add(raw-octet, above-octet), 255)
+    case 3
+      firm average, divide(add(left-octet, above-octet), 2)
+      back make okay, bind value, bitwise-and(add(raw-octet, average), 255)
+
+    case 4
+      firm paeth
+        paeth-predictor
+          bind left, left-octet
+          bind above, above-octet
+          bind upper-left, upper-left-octet
+
+      back make okay, bind value, bitwise-and(add(raw-octet, paeth), 255)
+
+    miss back make error, bind value, 'unsupported PNG filter type {filter-type}'
+
+task filter-png-byte, mark private
+  take filter-type, like number
+  take value, like number
+  take left-octet, like number
+  take above-octet, like number
+  take upper-left-octet, like number
+  like number
+
+  sift filter-type
+    case 0
+      back value
+    case 1
+      back bitwise-and(subtract(value, left-octet), 255)
+    case 2
+      back bitwise-and(subtract(value, above-octet), 255)
+    case 3
+      firm average, divide(add(left-octet, above-octet), 2)
+      back bitwise-and(subtract(value, average), 255)
+
+    miss
+      firm paeth
+        paeth-predictor
+          bind left, left-octet
+          bind above, above-octet
+          bind upper-left, upper-left-octet
+
+      back bitwise-and(subtract(value, paeth), 255)
+
+task pixel-neighbor-or-zero, mark private
+  take row, like list, like number
+  take index, like number
+  like number
+
+  case is-minimum(index, 0)
+    back row.get(index)
+
+  back 0
+
+task decode-png-scanline, mark private
+  take input, like bytes
+  take row-start, like number
+  take row-bytes, like number
+  take total, like number
+  take bytes-per-pixel, like number
+  take previous-row, like list, like number
+  take output, like list, like number
+  like result
+    like list, like number
+    like text
+
+  firm filter-type, byte-at-or(input, row-start, 0)
+
+  flex current-row, make list
+  flex column-index, 0
+
+  walk case
+    and
+      is-below(column-index, row-bytes)
+      is-below(add(add(row-start, 1), column-index), total)
+
+    firm raw-octet, byte-at-or(input, add(add(row-start, 1), column-index), 0)
+    firm left-index, subtract(column-index, bytes-per-pixel)
+    firm decoded-result
+      unfilter-png-byte
+        bind filter-type, filter-type
+        bind raw-octet, raw-octet
+        bind left-octet, pixel-neighbor-or-zero(current-row, left-index)
+        bind above-octet, previous-row.get(column-index)
+        bind upper-left-octet, pixel-neighbor-or-zero(previous-row, left-index)
+    sift decoded-result
+      case error
+        take value, name reason
+        back make error, bind value, reason
+      case okay
+        take value, name decoded
+        current-row.push(decoded)
+        output.push(decoded)
+    save column-index, add(column-index, 1)
+
+  back make okay, bind value, current-row
+
+task encode-png-scanline, mark private
+  take input, like bytes
+  take row-start, like number
+  take row-bytes, like number
+  take total, like number
+  take bytes-per-pixel, like number
+  take filter-type, like number
+  take previous-row, like list, like number
+  take output, like list, like number
+  like list, like number
+
+  output.push(filter-type)
+
+  flex current-row, make list
+  flex column-index, 0
+
+  walk case
+    and
+      is-below(column-index, row-bytes)
+      is-below(add(row-start, column-index), total)
+
+    firm value, byte-at-or(input, add(row-start, column-index), 0)
+    flex left-octet, 0
+    flex upper-left-octet, 0
+    firm above-octet, previous-row.get(column-index)
+    case is-minimum(column-index, bytes-per-pixel)
+      save left-octet, current-row.get(subtract(column-index, bytes-per-pixel))
+      save upper-left-octet
+        previous-row.get(subtract(column-index, bytes-per-pixel))
+    firm encoded
+      filter-png-byte
+        bind filter-type, filter-type
+        bind value, value
+        bind left-octet, left-octet
+        bind above-octet, above-octet
+        bind upper-left-octet, upper-left-octet
+    current-row.push(value)
+    output.push(encoded)
+    save column-index, add(column-index, 1)
+
+  back current-row
+
+task apply-predictor-decode, mark roam
+  take input, like bytes
+  take predictor, like number
+  take columns, like number
+  take colors, like number
+    fall 1
+  take bits-per-component, like number
+    fall 8
+  like result
+    like bytes
+    like text
+
+  case is-maximum(predictor, 1)
+    back make okay, bind value, input
+
+  case
+    or
+      is-maximum(columns, 0)
+      or(is-maximum(colors, 0), is-maximum(bits-per-component, 0))
+
+    back
+      make error
+        bind value
+          'PDF predictor requires positive columns, colors, and bits-per-component'
+
+  firm total, bytes-length(input)
+  firm bits-per-pixel, multiply(colors, bits-per-component)
+  firm bytes-per-pixel, divide(add(bits-per-pixel, 7), 8)
+  firm row-bytes, divide(add(multiply(columns, bits-per-pixel), 7), 8)
+
+  case is-maximum(row-bytes, 0)
+    back make okay, bind value, input
+
+  # TIFF Predictor 2 (horizontal differencing, 8-bit components)
+  case is-equal(predictor, 2)
+    flex output, make list
+    flex row-start, 0
+
+    walk case, is-below(row-start, total)
+      flex column-index, 0
+      walk case
+        and
+          is-below(column-index, row-bytes)
+          is-below(add(row-start, column-index), total)
+
+        firm raw-octet, byte-at-or(input, add(row-start, column-index), 0)
+        flex left-octet, 0
+        case is-minimum(column-index, bytes-per-pixel)
+          save left-octet, output.get(subtract(output.length, bytes-per-pixel))
+        output.push(bitwise-and(add(raw-octet, left-octet), 255))
+        save column-index, add(column-index, 1)
+      save row-start, add(row-start, row-bytes)
+
+    back make okay, bind value, from-byte-list(output)
+
+  # PNG Predictors 10..15 (1 filter byte + `row-bytes` data per
+  # scanline)
+  case
+    and
+      is-minimum(predictor, 10)
+      is-maximum(predictor, 15)
+
+    firm stride, add(row-bytes, 1)
+    flex output, make list
+    flex previous-row, make list
+    flex zero-index, 0
+
+    walk case, is-below(zero-index, row-bytes)
+      previous-row.push(0)
+      save zero-index, add(zero-index, 1)
+
+    flex row-start, 0
+
+    walk case, is-below(row-start, total)
+      firm row-result
+        decode-png-scanline
+          bind input, input
+          bind row-start, row-start
+          bind row-bytes, row-bytes
+          bind total, total
+          bind bytes-per-pixel, bytes-per-pixel
+          bind previous-row, previous-row
+          bind output, output
+      sift row-result
+        case error
+          take value, name reason
+          back make error, bind value, reason
+        case okay
+          take value, name next-row
+          save previous-row, next-row
+      save row-start, add(row-start, stride)
+
+    back make okay, bind value, from-byte-list(output)
+
+  back make error, bind value, 'unsupported PDF predictor {predictor}'
+
+task apply-predictor-encode, mark roam
+  take input, like bytes
+  take predictor, like number
+  take columns, like number
+  take colors, like number
+    fall 1
+  take bits-per-component, like number
+    fall 8
+  like result
+    like bytes
+    like text
+
+  case is-maximum(predictor, 1)
+    back make okay, bind value, input
+
+  case
+    or
+      is-maximum(columns, 0)
+      or(is-maximum(colors, 0), is-maximum(bits-per-component, 0))
+
+    back
+      make error
+        bind value
+          'PDF predictor requires positive columns, colors, and bits-per-component'
+
+  firm total, bytes-length(input)
+  firm bits-per-pixel, multiply(colors, bits-per-component)
+  firm bytes-per-pixel, divide(add(bits-per-pixel, 7), 8)
+  firm row-bytes, divide(add(multiply(columns, bits-per-pixel), 7), 8)
+
+  case is-equal(predictor, 2)
+    flex output, make list
+    flex row-start, 0
+
+    walk case, is-below(row-start, total)
+      flex column-index, 0
+      walk case
+        and
+          is-below(column-index, row-bytes)
+          is-below(add(row-start, column-index), total)
+
+        firm value, byte-at-or(input, add(row-start, column-index), 0)
+        flex left-octet, 0
+        case is-minimum(column-index, bytes-per-pixel)
+          save left-octet
+            byte-at-or input
+              subtract(add(row-start, column-index), bytes-per-pixel)
+              0
+        output.push(bitwise-and(subtract(value, left-octet), 255))
+        save column-index, add(column-index, 1)
+      save row-start, add(row-start, row-bytes)
+
+    back make okay, bind value, from-byte-list(output)
+
+  case
+    and
+      is-minimum(predictor, 10)
+      is-maximum(predictor, 15)
+
+    flex filter-type, subtract(predictor, 10)
+
+    case is-equal(predictor, 15)
+      save filter-type, 4
+
+    flex output, make list
+    flex previous-row, make list
+    flex zero-index, 0
+
+    walk case, is-below(zero-index, row-bytes)
+      previous-row.push(0)
+      save zero-index, add(zero-index, 1)
+
+    flex row-start, 0
+
+    walk case, is-below(row-start, total)
+      save previous-row
+        encode-png-scanline
+          bind input, input
+          bind row-start, row-start
+          bind row-bytes, row-bytes
+          bind total, total
+          bind bytes-per-pixel, bytes-per-pixel
+          bind filter-type, filter-type
+          bind previous-row, previous-row
+          bind output, output
+      save row-start, add(row-start, row-bytes)
+
+    back make okay, bind value, from-byte-list(output)
+
+  back make error, bind value, 'unsupported PDF predictor {predictor}'
+
+# ---- Multi-filter pipeline dispatcher ----
+
+task apply-single-filter, mark roam
+  take input, like bytes
+  take specification, like pdf-filter-specification
+  like result
+    like bytes
+    like text
+
+  firm name, specification.filter-name
+
+  sift name
+    case 'ASCIIHexDecode'
+      back ascii-hex-decode(input)
+    case 'AHx'
+      back ascii-hex-decode(input)
+    case 'ASCII85Decode'
+      back ascii85-decode(input)
+    case 'A85'
+      back ascii85-decode(input)
+    case 'RunLengthDecode'
+      back run-length-decode(input)
+    case 'RL'
+      back run-length-decode(input)
+
+    case 'LZWDecode'
+      firm decoded, lzw-decode(input, specification.early-change)
+
+      sift decoded
+        case okay
+          take value, name raw-bytes
+          back
+            apply-predictor-decode
+              bind input, raw-bytes
+              bind predictor, specification.predictor
+              bind columns, specification.columns
+              bind colors, specification.colors
+              bind bits-per-component, specification.bits-per-component
+
+        case error
+          take value, name reason
+          back make error, bind value, reason
+
+    case 'LZW'
+      firm decoded, lzw-decode(input, specification.early-change)
+
+      sift decoded
+        case okay
+          take value, name raw-bytes
+          back
+            apply-predictor-decode
+              bind input, raw-bytes
+              bind predictor, specification.predictor
+              bind columns, specification.columns
+              bind colors, specification.colors
+              bind bits-per-component, specification.bits-per-component
+
+        case error
+          take value, name reason
+          back make error, bind value, reason
+
+    case 'FlateDecode'
+      firm decoded, flate-decode(input)
+
+      sift decoded
+        case okay
+          take value, name raw-bytes
+          back
+            apply-predictor-decode
+              bind input, raw-bytes
+              bind predictor, specification.predictor
+              bind columns, specification.columns
+              bind colors, specification.colors
+              bind bits-per-component, specification.bits-per-component
+
+        case error
+          take value, name reason
+          back make error, bind value, reason
+
+    case 'Fl'
+      firm decoded, flate-decode(input)
+
+      sift decoded
+        case okay
+          take value, name raw-bytes
+          back
+            apply-predictor-decode
+              bind input, raw-bytes
+              bind predictor, specification.predictor
+              bind columns, specification.columns
+              bind colors, specification.colors
+              bind bits-per-component, specification.bits-per-component
+
+        case error
+          take value, name reason
+          back make error, bind value, reason
+
+    miss back make error, bind value, 'unsupported PDF stream filter {name}'
+
+task decode-stream-pipeline, mark roam
+  take input, like bytes
+  take filters, like list, like pdf-filter-specification
+  like result
+    like bytes
+    like text
+
+  flex current, input
+
+  walk filters
+    take specification
+    firm step-result, apply-single-filter(current, specification)
+
+    sift step-result
+      case okay
+        take value, name next-bytes
+        save current, next-bytes
+      case error
+        take value, name reason
+        back make error, bind value, reason
+
+  back make okay, bind value, current
+
+# ---- Formal Verification Contracts and Theorems ----
+
+# Certified PDF 2.0 stream predictor bounds ensuring positive
+# sample geometry (`columns >= 1`, `colors >= 1`,
+# `bits-per-component >= 1`) so every scanline advances strictly.
+form pdf-predictor-parameters
+  link predictor, like number
+  link columns, like number
+  link colors, like number
+  link bits-per-component, like number
+  hold is-minimum predictor, 1
+  hold is-above columns, 0
+  hold is-above colors, 0
+  hold is-above bits-per-component, 0
+
+# Compute bytes-per-pixel `ceil((colors * bpc) / 8)` for positive
+# sample geometry.
+task predictor-bytes-per-pixel
+  take colors, like number
+  take bits-per-component, like number
+  have is-above(colors, 0)
+  have is-above(bits-per-component, 0)
+  must is-above(back, 0)
+  like number
+
+  firm bits-per-pixel, multiply(colors, bits-per-component)
+  firm raw-bytes, divide(add(bits-per-pixel, 7), 8)
+
+  case is-below(raw-bytes, 1)
+    back 1
+
+  back raw-bytes
+
+# Compute scanline byte width `ceil((columns * colors * bpc) / 8)`
+# for positive sample geometry.
+task predictor-row-bytes
+  take columns, like number
+  take colors, like number
+  take bits-per-component, like number
+  have is-above(columns, 0)
+  have is-above(colors, 0)
+  have is-above(bits-per-component, 0)
+  must is-above(back, 0)
+  like number
+
+  firm bits-per-pixel, multiply(colors, bits-per-component)
+  firm raw-bytes, divide(add(multiply(columns, bits-per-pixel), 7), 8)
+
+  case is-below(raw-bytes, 1)
+    back 1
+
+  back raw-bytes
+
+# Theorem: PNG predictor scanline stride (`row-bytes + 1` for the
+# leading filter-type byte) always strictly exceeds `row-bytes`.
+rule pdf-predictor-png-stride-exceeds-row
+  seat row-bytes, like integer
+  have positive-row, is-above row-bytes, 0
+  show hold, is-above add(row-bytes, 1), row-bytes
+
+# Theorem: ASCIIHex encoding expands `n` raw bytes to `2 * n + 1`
+# bytes (two hex digits per byte plus trailing `>` EOD marker).
+rule pdf-ascii-hex-encoded-length-bound
+  seat raw-bytes, like integer
+  have non-negative, is-minimum raw-bytes, 0
+  show hold, is-minimum add(multiply(2, raw-bytes), 1), 1
+
+# Theorem: RFC 1950 zlib stream envelope (2-byte header + deflate
+# payload + 4-byte Adler-32 trailer) is always at least 6 bytes.
+rule pdf-flate-zlib-envelope-minimum
+  seat deflate-bytes, like integer
+  have non-negative, is-minimum deflate-bytes, 0
+  show hold, is-minimum add(add(2, deflate-bytes), 4), 6

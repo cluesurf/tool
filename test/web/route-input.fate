@@ -1,0 +1,154 @@
+# Verification suite for `@tool/web/route/input`:
+# strict JSON vs lenient query coercion, multi-value query params, and standardized
+# 400/413/415/422 machine-readable HTTP validation error envelopes.
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find none
+  find some
+
+load @fate/base/text
+  find contains
+
+load @tool/network/http/http
+  find request
+
+load @tool/web/route/input
+  find is-input-valid
+  find make-input-error-response
+  find make-input-validation
+  find optional-json-text-field
+  find parse-json-body-checked
+  find parse-query-values
+  find read-boolean-input
+  find read-list-text-query
+  find read-natural-input
+  find require-json-boolean-field
+  find require-json-number-field
+  find require-json-text-field
+  find require-text-input
+
+task make-json-request, mark private
+  take path, like text
+  take body, like text
+  take content-type, like text
+    fall 'application/json'
+  like request
+
+  flex headers, like hash text text
+    make hash
+
+  headers.set('content-type', content-type)
+  back
+    make request
+      bind method, 'POST'
+      bind path
+      bind body
+      bind headers
+
+test 'query extraction coerces natural, boolean, and repeated list values leniently and returns 400 on bad text'
+  firm query, parse-query-values('/requirements?name=hello&limit=10&active=false&tag=one&tag=two')
+  firm validation, make-input-validation()
+  firm name
+    require-text-input
+      bind validation
+      bind source, 'query'
+      bind values, query.single
+      bind field-name, 'name'
+  firm limit
+    read-natural-input
+      bind validation
+      bind source, 'query'
+      bind values, query.single
+      bind field-name, 'limit'
+  firm active
+    read-boolean-input
+      bind validation
+      bind source, 'query'
+      bind values, query.single
+      bind field-name, 'active'
+  firm tags, read-list-text-query(query, 'tag')
+
+  want is-input-valid(validation)
+  want is-equal(name, 'hello')
+  want is-equal(limit, 10)
+  want not(active)
+  want is-equal(tags.length, 2)
+
+  firm bad-query, parse-query-values('/requirements?limit=abc')
+  firm bad-validation, make-input-validation()
+
+  read-natural-input
+    bind validation, bad-validation
+    bind source, 'query'
+    bind values, bad-query.single
+    bind field-name, 'limit'
+
+  want not(is-input-valid(bad-validation))
+
+  firm error-response, make-input-error-response(bad-validation)
+
+  want is-equal(error-response.status, 400)
+  want contains(error-response.body, 'invalid-input')
+  want contains(error-response.body, 'query')
+  want contains(error-response.body, 'limit')
+
+test 'strict JSON body validation rejects stringified numbers with 422, malformed JSON with 400, wrong type with 415, oversized with 413'
+  firm strict-req, make-json-request('/items', '{"title":"Example","count":"42","active":true}')
+  firm strict-val, make-input-validation()
+
+  sift parse-json-body-checked(strict-val, strict-req)
+    case some
+      take object
+      firm title
+        require-json-text-field
+          bind validation, strict-val
+          bind object
+          bind field-name, 'title'
+
+      want is-equal(title, 'Example')
+      require-json-number-field
+        bind validation, strict-val
+        bind object
+        bind field-name, 'count'
+      require-json-boolean-field
+        bind validation, strict-val
+        bind object
+        bind field-name, 'active'
+      optional-json-text-field
+        bind validation, strict-val
+        bind object
+        bind field-name, 'description'
+    case none
+      halt 'expected parsed JSON object for strict type test'
+
+  want not(is-input-valid(strict-val))
+
+  firm strict-resp, make-input-error-response(strict-val)
+
+  want is-equal(strict-resp.status, 422)
+
+  firm bad-json-req, make-json-request('/items', '{not-json')
+  firm bad-json-val, make-input-validation()
+
+  parse-json-body-checked(bad-json-val, bad-json-req)
+  want is-equal(make-input-error-response(bad-json-val).status, 400)
+
+  firm wrong-ct-req
+    make-json-request
+      bind path, '/items'
+      bind body, '{"title":"Example"}'
+      bind content-type, 'text/plain'
+  firm wrong-ct-val, make-input-validation()
+
+  parse-json-body-checked(wrong-ct-val, wrong-ct-req)
+  want is-equal(make-input-error-response(wrong-ct-val).status, 415)
+
+  firm huge-val, make-input-validation()
+
+  parse-json-body-checked
+    bind validation, huge-val
+    bind incoming, strict-req
+    bind maximum-bytes, 5
+  want is-equal(make-input-error-response(huge-val).status, 413)

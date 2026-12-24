@@ -1,0 +1,138 @@
+# End-to-end verification of real distilled Mount Shasta scientific models
+# (`shasta-flora`, `shasta-optics`), content-addressed manifest (`shasta-manifest`),
+# canonical `term/slab` + `term/rack` compilation, and 4-tier `@tool/storage/land-resolver`.
+load @fate/base/bytes
+  find length, name bytes-length
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find starts-with
+
+load ../../deck/data/code/format/rack
+  find decode-rack
+
+load ../../deck/earth/code/table
+  find decode-mineral-spectra-slab
+  find decode-species-traits-slab
+  find encode-planetary-reference-rack
+  find lookup-planetary-reference-table
+
+load ../../deck/earth/code/species/shasta-flora
+  find build-shasta-botany-table
+  find build-shasta-species-profiles
+  find measured-conifer-bark-ratio
+
+load ../../deck/earth/code/material/shasta-optics
+  find build-shasta-lithology-mechanics
+  find build-shasta-spectral-table
+  find build-shasta-water-absorption-table
+  find microct-rock-mean-sphericity
+  find microct-rock-ratio-b-over-a
+  find microct-rock-ratio-c-over-a
+  find microct-rock-sample-count
+
+load ../../deck/earth/code/world/shasta-manifest
+  find build-shasta-world-pack-manifest
+  find shasta-anchor-latitude-degrees
+  find shasta-anchor-longitude-degrees
+  find shasta-summit-elevation-meters
+
+load ../../deck/storage/code/land-resolver
+  find build-land-resolution-plan
+  find make-default-land-resolver-configuration
+  find make-land-range-fetch-request
+  find validate-land-pack-entry
+  find verify-land-response-etag
+
+test 'Distilled Mount Shasta GWDD v2.2 flora and USGS v7 spectra compile losslessly into term/slab + term/rack'
+  firm flora, build-shasta-botany-table()
+  firm profiles, build-shasta-species-profiles()
+  firm spectra, build-shasta-spectral-table()
+  firm mechanics, build-shasta-lithology-mechanics()
+  firm water-bands, build-shasta-water-absorption-table()
+
+  want is-equal(flora.length, 13)
+  want is-equal(profiles.length, 13)
+  want is-equal(spectra.length, 16)
+  want is-equal(mechanics.length, 8)
+  want is-equal(water-bands.length, 7)
+
+  # Measured micro-CT rock fragment statistics (all 868 real fragments)
+  want is-equal(microct-rock-sample-count, 868)
+  want is-above(microct-rock-ratio-b-over-a, 0.5)
+  want is-below(microct-rock-ratio-c-over-a, microct-rock-ratio-b-over-a)
+  want is-above(microct-rock-mean-sphericity, 0.5)
+  want is-above(measured-conifer-bark-ratio, 0.01)
+
+  # Pure water Pope & Fry (1997) absorption increases monotonically from blue to red
+  want is-below(water-bands.get(1).absorption-per-meter, water-bands.get(6).absorption-per-meter)
+
+  # Compile real Shasta flora + USGS v7 spectra into one canonical `term/rack` of `term/slab` tables
+  firm ref-rack, encode-planetary-reference-rack(flora, spectra)
+  want ref-rack.valid
+  want is-above(bytes-length(ref-rack.data), 256)
+
+  firm opened, decode-rack(ref-rack.data)
+  want opened.valid
+  firm flora-slab, lookup-planetary-reference-table(opened.document, 'earth/botany/species-traits')
+  want is-above(bytes-length(flora-slab), 64)
+  firm decoded-flora, decode-species-traits-slab(flora-slab)
+  want decoded-flora.valid
+  want is-equal(decoded-flora.records.length, 13)
+  want is-equal(decoded-flora.records.get(1).scientific-name, 'Pinus ponderosa')
+  want is-equal(decoded-flora.records.get(1).biome-code, 12)
+  want is-above(decoded-flora.records.get(1).wood-density-kilograms-per-cubic-meter, 350.0)
+
+  firm spectra-slab, lookup-planetary-reference-table(opened.document, 'earth/geology/mineral-spectra')
+  want is-above(bytes-length(spectra-slab), 64)
+  firm decoded-spectra, decode-mineral-spectra-slab(spectra-slab)
+  want decoded-spectra.valid
+  want is-equal(decoded-spectra.records.length, 16)
+  want is-equal(decoded-spectra.records.get(0).mineral-name, 'shasta-hornblende-andesite')
+  want is-above(decoded-spectra.records.get(7).reflectance-550-nanometers, 0.7)
+
+test 'Mount Shasta world manifest resolves cleanly through 4-tier local -> NAS -> R2 land.term.surf -> Hugging Face chain'
+  want is-above(shasta-summit-elevation-meters, 4300.0)
+  want is-above(shasta-anchor-latitude-degrees, 41.0)
+  want is-below(shasta-anchor-longitude-degrees, -122.0)
+
+  firm entries, build-shasta-world-pack-manifest()
+  want is-equal(entries.length, 4)
+
+  firm dev-config, make-default-land-resolver-configuration(true)
+  firm prod-config, make-default-land-resolver-configuration(false)
+
+  firm dem-entry, entries.get(0)
+  want validate-land-pack-entry(dem-entry)
+
+  # Dev configuration resolves all 4 tiers in exact priority order
+  firm dev-plan, build-land-resolution-plan(dev-config, dem-entry)
+  want dev-plan.valid
+  want is-equal(dev-plan.candidates.length, 4)
+  want is-equal(dev-plan.candidates.get(0).tier-label, 'local-cache')
+  want starts-with(dev-plan.candidates.get(0).location, '.base/land/')
+  want is-equal(dev-plan.candidates.get(1).tier-label, 'nas-override')
+  want starts-with(dev-plan.candidates.get(1).location, '/Volumes/Data/datasets/baked-worlds/shasta/')
+  want is-equal(dev-plan.candidates.get(2).tier-label, 'r2-cdn')
+  want starts-with(dev-plan.candidates.get(2).location, 'https://land.term.surf/land/cluesurf/shasta/1.0.0/')
+  want dev-plan.candidates.get(2).supports-http-range
+  want is-equal(dev-plan.candidates.get(3).tier-label, 'huggingface-mirror')
+  want starts-with(dev-plan.candidates.get(3).location, 'https://huggingface.co/datasets/cluesurf/shasta/resolve/main/1.0.0/')
+  want dev-plan.candidates.get(3).supports-http-range
+
+  # Production configuration omits NAS dev override (3 tiers: local -> R2 -> Hugging Face)
+  firm prod-plan, build-land-resolution-plan(prod-config, dem-entry)
+  want prod-plan.valid
+  want is-equal(prod-plan.candidates.length, 3)
+  want is-equal(prod-plan.candidates.get(1).tier-label, 'r2-cdn')
+  want is-equal(prod-plan.candidates.get(2).tier-label, 'huggingface-mirror')
+
+  # HTTP Range request & fail-closed RFC 9110 strong ETag verification
+  firm r2-req, make-land-range-fetch-request(dev-plan.candidates.get(2), 0, 65536)
+  want is-equal(r2-req.range-header, 'bytes=0-65535')
+  want is-equal(r2-req.if-match-header, dem-entry.entity-tag)
+  want verify-land-response-etag(dem-entry.entity-tag, dem-entry.entity-tag)
+  want not(verify-land-response-etag(dem-entry.entity-tag, '"stale-etag-0000"'))
+  want not(verify-land-response-etag(dem-entry.entity-tag, 'W/"weak-etag"'))

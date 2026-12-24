@@ -1,0 +1,336 @@
+# Upstream circuit breaker (`closed` / `open` / `half-open`) for `@tool/network/http`.
+#
+# Protects backends from cascading upstream outages with configurable
+# failure threshold, cooldown window, half-open probe concurrency cap,
+# and explicit monotonic clock inputs for deterministic testing.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find encode
+
+load @tool/network/http/http
+  find response
+
+# State machine phase of a circuit breaker.
+form circuit-phase
+  case circuit-closed
+  case circuit-open
+  case circuit-half-open
+
+# Immutable threshold and cooldown configuration for a circuit breaker.
+form circuit-breaker-options
+  link failure-threshold, like number
+    fall 5
+  link success-threshold, like number
+    fall 2
+  link cooldown-milliseconds, like number
+    fall 30000
+  link maximum-half-open-probes, like number
+    fall 1
+
+# Decision returned by `circuit-allow` before calling an upstream dependency.
+form circuit-decision
+  link allowed, like boolean
+  link phase, like circuit-phase
+  link retry-after-milliseconds, like number
+  link reason, like text
+
+# Read-only point-in-time snapshot of circuit breaker counters and state.
+form circuit-snapshot
+  link name, like text
+  link phase, like circuit-phase
+  link consecutive-failures, like number
+  link consecutive-successes, like number
+  link active-probes, like number
+  link opened-at-milliseconds, like number
+  link total-opened-count, like number
+  link total-rejected-count, like number
+
+# Machine-readable JSON body emitted when a breaker short-circuits an HTTP call.
+form circuit-rejected-body
+  link code, like text
+  link upstream, like text
+  link message, like text
+  link retry-after-seconds, like number
+
+# Mutable shared circuit breaker guarding one named upstream dependency.
+form circuit-breaker, mark shared
+  link name, like text
+  link options, like circuit-breaker-options
+  link phase, like circuit-phase
+  link consecutive-failures, like number
+  link consecutive-successes, like number
+  link active-probes, like number
+  link opened-at-milliseconds, like number
+  link total-opened-count, like number
+  link total-rejected-count, like number
+
+# Return default production circuit breaker options (5 failures, 2 probe
+# successes, 30 second cooldown, 1 concurrent half-open probe).
+task default-circuit-breaker-options
+  like circuit-breaker-options
+
+  back
+    make circuit-breaker-options
+      bind failure-threshold, 5
+      bind success-threshold, 2
+      bind cooldown-milliseconds, 30000
+      bind maximum-half-open-probes, 1
+
+# Clamp a positive integer option to at least 1.
+task clamp-positive-floor, mark private
+  take value, like number
+  take fallback, like number
+  like number
+
+  case is-below(value, 1)
+    back fallback
+
+  back value
+
+# Create a new closed `circuit-breaker` for `name`.
+task make-circuit-breaker
+  take name, like text
+  take options, like circuit-breaker-options
+    fall default-circuit-breaker-options()
+  like circuit-breaker
+
+  firm normalized-options
+    make circuit-breaker-options
+      bind failure-threshold, clamp-positive-floor(options.failure-threshold, 5)
+      bind success-threshold, clamp-positive-floor(options.success-threshold, 2)
+      bind cooldown-milliseconds, clamp-positive-floor(options.cooldown-milliseconds, 30000)
+      bind maximum-half-open-probes, clamp-positive-floor(options.maximum-half-open-probes, 1)
+
+  back
+    make circuit-breaker
+      bind name
+      bind options, normalized-options
+      bind phase, make circuit-closed
+      bind consecutive-failures, 0
+      bind consecutive-successes, 0
+      bind active-probes, 0
+      bind opened-at-milliseconds, 0
+      bind total-opened-count, 0
+      bind total-rejected-count, 0
+
+# Return the canonical lowercase phase label (`closed`, `open`, or `half-open`).
+task circuit-phase-name
+  take phase, like circuit-phase
+  like text
+
+  sift phase
+    case circuit-closed
+      back 'closed'
+    case circuit-open
+      back 'open'
+    case circuit-half-open
+      back 'half-open'
+
+# Compute remaining open cooldown milliseconds at `now-milliseconds`.
+task remaining-cooldown-milliseconds, mark private
+  take breaker, like circuit-breaker
+  take now-milliseconds, like number
+  like number
+
+  firm elapsed, subtract(now-milliseconds, breaker.opened-at-milliseconds)
+  firm remaining, subtract(breaker.options.cooldown-milliseconds, elapsed)
+
+  case is-below(remaining, 0)
+    back 0
+
+  back remaining
+
+# Evaluate whether an upstream call may proceed at `now-milliseconds`.
+#
+# Transitions `open -> half-open` once cooldown has elapsed and enforces
+# `maximum-half-open-probes` concurrency during recovery probing.
+task circuit-allow
+  take breaker, like circuit-breaker
+  take now-milliseconds, like number
+  like circuit-decision
+
+  sift breaker.phase
+    case circuit-closed
+      back
+        make circuit-decision
+          bind allowed, true
+          bind phase, make circuit-closed
+          bind retry-after-milliseconds, 0
+          bind reason, 'closed'
+
+    case circuit-open
+      firm remaining, remaining-cooldown-milliseconds(breaker, now-milliseconds)
+
+      case is-above(remaining, 0)
+        save breaker.total-rejected-count, add(breaker.total-rejected-count, 1)
+        back
+          make circuit-decision
+            bind allowed, false
+            bind phase, make circuit-open
+            bind retry-after-milliseconds, remaining
+            bind reason, 'circuit-open'
+
+      save breaker.phase, make circuit-half-open
+      save breaker.consecutive-successes, 0
+      save breaker.active-probes, 1
+      back
+        make circuit-decision
+          bind allowed, true
+          bind phase, make circuit-half-open
+          bind retry-after-milliseconds, 0
+          bind reason, 'half-open-probe'
+
+    case circuit-half-open
+      case is-below(breaker.active-probes, breaker.options.maximum-half-open-probes)
+        save breaker.active-probes, add(breaker.active-probes, 1)
+        back
+          make circuit-decision
+            bind allowed, true
+            bind phase, make circuit-half-open
+            bind retry-after-milliseconds, 0
+            bind reason, 'half-open-probe'
+
+      save breaker.total-rejected-count, add(breaker.total-rejected-count, 1)
+      back
+        make circuit-decision
+          bind allowed, false
+          bind phase, make circuit-half-open
+          bind retry-after-milliseconds, breaker.options.cooldown-milliseconds
+          bind reason, 'half-open-probe-limit'
+
+# Record a successful upstream call at `now-milliseconds`.
+#
+# Resets consecutive failures in `closed`, and promotes `half-open -> closed`
+# once `success-threshold` probes succeed.
+task circuit-record-success
+  take breaker, like circuit-breaker
+  take now-milliseconds, like number
+
+  sift breaker.phase
+    case circuit-closed
+      save breaker.consecutive-failures, 0
+
+    case circuit-half-open
+      case is-above(breaker.active-probes, 0)
+        save breaker.active-probes, subtract(breaker.active-probes, 1)
+
+      save breaker.consecutive-successes, add(breaker.consecutive-successes, 1)
+
+      case is-minimum(breaker.consecutive-successes, breaker.options.success-threshold)
+        save breaker.phase, make circuit-closed
+        save breaker.consecutive-failures, 0
+        save breaker.consecutive-successes, 0
+        save breaker.active-probes, 0
+        save breaker.opened-at-milliseconds, 0
+
+    case circuit-open
+      case is-equal(remaining-cooldown-milliseconds(breaker, now-milliseconds), 0)
+        save breaker.phase, make circuit-closed
+        save breaker.consecutive-failures, 0
+        save breaker.consecutive-successes, 0
+        save breaker.active-probes, 0
+
+# Record a failed upstream call at `now-milliseconds`.
+#
+# Opens the circuit once `failure-threshold` consecutive failures occur in
+# `closed`, or immediately re-opens on any failure in `half-open`.
+task circuit-record-failure
+  take breaker, like circuit-breaker
+  take now-milliseconds, like number
+
+  sift breaker.phase
+    case circuit-closed
+      save breaker.consecutive-failures, add(breaker.consecutive-failures, 1)
+
+      case is-minimum(breaker.consecutive-failures, breaker.options.failure-threshold)
+        save breaker.phase, make circuit-open
+        save breaker.consecutive-successes, 0
+        save breaker.active-probes, 0
+        save breaker.opened-at-milliseconds, now-milliseconds
+        save breaker.total-opened-count, add(breaker.total-opened-count, 1)
+
+    case circuit-half-open
+      save breaker.phase, make circuit-open
+      save breaker.consecutive-failures, breaker.options.failure-threshold
+      save breaker.consecutive-successes, 0
+      save breaker.active-probes, 0
+      save breaker.opened-at-milliseconds, now-milliseconds
+      save breaker.total-opened-count, add(breaker.total-opened-count, 1)
+
+    case circuit-open
+      save breaker.opened-at-milliseconds, now-milliseconds
+
+# Reset a circuit breaker back to the clean closed state.
+task circuit-reset
+  take breaker, like circuit-breaker
+
+  save breaker.phase, make circuit-closed
+  save breaker.consecutive-failures, 0
+  save breaker.consecutive-successes, 0
+  save breaker.active-probes, 0
+  save breaker.opened-at-milliseconds, 0
+
+# Capture a read-only telemetry snapshot of `breaker`.
+task circuit-snapshot-of
+  take breaker, like circuit-breaker
+  like circuit-snapshot
+
+  back
+    make circuit-snapshot
+      bind name, breaker.name
+      bind phase, breaker.phase
+      bind consecutive-failures, breaker.consecutive-failures
+      bind consecutive-successes, breaker.consecutive-successes
+      bind active-probes, breaker.active-probes
+      bind opened-at-milliseconds, breaker.opened-at-milliseconds
+      bind total-opened-count, breaker.total-opened-count
+      bind total-rejected-count, breaker.total-rejected-count
+
+# Convert a rejected `circuit-decision` retry delay into whole `Retry-After` seconds.
+task circuit-retry-after-seconds
+  take decision, like circuit-decision
+  like number
+
+  case decision.allowed
+    back 0
+
+  firm rounded, divide(add(decision.retry-after-milliseconds, 999), 1000)
+
+  case is-below(rounded, 1)
+    back 1
+
+  back rounded
+
+# Build a standardized `503 Service Unavailable` JSON response with `Retry-After`
+# when `breaker` rejects a request.
+task circuit-rejected-response
+  take breaker, like circuit-breaker
+  take decision, like circuit-decision
+  like response
+
+  firm retry-after-seconds, circuit-retry-after-seconds(decision)
+  firm body-text
+    encode
+      make circuit-rejected-body
+        bind code, 'upstream-unavailable'
+        bind upstream, breaker.name
+        bind message, 'upstream dependency circuit is open'
+        bind retry-after-seconds
+
+  flex headers, like hash text text
+    make hash
+
+  headers.set('content-type', 'application/json; charset=utf-8')
+  headers.set('cache-control', 'no-store')
+  headers.set('x-content-type-options', 'nosniff')
+  headers.set('retry-after', '{retry-after-seconds}')
+
+  back
+    make response
+      bind status, 503
+      bind body, body-text
+      bind headers

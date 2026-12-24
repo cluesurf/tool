@@ -1,0 +1,562 @@
+# DOM / HTML / SVG renderer sitting UNDERNEATH `@tool/display/view/scene`.
+#
+# Transforms any generic DOM-independent `view-node` tree (semantic UI + 2D vector graphics)
+# into a typed `@tool/grammar/text/xml` AST and serializes it via `@tool/grammar/text/xml/lace`.
+# Zero hand-rolled HTML string concatenation.
+mark stable
+
+load @fate/base/float
+  find round
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/grammar/text/xml/form
+  find xml-attribute
+  find xml-attribute-value
+  find xml-document
+  find xml-node
+
+load @tool/grammar/text/xml/lace
+  find render-xml-pretty
+
+load ../view/scene
+  find is-non-identity-transform
+  find view-color
+  find view-node
+  find view-paint
+  find view-primitive
+  find view-stroke
+  find view-transform
+
+load ../view/surface
+  find format-hint-aria-attributes
+
+task make-attr, mark private
+  take name, like text
+  take value, like text
+  like xml-attribute
+
+  back
+    make xml-attribute
+      bind name, name
+      bind value
+        make xml-attribute-value.xml-attribute-text
+          bind value, value
+
+task color-to-css, mark private
+  take color, like view-color
+  like text
+
+  firm r, to-number(round(multiply(color.red, 255.0)))
+  firm g, to-number(round(multiply(color.green, 255.0)))
+  firm b, to-number(round(multiply(color.blue, 255.0)))
+
+  case is-below(color.alpha, 1.0)
+    back 'rgba({r}, {g}, {b}, {color.alpha})'
+
+  back 'rgb({r}, {g}, {b})'
+
+task paint-to-svg-value, mark private
+  take paint, like view-paint
+  like text
+
+  sift paint
+    case paint-none
+      back 'none'
+    case paint-solid
+      take color
+      back color-to-css(color)
+    case paint-linear-gradient
+      take angle-degrees
+      take start-color
+      take end-color
+      back color-to-css(start-color)
+
+task append-stroke-attrs, mark private
+  take stroke, like view-stroke
+  take attrs, like list, like xml-attribute
+
+  case is-above(stroke.width, 0.0)
+    attrs.push(make-attr('stroke', paint-to-svg-value(stroke.paint)))
+    attrs.push(make-attr('stroke-width', '{stroke.width}'))
+
+    case is-present(stroke.line-cap)
+      attrs.push(make-attr('stroke-linecap', stroke.line-cap))
+
+    case is-present(stroke.line-join)
+      attrs.push(make-attr('stroke-linejoin', stroke.line-join))
+
+task append-node-attributes, mark private
+  take node, like view-node
+  take attrs, like list, like xml-attribute
+
+  case is-present(node.id)
+    attrs.push(make-attr('id', node.id))
+
+  walk format-hint-aria-attributes(node.bundle.hint)
+    take hint-entry
+    attrs.push(make-attr(hint-entry.name, hint-entry.value))
+
+  walk node.attributes.keys()
+    take key
+    attrs.push(make-attr(key, node.attributes.get(key)))
+
+task transform-to-svg-attr, mark private
+  take transform, like view-transform
+  like text
+
+  back 'matrix({transform.a} {transform.b} {transform.c} {transform.d} {transform.tx} {transform.ty})'
+
+task map-children-to-xml, mark private
+  mark roam
+  take children, like list, like view-node
+  like list, like xml-node
+
+  flex out, like list, like xml-node
+    make list
+
+  walk children
+    take child
+    out.push(view-node-to-xml(child))
+
+  back out
+
+# Transform a single generic 2D `view-node` into a typed W3C `xml-node` AST
+# (`block` -> `<div>`, `flow` -> `<span>`, `link` + `path` -> `<a href>`,
+# `canvas` -> `<svg>`, vector primitives -> `<g>`/`<rect>`/`<circle>`/`<line>`/`<path>`).
+task view-node-to-xml, mark roam
+  take node, like view-node
+  like xml-node
+
+  flex attrs, like list, like xml-attribute
+    make list
+
+  append-node-attributes(node, attrs)
+
+  sift node.primitive
+    case view-block
+      take class-name
+      take box
+      take fill
+      take stroke
+      take radius
+      take clip
+      take children
+
+      case is-present(class-name)
+        attrs.push(make-attr('class', class-name))
+
+      back
+        make xml-node.xml-element
+          bind name, 'div'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-flow
+      take class-name
+      take children
+
+      case is-present(class-name)
+        attrs.push(make-attr('class', class-name))
+
+      back
+        make xml-node.xml-element
+          bind name, 'span'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-link
+      take path
+      take class-name
+      take children
+
+      case is-present(class-name)
+        attrs.push(make-attr('class', class-name))
+
+      attrs.push(make-attr('href', path))
+
+      back
+        make xml-node.xml-element
+          bind name, 'a'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-text
+      take content
+      take font-family
+      take font-size
+      take font-weight
+      take fill
+
+      back
+        make xml-node.xml-text
+          bind value, content
+
+    case view-image
+      take source
+      take alternative
+      take width
+      take height
+
+      attrs.push(make-attr('src', source))
+      attrs.push(make-attr('alt', alternative))
+
+      case is-above(width, 0.0)
+        attrs.push(make-attr('width', '{width}'))
+
+      case is-above(height, 0.0)
+        attrs.push(make-attr('height', '{height}'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'img'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, true
+
+    case view-control
+      take kind
+      take name
+      take value
+      take placeholder
+      take disabled
+      take label
+
+      case is-equal(kind, 'button')
+        flex btn-children, like list, like xml-node
+          make list
+
+        btn-children.push
+          make xml-node.xml-text
+            bind value, label
+
+        back
+          make xml-node.xml-element
+            bind name, 'button'
+            bind attributes, attrs
+            bind children, btn-children
+            bind self-closing, false
+
+      attrs.push(make-attr('type', kind))
+
+      case is-present(name)
+        attrs.push(make-attr('name', name))
+
+      case is-present(value)
+        attrs.push(make-attr('value', value))
+
+      case is-present(placeholder)
+        attrs.push(make-attr('placeholder', placeholder))
+
+      back
+        make xml-node.xml-element
+          bind name, 'input'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, true
+
+    case view-group
+      take clip
+      take children
+
+      case is-non-identity-transform(node.transform)
+        attrs.push(make-attr('transform', transform-to-svg-attr(node.transform)))
+
+      case is-below(node.transform.opacity, 1.0)
+        attrs.push(make-attr('opacity', '{node.transform.opacity}'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'g'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-rectangle
+      take x
+      take y
+      take width
+      take height
+      take radius
+      take fill
+      take stroke
+
+      attrs.push(make-attr('x', '{x}'))
+      attrs.push(make-attr('y', '{y}'))
+      attrs.push(make-attr('width', '{width}'))
+      attrs.push(make-attr('height', '{height}'))
+
+      case is-above(radius, 0.0)
+        attrs.push(make-attr('rx', '{radius}'))
+
+      attrs.push(make-attr('fill', paint-to-svg-value(fill)))
+      append-stroke-attrs(stroke, attrs)
+
+      back
+        make xml-node.xml-element
+          bind name, 'rect'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, true
+
+    case view-circle
+      take cx
+      take cy
+      take radius
+      take fill
+      take stroke
+
+      attrs.push(make-attr('cx', '{cx}'))
+      attrs.push(make-attr('cy', '{cy}'))
+      attrs.push(make-attr('r', '{radius}'))
+      attrs.push(make-attr('fill', paint-to-svg-value(fill)))
+      append-stroke-attrs(stroke, attrs)
+
+      back
+        make xml-node.xml-element
+          bind name, 'circle'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, true
+
+    case view-line
+      take x1
+      take y1
+      take x2
+      take y2
+      take stroke
+
+      attrs.push(make-attr('x1', '{x1}'))
+      attrs.push(make-attr('y1', '{y1}'))
+      attrs.push(make-attr('x2', '{x2}'))
+      attrs.push(make-attr('y2', '{y2}'))
+      append-stroke-attrs(stroke, attrs)
+
+      back
+        make xml-node.xml-element
+          bind name, 'line'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, true
+
+    case view-path
+      take data
+      take fill
+      take stroke
+
+      attrs.push(make-attr('d', data))
+      attrs.push(make-attr('fill', paint-to-svg-value(fill)))
+      append-stroke-attrs(stroke, attrs)
+
+      back
+        make xml-node.xml-element
+          bind name, 'path'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, true
+
+    case view-canvas
+      take width
+      take height
+      take pixel-scale
+      take surface-id
+      take children
+
+      attrs.push(make-attr('xmlns', 'http://www.w3.org/2000/svg'))
+      attrs.push(make-attr('width', '{width}'))
+      attrs.push(make-attr('height', '{height}'))
+      attrs.push(make-attr('viewBox', '0 0 {width} {height}'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'svg'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-point
+      take x
+      take y
+      take z
+      take size
+      take fill
+
+      attrs.push(make-attr('cx', '{x}'))
+      attrs.push(make-attr('cy', '{y}'))
+      attrs.push(make-attr('r', '{size}'))
+      attrs.push(make-attr('fill', paint-to-svg-value(fill)))
+
+      back
+        make xml-node.xml-element
+          bind name, 'circle'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, true
+
+    case view-plane
+      take class-name
+      take width
+      take height
+      take children
+
+      case is-present(class-name)
+        attrs.push(make-attr('class', class-name))
+
+      attrs.push(make-attr('data-dimension', '2d'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'div'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-volume
+      take kind
+      take source
+      take x
+      take y
+      take z
+      take radius
+      take width
+      take height
+      take depth
+
+      attrs.push(make-attr('data-dimension', '3d'))
+      attrs.push(make-attr('data-volume', kind))
+
+      case is-present(source)
+        attrs.push(make-attr('data-source', source))
+
+      back
+        make xml-node.xml-element
+          bind name, 'div'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, false
+
+    case view-space
+      take mode
+      take target
+      take children
+
+      attrs.push(make-attr('data-space', mode))
+      attrs.push(make-attr('data-target', target))
+
+      back
+        make xml-node.xml-element
+          bind name, 'div'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-camera
+      take x
+      take y
+      take z
+      take target-x
+      take target-y
+      take target-z
+      take field-of-view
+
+      attrs.push(make-attr('data-camera', '{field-of-view}'))
+      attrs.push(make-attr('data-position', '{x} {y} {z}'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'div'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, false
+
+    case view-light
+      take kind
+      take x
+      take y
+      take z
+      take intensity
+      take color
+
+      attrs.push(make-attr('data-light', kind))
+      attrs.push(make-attr('data-intensity', '{intensity}'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'div'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, false
+
+    case view-overlay
+      take children
+
+      attrs.push(make-attr('data-overlay', 'true'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'div'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-billboard
+      take x
+      take y
+      take z
+      take children
+
+      attrs.push(make-attr('data-billboard', '{x} {y} {z}'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'div'
+          bind attributes, attrs
+          bind children, map-children-to-xml(children)
+          bind self-closing, false
+
+    case view-stage
+      take stage-id
+      take backend
+      take width
+      take height
+
+      attrs.push(make-attr('data-stage', stage-id))
+      attrs.push(make-attr('data-backend', backend))
+      attrs.push(make-attr('width', '{width}'))
+      attrs.push(make-attr('height', '{height}'))
+
+      back
+        make xml-node.xml-element
+          bind name, 'canvas'
+          bind attributes, attrs
+          bind children, make list
+          bind self-closing, false
+
+# Transform a generic `view-node` tree into a typed `xml-document` AST.
+task view-to-xml-document
+  take root, like view-node
+  like xml-document
+
+  flex nodes, like list, like xml-node
+    make list
+
+  nodes.push(view-node-to-xml(root))
+
+  back
+    make xml-document
+      bind ok, true
+      bind source, ''
+      bind nodes, nodes
+      bind problems, make list
+
+# Render a generic `view-node` tree via the DOM/HTML/SVG renderer (`view` -> XML AST -> XML `lace`).
+task render-view-to-html
+  take root, like view-node
+  like text
+
+  back render-xml-pretty(view-to-xml-document(root))

@@ -1,0 +1,522 @@
+# 3D spatial audio math, inverse-square clamped distance
+# attenuation, ISO 9613 atmospheric high-frequency air absorption,
+# physical Doppler shift, and Woodworth-Schlosberg ITD + head-shadow
+# ILD binaural HRTF stereo spatialization.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-sine
+  find arc-tangent-of
+  find cosine
+  find exponent
+  find pi
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load ./signal
+  find clamp-float
+  find make-biquad-filter
+  find make-sound-buffer
+  find process-biquad-sample
+  find sound-buffer
+
+# Three-dimensional Cartesian coordinate or direction vector.
+form vector-3
+  link x, like float
+  link y, like float
+  link z, like float
+
+# Construct a 3D vector.
+task make-vector-3
+  take x, like float
+  take y, like float
+  take z, like float
+  like vector-3
+
+  back
+    make vector-3
+      bind x, x
+      bind y, y
+      bind z, z
+
+# Add two 3D vectors component-wise.
+task vector-add
+  take left, like vector-3
+  take right, like vector-3
+  like vector-3
+
+  back
+    make vector-3
+      bind x, add(left.x, right.x)
+      bind y, add(left.y, right.y)
+      bind z, add(left.z, right.z)
+
+# Subtract `right` from `left` component-wise.
+task vector-subtract
+  take left, like vector-3
+  take right, like vector-3
+  like vector-3
+
+  back
+    make vector-3
+      bind x, subtract(left.x, right.x)
+      bind y, subtract(left.y, right.y)
+      bind z, subtract(left.z, right.z)
+
+# Scale a 3D vector by a scalar factor.
+task vector-scale
+  take vector, like vector-3
+  take factor, like float
+  like vector-3
+
+  back
+    make vector-3
+      bind x, multiply(vector.x, factor)
+      bind y, multiply(vector.y, factor)
+      bind z, multiply(vector.z, factor)
+
+# Dot product of two 3D vectors.
+task vector-dot
+  take left, like vector-3
+  take right, like vector-3
+  like float
+
+  back
+    add
+      add(multiply(left.x, right.x), multiply(left.y, right.y))
+      multiply(left.z, right.z)
+
+# Cross product `left x right` of two 3D vectors.
+task vector-cross
+  take left, like vector-3
+  take right, like vector-3
+  like vector-3
+
+  back
+    make vector-3
+      bind x, subtract(multiply(left.y, right.z), multiply(left.z, right.y))
+      bind y, subtract(multiply(left.z, right.x), multiply(left.x, right.z))
+      bind z, subtract(multiply(left.x, right.y), multiply(left.y, right.x))
+
+# Euclidean magnitude of a 3D vector.
+task vector-length
+  take vector, like vector-3
+  like float
+
+  back square-root(vector-dot(vector, vector))
+
+# Unit-length direction of `vector`, or (0, 0, -1) if zero-length.
+task vector-normalize
+  take vector, like vector-3
+  like vector-3
+
+  firm magnitude, vector-length(vector)
+
+  case is-maximum(magnitude, 0.000000001)
+    back
+      make vector-3
+        bind x, 0.0
+        bind y, 0.0
+        bind z, -1.0
+
+  back vector-scale(vector, divide(1.0, magnitude))
+
+# Listener pose and velocity in right-handed 3D world space.
+form audio-listener
+  link position, like vector-3
+  link forward, like vector-3
+  link up, like vector-3
+  link velocity, like vector-3
+
+# Construct an audio-listener.
+task make-audio-listener
+  take position, like vector-3
+  take forward, like vector-3
+  take up, like vector-3
+  take velocity, like vector-3
+  like audio-listener
+
+  back
+    make audio-listener
+      bind position, position
+      bind forward, vector-normalize(forward)
+      bind up, vector-normalize(up)
+      bind velocity, velocity
+
+# Spatialized point audio source with distance-rolloff parameters.
+form spatial-source
+  link position, like vector-3
+  link velocity, like vector-3
+  link reference-distance, like float
+  link maximum-distance, like float
+  link rolloff-factor, like float
+  link gain, like float
+
+# Construct a spatial-source with clamped physical defaults.
+task make-spatial-source
+  take position, like vector-3
+  take velocity, like vector-3
+  take reference-distance, like float
+    fall 1.0
+  take maximum-distance, like float
+    fall 100.0
+  take rolloff-factor, like float
+    fall 1.0
+  take gain, like float
+    fall 1.0
+  like spatial-source
+
+  firm safe-reference
+    clamp-float
+      bind value, reference-distance
+      bind minimum, 0.05
+      bind maximum, 10000.0
+  firm safe-maximum
+    clamp-float
+      bind value, maximum-distance
+      bind minimum, safe-reference
+      bind maximum, 100000.0
+  firm safe-rolloff
+    clamp-float
+      bind value, rolloff-factor
+      bind minimum, 0.0
+      bind maximum, 10.0
+
+  back
+    make spatial-source
+      bind position, position
+      bind velocity, velocity
+      bind reference-distance, safe-reference
+      bind maximum-distance, safe-maximum
+      bind rolloff-factor, safe-rolloff
+      bind gain, gain
+
+# Clamped inverse-square distance attenuation factor in (0, 1].
+# Equals 1.0 inside reference-distance and exactly
+# (reference-distance / clamped-distance)^2 when rolloff-factor is 1.0.
+task distance-attenuation
+  take distance, like float
+  take reference-distance, like float
+  take maximum-distance, like float
+  take rolloff-factor, like float
+  like float
+
+  firm safe-reference
+    clamp-float
+      bind value, reference-distance
+      bind minimum, 0.05
+      bind maximum, 10000.0
+  firm safe-maximum
+    clamp-float
+      bind value, maximum-distance
+      bind minimum, safe-reference
+      bind maximum, 100000.0
+  firm clamped
+    clamp-float
+      bind value, distance
+      bind minimum, safe-reference
+      bind maximum, safe-maximum
+  firm ref-squared, multiply(safe-reference, safe-reference)
+  firm clamped-squared, multiply(clamped, clamped)
+  firm excess, subtract(clamped-squared, ref-squared)
+  firm denominator, add(ref-squared, multiply(rolloff-factor, excess))
+
+  case is-maximum(denominator, 0.000000001)
+    back 1.0
+
+  back divide(ref-squared, denominator)
+
+# ISO 9613-inspired atmospheric air-absorption low-pass cutoff
+# frequency (Hz) as a function of propagation distance and relative
+# humidity percentage (drier air attenuates high frequencies faster).
+task air-absorption-cutoff-hertz
+  take distance-meters, like float
+  take relative-humidity-percent, like float
+    fall 50.0
+  like float
+
+  firm safe-distance
+    clamp-float
+      bind value, distance-meters
+      bind minimum, 0.0
+      bind maximum, 5000.0
+  firm humidity-fraction
+    clamp-float
+      bind value, divide(relative-humidity-percent, 100.0)
+      bind minimum, 0.05
+      bind maximum, 1.0
+  # Atmospheric molecular relaxation: drier air (low RH) absorbs
+  # high-frequency acoustic energy more steeply per meter.
+  firm humidity-factor, subtract(1.45, multiply(0.65, humidity-fraction))
+  firm attenuation-rate, multiply(0.0085, humidity-factor)
+  firm cutoff, multiply(20000.0, exponent(multiply(multiply(-1.0, attenuation-rate), safe-distance)))
+
+  back
+    clamp-float
+      bind value, cutoff
+      bind minimum, 350.0
+      bind maximum, 20000.0
+
+# Physical acoustic Doppler frequency ratio:
+# (c + v_listener_toward_source) / (c + v_source_away_from_listener)
+# with default speed of sound 343.0 m/s in air at 20 C.
+task doppler-pitch-ratio
+  take listener, like audio-listener
+  take source, like spatial-source
+  take speed-of-sound, like float
+    fall 343.0
+  like float
+
+  firm delta, vector-subtract(source.position, listener.position)
+  firm distance, vector-length(delta)
+
+  case is-maximum(distance, 0.000001)
+    back 1.0
+
+  firm to-source, vector-scale(delta, divide(1.0, distance))
+  firm velocity-limit, multiply(speed-of-sound, 0.85)
+  firm listener-radial
+    clamp-float
+      bind value, vector-dot(listener.velocity, to-source)
+      bind minimum, multiply(-1.0, velocity-limit)
+      bind maximum, velocity-limit
+  firm source-radial
+    clamp-float
+      bind value, vector-dot(source.velocity, to-source)
+      bind minimum, multiply(-1.0, velocity-limit)
+      bind maximum, velocity-limit
+
+  back divide(add(speed-of-sound, listener-radial), add(speed-of-sound, source-radial))
+
+# Computed binaural HRTF rendering parameters for one listener and
+# spatial-source pair.
+form binaural-parameters
+  link azimuth-radians, like float
+  link distance-meters, like float
+  link left-gain, like float
+  link right-gain, like float
+  link left-delay-seconds, like float
+  link right-delay-seconds, like float
+  link left-cutoff-hertz, like float
+  link right-cutoff-hertz, like float
+  link doppler-ratio, like float
+
+# Compute Woodworth-Schlosberg Interaural Time Difference (ITD),
+# spherical head-shadow Interaural Level Difference (ILD), air
+# absorption cutoffs, distance attenuation, and Doppler pitch shift.
+task compute-binaural-parameters
+  take listener, like audio-listener
+  take source, like spatial-source
+  take relative-humidity-percent, like float
+    fall 50.0
+  take head-radius-meters, like float
+    fall 0.0875
+  like binaural-parameters
+
+  firm forward, vector-normalize(listener.forward)
+  firm right, vector-normalize(vector-cross(forward, listener.up))
+  firm delta, vector-subtract(source.position, listener.position)
+  firm distance, vector-length(delta)
+  firm air-cutoff
+    air-absorption-cutoff-hertz
+      bind distance-meters, distance
+      bind relative-humidity-percent, relative-humidity-percent
+  firm attenuation
+    distance-attenuation
+      bind distance, distance
+      bind reference-distance, source.reference-distance
+      bind maximum-distance, source.maximum-distance
+      bind rolloff-factor, source.rolloff-factor
+  firm base-gain, multiply(source.gain, attenuation)
+  firm doppler, doppler-pitch-ratio(listener, source, 343.0)
+
+  case is-maximum(distance, 0.000001)
+    back
+      make binaural-parameters
+        bind azimuth-radians, 0.0
+        bind distance-meters, 0.0
+        bind left-gain, base-gain
+        bind right-gain, base-gain
+        bind left-delay-seconds, 0.0
+        bind right-delay-seconds, 0.0
+        bind left-cutoff-hertz, air-cutoff
+        bind right-cutoff-hertz, air-cutoff
+        bind doppler-ratio, doppler
+
+  firm unit-delta, vector-scale(delta, divide(1.0, distance))
+  firm local-right
+    clamp-float
+      bind value, vector-dot(unit-delta, right)
+      bind minimum, -1.0
+      bind maximum, 1.0
+  firm local-forward, vector-dot(unit-delta, forward)
+  firm azimuth, arc-tangent-of(local-right, local-forward)
+  firm lateral-angle, arc-sine(local-right)
+  firm absolute-theta, absolute(lateral-angle)
+
+  # Woodworth-Schlosberg spherical-head ITD formula:
+  # itd = (a / c) * (theta + sin(theta)).
+  firm itd-seconds
+    multiply
+      divide(head-radius-meters, 343.0)
+      add(absolute-theta, sine(absolute-theta))
+
+  # Spherical head-shadow ILD gain and contralateral low-pass shadow.
+  firm sine-theta, sine(absolute-theta)
+  firm near-ear-gain, add(1.0, multiply(0.15, sine-theta))
+  firm far-ear-gain, subtract(1.0, multiply(0.58, sine-theta))
+  firm shadow-cutoff, multiply(14000.0, subtract(1.0, multiply(0.72, sine-theta)))
+
+  flex far-cutoff, air-cutoff
+
+  case is-below(shadow-cutoff, far-cutoff)
+    save far-cutoff, shadow-cutoff
+
+  flex left-gain, base-gain
+  flex right-gain, base-gain
+  flex left-delay, 0.0
+  flex right-delay, 0.0
+  flex left-cutoff, air-cutoff
+  flex right-cutoff, air-cutoff
+
+  fork
+    case is-minimum(local-right, 0.0)
+      # Source is on the listener's right side.
+      save right-gain, multiply(base-gain, near-ear-gain)
+      save left-gain, multiply(base-gain, far-ear-gain)
+      save right-delay, 0.0
+      save left-delay, itd-seconds
+      save right-cutoff, air-cutoff
+      save left-cutoff, far-cutoff
+    miss
+      # Source is on the listener's left side.
+      save left-gain, multiply(base-gain, near-ear-gain)
+      save right-gain, multiply(base-gain, far-ear-gain)
+      save left-delay, 0.0
+      save right-delay, itd-seconds
+      save left-cutoff, air-cutoff
+      save right-cutoff, far-cutoff
+
+  back
+    make binaural-parameters
+      bind azimuth-radians, azimuth
+      bind distance-meters, distance
+      bind left-gain, left-gain
+      bind right-gain, right-gain
+      bind left-delay-seconds, left-delay
+      bind right-delay-seconds, right-delay
+      bind left-cutoff-hertz, left-cutoff
+      bind right-cutoff-hertz, right-cutoff
+      bind doppler-ratio, doppler
+
+# Sample a mono sample list at a fractional index with linear
+# interpolation, returning 0.0 outside [0, count - 1].
+task sample-interpolated, mark private
+  take samples, like list, like float
+  take position, like float
+  like float
+
+  firm total, samples.length
+
+  case or(is-equal(total, 0), is-below(position, 0.0))
+    back 0.0
+
+  firm floor-value, round-down(position)
+  firm index-0, to-number(floor-value)
+
+  case is-minimum(index-0, total)
+    back 0.0
+
+  firm fraction, subtract(position, floor-value)
+  firm sample-0, samples.get(index-0)
+  firm index-1, add(index-0, 1)
+
+  case is-minimum(index-1, total)
+    back multiply(sample-0, subtract(1.0, fraction))
+
+  firm sample-1, samples.get(index-1)
+
+  back add(sample-0, multiply(subtract(sample-1, sample-0), fraction))
+
+# Spatialize a mono sound-buffer into an interleaved stereo
+# sound-buffer using Doppler resampling, Woodworth-Schlosberg ITD,
+# head-shadow ILD, and ISO 9613 atmospheric air absorption.
+task spatialize-mono-buffer
+  take input-buffer, like sound-buffer
+  take listener, like audio-listener
+  take source, like spatial-source
+  take relative-humidity-percent, like float
+    fall 50.0
+  like sound-buffer
+
+  firm sample-rate, input-buffer.sample-rate
+  firm rate-float, to-decimal(sample-rate)
+  firm frame-count, input-buffer.frame-count()
+  firm parameters
+    compute-binaural-parameters
+      bind listener, listener
+      bind source, source
+      bind relative-humidity-percent, relative-humidity-percent
+      bind head-radius-meters, 0.0875
+
+  # Extract channel 0 mono stream if caller passed multi-channel audio.
+  flex mono-samples, make list
+
+  fork
+    case is-equal(input-buffer.channel-count, 1)
+      save mono-samples, input-buffer.samples
+    miss
+      flex frame-index, 0
+
+      walk case, is-below(frame-index, frame-count)
+        firm offset, multiply(frame-index, input-buffer.channel-count)
+        mono-samples.push(input-buffer.samples.get(offset))
+        save frame-index, add(frame-index, 1)
+
+  firm left-delay-samples, multiply(parameters.left-delay-seconds, rate-float)
+  firm right-delay-samples, multiply(parameters.right-delay-seconds, rate-float)
+  firm left-filter
+    make-biquad-filter
+      bind mode, make low-pass
+      bind sample-rate, sample-rate
+      bind cutoff-frequency, parameters.left-cutoff-hertz
+      bind quality-factor, 0.70710678
+      bind gain-decibels, 0.0
+  firm right-filter
+    make-biquad-filter
+      bind mode, make low-pass
+      bind sample-rate, sample-rate
+      bind cutoff-frequency, parameters.right-cutoff-hertz
+      bind quality-factor, 0.70710678
+      bind gain-decibels, 0.0
+
+  flex output-samples, make list
+  flex frame, 0
+
+  walk case, is-below(frame, frame-count)
+    firm frame-float, to-decimal(frame)
+    firm left-read-position
+      multiply(subtract(frame-float, left-delay-samples), parameters.doppler-ratio)
+    firm right-read-position
+      multiply(subtract(frame-float, right-delay-samples), parameters.doppler-ratio)
+    firm raw-left, sample-interpolated(mono-samples, left-read-position)
+    firm raw-right, sample-interpolated(mono-samples, right-read-position)
+    firm filtered-left, process-biquad-sample(left-filter, raw-left)
+    firm filtered-right, process-biquad-sample(right-filter, raw-right)
+
+    output-samples.push(multiply(filtered-left, parameters.left-gain))
+    output-samples.push(multiply(filtered-right, parameters.right-gain))
+    save frame, add(frame, 1)
+
+  back
+    make-sound-buffer
+      bind sample-rate, sample-rate
+      bind channel-count, 2
+      bind samples, output-samples

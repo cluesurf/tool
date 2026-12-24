@@ -1,0 +1,508 @@
+# Portable 2D render targets, render statistics, and pure-Term SVG
+# scene renderer (`render-scene-2d-svg`) for `@tool/graphics/2d`.
+mark stable
+
+load @fate/base/list
+  find get
+  find join
+  find length, name list-length
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find replace-all
+
+load @tool/graphics/color
+  find color
+  find format-css-rgba
+
+load @tool/graphics/math
+  find vector-2
+
+load ./geometry
+  find rect-2d
+  find shape-2d
+  find transform-2d
+
+load ./paint
+  find gradient-stop
+  find paint-2d
+  find spread-mode
+
+load ./path
+  find fill-rule
+  find format-svg-path
+  find line-cap
+  find line-join
+  find stroke-style
+
+load ./scene
+  find node-2d
+  find scene-2d
+
+load ./text
+  find font-weight
+  find text-align
+  find text-style
+
+# Summary counters returned by 2D rendering backends.
+form render-stats-2d
+  link node-count, like number
+  link shape-count, like number
+  link text-count, like number
+  link group-count, like number
+
+# Backend target selected for rendering a `scene-2d`.
+form render-target-2d
+  case svg
+  case software
+  case webgpu
+
+# Escape XML special characters for safe SVG text and attributes.
+task escape-xml, mark private
+  take value, like text
+  like text
+
+  flex escaped, replace-all(value, '&', '&amp;')
+  save escaped, replace-all(escaped, '<', '&lt;')
+  save escaped, replace-all(escaped, '>', '&gt;')
+  save escaped, replace-all(escaped, '"', '&quot;')
+  save escaped, replace-all(escaped, '\'', '&apos;')
+
+  back escaped
+
+# Check whether a 2D transform is the identity matrix.
+task is-identity-transform, mark private
+  take transform, like transform-2d
+  like boolean
+
+  back
+    and
+      is-equal(transform.scale-x, 1.0)
+      is-equal(transform.skew-y, 0.0)
+      is-equal(transform.skew-x, 0.0)
+      is-equal(transform.scale-y, 1.0)
+      is-equal(transform.translate-x, 0.0)
+      is-equal(transform.translate-y, 0.0)
+
+# Format a 2D affine transform as an optional SVG `transform` attribute.
+task format-transform-attribute, mark private
+  take transform, like transform-2d
+  like text
+
+  case is-identity-transform(transform)
+    back ''
+
+  firm linear, '{transform.scale-x} {transform.skew-y} {transform.skew-x}'
+  firm affine, '{transform.scale-y} {transform.translate-x} {transform.translate-y}'
+
+  back ' transform="matrix({linear} {affine})"'
+
+# Mutable collector for SVG `<defs>` entries emitted while
+# traversing a `scene-2d`.
+form svg-defs-collector, mark shared
+  link entries, like list, like text
+  link next-id, like number
+
+# Format a `spread-mode` as an SVG `spreadMethod` attribute value.
+task format-spread-mode, mark private
+  take mode, like spread-mode
+  like text
+
+  sift mode
+    case pad
+      back 'pad'
+    case reflect
+      back 'reflect'
+    case repeat
+      back 'repeat'
+
+# Format a list of `gradient-stop` values as SVG `<stop />` elements.
+task format-gradient-stops, mark private
+  take stops, like list, like gradient-stop
+  like text
+
+  firm total, list-length(stops)
+  flex parts, like list, like text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm stop, get(stops, index)
+    firm stop-color, format-css-rgba(stop.color)
+
+    parts.push('<stop offset="{stop.offset}" stop-color="{stop-color}" />')
+    save index, add(index, 1)
+
+  back join(parts, '')
+
+# Format a `paint-2d` as an SVG paint value, registering `<linearGradient>`
+# and `<radialGradient>` definitions inside `defs`.
+task format-paint-value, mark private
+  take paint, like paint-2d
+  take defs, like svg-defs-collector
+  like text
+
+  sift paint
+    case solid
+      back format-css-rgba(paint.color)
+    case linear-gradient
+      case is-above(list-length(paint.stops), 0)
+        firm gradient-id, 'grad-{defs.next-id}'
+        save defs.next-id, add(defs.next-id, 1)
+        firm spread-text, format-spread-mode(paint.spread)
+        firm stops-svg, format-gradient-stops(paint.stops)
+        firm coords, 'x1="{paint.start.x}" y1="{paint.start.y}" x2="{paint.finish.x}" y2="{paint.finish.y}"'
+        firm def-svg, '<linearGradient id="{gradient-id}" gradientUnits="userSpaceOnUse" {coords} spreadMethod="{spread-text}">{stops-svg}</linearGradient>'
+
+        defs.entries.push(def-svg)
+        back 'url(#{gradient-id})'
+
+      back 'none'
+    case radial-gradient
+      case is-above(list-length(paint.stops), 0)
+        firm gradient-id, 'grad-{defs.next-id}'
+        save defs.next-id, add(defs.next-id, 1)
+        firm spread-text, format-spread-mode(paint.spread)
+        firm stops-svg, format-gradient-stops(paint.stops)
+        firm center-coords, 'cx="{paint.center.x}" cy="{paint.center.y}" r="{paint.radius}"'
+        firm focal-coords, 'fx="{paint.focal-center.x}" fy="{paint.focal-center.y}"'
+        flex focal-radius-attr, ''
+
+        case is-above(paint.focal-radius, 0.0)
+          save focal-radius-attr, ' fr="{paint.focal-radius}"'
+
+        firm def-svg, '<radialGradient id="{gradient-id}" gradientUnits="userSpaceOnUse" {center-coords} {focal-coords}{focal-radius-attr} spreadMethod="{spread-text}">{stops-svg}</radialGradient>'
+
+        defs.entries.push(def-svg)
+        back 'url(#{gradient-id})'
+
+      back 'none'
+    case conic-gradient
+      case is-above(list-length(paint.stops), 0)
+        firm first-stop, get(paint.stops, 0)
+        back format-css-rgba(first-stop.color)
+
+      back 'none'
+    case image-pattern
+      back 'none'
+
+# Format an optional fill paint as an SVG `fill` attribute value.
+task format-optional-paint, mark private
+  take paint-option, like maybe, like paint-2d
+  take defs, like svg-defs-collector
+  like text
+
+  sift paint-option
+    case some
+      back format-paint-value(paint-option.value, defs)
+    case none
+      back 'none'
+
+# Format a `fill-rule` as an SVG `fill-rule` attribute value.
+task format-fill-rule, mark private
+  take rule, like fill-rule
+  like text
+
+  sift rule
+    case non-zero
+      back 'nonzero'
+    case even-odd
+      back 'evenodd'
+
+# Format a `line-cap` as an SVG `stroke-linecap` value.
+task format-line-cap, mark private
+  take cap, like line-cap
+  like text
+
+  sift cap
+    case butt
+      back 'butt'
+    case round
+      back 'round'
+    case square
+      back 'square'
+
+# Format a `line-join` as an SVG `stroke-linejoin` value.
+task format-line-join, mark private
+  take join, like line-join
+  like text
+
+  sift join
+    case miter
+      back 'miter'
+    case round
+      back 'round'
+    case bevel
+      back 'bevel'
+
+# Format a list of dash lengths as a space-separated SVG dasharray.
+task format-dash-pattern, mark private
+  take pattern, like list, like float
+  like text
+
+  firm total, list-length(pattern)
+  flex parts, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm dash, get(pattern, index)
+
+    parts.push('{dash}')
+    save index, add(index, 1)
+
+  back join(parts, ' ')
+
+# Format optional stroke style attributes for an SVG shape element.
+task format-stroke-attributes, mark private
+  take stroke-option, like maybe, like paint-2d
+  take style-option, like maybe, like stroke-style
+  take defs, like svg-defs-collector
+  like text
+
+  firm stroke-value, format-optional-paint(stroke-option, defs)
+
+  case is-equal(stroke-value, 'none')
+    back ' stroke="none"'
+
+  firm base-stroke, ' stroke="{stroke-value}"'
+
+  sift style-option
+    case some
+      firm style, style-option.value
+      firm cap-text, format-line-cap(style.cap)
+      firm join-text, format-line-join(style.join)
+      firm width-cap, ' stroke-width="{style.width}" stroke-linecap="{cap-text}"'
+      firm join-attr, ' stroke-linejoin="{join-text}"'
+      firm miter-attr, ' stroke-miterlimit="{style.miter-limit}"'
+      flex attributes, '{base-stroke}{width-cap}{join-attr}{miter-attr}'
+
+      case is-above(list-length(style.dash-pattern), 0)
+        firm dashes, format-dash-pattern(style.dash-pattern)
+        firm dash-attr, ' stroke-dasharray="{dashes}"'
+        firm offset-attr, ' stroke-dashoffset="{style.dash-offset}"'
+        save attributes, '{attributes}{dash-attr}{offset-attr}'
+
+      back attributes
+    case none
+      back base-stroke
+
+# Format a list of 2D points as an SVG `points` attribute string.
+task format-svg-points, mark private
+  take points, like list, like vector-2
+  like text
+
+  firm total, list-length(points)
+  flex parts, make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm point, get(points, index)
+
+    parts.push('{point.x},{point.y}')
+    save index, add(index, 1)
+
+  back join(parts, ' ')
+
+# Format a `font-weight` tier as a CSS/SVG numeric font-weight.
+task format-font-weight, mark private
+  take weight, like font-weight
+  like text
+
+  sift weight
+    case thin
+      back '100'
+    case extra-light
+      back '200'
+    case light
+      back '300'
+    case regular
+      back '400'
+    case medium
+      back '500'
+    case semi-bold
+      back '600'
+    case bold
+      back '700'
+    case extra-bold
+      back '800'
+    case black
+      back '900'
+
+# Format a `text-align` value as an SVG `text-anchor`.
+task format-text-anchor, mark private
+  take align, like text-align
+  like text
+
+  sift align
+    case start
+      back 'start'
+    case center
+      back 'middle'
+    case end
+      back 'end'
+
+# Format an optional `id` attribute when an identifier is non-empty.
+task format-identifier-attribute, mark private
+  take identifier, like text
+  like text
+
+  case is-absent(identifier)
+    back ''
+
+  firm safe-id, escape-xml(identifier)
+  back ' id="{safe-id}"'
+
+# Render a single `shape-2d` with its paint and transform attributes.
+task render-shape-svg, mark private
+  take shape, like shape-2d
+  take common-attributes, like text
+  like text
+
+  sift shape
+    case rectangle
+      flex radius-attributes, ''
+
+      case is-above(shape.top-left, 0.0)
+        save radius-attributes, ' rx="{shape.top-left}" ry="{shape.top-left}"'
+
+      firm pos, 'x="{shape.bounds.x}" y="{shape.bounds.y}"'
+      firm dim, 'width="{shape.bounds.width}" height="{shape.bounds.height}"'
+
+      back '<rect {pos} {dim}{radius-attributes}{common-attributes} />'
+    case circle
+      firm center, 'cx="{shape.center.x}" cy="{shape.center.y}"'
+
+      back '<circle {center} r="{shape.radius}"{common-attributes} />'
+    case ellipse
+      firm center, 'cx="{shape.center.x}" cy="{shape.center.y}"'
+      firm radii, 'rx="{shape.radius-x}" ry="{shape.radius-y}"'
+
+      back '<ellipse {center} {radii}{common-attributes} />'
+    case line
+      firm p1, 'x1="{shape.start.x}" y1="{shape.start.y}"'
+      firm p2, 'x2="{shape.finish.x}" y2="{shape.finish.y}"'
+
+      back '<line {p1} {p2}{common-attributes} />'
+    case polyline
+      firm points-text, format-svg-points(shape.points)
+
+      case shape.closed
+        back '<polygon points="{points-text}"{common-attributes} />'
+
+      back '<polyline points="{points-text}"{common-attributes} />'
+    case path
+      firm path-data, format-svg-path(shape.path)
+      back '<path d="{path-data}"{common-attributes} />'
+
+# Recursively render a `node-2d` subtree to SVG markup.
+task render-node-svg
+  mark private
+  mark roam
+  take node, like node-2d
+  take remaining-depth, like number
+  take defs, like svg-defs-collector
+  like text
+
+  case is-maximum(remaining-depth, 0)
+    back ''
+
+  sift node
+    case group
+      firm id-attr, format-identifier-attribute(node.identifier)
+      firm transform-attr, format-transform-attribute(node.transform)
+      flex opacity-attr, ''
+
+      case is-below(node.opacity, 1.0)
+        save opacity-attr, ' opacity="{node.opacity}"'
+
+      firm total, list-length(node.children)
+      flex chunks, make list
+      flex index, 0
+
+      walk case, is-below(index, total)
+        firm child, get(node.children, index)
+        firm child-svg, render-node-svg(child, subtract(remaining-depth, 1), defs)
+
+        chunks.push(child-svg)
+        save index, add(index, 1)
+
+      firm inner, join(chunks, '')
+
+      back '<g{id-attr}{transform-attr}{opacity-attr}>{inner}</g>'
+
+    case draw-shape
+      firm id-attr, format-identifier-attribute(node.identifier)
+      firm transform-attr, format-transform-attribute(node.transform)
+      firm fill-value, format-optional-paint(node.fill, defs)
+      firm fill-rule-value, format-fill-rule(node.fill-rule)
+      firm stroke-attrs, format-stroke-attributes(node.stroke, node.stroke-style, defs)
+      firm fill-attrs, ' fill="{fill-value}" fill-rule="{fill-rule-value}"'
+      firm common-attributes, '{id-attr}{transform-attr}{fill-attrs}{stroke-attrs}'
+
+      back render-shape-svg(node.shape, common-attributes)
+
+    case draw-image
+      firm id-attr, format-identifier-attribute(node.identifier)
+      firm transform-attr, format-transform-attribute(node.transform)
+      firm safe-href, escape-xml(node.texture-identifier)
+      flex opacity-attr, ''
+
+      case is-below(node.opacity, 1.0)
+        save opacity-attr, ' opacity="{node.opacity}"'
+
+      firm pos, 'x="{node.destination.x}" y="{node.destination.y}"'
+      firm dim, 'width="{node.destination.width}" height="{node.destination.height}"'
+      firm head, '<image{id-attr}{transform-attr} {pos} {dim}'
+
+      back '{head} href="{safe-href}"{opacity-attr} />'
+
+    case draw-text
+      firm id-attr, format-identifier-attribute(node.identifier)
+      firm transform-attr, format-transform-attribute(node.transform)
+      firm safe-family, escape-xml(node.style.family)
+      firm weight-text, format-font-weight(node.style.weight)
+      firm anchor-text, format-text-anchor(node.style.align)
+      firm fill-value, format-paint-value(node.style.fill, defs)
+      firm safe-content, escape-xml(node.content)
+      firm font-attr, ' font-family="{safe-family}" font-size="{node.style.size}"'
+      firm style-attr, ' font-weight="{weight-text}" text-anchor="{anchor-text}"'
+      firm open, '<text{id-attr}{transform-attr}{font-attr}{style-attr}'
+
+      back '{open} fill="{fill-value}">{safe-content}</text>'
+
+# Render a complete `scene-2d` into a standalone SVG document string.
+task render-scene-2d-svg, mark roam
+  take scene, like scene-2d
+  like text
+
+  flex def-entries, like list, like text
+    make list
+  firm defs
+    make svg-defs-collector
+      bind entries, def-entries
+      bind next-id, 0
+
+  flex body, ''
+
+  sift scene.background
+    case some
+      firm fill-value, format-css-rgba(scene.background.value)
+      firm dim, 'width="{scene.width}" height="{scene.height}"'
+      save body, '<rect x="0" y="0" {dim} fill="{fill-value}" />'
+    case none
+      save body, ''
+
+  firm root-svg, render-node-svg(scene.root, 256, defs)
+  flex defs-svg, ''
+
+  case is-above(list-length(defs.entries), 0)
+    firm defs-inner, join(defs.entries, '')
+    save defs-svg, '<defs>{defs-inner}</defs>'
+
+  firm dim, 'width="{scene.width}" height="{scene.height}"'
+  firm view-box, 'viewBox="0 0 {scene.width} {scene.height}"'
+
+  back '<svg xmlns="http://www.w3.org/2000/svg" {dim} {view-box}>{defs-svg}{body}{root-svg}</svg>'

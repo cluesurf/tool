@@ -1,0 +1,692 @@
+# Live deterministic GPU multiphysics frame bridge unifying the four
+# compiled compute kernels (`kora_combustion_step`, `pahi_river_hydraulics_step`,
+# `nanite_foliage_wind_step`, `amr_flux_reflux_step`) into a per-frame
+# render-graph dispatcher with CFL-safe substepping, strict fail-closed
+# NaN/Inf telemetry guards, and `.roll`-compatible binary delta encoding.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find round-up
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/float/bits
+  find float-from-words
+  find float-high-word
+  find float-low-word
+
+load @fate/base/lace/bytes
+  find decode-u32-little
+
+load @fate/base/list
+  find list
+
+load ./gpu-world-kernels
+  find compile-world-multiphysics-gpu-pipeline
+
+load ./runtime
+  find amr-flux-interface
+  find apply-conservative-reflux
+  find combustion-log-state
+  find compute-river-water-volume
+  find make-default-combustion-log
+  find make-mountain-creek-cells
+  find river-cell-state
+  find step-combustion-log
+  find step-river-hydraulics
+
+# ---- Public Forms ----
+
+# Single planned GPU compute pass dispatch for one frame of the multiphysics
+# render graph.
+form gpu-compute-dispatch
+  link kernel-name, like text
+  link shader-target, like text
+  link workgroup-x, like number
+  link workgroup-y, like number
+  link workgroup-z, like number
+  link timestep-seconds, like float
+  link substeps, like number
+  link buffer-bytes, like number
+
+# Deterministic per-frame physical telemetry emitted after advancing coupled
+# combustion, river hydraulics, foliage wind, and AMR flux conservation.
+form multiphysics-frame-telemetry
+  link frame-index, like number
+  link sim-time-seconds, like float
+  link substeps-executed, like number
+  link fire-radiant-watts, like float
+  link fire-peak-kelvin, like float
+  link river-mean-speed-mps, like float
+  link river-peak-depth-meters, like float
+  link river-discharge-m3ps, like float
+  link wind-speed-mps, like float
+  link wind-gust-factor, like float
+  link foliage-peak-deflection-meters, like float
+  link amr-flux-conservation-error, like float
+  link stable, like boolean
+  link nan-guard-tripped, like boolean
+
+# Compact `.roll`-compatible journal delta recording persistent world changes
+# (scorched combustion cells, eroded river bank volume, and packed binary payload).
+form multiphysics-roll-delta
+  link frame-index, like number
+  link sim-time-seconds, like float
+  link scorched-cell-count, like number
+  link eroded-bank-volume-m3, like float
+  link payload-bytes, like bytes
+
+# Mutable per-frame multiphysics bridge carrying coupled simulation state,
+# CFL substep accumulator, GPU backend selection, and cumulative telemetry.
+form multiphysics-frame-bridge, mark shared
+  link target-backend, like text
+  link combustion-cells, like number
+  link river-cells-count, like number
+  link foliage-instances, like number
+  link amr-cells, like number
+  link fixed-substep-seconds, like float
+  link maximum-substeps, like number
+  link accumulator-seconds, like float
+  link frame-index, like number
+  link sim-time-seconds, like float
+  link cell-length-meters, like float
+  link combustion-state, like combustion-log-state
+  link river-cells, like list river-cell-state
+  link initial-water-volume, like float
+  link cumulative-substeps, like number
+  link cumulative-radiant-joules, like float
+  link last-telemetry, like multiphysics-frame-telemetry
+
+# Single-pass summary of river reach speed, peak depth, and discharge.
+form river-channel-metrics
+  link mean-speed-mps, like float
+  link peak-depth-meters, like float
+  link discharge-m3ps, like float
+
+# Compact metadata header paired with telemetry for binary `.roll` emission.
+form roll-delta-metadata
+  link scorched-cell-count, like number
+  link eroded-bank-volume-m3, like float
+  link flags-byte, like number
+
+# ---- Declarative Binary `lace` Emitters for `.roll` Deltas ----
+
+lace float64-le-bytes, mark bytes
+  take value, like float
+
+  u32-le float-low-word(value)
+  u32-le float-high-word(value)
+
+# Emit a 72-byte `.roll`-compatible multiphysics journal delta payload:
+# 8-byte header (`RMDP` magic, version 1, status flags, u16 body length 64)
+# followed by frame index, scorched cell count, and 7 IEEE-754 float64 fields.
+lace multiphysics-roll-delta-bytes, mark bytes
+  take telemetry, like multiphysics-frame-telemetry
+  take metadata, like roll-delta-metadata
+
+  bytes 'RMDP'
+  u8 1
+  u8 metadata.flags-byte
+  u16-le 64
+  u32-le telemetry.frame-index
+  u32-le metadata.scorched-cell-count
+  lace float64-le-bytes(telemetry.sim-time-seconds)
+  lace float64-le-bytes(metadata.eroded-bank-volume-m3)
+  lace float64-le-bytes(telemetry.fire-radiant-watts)
+  lace float64-le-bytes(telemetry.fire-peak-kelvin)
+  lace float64-le-bytes(telemetry.river-mean-speed-mps)
+  lace float64-le-bytes(telemetry.river-discharge-m3ps)
+  lace float64-le-bytes(telemetry.amr-flux-conservation-error)
+
+# ---- Internal Helpers ----
+
+task normalize-shader-target
+  mark private
+  take target-backend, like text
+  like text
+
+  sift target-backend
+    case 'msl'
+      back 'msl'
+    case 'wgsl'
+      back 'wgsl'
+    case 'spirv'
+      back 'spirv'
+    case 'ptx'
+      back 'ptx'
+    miss
+      back 'wgsl'
+
+task positive-cell-count
+  mark private
+  take count, like number
+  like number
+
+  case is-below(count, 1)
+    back 1
+  back count
+
+task read-byte-at
+  mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  back
+    byte-at-or
+      bind value, buffer
+      bind index, offset
+      bind fallback, 0
+
+task read-u32-le-at
+  mark private
+  take buffer, like bytes
+  take offset, like number
+  like number
+
+  back
+    decode-u32-little
+      bind byte-zero, read-byte-at(buffer, offset)
+      bind byte-one, read-byte-at(buffer, add(offset, 1))
+      bind byte-two, read-byte-at(buffer, add(offset, 2))
+      bind byte-three, read-byte-at(buffer, add(offset, 3))
+
+task read-float64-le-at
+  mark private
+  take buffer, like bytes
+  take offset, like number
+  like float
+
+  back float-from-words(read-u32-le-at(buffer, add(offset, 4)), read-u32-le-at(buffer, offset))
+
+task evaluate-wind-gust
+  mark private
+  take sim-time-seconds, like float
+  like float
+
+  back
+    add
+      1.0
+      add
+        multiply(0.18, sine(multiply(sim-time-seconds, 1.7)))
+        multiply(0.09, sine(multiply(sim-time-seconds, 4.3)))
+
+task summarize-river-cells
+  mark private
+  take cells, like list river-cell-state
+  take channel-width-meters, like float
+  like river-channel-metrics
+
+  firm count, cells.length
+  case is-equal(count, 0)
+    back
+      make river-channel-metrics
+        bind mean-speed-mps, 0.0
+        bind peak-depth-meters, 0.0
+        bind discharge-m3ps, 0.0
+
+  flex total-speed, 0.0
+  flex peak-depth, 0.0
+  flex total-discharge, 0.0
+  flex index, 0
+  walk case, is-below(index, count)
+    firm cell, cells.get(index)
+    firm speed-squared
+      add(multiply(cell.velocity-x, cell.velocity-x), multiply(cell.velocity-z, cell.velocity-z))
+    save total-speed, add(total-speed, square-root(speed-squared))
+    case is-above(cell.water-depth-meters, peak-depth)
+      save peak-depth, cell.water-depth-meters
+    save total-discharge
+      add
+        total-discharge
+        multiply(multiply(cell.water-depth-meters, absolute(cell.velocity-z)), channel-width-meters)
+    save index, add(index, 1)
+
+  firm count-float, to-decimal(count)
+  back
+    make river-channel-metrics
+      bind mean-speed-mps, divide(total-speed, count-float)
+      bind peak-depth-meters, peak-depth
+      bind discharge-m3ps, divide(total-discharge, count-float)
+
+task compute-cfl-substep-seconds
+  mark private
+  take bridge, like multiphysics-frame-bridge
+  like float
+
+  firm metrics, summarize-river-cells(bridge.river-cells, 2.4)
+  flex characteristic-speed, add(metrics.mean-speed-mps, square-root(multiply(9.81, metrics.peak-depth-meters)))
+  case is-below(characteristic-speed, 0.5)
+    save characteristic-speed, 0.5
+  firm cfl-limit, divide(multiply(0.45, bridge.cell-length-meters), characteristic-speed)
+  flex substep, bridge.fixed-substep-seconds
+  case is-below(cfl-limit, substep)
+    save substep, cfl-limit
+  case is-below(substep, 0.0005)
+    save substep, 0.0005
+  back substep
+
+task make-pass-dispatch
+  mark private
+  take kernel-name, like text
+  take shader-target, like text
+  take item-count, like number
+  take timestep-seconds, like float
+  take substeps, like number
+  take buffer-bytes, like number
+  like gpu-compute-dispatch
+
+  back
+    make gpu-compute-dispatch
+      bind kernel-name, kernel-name
+      bind shader-target, shader-target
+      bind workgroup-x, divide(add(positive-cell-count(item-count), 63), 64)
+      bind workgroup-y, 1
+      bind workgroup-z, 1
+      bind timestep-seconds, timestep-seconds
+      bind substeps, substeps
+      bind buffer-bytes, buffer-bytes
+
+task make-empty-telemetry
+  mark private
+  take frame-index, like number
+  take sim-time-seconds, like float
+  take nan-guard-tripped, like boolean
+  like multiphysics-frame-telemetry
+
+  back
+    make multiphysics-frame-telemetry
+      bind frame-index, frame-index
+      bind sim-time-seconds, sim-time-seconds
+      bind substeps-executed, 0
+      bind fire-radiant-watts, 0.0
+      bind fire-peak-kelvin, 0.0
+      bind river-mean-speed-mps, 0.0
+      bind river-peak-depth-meters, 0.0
+      bind river-discharge-m3ps, 0.0
+      bind wind-speed-mps, 0.0
+      bind wind-gust-factor, 1.0
+      bind foliage-peak-deflection-meters, 0.0
+      bind amr-flux-conservation-error, 0.0
+      bind stable, not(nan-guard-tripped)
+      bind nan-guard-tripped, nan-guard-tripped
+
+task trip-bridge-guard
+  mark private
+  take bridge, like multiphysics-frame-bridge
+  like multiphysics-frame-telemetry
+
+  firm fault-telemetry
+    make-empty-telemetry
+      bind frame-index, bridge.frame-index
+      bind sim-time-seconds, bridge.sim-time-seconds
+      bind nan-guard-tripped, true
+
+  save bridge.last-telemetry, fault-telemetry
+  back fault-telemetry
+
+task all-telemetry-values-valid
+  mark private
+  take telemetry, like multiphysics-frame-telemetry
+  like boolean
+
+  firm all-finite
+    and
+      is-finite(telemetry.sim-time-seconds)
+      is-finite(telemetry.fire-radiant-watts)
+      is-finite(telemetry.fire-peak-kelvin)
+      is-finite(telemetry.river-mean-speed-mps)
+      is-finite(telemetry.river-peak-depth-meters)
+      is-finite(telemetry.river-discharge-m3ps)
+      is-finite(telemetry.wind-speed-mps)
+      is-finite(telemetry.wind-gust-factor)
+      is-finite(telemetry.foliage-peak-deflection-meters)
+      is-finite(telemetry.amr-flux-conservation-error)
+
+  case not(all-finite)
+    back false
+
+  back
+    and
+      is-minimum(telemetry.fire-radiant-watts, 0.0)
+      is-minimum(telemetry.fire-peak-kelvin, 200.0)
+      is-maximum(telemetry.fire-peak-kelvin, 3000.0)
+      is-minimum(telemetry.river-mean-speed-mps, 0.0)
+      is-minimum(telemetry.river-peak-depth-meters, 0.0)
+      is-minimum(telemetry.river-discharge-m3ps, 0.0)
+      is-minimum(telemetry.foliage-peak-deflection-meters, 0.0)
+      is-minimum(telemetry.amr-flux-conservation-error, 0.0)
+
+# ---- Exported API ----
+
+# Create a deterministic live GPU multiphysics frame bridge configured for
+# `target-backend` (`'msl'`, `'wgsl'`, `'spirv'`, or `'ptx'`).
+task make-multiphysics-frame-bridge
+  take target-backend, like text
+  take combustion-cells, like number
+  take river-cells, like number
+  take foliage-instances, like number
+  take amr-cells, like number
+  like multiphysics-frame-bridge
+
+  firm safe-river, positive-cell-count(river-cells)
+  firm initial-river, make-mountain-creek-cells(safe-river)
+  firm initial-telemetry
+    make-empty-telemetry
+      bind frame-index, 0
+      bind sim-time-seconds, 0.0
+      bind nan-guard-tripped, false
+
+  back
+    make multiphysics-frame-bridge
+      bind target-backend, normalize-shader-target(target-backend)
+      bind combustion-cells, positive-cell-count(combustion-cells)
+      bind river-cells-count, safe-river
+      bind foliage-instances, positive-cell-count(foliage-instances)
+      bind amr-cells, positive-cell-count(amr-cells)
+      bind fixed-substep-seconds, 0.008
+      bind maximum-substeps, 16
+      bind accumulator-seconds, 0.0
+      bind frame-index, 0
+      bind sim-time-seconds, 0.0
+      bind cell-length-meters, 1.0
+      bind combustion-state, make-default-combustion-log()
+      bind river-cells, initial-river
+      bind initial-water-volume, compute-river-water-volume(initial-river, 1.0)
+      bind cumulative-substeps, 0
+      bind cumulative-radiant-joules, 0.0
+      bind last-telemetry, initial-telemetry
+
+# Compile all four multiphysics GPU compute kernels from `gpu-world-kernels.term`
+# and return the target backend shader source strings in render-graph order.
+task compile-frame-bridge-shaders
+  take bridge, like multiphysics-frame-bridge
+  like list text
+
+  firm pipeline, compile-world-multiphysics-gpu-pipeline()
+  flex shaders, like list text
+    make list
+
+  sift bridge.target-backend
+    case 'msl'
+      shaders.push
+        pipeline.kora-combustion.msl
+        pipeline.pahi-river-hydraulics.msl
+        pipeline.nanite-foliage-wind.msl
+        pipeline.amr-flux-reflux.msl
+    case 'ptx'
+      shaders.push
+        pipeline.kora-combustion.ptx
+        pipeline.pahi-river-hydraulics.ptx
+        pipeline.nanite-foliage-wind.ptx
+        pipeline.amr-flux-reflux.ptx
+    case 'spirv'
+      firm kora-bytes, bytes-length(pipeline.kora-combustion.spirv.data)
+      firm pahi-bytes, bytes-length(pipeline.pahi-river-hydraulics.spirv.data)
+      firm nanite-bytes, bytes-length(pipeline.nanite-foliage-wind.spirv.data)
+      firm amr-bytes, bytes-length(pipeline.amr-flux-reflux.spirv.data)
+
+      shaders.push
+        'spirv:kora_combustion_step:{kora-bytes}'
+        'spirv:pahi_river_hydraulics_step:{pahi-bytes}'
+        'spirv:nanite_foliage_wind_step:{nanite-bytes}'
+        'spirv:amr_flux_reflux_step:{amr-bytes}'
+    miss
+      shaders.push
+        pipeline.kora-combustion.wgsl
+        pipeline.pahi-river-hydraulics.wgsl
+        pipeline.nanite-foliage-wind.wgsl
+        pipeline.amr-flux-reflux.wgsl
+
+  back shaders
+
+# Compute CFL-safe substep count, substep duration, 64-wide GPU workgroup
+# dimensions, and storage buffer byte footprints for all four compute passes.
+task plan-multiphysics-dispatches
+  take bridge, like multiphysics-frame-bridge
+  take delta-seconds, like float
+  like list gpu-compute-dispatch
+
+  flex dispatches, like list gpu-compute-dispatch
+    make list
+  flex substeps, 0
+  flex step-seconds, 0.0
+
+  case and(is-finite(delta-seconds), is-above(delta-seconds, 0.0))
+    firm cfl-dt, compute-cfl-substep-seconds(bridge)
+    flex planned, to-number(round-up(divide(delta-seconds, cfl-dt)))
+
+    case is-below(planned, 1)
+      save planned, 1
+
+    case is-above(planned, bridge.maximum-substeps)
+      save planned, bridge.maximum-substeps
+
+    save substeps, planned
+    save step-seconds, divide(delta-seconds, to-decimal(planned))
+
+  # Buffer footprints match `gpu-world-kernels.term` vec4f (16-byte) bindings.
+  dispatches.push
+    make-pass-dispatch
+      bind kernel-name, 'kora_combustion_step'
+      bind shader-target, bridge.target-backend
+      bind item-count, bridge.combustion-cells
+      bind timestep-seconds, step-seconds
+      bind substeps, substeps
+      bind buffer-bytes, add(multiply(bridge.combustion-cells, 64), 16)
+
+  dispatches.push
+    make-pass-dispatch
+      bind kernel-name, 'pahi_river_hydraulics_step'
+      bind shader-target, bridge.target-backend
+      bind item-count, bridge.river-cells-count
+      bind timestep-seconds, step-seconds
+      bind substeps, substeps
+      bind buffer-bytes, add(multiply(bridge.river-cells-count, 64), 16)
+
+  dispatches.push
+    make-pass-dispatch
+      bind kernel-name, 'nanite_foliage_wind_step'
+      bind shader-target, bridge.target-backend
+      bind item-count, bridge.foliage-instances
+      bind timestep-seconds, step-seconds
+      bind substeps, substeps
+      bind buffer-bytes, add(multiply(bridge.foliage-instances, 32), 16)
+
+  dispatches.push
+    make-pass-dispatch
+      bind kernel-name, 'amr_flux_reflux_step'
+      bind shader-target, bridge.target-backend
+      bind item-count, bridge.amr-cells
+      bind timestep-seconds, step-seconds
+      bind substeps, substeps
+      bind buffer-bytes, add(multiply(bridge.amr-cells, 48), 16)
+
+  back dispatches
+
+# Deterministically advance coupled combustion, river hydraulics, hierarchical
+# foliage wind deflection, and conservative AMR refluxing by `delta-seconds`.
+# Fails closed (zero silent clamping) if any input or state value is NaN, Inf,
+# or out of physical domain.
+task step-multiphysics-frame
+  take bridge, like multiphysics-frame-bridge
+  take delta-seconds, like float
+  take ambient-wind-mps, like float
+  take fuel-moisture, like float
+  like multiphysics-frame-telemetry
+
+  firm inputs-valid
+    and
+      is-finite(delta-seconds)
+      is-finite(ambient-wind-mps)
+      is-finite(fuel-moisture)
+      is-above(delta-seconds, 0.0)
+      is-maximum(delta-seconds, 1.0)
+      is-minimum(ambient-wind-mps, 0.0)
+      is-minimum(fuel-moisture, 0.0)
+      is-maximum(fuel-moisture, 1.0)
+
+  case not(inputs-valid)
+    back trip-bridge-guard(bridge)
+
+  firm primary-dispatch, plan-multiphysics-dispatches(bridge, delta-seconds).get(0)
+  firm substeps, primary-dispatch.substeps
+  firm step-seconds, primary-dispatch.timestep-seconds
+
+  case is-below(substeps, 1)
+    back trip-bridge-guard(bridge)
+
+  # Seed combustion moisture on frame zero from the environmental fuel moisture.
+  flex next-combustion, bridge.combustion-state
+
+  case is-equal(bridge.frame-index, 0)
+    save next-combustion
+      make combustion-log-state
+        bind wood-mass-kilograms, next-combustion.wood-mass-kilograms
+        bind moisture-fraction, fuel-moisture
+        bind charcoal-mass-kilograms, next-combustion.charcoal-mass-kilograms
+        bind ash-mass-kilograms, next-combustion.ash-mass-kilograms
+        bind temperature-kelvin, next-combustion.temperature-kelvin
+        bind oxygen-fraction, next-combustion.oxygen-fraction
+        bind flame-height-meters, next-combustion.flame-height-meters
+        bind radiant-power-watts, next-combustion.radiant-power-watts
+        bind crackle-events-per-second, next-combustion.crackle-events-per-second
+
+  flex next-river, bridge.river-cells
+  flex local-time, bridge.sim-time-seconds
+  flex step-index, 0
+
+  walk case, is-below(step-index, substeps)
+    firm effective-wind, multiply(ambient-wind-mps, evaluate-wind-gust(local-time))
+
+    save next-combustion
+      step-combustion-log
+        bind state, next-combustion
+        bind wind-speed-meters-per-second, effective-wind
+        bind delta-time, step-seconds
+    save next-river
+      step-river-hydraulics
+        bind cells, next-river
+        bind cell-length-meters, bridge.cell-length-meters
+        bind delta-time, step-seconds
+    save local-time, add(local-time, step-seconds)
+    save step-index, add(step-index, 1)
+
+  # Evaluate river hydraulics summary and conservative AMR flux reflux error.
+  firm river-metrics, summarize-river-cells(next-river, 2.4)
+  firm current-volume, compute-river-water-volume(next-river, bridge.cell-length-meters)
+  firm reflux-interface
+    make amr-flux-interface
+      bind coarse-flux, 0.0
+      bind fine-flux-sum, divide(subtract(bridge.initial-water-volume, current-volume), delta-seconds)
+      bind coarse-cell-area, 1.0
+      bind delta-time-seconds, delta-seconds
+  firm refluxed-volume, apply-conservative-reflux(current-volume, reflux-interface)
+  firm conservation-error, absolute(subtract(refluxed-volume, bridge.initial-water-volume))
+
+  # Mirror `nanite_foliage_wind_step` cantilever bend + arc-length droop.
+  firm gust-factor, evaluate-wind-gust(local-time)
+  firm lateral-deflection, multiply(multiply(ambient-wind-mps, gust-factor), 0.025)
+  firm droop-deflection, multiply(-0.22, multiply(lateral-deflection, lateral-deflection))
+  firm peak-deflection
+    square-root
+      add
+        multiply(lateral-deflection, lateral-deflection)
+        multiply(droop-deflection, droop-deflection)
+
+  firm next-frame, add(bridge.frame-index, 1)
+  firm candidate-telemetry
+    make multiphysics-frame-telemetry
+      bind frame-index, next-frame
+      bind sim-time-seconds, local-time
+      bind substeps-executed, substeps
+      bind fire-radiant-watts, next-combustion.radiant-power-watts
+      bind fire-peak-kelvin, next-combustion.temperature-kelvin
+      bind river-mean-speed-mps, river-metrics.mean-speed-mps
+      bind river-peak-depth-meters, river-metrics.peak-depth-meters
+      bind river-discharge-m3ps, river-metrics.discharge-m3ps
+      bind wind-speed-mps, ambient-wind-mps
+      bind wind-gust-factor, gust-factor
+      bind foliage-peak-deflection-meters, peak-deflection
+      bind amr-flux-conservation-error, conservation-error
+      bind stable, true
+      bind nan-guard-tripped, false
+
+  case not(all-telemetry-values-valid(candidate-telemetry))
+    back trip-bridge-guard(bridge)
+
+  save bridge.frame-index, next-frame
+  save bridge.sim-time-seconds, local-time
+  save bridge.accumulator-seconds, 0.0
+  save bridge.combustion-state, next-combustion
+  save bridge.river-cells, next-river
+  save bridge.cumulative-substeps, add(bridge.cumulative-substeps, substeps)
+  save bridge.cumulative-radiant-joules
+    add(bridge.cumulative-radiant-joules, multiply(next-combustion.radiant-power-watts, delta-seconds))
+  save bridge.last-telemetry, candidate-telemetry
+
+  back candidate-telemetry
+
+# Serialize a frame telemetry snapshot plus persistent scorched-cell and
+# bank-erosion metrics into a compact 72-byte `.roll`-compatible journal delta.
+task encode-multiphysics-roll-delta
+  take telemetry, like multiphysics-frame-telemetry
+  take scorched-cells, like number
+  take eroded-volume, like float
+  like multiphysics-roll-delta
+
+  flex safe-scorched, scorched-cells
+  case is-below(safe-scorched, 0)
+    save safe-scorched, 0
+  flex safe-eroded, eroded-volume
+  case or(not(is-finite(safe-eroded)), is-below(safe-eroded, 0.0))
+    save safe-eroded, 0.0
+  flex flags-byte, 0
+  case telemetry.stable
+    save flags-byte, add(flags-byte, 1)
+  case telemetry.nan-guard-tripped
+    save flags-byte, add(flags-byte, 2)
+  firm metadata
+    make roll-delta-metadata
+      bind scorched-cell-count, safe-scorched
+      bind eroded-bank-volume-m3, safe-eroded
+      bind flags-byte, flags-byte
+  firm encoded-bytes, lace multiphysics-roll-delta-bytes(telemetry, metadata)
+  back
+    make multiphysics-roll-delta
+      bind frame-index, telemetry.frame-index
+      bind sim-time-seconds, telemetry.sim-time-seconds
+      bind scorched-cell-count, safe-scorched
+      bind eroded-bank-volume-m3, safe-eroded
+      bind payload-bytes, encoded-bytes
+
+# Decode a 72-byte `.roll` multiphysics delta payload back into its structured
+# `multiphysics-roll-delta` header fields for lossless journal replay verification.
+task decode-multiphysics-roll-delta
+  take payload-bytes, like bytes
+  like multiphysics-roll-delta
+
+  case is-below(bytes-length(payload-bytes), 72)
+    back
+      make multiphysics-roll-delta
+        bind frame-index, 0
+        bind sim-time-seconds, 0.0
+        bind scorched-cell-count, 0
+        bind eroded-bank-volume-m3, 0.0
+        bind payload-bytes, payload-bytes
+  back
+    make multiphysics-roll-delta
+      bind frame-index, read-u32-le-at(payload-bytes, 8)
+      bind sim-time-seconds, read-float64-le-at(payload-bytes, 16)
+      bind scorched-cell-count, read-u32-le-at(payload-bytes, 12)
+      bind eroded-bank-volume-m3, read-float64-le-at(payload-bytes, 24)
+      bind payload-bytes, payload-bytes

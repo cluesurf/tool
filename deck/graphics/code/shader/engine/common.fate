@@ -1,0 +1,630 @@
+# Pure-Term `common` shader module: shared uniform structs, equirectangular
+# sky coordinates, interleaved gradient noise, AgX filmic tonemapping, and
+# linear-to-sRGB conversion. Lowered through `@tool/grammar/text/slang/lace`.
+mark stable
+
+load @fate/base/list
+  find list
+  find push
+
+load @fate/base/maybe
+  find maybe
+
+load @tool/grammar/text/slang/form
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-n
+  find decl-fn
+  find decl-module
+  find decl-public-const
+  find decl-struct
+  find div-e
+  find field-pub
+  find grp
+  find id
+  find lit-float
+  find lit-int
+  find lit-raw-float
+  find make-unit
+  find mem
+  find mul-e
+  find param-plain
+  find stmt-add-assign
+  find stmt-const
+  find stmt-for-int
+  find stmt-mul-assign
+  find stmt-ret
+  find stmt-set
+  find stmt-var
+  find sub-e
+  find ty
+
+task make-common-shader-unit
+  like slang-unit
+
+  flex decls, make list
+
+  push(decls, decl-module('common'))
+  push(decls, decl-public-const('float', 'PI', lit-raw-float('3.14159265359')))
+  push(decls, decl-public-const('float', 'TWO_PI', lit-raw-float('6.28318530718')))
+  push(decls, decl-public-const('float', 'INV_PI', lit-raw-float('0.31830988618')))
+
+  # FrameUniform
+  flex frame-fields, make list
+
+  push(frame-fields, field-pub('float4x4', 'viewProjection'))
+  push(frame-fields, field-pub('float4x4', 'inverseViewProjection'))
+  push(frame-fields, field-pub('float4x4', 'lightViewProjection0'))
+  push(frame-fields, field-pub('float4x4', 'lightViewProjection1'))
+  push(frame-fields, field-pub('float4', 'cameraPosition'))
+  push(frame-fields, field-pub('float4', 'sunDirection'))
+  push(frame-fields, field-pub('float4', 'sunColor'))
+  push(frame-fields, field-pub('float4', 'fogColor'))
+  push(frame-fields, field-pub('float4', 'renderParams'))
+  push(frame-fields, field-pub('float4', 'viewportSize'))
+  push(frame-fields, field-pub('float4', 'campfirePosition'))
+  push(frame-fields, field-pub('float4', 'campfireColor'))
+  push(decls, decl-struct(true, 'FrameUniform', frame-fields))
+
+  # MaterialUniform
+  flex mat-fields, make list
+
+  push(mat-fields, field-pub('float4', 'baseColorFactor'))
+  push(mat-fields, field-pub('float4', 'pbrFactors'))
+  push(mat-fields, field-pub('float4', 'foliageParams'))
+  push(mat-fields, field-pub('float4', 'emissiveFactor'))
+  push(decls, decl-struct(true, 'MaterialUniform', mat-fields))
+
+  # directionToEquirectUv
+  flex dir-params, make list
+
+  push(dir-params, param-plain(ty('float3'), 'direction'))
+
+  flex dir-body, make list
+
+  push(dir-body, stmt-var('float3', 'd', call-1('normalize', id('direction'))))
+  push
+    dir-body
+    stmt-var
+      'float'
+      'u'
+      add-e
+        div-e(call-2('atan2', mem(id('d'), 'z'), mem(id('d'), 'x')), id('TWO_PI'))
+        lit-float(0.5)
+  push
+    dir-body
+    stmt-var
+      'float'
+      'v'
+      mul-e
+        call-1('acos', call-3('clamp', mem(id('d'), 'y'), lit-float(-1.0), lit-float(1.0)))
+        id('INV_PI')
+  push(dir-body, stmt-ret(call-2('float2', id('u'), id('v'))))
+  push
+    decls
+    decl-fn
+      make list
+      true
+      ty('float2')
+      'directionToEquirectUv'
+      dir-params
+      make none
+      dir-body
+
+  # equirectUvToDirection
+  flex uv-params, make list
+
+  push(uv-params, param-plain(ty('float2'), 'uv'))
+
+  flex uv-body, make list
+
+  push(uv-body, stmt-var('float', 'phi', mul-e(grp(sub-e(mem(id('uv'), 'x'), lit-float(0.5))), id('TWO_PI'))))
+  push(uv-body, stmt-var('float', 'theta', mul-e(mem(id('uv'), 'y'), id('PI'))))
+  push(uv-body, stmt-var('float', 'sinTheta', call-1('sin', id('theta'))))
+  push
+    uv-body
+    stmt-ret
+      call-3
+        'float3'
+        mul-e(id('sinTheta'), call-1('cos', id('phi')))
+        call-1('cos', id('theta'))
+        mul-e(id('sinTheta'), call-1('sin', id('phi')))
+  push
+    decls
+    decl-fn
+      make list
+      true
+      ty('float3')
+      'equirectUvToDirection'
+      uv-params
+      make none
+      uv-body
+
+  # interleavedGradientNoise
+  flex ign-params, make list
+
+  push(ign-params, param-plain(ty('float2'), 'pixelCoord'))
+
+  flex ign-body, make list
+
+  push
+    ign-body
+    stmt-var
+      'float3'
+      'magic'
+      call-3('float3', lit-raw-float('0.06711056'), lit-raw-float('0.00583715'), lit-raw-float('52.9829189'))
+  push
+    ign-body
+    stmt-ret
+      call-1
+        'frac'
+        mul-e(mem(id('magic'), 'z'), call-1('frac', call-2('dot', id('pixelCoord'), mem(id('magic'), 'xy'))))
+  push
+    decls
+    decl-fn
+      make list
+      true
+      ty('float')
+      'interleavedGradientNoise'
+      ign-params
+      make none
+      ign-body
+
+  # agxDefaultContrastApprox
+  flex agx-c-params, make list
+
+  push(agx-c-params, param-plain(ty('float3'), 'x'))
+
+  flex agx-c-body, make list
+
+  push(agx-c-body, stmt-var('float3', 'x2', mul-e(id('x'), id('x'))))
+  push(agx-c-body, stmt-var('float3', 'x4', mul-e(id('x2'), id('x2'))))
+
+  firm t1, mul-e(lit-float(15.5), mul-e(id('x4'), id('x2')))
+  firm t2, mul-e(lit-float(40.14), mul-e(id('x4'), id('x')))
+  firm t3, mul-e(lit-float(31.96), id('x4'))
+  firm t4, mul-e(lit-float(6.868), mul-e(id('x2'), id('x')))
+  firm t5, mul-e(lit-float(0.4298), id('x2'))
+  firm t6, mul-e(lit-float(0.1191), id('x'))
+  firm poly, sub-e(add-e(add-e(sub-e(add-e(sub-e(t1, t2), t3), t4), t5), t6), lit-raw-float('0.00232'))
+
+  push(agx-c-body, stmt-ret(poly))
+  push
+    decls
+    decl-fn
+      make list
+      false
+      ty('float3')
+      'agxDefaultContrastApprox'
+      agx-c-params
+      make none
+      agx-c-body
+
+  # agxTonemap
+  flex agx-params, make list
+
+  push(agx-params, param-plain(ty('float3'), 'linearColor'))
+
+  flex agx-mat-args, make list
+
+  push(agx-mat-args, lit-raw-float('0.842479062253094'))
+  push(agx-mat-args, lit-raw-float('0.0784335999999992'))
+  push(agx-mat-args, lit-raw-float('0.0792237451477643'))
+  push(agx-mat-args, lit-raw-float('0.0423282422610123'))
+  push(agx-mat-args, lit-raw-float('0.878468636469772'))
+  push(agx-mat-args, lit-raw-float('0.0791661274605434'))
+  push(agx-mat-args, lit-raw-float('0.0423756549057051'))
+  push(agx-mat-args, lit-raw-float('0.0784336'))
+  push(agx-mat-args, lit-raw-float('0.879142973793104'))
+
+  flex agx-inv-args, make list
+
+  push(agx-inv-args, lit-raw-float('1.19687900512017'))
+  push(agx-inv-args, lit-raw-float('-0.0980208811401368'))
+  push(agx-inv-args, lit-raw-float('-0.0990297440797205'))
+  push(agx-inv-args, lit-raw-float('-0.0528968517574562'))
+  push(agx-inv-args, lit-raw-float('1.15190312990417'))
+  push(agx-inv-args, lit-raw-float('-0.0989611768448433'))
+  push(agx-inv-args, lit-raw-float('-0.0529716355144438'))
+  push(agx-inv-args, lit-raw-float('-0.0980434501171241'))
+  push(agx-inv-args, lit-raw-float('1.15107367264116'))
+
+  flex agx-body, make list
+
+  push(agx-body, stmt-const('float3x3', 'agxMat', call-n('float3x3', agx-mat-args)))
+  push(agx-body, stmt-const('float3x3', 'agxMatInv', call-n('float3x3', agx-inv-args)))
+  push(agx-body, stmt-var('float3', 'val', call-2('max', id('linearColor'), call-1('float3', lit-raw-float('1e-6')))))
+  push(agx-body, stmt-set(id('val'), call-2('mul', id('agxMat'), id('val'))))
+  push(agx-body, stmt-const('float', 'minEv', lit-raw-float('-12.47393')))
+  push(agx-body, stmt-const('float', 'maxEv', lit-raw-float('4.026069')))
+  push
+    agx-body
+    stmt-set
+      id('val')
+      call-3
+        'clamp'
+        call-1('log2', call-2('max', id('val'), call-1('float3', lit-raw-float('1e-10'))))
+        id('minEv')
+        id('maxEv')
+  push
+    agx-body
+    stmt-set
+      id('val')
+      div-e(grp(sub-e(id('val'), id('minEv'))), grp(sub-e(id('maxEv'), id('minEv'))))
+  push(agx-body, stmt-set(id('val'), call-1('agxDefaultContrastApprox', id('val'))))
+  push(agx-body, stmt-set(id('val'), call-2('mul', id('agxMatInv'), id('val'))))
+  push
+    agx-body
+    stmt-var
+      'float'
+      'luma'
+      call-2('dot', id('val'), call-3('float3', lit-raw-float('0.2126'), lit-raw-float('0.7152'), lit-raw-float('0.0722')))
+  push(agx-body, stmt-set(id('val'), call-3('lerp', call-1('float3', id('luma')), id('val'), lit-float(1.14))))
+  push(agx-body, stmt-set(id('val'), call-2('pow', call-1('saturate', id('val')), call-1('float3', lit-float(1.06)))))
+  push(agx-body, stmt-ret(call-1('saturate', id('val'))))
+  push
+    decls
+    decl-fn
+      make list
+      true
+      ty('float3')
+      'agxTonemap'
+      agx-params
+      make none
+      agx-body
+
+  # linearToSrgb
+  flex srgb-params, make list
+
+  push(srgb-params, param-plain(ty('float3'), 'linearColor'))
+
+  flex srgb-body, make list
+
+  push(srgb-body, stmt-var('float3', 'c', call-1('saturate', id('linearColor'))))
+  push(srgb-body, stmt-var('float3', 'lo', mul-e(id('c'), lit-float(12.92))))
+  push
+    srgb-body
+    stmt-var
+      'float3'
+      'hi'
+      sub-e
+        mul-e
+          lit-float(1.055)
+          call-2
+            'pow'
+            call-2('max', id('c'), call-1('float3', lit-raw-float('1e-6')))
+            call-1('float3', div-e(lit-float(1.0), lit-float(2.4)))
+        lit-float(0.055)
+  push
+    srgb-body
+    stmt-ret
+      call-3
+        'select'
+        bin('<=', id('c'), call-1('float3', lit-raw-float('0.0031308')))
+        id('lo')
+        id('hi')
+  push
+    decls
+    decl-fn
+      make list
+      true
+      ty('float3')
+      'linearToSrgb'
+      srgb-params
+      make none
+      srgb-body
+
+  # hash21 (non-periodic 2D gradient hash for clouds, flowing water, and terrain detail)
+  flex h21-params, make list
+
+  push(h21-params, param-plain(ty('float2'), 'p'))
+
+  flex h21-body, make list
+
+  push(h21-body, stmt-var('float2', 'q', call-1('frac', mul-e(id('p'), call-2('float2', lit-raw-float('0.1031'), lit-raw-float('0.1030'))))))
+  push(h21-body, stmt-add-assign(id('q'), call-2('dot', id('q'), add-e(mem(id('q'), 'yx'), lit-float(33.33)))))
+  push(h21-body, stmt-ret(call-1('frac', mul-e(grp(add-e(mem(id('q'), 'x'), mem(id('q'), 'y'))), mem(id('q'), 'x')))))
+  push(decls, decl-fn(make list, true, ty('float'), 'hash21', h21-params, make none, h21-body))
+
+  # valueNoise2 (smooth quintic C2 2D value noise)
+  flex vn-params, make list
+
+  push(vn-params, param-plain(ty('float2'), 'p'))
+
+  flex vn-body, make list
+
+  push(vn-body, stmt-var('float2', 'i', call-1('floor', id('p'))))
+  push(vn-body, stmt-var('float2', 'f', call-1('frac', id('p'))))
+  push(vn-body, stmt-var('float2', 'u', mul-e(mul-e(mul-e(id('f'), id('f')), id('f')), grp(add-e(mul-e(id('f'), grp(sub-e(mul-e(id('f'), lit-float(6.0)), lit-float(15.0)))), lit-float(10.0))))))
+  push(vn-body, stmt-var('float', 'a', call-1('hash21', id('i'))))
+  push(vn-body, stmt-var('float', 'b', call-1('hash21', add-e(id('i'), call-2('float2', lit-float(1.0), lit-float(0.0))))))
+  push(vn-body, stmt-var('float', 'c', call-1('hash21', add-e(id('i'), call-2('float2', lit-float(0.0), lit-float(1.0))))))
+  push(vn-body, stmt-var('float', 'd', call-1('hash21', add-e(id('i'), call-2('float2', lit-float(1.0), lit-float(1.0))))))
+  push(vn-body, stmt-ret(call-3('lerp', call-3('lerp', id('a'), id('b'), mem(id('u'), 'x')), call-3('lerp', id('c'), id('d'), mem(id('u'), 'x')), mem(id('u'), 'y'))))
+  push(decls, decl-fn(make list, true, ty('float'), 'valueNoise2', vn-params, make none, vn-body))
+
+  # fbmRotated (multi-octave rotated FBM with zero axial/diamond tiling artifacts)
+  flex fbm-params, make list
+
+  push(fbm-params, param-plain(ty('float2'), 'p'))
+  push(fbm-params, param-plain(ty('int'), 'octaves'))
+
+  flex fbm-body, make list
+
+  push(fbm-body, stmt-var('float', 'total', lit-float(0.0)))
+  push(fbm-body, stmt-var('float', 'amp', lit-float(0.5)))
+  push(fbm-body, stmt-var('float', 'norm', lit-float(0.0)))
+  push(fbm-body, stmt-var('float2', 'q', id('p')))
+
+  flex fbm-loop, make list
+
+  push(fbm-loop, stmt-add-assign(id('total'), mul-e(call-1('valueNoise2', id('q')), id('amp'))))
+  push(fbm-loop, stmt-add-assign(id('norm'), id('amp')))
+  push(fbm-loop, stmt-var('float2', 'rot', call-2('float2', sub-e(mul-e(lit-float(0.80), mem(id('q'), 'x')), mul-e(lit-float(0.60), mem(id('q'), 'y'))), add-e(mul-e(lit-float(0.60), mem(id('q'), 'x')), mul-e(lit-float(0.80), mem(id('q'), 'y'))))))
+  push(fbm-loop, stmt-set(id('q'), add-e(mul-e(id('rot'), lit-float(2.04)), call-2('float2', lit-float(17.3), lit-float(9.7)))))
+  push(fbm-loop, stmt-mul-assign(id('amp'), lit-float(0.5)))
+  push(fbm-body, stmt-for-int('idx', id('octaves'), fbm-loop))
+  push(fbm-body, stmt-ret(div-e(id('total'), call-2('max', id('norm'), lit-raw-float('1e-4')))))
+  push(decls, decl-fn(make list, true, ty('float'), 'fbmRotated', fbm-params, make none, fbm-body))
+
+  # hash31 (3D gradient-free hash for volumetric Perlin-Worley clouds & 3D flame turbulence)
+  flex h31-params, make list
+
+  push(h31-params, param-plain(ty('float3'), 'p'))
+
+  flex h31-body, make list
+
+  push(h31-body, stmt-var('float3', 'q', call-1('frac', mul-e(id('p'), lit-raw-float('0.1031')))))
+  push(h31-body, stmt-add-assign(id('q'), call-2('dot', id('q'), add-e(mem(id('q'), 'zyx'), lit-float(31.32)))))
+  push(h31-body, stmt-ret(call-1('frac', mul-e(grp(add-e(mem(id('q'), 'x'), mem(id('q'), 'y'))), mem(id('q'), 'z')))))
+  push(decls, decl-fn(make list, true, ty('float'), 'hash31', h31-params, make none, h31-body))
+
+  # hash33 (3D cell jitter vector for 3D Worley cellular cumulus noise)
+  flex h33-params, make list
+
+  push(h33-params, param-plain(ty('float3'), 'p'))
+
+  flex h33-body, make list
+
+  push(h33-body, stmt-var('float3', 'q', call-1('frac', mul-e(id('p'), call-3('float3', lit-raw-float('0.1031'), lit-raw-float('0.1030'), lit-raw-float('0.0973'))))))
+  push(h33-body, stmt-add-assign(id('q'), call-2('dot', id('q'), add-e(mem(id('q'), 'yxz'), lit-float(33.33)))))
+  push(h33-body, stmt-ret(call-1('frac', mul-e(grp(add-e(mem(id('q'), 'xxy'), mem(id('q'), 'yxx'))), mem(id('q'), 'zyx')))))
+  push(decls, decl-fn(make list, true, ty('float3'), 'hash33', h33-params, make none, h33-body))
+
+  # valueNoise3 (quintic C2 smooth 3D value noise)
+  flex vn3-params, make list
+
+  push(vn3-params, param-plain(ty('float3'), 'p'))
+
+  flex vn3-body, make list
+
+  push(vn3-body, stmt-var('float3', 'i', call-1('floor', id('p'))))
+  push(vn3-body, stmt-var('float3', 'f', call-1('frac', id('p'))))
+  push(vn3-body, stmt-var('float3', 'u', mul-e(mul-e(mul-e(id('f'), id('f')), id('f')), grp(add-e(mul-e(id('f'), grp(sub-e(mul-e(id('f'), lit-float(6.0)), lit-float(15.0)))), lit-float(10.0))))))
+  push(vn3-body, stmt-var('float', 'n000', call-1('hash31', id('i'))))
+  push(vn3-body, stmt-var('float', 'n100', call-1('hash31', add-e(id('i'), call-3('float3', lit-float(1.0), lit-float(0.0), lit-float(0.0))))))
+  push(vn3-body, stmt-var('float', 'n010', call-1('hash31', add-e(id('i'), call-3('float3', lit-float(0.0), lit-float(1.0), lit-float(0.0))))))
+  push(vn3-body, stmt-var('float', 'n110', call-1('hash31', add-e(id('i'), call-3('float3', lit-float(1.0), lit-float(1.0), lit-float(0.0))))))
+  push(vn3-body, stmt-var('float', 'n001', call-1('hash31', add-e(id('i'), call-3('float3', lit-float(0.0), lit-float(0.0), lit-float(1.0))))))
+  push(vn3-body, stmt-var('float', 'n101', call-1('hash31', add-e(id('i'), call-3('float3', lit-float(1.0), lit-float(0.0), lit-float(1.0))))))
+  push(vn3-body, stmt-var('float', 'n011', call-1('hash31', add-e(id('i'), call-3('float3', lit-float(0.0), lit-float(1.0), lit-float(1.0))))))
+  push(vn3-body, stmt-var('float', 'n111', call-1('hash31', add-e(id('i'), call-3('float3', lit-float(1.0), lit-float(1.0), lit-float(1.0))))))
+  push(vn3-body, stmt-var('float', 'nx00', call-3('lerp', id('n000'), id('n100'), mem(id('u'), 'x'))))
+  push(vn3-body, stmt-var('float', 'nx10', call-3('lerp', id('n010'), id('n110'), mem(id('u'), 'x'))))
+  push(vn3-body, stmt-var('float', 'nx01', call-3('lerp', id('n001'), id('n101'), mem(id('u'), 'x'))))
+  push(vn3-body, stmt-var('float', 'nx11', call-3('lerp', id('n011'), id('n111'), mem(id('u'), 'x'))))
+  push(vn3-body, stmt-ret(call-3('lerp', call-3('lerp', id('nx00'), id('nx10'), mem(id('u'), 'y')), call-3('lerp', id('nx01'), id('nx11'), mem(id('u'), 'y')), mem(id('u'), 'z'))))
+  push(decls, decl-fn(make list, true, ty('float'), 'valueNoise3', vn3-params, make none, vn3-body))
+
+  # fbm3 (multi-octave 3D noise for volumetric clouds & fire)
+  flex fbm3-params, make list
+
+  push(fbm3-params, param-plain(ty('float3'), 'p'))
+  push(fbm3-params, param-plain(ty('int'), 'octaves'))
+
+  flex fbm3-body, make list
+
+  push(fbm3-body, stmt-var('float', 'total', lit-float(0.0)))
+  push(fbm3-body, stmt-var('float', 'amp', lit-float(0.5)))
+  push(fbm3-body, stmt-var('float', 'norm', lit-float(0.0)))
+  push(fbm3-body, stmt-var('float3', 'q', id('p')))
+
+  flex fbm3-loop, make list
+
+  push(fbm3-loop, stmt-add-assign(id('total'), mul-e(call-1('valueNoise3', id('q')), id('amp'))))
+  push(fbm3-loop, stmt-add-assign(id('norm'), id('amp')))
+  push(fbm3-loop, stmt-set(id('q'), add-e(mul-e(id('q'), lit-float(2.03)), call-3('float3', lit-float(13.7), lit-float(7.9), lit-float(19.3)))))
+  push(fbm3-loop, stmt-mul-assign(id('amp'), lit-float(0.5)))
+  push(fbm3-body, stmt-for-int('idx', id('octaves'), fbm3-loop))
+  push(fbm3-body, stmt-ret(div-e(id('total'), call-2('max', id('norm'), lit-raw-float('1e-4')))))
+  push(decls, decl-fn(make list, true, ty('float'), 'fbm3', fbm3-params, make none, fbm3-body))
+
+  # worley3 (3D cellular Worley billowing factor 1.0 - minDist for Schneider/Vos volumetric cumulus)
+  flex w3-params, make list
+
+  push(w3-params, param-plain(ty('float3'), 'p'))
+
+  flex w3-body, make list
+
+  push(w3-body, stmt-var('float3', 'cell', call-1('floor', id('p'))))
+  push(w3-body, stmt-var('float3', 'fracP', call-1('frac', id('p'))))
+  push(w3-body, stmt-var('float', 'minD2', lit-float(4.0)))
+
+  flex w3-z, make list
+
+  push(w3-z, stmt-var('float3', 'off', call-3('float3', sub-e(call-1('float', id('ix')), lit-float(1.0)), sub-e(call-1('float', id('iy')), lit-float(1.0)), sub-e(call-1('float', id('iz')), lit-float(1.0)))))
+  push(w3-z, stmt-var('float3', 'pt', add-e(id('off'), call-1('hash33', add-e(id('cell'), id('off'))))))
+  push(w3-z, stmt-var('float3', 'diff', sub-e(id('pt'), id('fracP'))))
+  push(w3-z, stmt-set(id('minD2'), call-2('min', id('minD2'), call-2('dot', id('diff'), id('diff')))))
+
+  flex w3-y, make list
+
+  push(w3-y, stmt-for-int('iz', lit-int(3), w3-z))
+
+  flex w3-x, make list
+
+  push(w3-x, stmt-for-int('iy', lit-int(3), w3-y))
+  push(w3-body, stmt-for-int('ix', lit-int(3), w3-x))
+  push(w3-body, stmt-ret(call-1('saturate', sub-e(lit-float(1.0), call-1('sqrt', id('minD2'))))))
+  push(decls, decl-fn(make list, true, ty('float'), 'worley3', w3-params, make none, w3-body))
+
+  # voronoiCaustic2 (sharp cellular underwater caustic network for crystal mountain streams)
+  flex vc-params, make list
+
+  push(vc-params, param-plain(ty('float2'), 'p'))
+
+  flex vc-body, make list
+
+  push(vc-body, stmt-var('float2', 'cell', call-1('floor', id('p'))))
+  push(vc-body, stmt-var('float2', 'fracP', call-1('frac', id('p'))))
+  push(vc-body, stmt-var('float', 'd1', lit-float(4.0)))
+  push(vc-body, stmt-var('float', 'd2', lit-float(4.0)))
+
+  flex vc-y, make list
+
+  push(vc-y, stmt-var('float2', 'off', call-2('float2', sub-e(call-1('float', id('ix')), lit-float(1.0)), sub-e(call-1('float', id('iy')), lit-float(1.0)))))
+  push(vc-y, stmt-var('float2', 'nc', add-e(id('cell'), id('off'))))
+  push(vc-y, stmt-var('float2', 'rnd', call-2('float2', call-1('hash21', id('nc')), call-1('hash21', add-e(id('nc'), call-2('float2', lit-float(19.3), lit-float(41.7)))))))
+  push(vc-y, stmt-var('float2', 'diff', sub-e(add-e(id('off'), id('rnd')), id('fracP'))))
+  push(vc-y, stmt-var('float', 'dist', call-1('length', id('diff'))))
+  push(vc-y, stmt-var('float', 'newD1', call-2('min', id('d1'), id('dist'))))
+  push(vc-y, stmt-var('float', 'newD2', call-2('min', id('d2'), call-2('max', id('d1'), id('dist')))))
+  push(vc-y, stmt-set(id('d1'), id('newD1')))
+  push(vc-y, stmt-set(id('d2'), id('newD2')))
+
+  flex vc-x, make list
+
+  push(vc-x, stmt-for-int('iy', lit-int(3), vc-y))
+  push(vc-body, stmt-for-int('ix', lit-int(3), vc-x))
+  push(vc-body, stmt-ret(call-2('pow', call-1('saturate', sub-e(lit-float(1.0), mul-e(grp(sub-e(id('d2'), id('d1'))), lit-float(2.4)))), lit-float(3.0))))
+  push(decls, decl-fn(make list, true, ty('float'), 'voronoiCaustic2', vc-params, make none, vc-body))
+
+  # smoothTriangleWave (Crytek GPU Gems 3 Ch. 16 C1 organic wind oscillation)
+  flex stw-params, make list
+
+  push(stw-params, param-plain(ty('float'), 'x'))
+
+  flex stw-body, make list
+
+  push(stw-body, stmt-var('float', 'tri', call-1('abs', sub-e(mul-e(call-1('frac', add-e(id('x'), lit-float(0.5))), lit-float(2.0)), lit-float(1.0)))))
+  push(stw-body, stmt-ret(mul-e(mul-e(id('tri'), id('tri')), grp(sub-e(lit-float(3.0), mul-e(lit-float(2.0), id('tri')))))))
+  push(decls, decl-fn(make list, true, ty('float'), 'smoothTriangleWave', stw-params, make none, stw-body))
+
+  # henyeyGreenstein (physical Mie aerosol & cloud scattering phase function)
+  flex hg-params, make list
+
+  push(hg-params, param-plain(ty('float'), 'cosTheta'))
+  push(hg-params, param-plain(ty('float'), 'g'))
+
+  flex hg-body, make list
+
+  push(hg-body, stmt-var('float', 'g2', mul-e(id('g'), id('g'))))
+  push(hg-body, stmt-var('float', 'denom', call-2('max', sub-e(add-e(lit-float(1.0), id('g2')), mul-e(mul-e(lit-float(2.0), id('g')), id('cosTheta'))), lit-raw-float('1e-4'))))
+  push(hg-body, stmt-ret(div-e(grp(sub-e(lit-float(1.0), id('g2'))), grp(mul-e(mul-e(lit-float(4.0), id('PI')), call-2('pow', id('denom'), lit-float(1.5)))))))
+  push(decls, decl-fn(make list, true, ty('float'), 'henyeyGreenstein', hg-params, make none, hg-body))
+
+  # cellularFoamWeb2 (Weta Guided Whitewater reticulated cellular wet-foam bubble web via Voronoi F2-F1 wall filaments)
+  flex cfw-params, make list
+
+  push(cfw-params, param-plain(ty('float2'), 'p'))
+
+  flex cfw-body, make list
+
+  push(cfw-body, stmt-var('float2', 'cell', call-1('floor', id('p'))))
+  push(cfw-body, stmt-var('float2', 'fracP', call-1('frac', id('p'))))
+  push(cfw-body, stmt-var('float', 'd1', lit-float(4.0)))
+  push(cfw-body, stmt-var('float', 'd2', lit-float(4.0)))
+
+  flex cfw-y, make list
+
+  push(cfw-y, stmt-var('float2', 'off', call-2('float2', sub-e(call-1('float', id('ix')), lit-float(1.0)), sub-e(call-1('float', id('iy')), lit-float(1.0)))))
+  push(cfw-y, stmt-var('float2', 'nc', add-e(id('cell'), id('off'))))
+  push(cfw-y, stmt-var('float2', 'rnd', call-2('float2', call-1('hash21', id('nc')), call-1('hash21', add-e(id('nc'), call-2('float2', lit-float(27.1), lit-float(53.9)))))))
+  push(cfw-y, stmt-var('float2', 'diff', sub-e(add-e(id('off'), id('rnd')), id('fracP'))))
+  push(cfw-y, stmt-var('float', 'dist', call-1('length', id('diff'))))
+  push(cfw-y, stmt-var('float', 'newD1', call-2('min', id('d1'), id('dist'))))
+  push(cfw-y, stmt-var('float', 'newD2', call-2('min', id('d2'), call-2('max', id('d1'), id('dist')))))
+  push(cfw-y, stmt-set(id('d1'), id('newD1')))
+  push(cfw-y, stmt-set(id('d2'), id('newD2')))
+
+  flex cfw-x, make list
+
+  push(cfw-x, stmt-for-int('iy', lit-int(3), cfw-y))
+  push(cfw-body, stmt-for-int('ix', lit-int(3), cfw-x))
+  push(cfw-body, stmt-var('float', 'wallDist', sub-e(id('d2'), id('d1'))))
+  push(cfw-body, stmt-var('float', 'laceWall', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.03), lit-float(0.24), id('wallDist')))))
+  push(cfw-body, stmt-var('float', 'knot', sub-e(lit-float(1.0), call-3('smoothstep', lit-float(0.08), lit-float(0.32), id('d1')))))
+  push(cfw-body, stmt-ret(call-1('saturate', add-e(mul-e(id('laceWall'), lit-float(0.86)), mul-e(id('knot'), lit-float(0.22))))))
+  push(decls, decl-fn(make list, true, ty('float'), 'cellularFoamWeb2', cfw-params, make none, cfw-body))
+
+  # blackbodyFireColor (Exact CIE 1931 Planck x soot lambda^-1.39 emission from ohinai/fireplace + Leonxlnx/procedural-fire physics.md Sec. 2.6:
+  # deep crimson 950K -> cherry ember 1200K -> fiery orange 1450K -> blazing tangerine 1650K -> incandescent gold-yellow 1950K, with steep physical T^10 luminance climb for razor-sharp flame edges!)
+  flex bb-params, make list
+
+  push(bb-params, param-plain(ty('float'), 'tempNorm'))
+
+  flex bb-body, make list
+
+  push(bb-body, stmt-var('float', 't', call-1('saturate', id('tempNorm'))))
+  push(bb-body, stmt-var('float', 'tempK', call-3('lerp', lit-float(900.0), lit-float(1980.0), id('t'))))
+  # Exact soot (lambda^-1.39) linear sRGB chromaticity stops from CIE 1931 integration (physics.md Sec. 2.6: ZERO blue below 1650K!)
+  push(bb-body, stmt-var('float3', 'c0', call-3('float3', lit-float(1.0), lit-raw-float('0.018'), lit-float(0.0))))
+  push(bb-body, stmt-var('float3', 'c1', call-3('float3', lit-float(1.0), lit-raw-float('0.094'), lit-float(0.0))))
+  push(bb-body, stmt-var('float3', 'c2', call-3('float3', lit-float(1.0), lit-raw-float('0.179'), lit-float(0.0))))
+  push(bb-body, stmt-var('float3', 'c3', call-3('float3', lit-float(1.0), lit-raw-float('0.275'), lit-raw-float('0.008'))))
+  push(bb-body, stmt-var('float3', 'c4', call-3('float3', lit-float(1.0), lit-raw-float('0.460'), lit-raw-float('0.065'))))
+  push(bb-body, stmt-var('float3', 'col', call-3('lerp', id('c0'), id('c1'), call-3('smoothstep', lit-float(0.0), lit-float(0.28), id('t')))))
+  push(bb-body, stmt-set(id('col'), call-3('lerp', id('col'), id('c2'), call-3('smoothstep', lit-float(0.28), lit-float(0.56), id('t')))))
+  push(bb-body, stmt-set(id('col'), call-3('lerp', id('col'), id('c3'), call-3('smoothstep', lit-float(0.56), lit-float(0.82), id('t')))))
+  push(bb-body, stmt-set(id('col'), call-3('lerp', id('col'), id('c4'), call-3('smoothstep', lit-float(0.82), lit-float(1.00), id('t')))))
+  # Steep physical Planck luminance climb ((T / 1480 K)^8): 1000 K is 25x dimmer than 1500 K, 1950 K blazes 9x brighter -> razor-sharp glowing edges + zero milky haze!
+  push(bb-body, stmt-var('float', 'tRel', div-e(id('tempK'), lit-float(1480.0))))
+  push(bb-body, stmt-var('float', 't2', mul-e(id('tRel'), id('tRel'))))
+  push(bb-body, stmt-var('float', 't4', mul-e(id('t2'), id('t2'))))
+  push(bb-body, stmt-var('float', 't8', mul-e(id('t4'), id('t4'))))
+  push(bb-body, stmt-ret(mul-e(id('col'), mul-e(id('t8'), lit-float(1.85)))))
+  push(decls, decl-fn(make list, true, ty('float3'), 'blackbodyFireColor', bb-params, make none, bb-body))
+
+  # sampleValleyWindGust (shared continuous Cascade valley gust field coupling trees, ferns, flowers, fire plume, smoke, and creek capillary ripples)
+  flex gust-params, make list
+
+  push(gust-params, param-plain(ty('float2'), 'worldXz'))
+  push(gust-params, param-plain(ty('float'), 'timeSec'))
+
+  flex gust-body, make list
+
+  push(gust-body, stmt-var('float2', 'gustUv', sub-e(mul-e(id('worldXz'), lit-raw-float('0.11')), mul-e(call-2('float2', lit-float(0.42), lit-float(0.26)), id('timeSec')))))
+  push(gust-body, stmt-var('float', 'gustField', call-2('fbmRotated', id('gustUv'), lit-int(2))))
+  push(gust-body, stmt-ret(add-e(lit-float(0.45), mul-e(id('gustField'), lit-float(1.15)))))
+  push(decls, decl-fn(make list, true, ty('float'), 'sampleValleyWindGust', gust-params, make none, gust-body))
+
+  # curlOffset3 (Bridson SIGGRAPH 2007 divergence-free 3D curl-noise vorticity displacement for turbulent fire & smoke)
+  flex curl-params, make list
+
+  push(curl-params, param-plain(ty('float3'), 'p'))
+
+  flex curl-body, make list
+
+  push(curl-body, stmt-var('float', 'e', lit-raw-float('0.08')))
+  push(curl-body, stmt-var('float', 'px1', call-2('fbm3', add-e(id('p'), call-3('float3', lit-float(0.0), id('e'), lit-float(0.0))), lit-int(2))))
+  push(curl-body, stmt-var('float', 'px0', call-2('fbm3', sub-e(id('p'), call-3('float3', lit-float(0.0), id('e'), lit-float(0.0))), lit-int(2))))
+  push(curl-body, stmt-var('float', 'py1', call-2('fbm3', add-e(add-e(id('p'), call-3('float3', lit-float(17.1), lit-float(31.7), lit-float(5.3))), call-3('float3', lit-float(0.0), lit-float(0.0), id('e'))), lit-int(2))))
+  push(curl-body, stmt-var('float', 'py0', call-2('fbm3', sub-e(add-e(id('p'), call-3('float3', lit-float(17.1), lit-float(31.7), lit-float(5.3))), call-3('float3', lit-float(0.0), lit-float(0.0), id('e'))), lit-int(2))))
+  push(curl-body, stmt-var('float', 'pz1', call-2('fbm3', add-e(add-e(id('p'), call-3('float3', lit-float(-11.3), lit-float(7.9), lit-float(23.1))), call-3('float3', id('e'), lit-float(0.0), lit-float(0.0))), lit-int(2))))
+  push(curl-body, stmt-var('float', 'pz0', call-2('fbm3', sub-e(add-e(id('p'), call-3('float3', lit-float(-11.3), lit-float(7.9), lit-float(23.1))), call-3('float3', id('e'), lit-float(0.0), lit-float(0.0))), lit-int(2))))
+  push(curl-body, stmt-var('float', 'inv2e', div-e(lit-float(0.5), id('e'))))
+  push(curl-body, stmt-ret(call-3('float3', mul-e(grp(sub-e(id('px1'), id('px0'))), id('inv2e')), mul-e(grp(sub-e(id('pz1'), id('pz0'))), mul-e(id('inv2e'), lit-float(0.45))), mul-e(grp(sub-e(id('py1'), id('py0'))), id('inv2e')))))
+  push(decls, decl-fn(make list, true, ty('float3'), 'curlOffset3', curl-params, make none, curl-body))
+
+  back make-unit(decls)

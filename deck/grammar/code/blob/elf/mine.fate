@@ -1,0 +1,290 @@
+# Declarative ELF32 and ELF64 binary format grammar over
+# `@fate/grammar/blob` primitives. Uses compile-time `tree` /
+# `fuse` templates for little-endian and big-endian 16/32/64-bit
+# fields, `mine check` magic and version validation, `mine case`
+# class/endian dispatch, `mine at` scoped seeks, and `mine list`
+# counted header tables.
+
+# ---- Compile-Time Binary Field Templates ----
+
+tree unsigned-int-field
+  take width
+  take byte-order
+  take slot
+  hook fuse
+    mine int
+      bind width, {width}
+      bind order, term {byte-order}
+      bind sign, term unsigned
+      send {slot}
+
+tree signed-int-field
+  take width
+  take byte-order
+  take slot
+  hook fuse
+    mine int
+      bind width, {width}
+      bind order, term {byte-order}
+      bind sign, term signed
+      send {slot}
+
+tree elf-header-body
+  take address-width
+  take byte-order
+  hook fuse
+    fuse unsigned-int-field, 2, {byte-order}, object-type
+    fuse unsigned-int-field, 2, {byte-order}, machine
+    fuse unsigned-int-field, 4, {byte-order}, version
+    fuse unsigned-int-field, {address-width}, {byte-order}, entry-address
+    fuse unsigned-int-field, {address-width}, {byte-order}, program-header-offset
+    fuse unsigned-int-field, {address-width}, {byte-order}, section-header-offset
+    fuse unsigned-int-field, 4, {byte-order}, processor-flags
+    fuse unsigned-int-field, 2, {byte-order}, header-size
+    fuse unsigned-int-field, 2, {byte-order}, program-header-entry-size
+    fuse unsigned-int-field, 2, {byte-order}, program-header-count
+    fuse unsigned-int-field, 2, {byte-order}, section-header-entry-size
+    fuse unsigned-int-field, 2, {byte-order}, section-header-count
+    fuse unsigned-int-field, 2, {byte-order}, section-name-string-index
+
+tree elf-section-header-body
+  take word-width
+  take byte-order
+  hook fuse
+    fuse unsigned-int-field, 4, {byte-order}, name-offset
+    fuse unsigned-int-field, 4, {byte-order}, section-type
+    fuse unsigned-int-field, {word-width}, {byte-order}, flags
+    fuse unsigned-int-field, {word-width}, {byte-order}, address
+    fuse unsigned-int-field, {word-width}, {byte-order}, file-offset
+    fuse unsigned-int-field, {word-width}, {byte-order}, size
+    fuse unsigned-int-field, 4, {byte-order}, linked-section
+    fuse unsigned-int-field, 4, {byte-order}, extra-information
+    fuse unsigned-int-field, {word-width}, {byte-order}, address-alignment
+    fuse unsigned-int-field, {word-width}, {byte-order}, entry-size
+
+tree elf-program-header-32-body
+  take byte-order
+  hook fuse
+    fuse unsigned-int-field, 4, {byte-order}, segment-type
+    fuse unsigned-int-field, 4, {byte-order}, file-offset
+    fuse unsigned-int-field, 4, {byte-order}, virtual-address
+    fuse unsigned-int-field, 4, {byte-order}, physical-address
+    fuse unsigned-int-field, 4, {byte-order}, file-size
+    fuse unsigned-int-field, 4, {byte-order}, memory-size
+    fuse unsigned-int-field, 4, {byte-order}, flags
+    fuse unsigned-int-field, 4, {byte-order}, alignment
+
+tree elf-program-header-64-body
+  take byte-order
+  hook fuse
+    fuse unsigned-int-field, 4, {byte-order}, segment-type
+    fuse unsigned-int-field, 4, {byte-order}, flags
+    fuse unsigned-int-field, 8, {byte-order}, file-offset
+    fuse unsigned-int-field, 8, {byte-order}, virtual-address
+    fuse unsigned-int-field, 8, {byte-order}, physical-address
+    fuse unsigned-int-field, 8, {byte-order}, file-size
+    fuse unsigned-int-field, 8, {byte-order}, memory-size
+    fuse unsigned-int-field, 8, {byte-order}, alignment
+
+tree elf-relocation-body
+  take word-width
+  take byte-order
+  hook fuse
+    fuse unsigned-int-field, {word-width}, {byte-order}, offset
+    fuse unsigned-int-field, {word-width}, {byte-order}, relocation-information
+    fuse signed-int-field, {word-width}, {byte-order}, addend
+
+tree elf-dynamic-body
+  take word-width
+  take byte-order
+  hook fuse
+    fuse signed-int-field, {word-width}, {byte-order}, tag
+    fuse unsigned-int-field, {word-width}, {byte-order}, value
+
+# ---- Identification Header (`e_ident`, 16 bytes) ----
+
+mine elf-identification
+  mine byte, 0x7f
+  mine byte, 0x45
+  mine byte, 0x4c
+  mine byte, 0x46
+  mine byte
+    send file-class
+  mine check
+    test or(is-equal(file-class, 1), is-equal(file-class, 2))
+    bind code, 'elf-invalid-class'
+    bind message, 'ELF file class must be 1 (32-bit) or 2 (64-bit)'
+  mine byte
+    send data-encoding
+  mine check
+    test or(is-equal(data-encoding, 1), is-equal(data-encoding, 2))
+    bind code, 'elf-invalid-data-encoding'
+    bind message, 'ELF data encoding must be 1 (little-endian) or 2 (big-endian)'
+  mine byte
+    send header-version
+  mine check
+    test is-equal(header-version, 1)
+    bind code, 'elf-invalid-version'
+    bind message, 'ELF identification version must be 1'
+  mine byte
+    send operating-system-abi
+  mine byte
+    send abi-version
+  mine bytes
+    bind width, 7
+    send padding
+
+# ---- File Headers (32/64-bit x Little/Big Endian) ----
+
+mine elf-header
+  mine elf-identification
+    send identification
+  mine let, name layout-key
+    add(multiply(identification.file-class, 10), identification.data-encoding)
+  mine case, layout-key
+    case 11
+      fuse elf-header-body, 4, little
+    case 12
+      fuse elf-header-body, 4, big
+    case 21
+      fuse elf-header-body, 8, little
+    case 22
+      fuse elf-header-body, 8, big
+
+# ---- Program Headers ----
+
+mine elf-program-header-32-little
+  fuse elf-program-header-32-body, little
+
+mine elf-program-header-32-big
+  fuse elf-program-header-32-body, big
+
+mine elf-program-header-64-little
+  fuse elf-program-header-64-body, little
+
+mine elf-program-header-64-big
+  fuse elf-program-header-64-body, big
+
+# ---- Section Headers ----
+
+mine elf-section-header-32-little
+  fuse elf-section-header-body, 4, little
+
+mine elf-section-header-32-big
+  fuse elf-section-header-body, 4, big
+
+mine elf-section-header-64-little
+  fuse elf-section-header-body, 8, little
+
+mine elf-section-header-64-big
+  fuse elf-section-header-body, 8, big
+
+# ---- Symbol Table Entries (`Elf32_Sym` and `Elf64_Sym`) ----
+
+mine elf-symbol-32-little
+  fuse unsigned-int-field, 4, little, name-offset
+  fuse unsigned-int-field, 4, little, value
+  fuse unsigned-int-field, 4, little, size
+  mine byte
+    send binding-and-type
+  mine byte
+    send visibility
+  fuse unsigned-int-field, 2, little, section-index
+
+mine elf-symbol-32-big
+  fuse unsigned-int-field, 4, big, name-offset
+  fuse unsigned-int-field, 4, big, value
+  fuse unsigned-int-field, 4, big, size
+  mine byte
+    send binding-and-type
+  mine byte
+    send visibility
+  fuse unsigned-int-field, 2, big, section-index
+
+mine elf-symbol-64-little
+  fuse unsigned-int-field, 4, little, name-offset
+  mine byte
+    send binding-and-type
+  mine byte
+    send visibility
+  fuse unsigned-int-field, 2, little, section-index
+  fuse unsigned-int-field, 8, little, value
+  fuse unsigned-int-field, 8, little, size
+
+mine elf-symbol-64-big
+  fuse unsigned-int-field, 4, big, name-offset
+  mine byte
+    send binding-and-type
+  mine byte
+    send visibility
+  fuse unsigned-int-field, 2, big, section-index
+  fuse unsigned-int-field, 8, big, value
+  fuse unsigned-int-field, 8, big, size
+
+# ---- Relocations and Dynamic Entries ----
+
+mine elf-relocation-32-little
+  fuse elf-relocation-body, 4, little
+
+mine elf-relocation-32-big
+  fuse elf-relocation-body, 4, big
+
+mine elf-relocation-64-little
+  fuse elf-relocation-body, 8, little
+
+mine elf-relocation-64-big
+  fuse elf-relocation-body, 8, big
+
+mine elf-dynamic-32-little
+  fuse elf-dynamic-body, 4, little
+
+mine elf-dynamic-32-big
+  fuse elf-dynamic-body, 4, big
+
+mine elf-dynamic-64-little
+  fuse elf-dynamic-body, 8, little
+
+mine elf-dynamic-64-big
+  fuse elf-dynamic-body, 8, big
+
+# ---- Top-Level ELF Binary Container ----
+
+mine elf-binary
+  mine elf-header
+    send header
+  mine let, name layout-key
+    add(multiply(header.identification.file-class, 10), header.identification.data-encoding)
+  mine maybe
+    test is-above(header.program-header-count, 0)
+    mine at, header.program-header-offset
+      mine case, layout-key
+        case 11
+          mine list, count header.program-header-count
+            mine elf-program-header-32-little
+        case 12
+          mine list, count header.program-header-count
+            mine elf-program-header-32-big
+        case 21
+          mine list, count header.program-header-count
+            mine elf-program-header-64-little
+        case 22
+          mine list, count header.program-header-count
+            mine elf-program-header-64-big
+    send program-headers
+  mine maybe
+    test is-above(header.section-header-count, 0)
+    mine at, header.section-header-offset
+      mine case, layout-key
+        case 11
+          mine list, count header.section-header-count
+            mine elf-section-header-32-little
+        case 12
+          mine list, count header.section-header-count
+            mine elf-section-header-32-big
+        case 21
+          mine list, count header.section-header-count
+            mine elf-section-header-64-little
+        case 22
+          mine list, count header.section-header-count
+            mine elf-section-header-64-big
+    send section-headers

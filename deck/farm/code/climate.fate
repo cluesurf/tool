@@ -1,0 +1,449 @@
+# Greenhouse psychrometrics, thermal time-to-freeze and
+# time-to-overheat physics, daily light integral, growing degree
+# days, and multi-zone smoke/wind/snow climate automation for
+# `@tool/farm`.
+mark stable
+
+load @fate/base/float
+  find exponent
+  find natural-logarithm
+
+load @fate/base/list
+  find list
+
+# Return the larger of two floating-point values.
+task maximum-float
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Return the smaller of two floating-point values.
+task minimum-float
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+# Clamp a floating-point value to the inclusive range
+# [minimum-value, maximum-value].
+task clamp-float
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Compute saturation vapor pressure of air in kilopascals using
+# the Magnus-Tetens equation:
+# e_s(T) = 0.61078 * exp(17.27 * T / (T + 237.3)).
+task saturation-vapor-pressure-kpa
+  take temperature-celsius, like float
+  like float
+
+  firm numerator, multiply(17.27, temperature-celsius)
+  firm denominator, add(temperature-celsius, 237.3)
+  back multiply(0.61078, exponent(divide(numerator, denominator)))
+
+# Compute air Vapor Pressure Deficit (VPD) in kilopascals from
+# air temperature in degrees Celsius and relative humidity in
+# percent [0.0, 100.0].
+task vapor-pressure-deficit-kpa
+  take temperature-celsius, like float
+  take relative-humidity-percent, like float
+  like float
+
+  firm safe-humidity
+    clamp-float
+      bind value, relative-humidity-percent
+      bind minimum-value, 0.0
+      bind maximum-value, 100.0
+
+  firm saturation-kpa, saturation-vapor-pressure-kpa(temperature-celsius)
+  firm humidity-fraction, divide(safe-humidity, 100.0)
+  back multiply(saturation-kpa, subtract(1.0, humidity-fraction))
+
+# Compute dew point temperature in degrees Celsius using the
+# exact inverse Magnus-Tetens formula.
+task dew-point-celsius
+  take temperature-celsius, like float
+  take relative-humidity-percent, like float
+  like float
+
+  firm safe-humidity
+    clamp-float
+      bind value, relative-humidity-percent
+      bind minimum-value, 0.1
+      bind maximum-value, 100.0
+
+  firm humidity-fraction, divide(safe-humidity, 100.0)
+
+  firm magnus-gamma
+    add
+      natural-logarithm(humidity-fraction)
+      divide(multiply(17.27, temperature-celsius), add(temperature-celsius, 237.3))
+
+  back divide(multiply(237.3, magnus-gamma), subtract(17.27, magnus-gamma))
+
+# Check whether a leaf or glazing surface is at risk of
+# condensation within `safety-margin-celsius` above dew point.
+task is-condensation-risk
+  take surface-temperature-celsius, like float
+  take air-temperature-celsius, like float
+  take relative-humidity-percent, like float
+  take safety-margin-celsius, like float
+  like boolean
+
+  firm dew-point
+    dew-point-celsius
+      bind temperature-celsius, air-temperature-celsius
+      bind relative-humidity-percent, relative-humidity-percent
+
+  firm safe-margin, maximum-float(0.0, safety-margin-celsius)
+  back is-maximum(surface-temperature-celsius, add(dew-point, safe-margin))
+
+# Compute Daily Light Integral (mol/m^2/day) from constant
+# photosynthetic photon flux density (umol/m^2/s) and
+# photoperiod duration in hours.
+task daily-light-integral-mol
+  take photosynthetic-flux-micromol-per-square-meter-second, like float
+  take photoperiod-hours, like float
+  like float
+
+  firm safe-flux
+    maximum-float(0.0, photosynthetic-flux-micromol-per-square-meter-second)
+
+  firm safe-hours, maximum-float(0.0, photoperiod-hours)
+  back multiply(multiply(safe-flux, safe-hours), 0.0036)
+
+# Compute daily Growing Degree Days (GDD) using horizontal upper
+# threshold cutoff when `upper-threshold-celsius` exceeds
+# `base-temperature-celsius`.
+task growing-degree-days
+  take daily-minimum-celsius, like float
+  take daily-maximum-celsius, like float
+  take base-temperature-celsius, like float
+  take upper-threshold-celsius, like float
+  like float
+
+  flex effective-maximum, daily-maximum-celsius
+
+  case is-above(upper-threshold-celsius, base-temperature-celsius)
+    save effective-maximum
+      minimum-float(daily-maximum-celsius, upper-threshold-celsius)
+
+  firm effective-minimum, minimum-float(daily-minimum-celsius, effective-maximum)
+  firm mean-temperature, multiply(0.5, add(effective-minimum, effective-maximum))
+  back maximum-float(0.0, subtract(mean-temperature, base-temperature-celsius))
+
+# Estimate hours remaining until an unheated greenhouse cools to
+# `freeze-threshold-celsius` under Newton's law of cooling.
+# Returns 0.0 if already at or below the freeze threshold and
+# 9999.0 if outdoor conditions or heat loss will not freeze.
+task estimate-time-to-freeze-hours
+  take indoor-temperature-celsius, like float
+  take outdoor-temperature-celsius, like float
+  take freeze-threshold-celsius, like float
+  take thermal-mass-kilojoules-per-kelvin, like float
+  take heat-loss-watts-per-kelvin, like float
+  like float
+
+  case is-maximum(indoor-temperature-celsius, freeze-threshold-celsius)
+    back 0.0
+
+  case
+    or
+      is-minimum(outdoor-temperature-celsius, freeze-threshold-celsius)
+      is-maximum(heat-loss-watts-per-kelvin, 0.000001)
+      is-maximum(thermal-mass-kilojoules-per-kelvin, 0.0)
+
+    back 9999.0
+
+  firm thermal-mass-joules, multiply(thermal-mass-kilojoules-per-kelvin, 1000.0)
+  firm time-constant-hours, divide(thermal-mass-joules, multiply(heat-loss-watts-per-kelvin, 3600.0))
+  firm initial-delta, subtract(indoor-temperature-celsius, outdoor-temperature-celsius)
+  firm threshold-delta, subtract(freeze-threshold-celsius, outdoor-temperature-celsius)
+  back multiply(time-constant-hours, natural-logarithm(divide(initial-delta, threshold-delta)))
+
+# Estimate hours remaining until a sealed greenhouse reaches
+# `overheat-threshold-celsius` under a net positive heat gain
+# rate in watts. Returns 0.0 if already at or above threshold
+# and 9999.0 when net heat gain is non-positive.
+task estimate-time-to-overheat-hours
+  take indoor-temperature-celsius, like float
+  take overheat-threshold-celsius, like float
+  take thermal-mass-kilojoules-per-kelvin, like float
+  take net-heat-gain-watts, like float
+  like float
+
+  case is-minimum(indoor-temperature-celsius, overheat-threshold-celsius)
+    back 0.0
+
+  case
+    or
+      is-maximum(net-heat-gain-watts, 0.000001)
+      is-maximum(thermal-mass-kilojoules-per-kelvin, 0.0)
+
+    back 9999.0
+
+  firm delta-temperature, subtract(overheat-threshold-celsius, indoor-temperature-celsius)
+  firm energy-joules, multiply(multiply(delta-temperature, thermal-mass-kilojoules-per-kelvin), 1000.0)
+  back divide(energy-joules, multiply(net-heat-gain-watts, 3600.0))
+
+# Live telemetry snapshot for a greenhouse climate zone.
+form climate-zone-state
+  link zone-identifier, like text
+  link air-temperature-celsius, like float
+  link relative-humidity-percent, like float
+  link leaf-temperature-celsius, like float
+  link outdoor-temperature-celsius, like float
+  link outdoor-pm25-micrograms-per-cubic-meter, like float
+  link outdoor-wind-meters-per-second, like float
+  link snow-load-kilograms-per-square-meter, like float
+  link solar-photosynthetic-flux, like float
+  link is-daytime, like boolean
+
+# Target bands and protective lockout thresholds for a
+# greenhouse climate zone.
+form climate-zone-targets
+  link target-temperature-celsius, like float
+  link heating-deadband-celsius, like float
+  link cooling-deadband-celsius, like float
+  link maximum-heating-watts, like float
+  link target-photosynthetic-flux, like float
+  link shade-trigger-photosynthetic-flux, like float
+  link maximum-vapor-pressure-deficit-kpa, like float
+  link minimum-vapor-pressure-deficit-kpa, like float
+  link smoke-isolation-pm25-threshold, like float
+  link high-wind-vent-lockout-meters-per-second, like float
+  link snow-load-vent-lockout-kilograms-per-square-meter, like float
+
+# Computed actuator commands and psychrometric diagnostics for
+# one greenhouse climate zone.
+form climate-control-command
+  link zone-identifier, like text
+  link roof-vent-percent, like float
+  link exhaust-fan-percent, like float
+  link heating-watts, like float
+  link thermal-curtain-closed, like boolean
+  link shade-cloth-percent, like float
+  link supplemental-light-percent, like float
+  link smoke-isolation-active, like boolean
+  link vapor-pressure-deficit-kpa, like float
+  link dew-point-celsius, like float
+  link condensation-risk, like boolean
+
+# Evaluate multi-constraint greenhouse climate control:
+# temperature, VPD and condensation, wildfire PM2.5 smoke
+# isolation, wind and snow vent lockouts, thermal curtain
+# retention, shade cloth, and supplemental lighting.
+task evaluate-climate-control
+  take state, like climate-zone-state
+  take targets, like climate-zone-targets
+  like climate-control-command
+
+  firm vapor-pressure-deficit
+    vapor-pressure-deficit-kpa
+      bind temperature-celsius, state.air-temperature-celsius
+      bind relative-humidity-percent, state.relative-humidity-percent
+
+  firm dew-point
+    dew-point-celsius
+      bind temperature-celsius, state.air-temperature-celsius
+      bind relative-humidity-percent, state.relative-humidity-percent
+
+  firm condensation
+    is-condensation-risk
+      bind surface-temperature-celsius, state.leaf-temperature-celsius
+      bind air-temperature-celsius, state.air-temperature-celsius
+      bind relative-humidity-percent, state.relative-humidity-percent
+      bind safety-margin-celsius, 1.5
+
+  firm smoke-isolation
+    is-minimum
+      state.outdoor-pm25-micrograms-per-cubic-meter
+      targets.smoke-isolation-pm25-threshold
+
+  firm wind-lockout
+    is-minimum
+      state.outdoor-wind-meters-per-second
+      targets.high-wind-vent-lockout-meters-per-second
+
+  firm snow-lockout
+    is-minimum
+      state.snow-load-kilograms-per-square-meter
+      targets.snow-load-vent-lockout-kilograms-per-square-meter
+
+  firm vent-locked-by-weather, or(wind-lockout, snow-lockout)
+
+  firm cooling-threshold, add(targets.target-temperature-celsius, maximum-float(0.0, targets.cooling-deadband-celsius))
+  firm heating-threshold, subtract(targets.target-temperature-celsius, maximum-float(0.0, targets.heating-deadband-celsius))
+
+  flex cooling-demand-percent, 0.0
+
+  case is-above(state.air-temperature-celsius, cooling-threshold)
+    firm excess-celsius, subtract(state.air-temperature-celsius, cooling-threshold)
+    save cooling-demand-percent
+      clamp-float
+        bind value, multiply(divide(excess-celsius, 6.0), 100.0)
+        bind minimum-value, 0.0
+        bind maximum-value, 100.0
+
+  flex humidity-purge-percent, 0.0
+
+  case
+    and
+      or
+        is-below(vapor-pressure-deficit, targets.minimum-vapor-pressure-deficit-kpa)
+        condensation
+      is-above(state.outdoor-temperature-celsius, 2.0)
+
+    save humidity-purge-percent, 35.0
+
+  firm combined-vent-demand, maximum-float(cooling-demand-percent, humidity-purge-percent)
+
+  flex roof-vent-percent, 0.0
+  flex exhaust-fan-percent, 0.0
+
+  fork
+    case smoke-isolation
+      save roof-vent-percent, 0.0
+      save exhaust-fan-percent, 0.0
+    case vent-locked-by-weather
+      save roof-vent-percent, 0.0
+      save exhaust-fan-percent, combined-vent-demand
+    miss
+      save roof-vent-percent, combined-vent-demand
+
+      case is-above(cooling-demand-percent, 30.0)
+        save exhaust-fan-percent
+          clamp-float
+            bind value, multiply(divide(subtract(cooling-demand-percent, 30.0), 70.0), 100.0)
+            bind minimum-value, 0.0
+            bind maximum-value, 100.0
+
+      case and(condensation, is-below(exhaust-fan-percent, 25.0))
+        save exhaust-fan-percent, 25.0
+
+  flex heating-watts, 0.0
+  firm safe-maximum-heating, maximum-float(0.0, targets.maximum-heating-watts)
+
+  case is-below(state.air-temperature-celsius, heating-threshold)
+    firm deficit-celsius, subtract(heating-threshold, state.air-temperature-celsius)
+    firm heating-fraction
+      clamp-float
+        bind value, divide(deficit-celsius, 6.0)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    save heating-watts, multiply(heating-fraction, safe-maximum-heating)
+
+  # Emergency freeze protection overrides proportional deadband.
+  case is-maximum(state.air-temperature-celsius, 2.0)
+    save heating-watts, safe-maximum-heating
+
+  flex thermal-curtain-closed, false
+
+  case
+    or
+      and
+        not(state.is-daytime)
+        or
+          is-above(heating-watts, 0.0)
+          is-below(state.outdoor-temperature-celsius, subtract(targets.target-temperature-celsius, 5.0))
+      and
+        snow-lockout
+        is-maximum(roof-vent-percent, 10.0)
+
+    save thermal-curtain-closed, true
+
+  case is-above(roof-vent-percent, 20.0)
+    save thermal-curtain-closed, false
+
+  flex shade-cloth-percent, 0.0
+
+  case is-above(state.solar-photosynthetic-flux, targets.shade-trigger-photosynthetic-flux)
+    firm excess-flux, subtract(state.solar-photosynthetic-flux, targets.shade-trigger-photosynthetic-flux)
+    firm shade-span, maximum-float(100.0, multiply(targets.shade-trigger-photosynthetic-flux, 0.5))
+    save shade-cloth-percent
+      clamp-float
+        bind value, multiply(divide(excess-flux, shade-span), 100.0)
+        bind minimum-value, 0.0
+        bind maximum-value, 100.0
+
+  # During smoke isolation with elevated indoor heat, deploy shade
+  # cloth to cut solar gain while vents stay sealed.
+  case
+    and
+      smoke-isolation
+      is-above(cooling-demand-percent, 10.0)
+      is-above(state.solar-photosynthetic-flux, 150.0)
+
+    save shade-cloth-percent, maximum-float(shade-cloth-percent, 80.0)
+
+  flex supplemental-light-percent, 0.0
+
+  case
+    and
+      state.is-daytime
+      is-above(targets.target-photosynthetic-flux, 0.0)
+      is-below(state.solar-photosynthetic-flux, targets.target-photosynthetic-flux)
+
+    firm light-deficit, subtract(targets.target-photosynthetic-flux, state.solar-photosynthetic-flux)
+    save supplemental-light-percent
+      clamp-float
+        bind value, multiply(divide(light-deficit, targets.target-photosynthetic-flux), 100.0)
+        bind minimum-value, 0.0
+        bind maximum-value, 100.0
+
+  back
+    make climate-control-command
+      bind zone-identifier, state.zone-identifier
+      bind roof-vent-percent, roof-vent-percent
+      bind exhaust-fan-percent, exhaust-fan-percent
+      bind heating-watts, heating-watts
+      bind thermal-curtain-closed, thermal-curtain-closed
+      bind shade-cloth-percent, shade-cloth-percent
+      bind supplemental-light-percent, supplemental-light-percent
+      bind smoke-isolation-active, smoke-isolation
+      bind vapor-pressure-deficit-kpa, vapor-pressure-deficit
+      bind dew-point-celsius, dew-point
+      bind condensation-risk, condensation
+
+# Evaluate a paired list of greenhouse climate zones and targets.
+task evaluate-greenhouse-zones
+  take states, like list, like climate-zone-state
+  take targets-list, like list, like climate-zone-targets
+  like list, like climate-control-command
+
+  flex commands, like list, like climate-control-command
+    make list
+
+  flex count, states.length
+
+  case is-below(targets-list.length, count)
+    save count, targets-list.length
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm state, states.get(index)
+    firm targets, targets-list.get(index)
+    commands.push(evaluate-climate-control(state, targets))
+    save index, add(index, 1)
+
+  back commands

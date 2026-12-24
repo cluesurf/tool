@@ -1,0 +1,1543 @@
+# Declarative streaming `lace` multi-file arXiv LaTeX emitter for
+# `@tool/book`. Emits `.tex` and `.bib` files through surface `lace`
+# generators with 80-column prose wrapping, minimal author-only
+# `macros.tex`, gold-standard `preamble.tex` (US Letter 1.00in geometry,
+# Tailwind zinc/violet/blue/emerald/pink palette, widow/club penalties
+# 10000), standalone vector `figures/fig-NN-<slug>.pdf` rendered by
+# `emit/pdf.term`, and austere `references.bib` (zero `note={...}`
+# blurbs).
+
+load @fate/base/bytes
+  find byte-at-or
+  find bytes
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text, name bytes-to-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find pad-left
+  find replace-all
+  find split
+  find trim
+
+load @fate/grammar/text/math/form
+  find math-document
+
+load @fate/grammar/text/math/render
+  find to-latex
+
+load @tool/book/math/ot-math
+  find ot-math-stix-two-preset
+
+load @tool/book/math/tree
+  find math-tree-lift
+
+load @tool/book/math/wrap
+  find math-wrap-default-configuration
+  find math-wrap-equation
+
+load @tool/book/form
+  find book-block
+  find book-document
+  find citation-entry
+  find figure-graphic
+  find inline-run
+  find list-entry
+  find macro-definition
+  find table-cell
+  find table-column-align
+  find table-row
+  find theorem-kind-environment
+
+load @tool/book/resolve
+  find resolved-document
+  find slugify-text
+
+load @tool/book/style
+  find resolved-style
+
+load ./pdf
+  find emit-figure-pdf
+
+# ---- Output bundle types ----
+
+form emitted-text-file
+  link path, like text
+  link content, like text
+
+form emitted-binary-file
+  link path, like text
+  link content, like bytes
+
+form latex-bundle
+  link main-tex, like text
+  link preamble-tex, like text
+  link macros-tex, like text
+  link sections
+    like list, like emitted-text-file
+  link figures
+    like list, like emitted-binary-file
+  link figure-sources
+    like list, like emitted-text-file
+  link references-bib, like text
+
+form latex-asset-collector
+  mark shared
+  link figures
+    like list, like emitted-binary-file
+  link figure-sources
+    like list, like emitted-text-file
+
+# ---- Internal declarative `lace` input records ----
+
+form latex-heading-fields
+  link command-name, like text
+  link escaped-title, like text
+  link identifier, like text
+  link children-latex, like text
+
+form latex-align-equation-fields
+  link environment-name, like text
+  link identifier, like text
+  link include-label, like boolean
+  link aligned-lines
+    like list, like text
+  link numbered, like boolean
+
+form latex-theorem-fields
+  link environment-name, like text
+  link escaped-title, like text
+  link identifier, like text
+  link body-latex, like text
+  link proof-latex, like text
+  link has-proof, like boolean
+
+form latex-table-fields
+  link identifier, like text
+  link escaped-caption, like text
+  link column-specification, like text
+  link header-row-latex, like text
+  link data-rows-latex
+    like list, like text
+
+form latex-figure-fields
+  link float-specifier, like text
+  link has-latex-override, like boolean
+  link asset-path, like text
+  link escaped-caption, like text
+  link identifier, like text
+
+form latex-preamble-fields
+  link escaped-authors-joined, like text
+  link escaped-title, like text
+  link escaped-subject, like text
+  link escaped-keywords-joined, like text
+  link has-keywords, like boolean
+  link formatted-author-block, like text
+  link escaped-date, like text
+
+form latex-main-document-fields
+  link abstract-latex, like text
+  link has-abstract, like boolean
+  link section-inputs
+    like list, like text
+  link has-citations, like boolean
+
+# ---- Declarative streaming `lace` LaTeX generators ----
+
+lace latex-stream-fragments
+  mark private
+  take fragments
+    like list, like text
+
+  walk fragments
+    take fragment
+    '{fragment}'
+
+lace latex-word-line
+  mark private
+  take words
+    like list, like text
+
+  walk words
+    take word
+    join ' '
+    '{word}'
+
+lace latex-inline-command
+  mark private
+  take command-name, like text
+  take inner-text, like text
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '\\{command-name}{open-brace}{inner-text}{close-brace}'
+
+lace latex-inline-math
+  mark private
+  take expression, like text
+
+  '${expression}$'
+
+lace latex-reference-run
+  mark private
+  take escaped-prefix, like text
+  take target, like text
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  case is-above(escaped-prefix.length, 0)
+    '{escaped-prefix}~'
+  '\\ref{open-brace}{target}{close-brace}'
+
+lace latex-citation-run
+  mark private
+  take keys
+    like list, like text
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '\\cite{open-brace}'
+  walk keys
+    take key
+    join ','
+    '{key}'
+  '{close-brace}'
+
+lace latex-link-run
+  mark private
+  take url, like text
+  take label-latex, like text
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '\\href{open-brace}{url}{close-brace}{open-brace}{label-latex}{close-brace}'
+
+lace latex-line-break
+  mark private
+  take emit-break, like boolean
+
+  case emit-break
+    '\\\\'
+    line
+
+lace latex-table-column-repeat
+  mark private
+  take column-count, like number
+
+  flex column-index, 0
+  meet is-below(column-index, column-count)
+    'l'
+    save column-index, add(column-index, 1)
+
+lace latex-heading-block
+  mark private
+  take fields, like latex-heading-fields
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+  firm identifier-text, fields.identifier
+
+  '{fields.command-name}{open-brace}{fields.escaped-title}{close-brace}'
+  line
+  case is-above(identifier-text.length, 0)
+    '\\label{open-brace}{identifier-text}{close-brace}'
+    line
+  line
+  '{fields.children-latex}'
+
+lace latex-paragraph-block
+  mark private
+  take wrapped-lines
+    like list, like text
+
+  walk wrapped-lines
+    take wrapped-line
+    '{wrapped-line}'
+    line
+  line
+
+lace latex-align-equation-block
+  mark private
+  take fields, like latex-align-equation-fields
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+  firm last-index, subtract(fields.aligned-lines.length, 1)
+
+  '\\begin{open-brace}{fields.environment-name}{close-brace}'
+  line
+  case fields.include-label
+    '  \\label{open-brace}{fields.identifier}{close-brace}'
+    line
+  flex line-index, 0
+  walk fields.aligned-lines
+    take aligned-line
+    '{aligned-line}'
+    fork
+      case is-equal(line-index, last-index)
+        line
+      case fields.numbered
+        ' \\notag \\\\'
+        line
+      miss
+        ' \\\\'
+        line
+    save line-index, add(line-index, 1)
+  '\\end{open-brace}{fields.environment-name}{close-brace}'
+  line
+  line
+
+lace latex-single-equation-block
+  mark private
+  take identifier, like text
+  take expression, like text
+  take numbered, like boolean
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  fork
+    case numbered
+      '\\begin{open-brace}equation{close-brace}'
+      line
+      case is-above(identifier.length, 0)
+        '  \\label{open-brace}{identifier}{close-brace}'
+        line
+      '  {expression}'
+      line
+      '\\end{open-brace}equation{close-brace}'
+      line
+      line
+    miss
+      '\\['
+      line
+      '  {expression}'
+      line
+      '\\]'
+      line
+      line
+
+lace latex-theorem-block
+  mark private
+  take fields, like latex-theorem-fields
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+  firm title-text, fields.escaped-title
+  firm identifier-text, fields.identifier
+
+  '\\begin{open-brace}{fields.environment-name}{close-brace}'
+  case is-above(title-text.length, 0)
+    '[{title-text}]'
+  line
+  case is-above(identifier-text.length, 0)
+    '\\label{open-brace}{identifier-text}{close-brace}'
+    line
+  '{fields.body-latex}'
+  '\\end{open-brace}{fields.environment-name}{close-brace}'
+  line
+  line
+  case fields.has-proof
+    '\\begin{open-brace}proof{close-brace}'
+    line
+    '{fields.proof-latex}'
+    '\\end{open-brace}proof{close-brace}'
+    line
+    line
+
+lace latex-list-block
+  mark private
+  take environment-name, like text
+  take rendered-items
+    like list, like text
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '\\begin{open-brace}{environment-name}{close-brace}'
+  line
+  walk rendered-items
+    take item-text
+    '  \\item {item-text}'
+    line
+  '\\end{open-brace}{environment-name}{close-brace}'
+  line
+  line
+
+lace latex-table-row
+  mark private
+  take cell-texts
+    like list, like text
+  take bold-cells, like boolean
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '    '
+  walk cell-texts
+    take cell-text
+    join ' & '
+    fork
+      case bold-cells
+        '\\textbf{open-brace}{cell-text}{close-brace}'
+      miss
+        '{cell-text}'
+  ' \\\\'
+  line
+
+lace latex-table-block
+  mark private
+  take fields, like latex-table-fields
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+  firm caption-text, fields.escaped-caption
+  firm identifier-text, fields.identifier
+
+  '\\begin{open-brace}table{close-brace}[htbp]'
+  line
+  '  \\centering'
+  line
+  case is-above(caption-text.length, 0)
+    '  \\caption{open-brace}{caption-text}{close-brace}'
+    line
+  case is-above(identifier-text.length, 0)
+    '  \\label{open-brace}{identifier-text}{close-brace}'
+    line
+  '  \\begin{open-brace}tabular{close-brace}{open-brace}{fields.column-specification}{close-brace}'
+  line
+  '    \\toprule'
+  line
+  '{fields.header-row-latex}'
+  '    \\midrule'
+  line
+  walk fields.data-rows-latex
+    take row-latex
+    '{row-latex}'
+  '    \\bottomrule'
+  line
+  '  \\end{open-brace}tabular{close-brace}'
+  line
+  '\\end{open-brace}table{close-brace}'
+  line
+  line
+
+lace latex-figure-block
+  mark private
+  take fields, like latex-figure-fields
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+  firm caption-text, fields.escaped-caption
+  firm identifier-text, fields.identifier
+
+  '\\begin{open-brace}figure{close-brace}[{fields.float-specifier}]'
+  line
+  '  \\centering'
+  line
+  fork
+    case fields.has-latex-override
+      '  \\input{open-brace}{fields.asset-path}{close-brace}'
+      line
+    miss
+      '  \\includegraphics[width=\\linewidth]{open-brace}{fields.asset-path}{close-brace}'
+      line
+  case is-above(caption-text.length, 0)
+    '  \\caption{open-brace}{caption-text}{close-brace}'
+    line
+  case is-above(identifier-text.length, 0)
+    '  \\label{open-brace}{identifier-text}{close-brace}'
+    line
+  '\\end{open-brace}figure{close-brace}'
+  line
+  line
+
+lace latex-callout-block
+  mark private
+  take escaped-title, like text
+  take body-latex, like text
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '\\begin{open-brace}quote{close-brace}'
+  line
+  case is-above(escaped-title.length, 0)
+    '\\textbf{open-brace}{escaped-title}.{close-brace} '
+  '{body-latex}'
+  '\\end{open-brace}quote{close-brace}'
+  line
+  line
+
+lace latex-verbatim-block
+  mark private
+  take content, like text
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '\\begin{open-brace}verbatim{close-brace}'
+  line
+  '{content}'
+  line
+  '\\end{open-brace}verbatim{close-brace}'
+  line
+  line
+
+lace latex-page-break
+  mark private
+  take emit-break, like boolean
+
+  case emit-break
+    '\\clearpage'
+    line
+    line
+
+lace latex-horizontal-rule
+  mark private
+  take emit-rule, like boolean
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  case emit-rule
+    '\\medskip\\noindent\\rule{open-brace}\\linewidth{close-brace}{open-brace}0.4pt{close-brace}\\medskip'
+    line
+    line
+
+lace latex-author-block
+  mark private
+  take escaped-authors
+    like list, like text
+  take escaped-contact-email, like text
+
+  walk escaped-authors
+    take author-name
+    join ' \\and '
+    '{author-name}'
+  case is-above(escaped-contact-email.length, 0)
+    ' \\\\ \\small {escaped-contact-email}'
+
+lace latex-preamble-document
+  mark private
+  take fields, like latex-preamble-fields
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+  firm subject-text, fields.escaped-subject
+
+  '\\usepackage[english]{open-brace}babel{close-brace}'
+  line
+  '\\usepackage{open-brace}graphicx{close-brace}'
+  line
+  '\\usepackage{open-brace}amsmath{close-brace}'
+  line
+  '\\usepackage{open-brace}amssymb{close-brace}'
+  line
+  '\\usepackage{open-brace}amsfonts{close-brace}'
+  line
+  '\\usepackage{open-brace}mathrsfs{close-brace}'
+  line
+  '\\usepackage[thmmarks, amsmath]{open-brace}ntheorem{close-brace}'
+  line
+  '\\usepackage{open-brace}setspace{close-brace}'
+  line
+  '\\usepackage{open-brace}enumitem{close-brace}'
+  line
+  '\\usepackage{open-brace}parskip{close-brace}'
+  line
+  '\\usepackage{open-brace}microtype{close-brace}'
+  line
+  '\\usepackage{open-brace}booktabs{close-brace}'
+  line
+  '\\usepackage{open-brace}array{close-brace}'
+  line
+  '\\usepackage{open-brace}tabularx{close-brace}'
+  line
+  '\\usepackage{open-brace}xcolor{close-brace}'
+  line
+  '\\usepackage{open-brace}placeins{close-brace}'
+  line
+  '\\usepackage{open-brace}flafter{close-brace}'
+  line
+  '\\usepackage{open-brace}needspace{close-brace}'
+  line
+  '\\usepackage[hyphens]{open-brace}url{close-brace}'
+  line
+  '\\usepackage[labelfont=bf,font=small,skip=3pt]{open-brace}caption{close-brace}'
+  line
+  '\\usepackage[hmargin=1.00in,vmargin=1.00in]{open-brace}geometry{close-brace}'
+  line
+  '\\usepackage{open-brace}fancyhdr{close-brace}'
+  line
+  '\\usepackage{open-brace}titlesec{close-brace}'
+  line
+  '\\usepackage[nocompress]{open-brace}cite{close-brace}'
+  line
+  '\\usepackage['
+  line
+  '    pdfauthor={open-brace}{fields.escaped-authors-joined}{close-brace},'
+  line
+  '    pdftitle={open-brace}{fields.escaped-title}{close-brace},'
+  line
+  case is-above(subject-text.length, 0)
+    '    pdfsubject={open-brace}{subject-text}{close-brace},'
+    line
+  case fields.has-keywords
+    '    pdfkeywords={open-brace}{fields.escaped-keywords-joined}{close-brace},'
+    line
+  '    colorlinks=true,'
+  line
+  '    linkcolor=black,'
+  line
+  '    urlcolor=black,'
+  line
+  '    citecolor=black'
+  line
+  ']{open-brace}hyperref{close-brace}'
+  line
+  line
+  '\\definecolor{open-brace}twViolet{close-brace}{open-brace}HTML{close-brace}{open-brace}6D28D9{close-brace}'
+  line
+  '\\definecolor{open-brace}twBlue{close-brace}{open-brace}HTML{close-brace}{open-brace}1D4ED8{close-brace}'
+  line
+  '\\definecolor{open-brace}twEmerald{close-brace}{open-brace}HTML{close-brace}{open-brace}047857{close-brace}'
+  line
+  '\\definecolor{open-brace}twPink{close-brace}{open-brace}HTML{close-brace}{open-brace}BE185D{close-brace}'
+  line
+  '\\definecolor{open-brace}twZincInk{close-brace}{open-brace}HTML{close-brace}{open-brace}27272A{close-brace}'
+  line
+  '\\definecolor{open-brace}twZinc{close-brace}{open-brace}HTML{close-brace}{open-brace}52525B{close-brace}'
+  line
+  '\\definecolor{open-brace}twZincRule{close-brace}{open-brace}HTML{close-brace}{open-brace}D4D4D8{close-brace}'
+  line
+  line
+  '\\widowpenalty=10000'
+  line
+  '\\clubpenalty=10000'
+  line
+  '\\setlength{open-brace}\\parindent{close-brace}{open-brace}0pt{close-brace}'
+  line
+  '\\setlength{open-brace}\\parskip{close-brace}{open-brace}0.26em{close-brace}'
+  line
+  '\\tolerance=1000'
+  line
+  '\\emergencystretch=1.5em'
+  line
+  line
+  '\\pagestyle{open-brace}fancy{close-brace}'
+  line
+  '\\fancyhf{open-brace}{close-brace}'
+  line
+  '\\renewcommand{open-brace}\\headrulewidth{close-brace}{open-brace}0pt{close-brace}'
+  line
+  '\\fancyfoot[C]{open-brace}-- \\thepage\\ --{close-brace}'
+  line
+  line
+  '\\titleformat{open-brace}\\section{close-brace}{open-brace}\\large\\bfseries\\boldmath{close-brace}{open-brace}\\thesection.{close-brace}{open-brace}0.5em{close-brace}{open-brace}{close-brace}'
+  line
+  '\\titleformat{open-brace}\\subsection{close-brace}{open-brace}\\normalsize\\bfseries\\boldmath{close-brace}{open-brace}\\thesubsection.{close-brace}{open-brace}0.5em{close-brace}{open-brace}{close-brace}'
+  line
+  line
+  '\\theoremheaderfont{open-brace}\\bfseries{close-brace}'
+  line
+  '\\theorembodyfont{open-brace}\\normalfont{close-brace}'
+  line
+  '\\theoremseparator{open-brace}.{close-brace}'
+  line
+  '\\theoremindent0pt'
+  line
+  '\\newtheorem{open-brace}theorem{close-brace}{open-brace}Theorem{close-brace}'
+  line
+  '\\newtheorem{open-brace}lemma{close-brace}[theorem]{open-brace}Lemma{close-brace}'
+  line
+  '\\newtheorem{open-brace}corollary{close-brace}[theorem]{open-brace}Corollary{close-brace}'
+  line
+  '\\newtheorem{open-brace}proposition{close-brace}[theorem]{open-brace}Proposition{close-brace}'
+  line
+  '\\newtheorem{open-brace}definition{close-brace}[theorem]{open-brace}Definition{close-brace}'
+  line
+  '\\newtheorem{open-brace}remark{close-brace}[theorem]{open-brace}Remark{close-brace}'
+  line
+  line
+  '\\theoremstyle{open-brace}nonumberplain{close-brace}'
+  line
+  '\\theoremheaderfont{open-brace}\\itshape{close-brace}'
+  line
+  '\\theorembodyfont{open-brace}\\normalfont{close-brace}'
+  line
+  '\\theoremseparator{open-brace}.{close-brace}'
+  line
+  '\\theoremsymbol{open-brace}\\ensuremath{open-brace}\\square{close-brace}{close-brace}'
+  line
+  '\\newtheorem{open-brace}proof{close-brace}{open-brace}Proof{close-brace}'
+  line
+  line
+  '\\title{open-brace}\\vspace{open-brace}-1.5em{close-brace}{open-brace}\\LARGE\\bfseries\\boldmath {fields.escaped-title}{close-brace}{close-brace}'
+  line
+  '\\author{open-brace}{fields.formatted-author-block}{close-brace}'
+  line
+  '\\date{open-brace}{fields.escaped-date}{close-brace}'
+  line
+
+lace latex-macros-document
+  mark private
+  take macros
+    like list, like macro-definition
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '% Author semantic macros'
+  line
+  '\\newcommand{open-brace}\\code{close-brace}[1]{open-brace}\\texttt{open-brace}#1{close-brace}{close-brace}'
+  line
+  walk macros
+    take macro
+    fork
+      case macro.is-operator
+        '\\DeclareMathOperator{open-brace}\\{macro.name}{close-brace}{open-brace}{macro.body}{close-brace}'
+        line
+      case is-above(macro.parameter-count, 0)
+        '\\newcommand{open-brace}\\{macro.name}{close-brace}[{to-text(macro.parameter-count)}]{open-brace}{macro.body}{close-brace}'
+        line
+      miss
+        '\\newcommand{open-brace}\\{macro.name}{close-brace}{open-brace}{macro.body}{close-brace}'
+        line
+
+lace latex-bibtex-entry
+  mark private
+  take entry-kind, like text
+  take venue-field, like text
+  take entry, like citation-entry
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+  firm author-text, entry.author
+  firm title-text, entry.title
+  firm venue-text, entry.venue
+  firm volume-text, entry.volume
+  firm pages-text, entry.pages
+  firm year-text, entry.year
+  firm identifier-text, entry.identifier
+  firm url-text, entry.url
+
+  '@{entry-kind}{open-brace}{entry.key},'
+  line
+  case is-above(author-text.length, 0)
+    '  author = {open-brace}{author-text}{close-brace},'
+    line
+  case is-above(title-text.length, 0)
+    '  title = {open-brace}{title-text}{close-brace},'
+    line
+  case is-above(venue-text.length, 0)
+    '  {venue-field} = {open-brace}{venue-text}{close-brace},'
+    line
+  case is-above(volume-text.length, 0)
+    '  volume = {open-brace}{volume-text}{close-brace},'
+    line
+  case is-above(pages-text.length, 0)
+    '  pages = {open-brace}{pages-text}{close-brace},'
+    line
+  case is-above(year-text.length, 0)
+    '  year = {open-brace}{year-text}{close-brace},'
+    line
+  case is-above(identifier-text.length, 0)
+    '  doi = {open-brace}{identifier-text}{close-brace},'
+    line
+  case is-above(url-text.length, 0)
+    '  url = {open-brace}{url-text}{close-brace},'
+    line
+  '{close-brace}'
+  line
+  line
+
+lace latex-main-document
+  mark private
+  take fields, like latex-main-document-fields
+
+  firm open-brace, '\{'
+  firm close-brace, '\}'
+
+  '\\documentclass[11pt,letterpaper]{open-brace}article{close-brace}'
+  line
+  '\\input{open-brace}preamble{close-brace}'
+  line
+  '\\input{open-brace}macros{close-brace}'
+  line
+  line
+  '\\begin{open-brace}document{close-brace}'
+  line
+  '\\maketitle'
+  line
+  line
+  case fields.has-abstract
+    '\\begin{open-brace}abstract{close-brace}'
+    line
+    '{fields.abstract-latex}'
+    '\\end{open-brace}abstract{close-brace}'
+    line
+    line
+  walk fields.section-inputs
+    take input-path
+    '\\input{open-brace}{input-path}{close-brace}'
+    line
+  case fields.has-citations
+    line
+    '\\bibliographystyle{open-brace}plain{close-brace}'
+    line
+    '\\bibliography{open-brace}references{close-brace}'
+    line
+  '\\end{open-brace}document{close-brace}'
+  line
+
+# ---- Pure data helpers (escaping, 80-column wrapping, math resolution) ----
+
+task escape-latex-text
+  mark private
+  take value, like text
+  like text
+
+  firm octets, bytes-from-text(value)
+  firm total, bytes-length(octets)
+  flex fragments
+    like list, like text
+    make list
+
+  flex index, 0
+  flex span-start, 0
+
+  walk case, is-below(index, total)
+    firm octet, byte-at-or(octets, index, 0)
+    flex replacement, ''
+
+    sift octet
+      case 35
+        save replacement, '\\#'
+      case 36
+        save replacement, '\\$'
+      case 37
+        save replacement, '\\%'
+      case 38
+        save replacement, '\\&'
+      case 95
+        save replacement, '\\_'
+      case 123
+        save replacement, '\\\{'
+      case 125
+        save replacement, '\\\}'
+      case 126
+        save replacement, '\\textasciitilde\{\}'
+      case 94
+        save replacement, '\\textasciicircum\{\}'
+      case 92
+        save replacement, '\\textbackslash\{\}'
+      miss
+        save replacement, ''
+
+    case is-present(replacement)
+      case is-above(index, span-start)
+        fragments.push(bytes-to-text(bytes-slice(octets, span-start, index)))
+      fragments.push(replacement)
+      save span-start, add(index, 1)
+
+    save index, add(index, 1)
+
+  case is-equal(span-start, 0)
+    back value
+
+  case is-below(span-start, total)
+    fragments.push(bytes-to-text(bytes-slice(octets, span-start, total)))
+
+  back lace latex-stream-fragments(fragments)
+
+# Wrap a rendered LaTeX prose paragraph cleanly at 80 columns.
+task wrap-latex-lines
+  mark private
+  take rendered, like text
+  take maximum-width, like number
+  like list, like text
+
+  firm cleaned, trim(rendered)
+  flex wrapped
+    like list, like text
+    make list
+
+  case is-absent(cleaned)
+    back wrapped
+
+  firm words, split(cleaned, ' ')
+  flex current-words
+    like list, like text
+    make list
+
+  flex current-length, 0
+
+  walk words
+    take word
+
+    case is-present(word)
+      firm word-length, bytes-length(bytes-from-text(word))
+
+      fork
+        case is-equal(current-words.length, 0)
+          current-words.push(word)
+          save current-length, word-length
+        case is-maximum(add(add(current-length, 1), word-length), maximum-width)
+          current-words.push(word)
+          save current-length, add(add(current-length, 1), word-length)
+        miss
+          wrapped.push(lace latex-word-line(current-words))
+          save current-words, make list
+          current-words.push(word)
+          save current-length, word-length
+
+  case is-above(current-words.length, 0)
+    wrapped.push(lace latex-word-line(current-words))
+
+  back wrapped
+
+task resolve-latex-math
+  mark private
+  take source, like text
+  take latex, like text
+  take math-tree
+    like maybe, like math-document
+  like text
+
+  sift math-tree
+    case some
+      take value, name parsed
+      firm rendered, to-latex(parsed)
+      case is-present(rendered)
+        back rendered
+      back source
+    case none
+      case is-present(latex)
+        back latex
+      back source
+
+# ---- Inline runs to LaTeX ----
+
+task render-latex-runs
+  mark private
+  take runs
+    like list, like inline-run
+  like text
+
+  flex fragments
+    like list, like text
+    make list
+
+  walk runs
+    take run
+
+    sift run
+      case plain
+        take content
+        fragments.push(escape-latex-text(content))
+      case emphasis
+        take children
+        fragments.push(lace latex-inline-command('emph', render-latex-runs(children)))
+      case strong
+        take children
+        fragments.push(lace latex-inline-command('textbf', render-latex-runs(children)))
+      case code
+        take content
+        fragments.push(lace latex-inline-command('code', escape-latex-text(content)))
+      case inline-math
+        take source
+        take latex
+        take math-ast, name math-tree
+        firm expression
+          resolve-latex-math
+            bind source, source
+            bind latex, latex
+            bind math-tree, math-tree
+        fragments.push(lace latex-inline-math(expression))
+      case reference
+        take target
+        take prefix
+        fragments.push(lace latex-reference-run(escape-latex-text(prefix), target))
+      case equation-reference
+        take target
+        fragments.push(lace latex-inline-command('eqref', target))
+      case citation
+        take keys
+        fragments.push(lace latex-citation-run(keys))
+      case link
+        take url
+        take children
+        fragments.push(lace latex-link-run(url, render-latex-runs(children)))
+      case spliced-value
+        take fallback
+        fragments.push(escape-latex-text(fallback))
+      case line-break
+        fragments.push(lace latex-line-break(true))
+
+  back lace latex-stream-fragments(fragments)
+
+# ---- Blocks to LaTeX ----
+
+task table-column-specification
+  mark private
+  take columns
+    like list, like table-column-align
+  take fallback-count, like number
+  like text
+
+  case is-equal(columns.length, 0)
+    back lace latex-table-column-repeat(fallback-count)
+
+  flex column-letters
+    like list, like text
+    make list
+
+  walk columns
+    take column
+
+    sift column
+      case left
+        column-letters.push('l')
+      case center
+        column-letters.push('c')
+      case right
+        column-letters.push('r')
+
+  back lace latex-stream-fragments(column-letters)
+
+task render-latex-blocks
+  mark private
+  take style, like resolved-style
+  take blocks
+    like list, like book-block
+  take assets, like latex-asset-collector
+  like text
+
+  flex fragments
+    like list, like text
+    make list
+
+  walk blocks
+    take block
+
+    sift block
+      case part
+        take identifier
+        take title
+        take children
+        firm children-latex
+          render-latex-blocks
+            bind style, style
+            bind blocks, children
+            bind assets, assets
+        firm heading-fields
+          make latex-heading-fields
+            bind command-name, '\\part'
+            bind escaped-title, escape-latex-text(title)
+            bind identifier, identifier
+            bind children-latex, children-latex
+        fragments.push(lace latex-heading-block(heading-fields))
+      case section
+        take identifier
+        take title
+        take level
+        take children
+        firm command-name
+          fork
+            case is-equal(level, 1)
+              '\\section'
+            case is-equal(level, 2)
+              '\\subsection'
+            miss '\\paragraph'
+
+        firm children-latex
+          render-latex-blocks
+            bind style, style
+            bind blocks, children
+            bind assets, assets
+        firm heading-fields
+          make latex-heading-fields
+            bind command-name, command-name
+            bind escaped-title, escape-latex-text(title)
+            bind identifier, identifier
+            bind children-latex, children-latex
+        fragments.push(lace latex-heading-block(heading-fields))
+      case paragraph
+        take runs
+        firm rendered, render-latex-runs(runs)
+        firm wrapped-lines, wrap-latex-lines(rendered, 80)
+        fragments.push(lace latex-paragraph-block(wrapped-lines))
+      case display-math
+        take identifier
+        take source
+        take latex
+        take math-ast, name math-tree
+        take numbered
+        firm expression
+          resolve-latex-math
+            bind source, source
+            bind latex, latex
+            bind math-tree, math-tree
+        firm lifted-expression, math-tree-lift(expression)
+        firm math-constants, ot-math-stix-two-preset()
+        firm wrap-configuration
+          math-wrap-default-configuration
+            bind available-width, style.content-width
+            bind font-size, add(style.body-size, 0.5)
+            bind has-equation-number, numbered
+        firm wrapped
+          math-wrap-equation
+            bind expression, lifted-expression
+            bind constants, math-constants
+            bind configuration, wrap-configuration
+
+        fork
+          case is-above(wrapped.best.line-count, 1)
+            firm align-environment
+              fork
+                case numbered
+                  'align'
+                miss 'align*'
+
+            flex aligned-lines
+              like list, like text
+              make list
+
+            flex line-index, 0
+            firm total-math-lines, wrapped.best.lines.length
+
+            walk case, is-below(line-index, total-math-lines)
+              firm math-line, wrapped.best.lines.get(line-index)
+              firm raw-line, trim(math-line.latex)
+
+              fork
+                case is-equal(line-index, 0)
+                  fork
+                    case contains(raw-line, ' = ')
+                      firm aligned, replace-all(raw-line, ' = ', ' &= ')
+                      aligned-lines.push('  {aligned}')
+                    case contains(raw-line, '=')
+                      firm aligned, replace-all(raw-line, '=', '&=')
+                      aligned-lines.push('  {aligned}')
+                    miss
+                      aligned-lines.push('  &{raw-line}')
+                miss
+                  aligned-lines.push('  &\\quad {raw-line}')
+
+              save line-index, add(line-index, 1)
+
+            firm align-fields
+              make latex-align-equation-fields
+                bind environment-name, align-environment
+                bind identifier, identifier
+                bind include-label, and(numbered, is-present(identifier))
+                bind aligned-lines, aligned-lines
+                bind numbered, numbered
+
+            fragments.push(lace latex-align-equation-block(align-fields))
+          miss
+            fragments.push(lace latex-single-equation-block(identifier, expression, numbered))
+      case theorem
+        take identifier
+        take kind
+        take title
+        take body
+        take proof
+        firm environment-name, theorem-kind-environment(kind)
+        firm body-latex
+          render-latex-blocks
+            bind style, style
+            bind blocks, body
+            bind assets, assets
+        firm has-proof, is-above(proof.length, 0)
+        firm proof-latex
+          fork
+            case has-proof
+              render-latex-blocks
+                bind style, style
+                bind blocks, proof
+                bind assets, assets
+            miss ''
+
+        firm theorem-fields
+          make latex-theorem-fields
+            bind environment-name, environment-name
+            bind escaped-title, escape-latex-text(title)
+            bind identifier, identifier
+            bind body-latex, body-latex
+            bind proof-latex, proof-latex
+            bind has-proof, has-proof
+
+        fragments.push(lace latex-theorem-block(theorem-fields))
+      case bullet-list
+        take ordered
+        take items
+        firm environment-name
+          fork
+            case ordered
+              'enumerate'
+            miss 'itemize'
+
+        flex rendered-items
+          like list, like text
+          make list
+
+        walk items
+          take entry
+
+          firm item-latex
+            render-latex-blocks
+              bind style, style
+              bind blocks, entry.blocks
+              bind assets, assets
+          rendered-items.push(trim(item-latex))
+
+        fragments.push(lace latex-list-block(environment-name, rendered-items))
+      case table
+        take identifier
+        take caption
+        take columns
+        take headers
+        take rows
+        firm specification, table-column-specification(columns, headers.length)
+
+        flex header-texts
+          like list, like text
+          make list
+
+        walk headers
+          take header-cell
+
+          header-texts.push(render-latex-runs(header-cell.runs))
+
+        firm header-row-latex, lace latex-table-row(header-texts, true)
+        flex data-rows-latex
+          like list, like text
+          make list
+
+        walk rows
+          take row
+
+          flex cell-texts
+            like list, like text
+            make list
+
+          walk row.cells
+            take cell
+
+            cell-texts.push(render-latex-runs(cell.runs))
+
+          data-rows-latex.push(lace latex-table-row(cell-texts, false))
+
+        firm table-fields
+          make latex-table-fields
+            bind identifier, identifier
+            bind escaped-caption, escape-latex-text(caption)
+            bind column-specification, specification
+            bind header-row-latex, header-row-latex
+            bind data-rows-latex, data-rows-latex
+
+        fragments.push(lace latex-table-block(table-fields))
+      case figure
+        take identifier
+        take caption
+        take graphic
+        take file-name
+
+        firm float-specifier
+          fork
+            case is-minimum(graphic.height-points, 180.0)
+              'tbp'
+            miss 'htbp'
+
+        firm has-latex-override, is-present(graphic.latex-override)
+        flex asset-path, ''
+
+        fork
+          case has-latex-override
+            save asset-path, 'figures/{identifier}.tex'
+            assets.figure-sources.push
+              make emitted-text-file
+                bind path, asset-path
+                bind content, graphic.latex-override
+          miss
+            save asset-path, 'figures/{file-name}'
+            firm pdf-bytes, emit-figure-pdf(graphic, style)
+            assets.figures.push
+              make emitted-binary-file
+                bind path, asset-path
+                bind content, pdf-bytes
+
+        firm figure-fields
+          make latex-figure-fields
+            bind float-specifier, float-specifier
+            bind has-latex-override, has-latex-override
+            bind asset-path, asset-path
+            bind escaped-caption, escape-latex-text(caption)
+            bind identifier, identifier
+
+        fragments.push(lace latex-figure-block(figure-fields))
+      case callout
+        take title
+        take body
+        firm body-latex
+          render-latex-blocks
+            bind style, style
+            bind blocks, body
+            bind assets, assets
+        fragments.push(lace latex-callout-block(escape-latex-text(title), body-latex))
+      case code-block
+        take content
+        fragments.push(lace latex-verbatim-block(content))
+      case page-break
+        fragments.push(lace latex-page-break(true))
+      case horizontal-rule
+        fragments.push(lace latex-horizontal-rule(true))
+      miss
+        save style, style
+
+  back lace latex-stream-fragments(fragments)
+
+# ---- Preamble, Macros, BibTeX, and Main Driver ----
+
+task build-preamble-tex
+  mark private
+  take document, like book-document
+  like text
+
+  firm metadata, document.metadata
+  flex escaped-authors
+    like list, like text
+    make list
+
+  walk metadata.authors
+    take author
+
+    escaped-authors.push(escape-latex-text(author))
+
+  firm formatted-author-block
+    lace latex-author-block(escaped-authors, escape-latex-text(metadata.contact-email))
+
+  firm preamble-fields
+    make latex-preamble-fields
+      bind escaped-authors-joined, escape-latex-text(metadata.authors.join(', '))
+      bind escaped-title, escape-latex-text(metadata.title)
+      bind escaped-subject, escape-latex-text(metadata.subject)
+      bind escaped-keywords-joined, escape-latex-text(metadata.keywords.join(', '))
+      bind has-keywords, is-above(metadata.keywords.length, 0)
+      bind formatted-author-block, formatted-author-block
+      bind escaped-date, escape-latex-text(metadata.date)
+
+  back lace latex-preamble-document(preamble-fields)
+
+# Emit ONLY author semantic macros (and `\code` when needed). Zero bloat.
+task build-macros-tex
+  mark private
+  take document, like book-document
+  like text
+
+  back lace latex-macros-document(document.macros)
+
+# Emit austere, normalized BibTeX entries with ZERO `note = {...}` blurbs.
+task build-references-bib
+  mark private
+  take citations
+    like list, like citation-entry
+  like text
+
+  flex entries
+    like list, like text
+    make list
+
+  walk citations
+    take entry
+
+    firm entry-kind
+      fork
+        case is-present(entry.kind)
+          entry.kind
+        miss 'misc'
+
+    firm venue-field
+      sift entry-kind
+        case 'article'
+          'journal'
+        case 'inproceedings'
+          'booktitle'
+        case 'book'
+          'publisher'
+        miss 'howpublished'
+
+    entries.push(lace latex-bibtex-entry(entry-kind, venue-field, entry))
+
+  back lace latex-stream-fragments(entries)
+
+# ---- Public multi-file arXiv LaTeX bundle emitter ----
+
+task emit-latex-bundle
+  take resolved, like resolved-document
+  take style, like resolved-style
+  like latex-bundle
+
+  firm document, resolved.document
+  flex sections
+    like list, like emitted-text-file
+    make list
+
+  firm assets
+    make latex-asset-collector
+      bind figures, make list
+      bind figure-sources, make list
+
+  flex section-inputs
+    like list, like text
+    make list
+
+  flex section-index, 0
+  flex loose-blocks
+    like list, like book-block
+    make list
+
+  # Partition top-level parts/sections into clean `sections/NN-<slug>.tex`
+  # files (folding any leading loose paragraphs into `00-overview.tex`).
+  walk document.body
+    take block
+
+    sift block
+      case part
+        take slug
+        take title
+        save section-index, add(section-index, 1)
+        firm padded-number, pad-left('{section-index}', 2, '0')
+        firm safe-slug
+          fork
+            case is-present(slug)
+              slug
+            miss slugify-text(title)
+
+        firm relative-path, 'sections/{padded-number}-{safe-slug}.tex'
+        flex single
+          like list, like book-block
+          make list
+
+        single.push(block)
+        firm section-content
+          render-latex-blocks
+            bind style, style
+            bind blocks, single
+            bind assets, assets
+
+        sections.push
+          make emitted-text-file
+            bind path, relative-path
+            bind content, section-content
+
+        section-inputs.push('sections/{padded-number}-{safe-slug}')
+      case section
+        take slug
+        take title
+        save section-index, add(section-index, 1)
+        firm padded-number, pad-left('{section-index}', 2, '0')
+        firm safe-slug
+          fork
+            case is-present(slug)
+              slug
+            miss slugify-text(title)
+
+        firm relative-path, 'sections/{padded-number}-{safe-slug}.tex'
+        flex single
+          like list, like book-block
+          make list
+
+        single.push(block)
+        firm section-content
+          render-latex-blocks
+            bind style, style
+            bind blocks, single
+            bind assets, assets
+
+        sections.push
+          make emitted-text-file
+            bind path, relative-path
+            bind content, section-content
+
+        section-inputs.push('sections/{padded-number}-{safe-slug}')
+      miss
+        loose-blocks.push(block)
+
+  case is-above(loose-blocks.length, 0)
+    firm loose-content
+      render-latex-blocks
+        bind style, style
+        bind blocks, loose-blocks
+        bind assets, assets
+
+    flex all-sections
+      like list, like emitted-text-file
+      make list
+
+    all-sections.push
+      make emitted-text-file
+        bind path, 'sections/00-overview.tex'
+        bind content, loose-content
+
+    walk sections
+      take section-file
+
+      all-sections.push(section-file)
+
+    save sections, all-sections
+
+    flex all-inputs
+      like list, like text
+      make list
+
+    all-inputs.push('sections/00-overview')
+
+    walk section-inputs
+      take input-name
+
+      all-inputs.push(input-name)
+
+    save section-inputs, all-inputs
+
+  firm has-abstract, is-above(document.abstract-blocks.length, 0)
+  firm abstract-latex
+    fork
+      case has-abstract
+        render-latex-blocks
+          bind style, style
+          bind blocks, document.abstract-blocks
+          bind assets, assets
+      miss ''
+
+  firm main-fields
+    make latex-main-document-fields
+      bind abstract-latex, abstract-latex
+      bind has-abstract, has-abstract
+      bind section-inputs, section-inputs
+      bind has-citations, is-above(document.citations.length, 0)
+
+  back
+    make latex-bundle
+      bind main-tex, lace latex-main-document(main-fields)
+      bind preamble-tex, build-preamble-tex(document)
+      bind macros-tex, build-macros-tex(document)
+      bind sections, sections
+      bind figures, assets.figures
+      bind figure-sources, assets.figure-sources
+      bind references-bib, build-references-bib(document.citations)

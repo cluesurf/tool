@@ -1,0 +1,405 @@
+# Pure-Term Solar, Lunar, and Atmospheric Ephemeris Engine.
+# Implements:
+#   - Exact Meeus Julian Date and J2000.0 century conversion from UTC
+#   - Solar declination, right ascension, equation of time, and hour angle
+#   - Topocentric equatorial-to-horizontal altitude, azimuth, and ENU direction
+#   - Solar apparent angular diameter (0.533 deg), Eddington photospheric limb
+#     darkening, and finite-disk penumbra factor
+#   - Hapke porous lunar regolith reflectance with coherent opposition surge
+#     and phase-coupled Earthshine
+#   - Rozenberg (1966) atmospheric airmass and wavelength-dependent Rayleigh
+#     plus Angstrom aerosol optical extinction
+mark stable
+
+load @fate/base/float
+  find arc-sine
+  find arc-tangent-of
+  find cosine
+  find exponent
+  find pi
+  find power
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+
+# Topocentric horizontal coordinates and unit East-North-Up sky direction.
+form horizontal-coordinate
+  link altitude-degrees, like float
+  link azimuth-degrees, like float
+  link zenith-degrees, like float
+  link east, like float
+  link north, like float
+  link up, like float
+
+# Full topocentric solar ephemeris state for an Earth observer and UTC instant.
+form solar-ephemeris-state
+  link julian-date, like float
+  link right-ascension-degrees, like float
+  link declination-degrees, like float
+  link hour-angle-degrees, like float
+  link altitude-degrees, like float
+  link azimuth-degrees, like float
+  link zenith-degrees, like float
+  link east, like float
+  link north, like float
+  link up, like float
+
+# Wavelength-dependent atmospheric extinction metrics along a sky ray.
+form atmospheric-extinction
+  link airmass, like float
+  link rayleigh-optical-depth, like float
+  link aerosol-optical-depth, like float
+  link total-optical-depth, like float
+  link transmittance, like float
+
+task degrees-to-radians, mark private
+  take degrees, like float
+  like float
+
+  back multiply(degrees, divide(pi(), 180.0))
+
+task radians-to-degrees, mark private
+  take radians, like float
+  like float
+
+  back multiply(radians, divide(180.0, pi()))
+
+task wrap-degrees-360, mark private
+  take degrees, like float
+  like float
+
+  firm cycles, round-down(divide(degrees, 360.0))
+  flex wrapped, subtract(degrees, multiply(cycles, 360.0))
+
+  case is-below(wrapped, 0.0)
+    save wrapped, add(wrapped, 360.0)
+
+  case is-minimum(wrapped, 360.0)
+    save wrapped, subtract(wrapped, 360.0)
+
+  back wrapped
+
+# Exact astronomical Julian Date from a Gregorian calendar UTC timestamp (Meeus).
+task julian-date-from-utc
+  take year, like number
+  take month, like number
+  take day, like number
+  take hour, like number
+  take minute, like number
+  take second, like float
+  like float
+
+  flex adjusted-year, year
+  flex adjusted-month, month
+
+  case is-maximum(adjusted-month, 2)
+    save adjusted-year, subtract(adjusted-year, 1)
+    save adjusted-month, add(adjusted-month, 12)
+
+  firm century, round-down(divide(to-decimal(adjusted-year), 100.0))
+  firm gregorian-correction, add(subtract(2.0, century), round-down(divide(century, 4.0)))
+  firm day-fraction, divide(add(to-decimal(hour), divide(add(to-decimal(minute), divide(second, 60.0)), 60.0)), 24.0)
+  firm year-days, round-down(multiply(365.25, to-decimal(add(adjusted-year, 4716))))
+  firm month-days, round-down(multiply(30.6001, to-decimal(add(adjusted-month, 1))))
+
+  back subtract(add(add(add(year-days, month-days), add(to-decimal(day), day-fraction)), gregorian-correction), 1524.5)
+
+# Julian centuries elapsed since epoch J2000.0 (JD 2451545.0).
+task julian-centuries-j2000
+  take julian-date, like float
+  like float
+
+  back divide(subtract(julian-date, 2451545.0), 36525.0)
+
+# Greenwich Mean Sidereal Time in degrees [0, 360) for a given Julian Date.
+task greenwich-mean-sidereal-degrees
+  take julian-date, like float
+  like float
+
+  firm centuries, julian-centuries-j2000(julian-date)
+  firm raw-degrees
+    add
+      add
+        280.46061837
+        multiply(360.98564736629, subtract(julian-date, 2451545.0))
+      subtract
+        multiply(0.000387933, multiply(centuries, centuries))
+        divide(multiply(centuries, multiply(centuries, centuries)), 38710000.0)
+
+  back wrap-degrees-360(raw-degrees)
+
+# Convert equatorial Right Ascension & Declination (degrees) at observer latitude
+# and Local Sidereal Time (degrees) into topocentric horizontal altitude, azimuth
+# (clockwise from true North), zenith angle, and unit ENU direction vector.
+task equatorial-to-horizontal
+  take right-ascension-degrees, like float
+  take declination-degrees, like float
+  take latitude-degrees, like float
+  take local-sidereal-degrees, like float
+  like horizontal-coordinate
+
+  firm hour-angle-radians, degrees-to-radians(subtract(local-sidereal-degrees, right-ascension-degrees))
+  firm declination-radians, degrees-to-radians(declination-degrees)
+  firm latitude-radians, degrees-to-radians(latitude-degrees)
+  firm sine-declination, sine(declination-radians)
+  firm cosine-declination, cosine(declination-radians)
+  firm sine-latitude, sine(latitude-radians)
+  firm cosine-latitude, cosine(latitude-radians)
+  firm sine-hour-angle, sine(hour-angle-radians)
+  firm cosine-hour-angle, cosine(hour-angle-radians)
+
+  firm up-component, add(multiply(sine-declination, sine-latitude), multiply(multiply(cosine-declination, cosine-latitude), cosine-hour-angle))
+  firm east-component, subtract(0.0, multiply(cosine-declination, sine-hour-angle))
+  firm north-component, subtract(multiply(sine-declination, cosine-latitude), multiply(multiply(cosine-declination, sine-latitude), cosine-hour-angle))
+
+  flex clamped-up, up-component
+
+  case is-below(clamped-up, -1.0)
+    save clamped-up, -1.0
+
+  case is-above(clamped-up, 1.0)
+    save clamped-up, 1.0
+
+  firm altitude-degrees, radians-to-degrees(arc-sine(clamped-up))
+  firm zenith-degrees, subtract(90.0, altitude-degrees)
+  firm azimuth-degrees, wrap-degrees-360(radians-to-degrees(arc-tangent-of(east-component, north-component)))
+
+  back
+    make horizontal-coordinate
+      bind altitude-degrees, altitude-degrees
+      bind azimuth-degrees, azimuth-degrees
+      bind zenith-degrees, zenith-degrees
+      bind east, east-component
+      bind north, north-component
+      bind up, up-component
+
+# Compute complete topocentric solar ephemeris (declination, hour angle, altitude,
+# azimuth, and unit ENU sky vector) for any Earth location and UTC timestamp.
+task compute-solar-ephemeris
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  take year, like number
+  take month, like number
+  take day, like number
+  take hour, like number
+  take minute, like number
+  take second, like float
+  like solar-ephemeris-state
+
+  firm julian-date, julian-date-from-utc(year, month, day, hour, minute, second)
+  firm centuries, julian-centuries-j2000(julian-date)
+  firm mean-longitude-degrees, wrap-degrees-360(add(280.46646, multiply(centuries, add(36000.76983, multiply(0.0003032, centuries)))))
+  firm mean-anomaly-degrees, wrap-degrees-360(add(357.52911, multiply(centuries, subtract(35999.05029, multiply(0.0001537, centuries)))))
+  firm mean-anomaly-radians, degrees-to-radians(mean-anomaly-degrees)
+  firm equation-of-center
+    add
+      add
+        multiply(subtract(1.914602, multiply(centuries, add(0.004817, multiply(0.000014, centuries)))), sine(mean-anomaly-radians))
+        multiply(subtract(0.019993, multiply(0.000101, centuries)), sine(multiply(2.0, mean-anomaly-radians)))
+      multiply(0.000289, sine(multiply(3.0, mean-anomaly-radians)))
+
+  firm ecliptic-longitude-degrees, wrap-degrees-360(add(mean-longitude-degrees, equation-of-center))
+  firm ecliptic-longitude-radians, degrees-to-radians(ecliptic-longitude-degrees)
+  firm obliquity-degrees, subtract(23.4392911, multiply(centuries, 0.013004167))
+  firm obliquity-radians, degrees-to-radians(obliquity-degrees)
+  firm sine-obliquity, sine(obliquity-radians)
+  firm cosine-obliquity, cosine(obliquity-radians)
+  firm sine-longitude, sine(ecliptic-longitude-radians)
+  firm cosine-longitude, cosine(ecliptic-longitude-radians)
+
+  firm right-ascension-degrees, wrap-degrees-360(radians-to-degrees(arc-tangent-of(multiply(cosine-obliquity, sine-longitude), cosine-longitude)))
+  firm declination-degrees, radians-to-degrees(arc-sine(multiply(sine-obliquity, sine-longitude)))
+  firm greenwich-sidereal, greenwich-mean-sidereal-degrees(julian-date)
+  firm local-sidereal, wrap-degrees-360(add(greenwich-sidereal, longitude-degrees))
+  flex hour-angle-degrees, subtract(local-sidereal, right-ascension-degrees)
+
+  case is-above(hour-angle-degrees, 180.0)
+    save hour-angle-degrees, subtract(hour-angle-degrees, 360.0)
+
+  case is-below(hour-angle-degrees, -180.0)
+    save hour-angle-degrees, add(hour-angle-degrees, 360.0)
+
+  firm horizontal, equatorial-to-horizontal(right-ascension-degrees, declination-degrees, latitude-degrees, local-sidereal)
+
+  back
+    make solar-ephemeris-state
+      bind julian-date, julian-date
+      bind right-ascension-degrees, right-ascension-degrees
+      bind declination-degrees, declination-degrees
+      bind hour-angle-degrees, hour-angle-degrees
+      bind altitude-degrees, horizontal.altitude-degrees
+      bind azimuth-degrees, horizontal.azimuth-degrees
+      bind zenith-degrees, horizontal.zenith-degrees
+      bind east, horizontal.east
+      bind north, horizontal.north
+      bind up, horizontal.up
+
+# Mean apparent angular diameter of the solar disk at 1 AU (`0.533` degrees).
+task solar-apparent-angular-diameter-degrees
+  like float
+
+  back 0.533
+
+# Projected apparent pixel diameter of a celestial disk (`0.533 deg` Sun or Moon)
+# for a perspective camera: `d_px = width * tan(theta / 2) / tan(fov / 2)`.
+task apparent-disk-diameter-pixels
+  take angular-diameter-degrees, like float
+  take horizontal-field-of-view-degrees, like float
+  take viewport-width-pixels, like float
+  like float
+
+  firm half-theta, degrees-to-radians(multiply(angular-diameter-degrees, 0.5))
+  firm half-field-of-view, degrees-to-radians(multiply(horizontal-field-of-view-degrees, 0.5))
+  firm tangent-theta, divide(sine(half-theta), cosine(half-theta))
+  firm tangent-field-of-view, divide(sine(half-field-of-view), cosine(half-field-of-view))
+
+  back multiply(viewport-width-pixels, divide(tangent-theta, tangent-field-of-view))
+
+# Eddington grey-atmosphere photospheric limb darkening: `I(mu) / I(1) = 0.4 + 0.6 * mu`
+# where `mu = sqrt(1 - r^2)` across normalized disk radius `r in [0, 1]`.
+task evaluate-eddington-limb-darkening
+  take normalized-radius, like float
+  like float
+
+  back evaluate-solar-limb-darkening(normalized-radius, 0.6)
+
+# Generalized linear photospheric limb darkening `I(mu) = 1 - u * (1 - mu)`.
+task evaluate-solar-limb-darkening
+  take normalized-radius, like float
+  take limb-coefficient, like float
+  like float
+
+  flex radius-squared, multiply(normalized-radius, normalized-radius)
+
+  case is-below(radius-squared, 0.0)
+    save radius-squared, 0.0
+
+  case is-above(radius-squared, 1.0)
+    save radius-squared, 1.0
+
+  firm cosine-angle, square-root(subtract(1.0, radius-squared))
+
+  back subtract(1.0, multiply(limb-coefficient, subtract(1.0, cosine-angle)))
+
+# Physical solar shadow penumbra width in meters at `occluder-distance-meters`
+# behind an occluder for the finite 0.533-degree solar disk.
+task finite-solar-penumbra-meters
+  take occluder-distance-meters, like float
+  like float
+
+  firm disk-radians, degrees-to-radians(solar-apparent-angular-diameter-degrees())
+
+  back multiply(occluder-distance-meters, divide(sine(disk-radians), cosine(disk-radians)))
+
+# Smooth finite-disk penumbra visibility factor in [0, 1] across a shadow edge,
+# where `signed-edge-offset-meters` is negative in full umbra and positive in full sun.
+task evaluate-finite-disk-penumbra
+  take signed-edge-offset-meters, like float
+  take occluder-distance-meters, like float
+  like float
+
+  firm penumbra-width, finite-solar-penumbra-meters(occluder-distance-meters)
+
+  case is-maximum(penumbra-width, 0.000001)
+    case is-minimum(signed-edge-offset-meters, 0.0)
+      back 1.0
+
+    back 0.0
+
+  firm half-width, multiply(penumbra-width, 0.5)
+  flex normalized, divide(add(signed-edge-offset-meters, half-width), penumbra-width)
+
+  case is-below(normalized, 0.0)
+    save normalized, 0.0
+
+  case is-above(normalized, 1.0)
+    save normalized, 1.0
+
+  back multiply(multiply(normalized, normalized), subtract(3.0, multiply(2.0, normalized)))
+
+# Hapke porous lunar regolith bidirectional reflectance:
+# combines Lommel-Seeliger shadow-hiding `mu0 / (mu0 + mu)` with the coherent
+# backscatter / shadow-hiding opposition surge `1 + B0 / (1 + tan(g/2) / h)`.
+task evaluate-hapke-lunar-reflectance
+  take incidence-cosine, like float
+  take emission-cosine, like float
+  take phase-angle-radians, like float
+  take single-scatter-albedo, like float
+  like float
+
+  case is-maximum(incidence-cosine, 0.0)
+    back 0.0
+
+  flex safe-emission, emission-cosine
+
+  case is-below(safe-emission, 0.05)
+    save safe-emission, 0.05
+
+  firm half-phase, multiply(phase-angle-radians, 0.5)
+  firm tangent-half, divide(sine(half-phase), cosine(half-phase))
+  firm opposition-surge, add(1.0, divide(1.8, add(1.0, divide(tangent-half, 0.06))))
+  firm lommel-seeliger, divide(incidence-cosine, add(incidence-cosine, safe-emission))
+
+  back multiply(multiply(single-scatter-albedo, lommel-seeliger), opposition-surge)
+
+# Phase-coupled Earthshine factor on the unlit lunar hemisphere from Earth's
+# illuminated fraction `0.5 * (1 - cos(lunar-phase))` and cloud-modulated Bond albedo.
+task evaluate-earthshine-factor
+  take lunar-phase-angle-radians, like float
+  take earth-cloud-fraction, like float
+  like float
+
+  firm earth-illuminated, multiply(0.5, subtract(1.0, cosine(lunar-phase-angle-radians)))
+  firm bond-albedo, add(0.24, multiply(earth-cloud-fraction, 0.22))
+
+  back multiply(earth-illuminated, bond-albedo)
+
+# Rozenberg (1966) spherical-shell atmospheric airmass formula valid down to the
+# horizon (`altitude = 0 deg -> airmass = 40.0`, `altitude = 90 deg -> airmass = 1.0`).
+task rozenberg-airmass
+  take altitude-degrees, like float
+  like float
+
+  flex clamped-altitude, altitude-degrees
+
+  case is-below(clamped-altitude, 0.0)
+    save clamped-altitude, 0.0
+
+  case is-above(clamped-altitude, 90.0)
+    save clamped-altitude, 90.0
+
+  firm cosine-zenith, sine(degrees-to-radians(clamped-altitude))
+  firm denominator, add(cosine-zenith, multiply(0.025, exponent(multiply(-11.0, cosine-zenith))))
+
+  back divide(1.0, denominator)
+
+# Wavelength-dependent Rayleigh (`lambda^-4`) and Angstrom aerosol (`beta * lambda^-alpha`)
+# atmospheric optical depth and Beer-Lambert transmittance at `wavelength-nanometers`.
+task evaluate-atmospheric-extinction
+  take altitude-degrees, like float
+  take wavelength-nanometers, like float
+  take aerosol-turbidity-beta, like float
+  take angstrom-exponent, like float
+  take observer-elevation-meters, like float
+  like atmospheric-extinction
+
+  firm airmass, rozenberg-airmass(altitude-degrees)
+  firm wavelength-micrometers, divide(wavelength-nanometers, 1000.0)
+  firm inverse-lambda-2, divide(1.0, multiply(wavelength-micrometers, wavelength-micrometers))
+  firm inverse-lambda-4, multiply(inverse-lambda-2, inverse-lambda-2)
+  firm pressure-scale, exponent(divide(subtract(0.0, observer-elevation-meters), 8434.5))
+  firm aerosol-scale, exponent(divide(subtract(0.0, observer-elevation-meters), 1200.0))
+  firm rayleigh-zenith, multiply(multiply(0.008569, inverse-lambda-4), add(add(1.0, multiply(0.0113, inverse-lambda-2)), multiply(0.00013, inverse-lambda-4)))
+  firm rayleigh-depth, multiply(rayleigh-zenith, pressure-scale)
+  firm aerosol-depth, multiply(multiply(aerosol-turbidity-beta, power(wavelength-micrometers, subtract(0.0, angstrom-exponent))), aerosol-scale)
+  firm total-depth, add(rayleigh-depth, aerosol-depth)
+  firm transmittance, exponent(subtract(0.0, multiply(total-depth, airmass)))
+
+  back
+    make atmospheric-extinction
+      bind airmass, airmass
+      bind rayleigh-optical-depth, rayleigh-depth
+      bind aerosol-optical-depth, aerosol-depth
+      bind total-optical-depth, total-depth
+      bind transmittance, transmittance
