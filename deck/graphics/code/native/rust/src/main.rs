@@ -1,8 +1,12 @@
 mod assets;
 mod audit;
+mod bvh;
 mod camera;
+mod hybrid_realtime;
 mod ibl;
 mod land_resolver;
+mod live_daemon;
+mod path_tracer;
 mod render_graph;
 mod renderer_2d;
 mod renderer_3d;
@@ -32,8 +36,17 @@ struct CliOptions {
     world_manifest_path: PathBuf,
     audit_directory: Option<PathBuf>,
     record_video_path: Option<PathBuf>,
+    reference_lab_directory: Option<PathBuf>,
+    render_scene_path: Option<PathBuf>,
+    output_path: Option<PathBuf>,
+    benchmark_realtime_directory: Option<PathBuf>,
+    live_daemon: bool,
+    render_mode: String,
+    samples: u32,
     width: u32,
     height: u32,
+    width_explicit: bool,
+    height_explicit: bool,
     frames_per_second: u32,
     seconds: f32,
     hud_enabled: bool,
@@ -44,8 +57,17 @@ fn parse_cli_options() -> CliOptions {
         world_manifest_path: PathBuf::from("tmp/mount-shasta-world.json"),
         audit_directory: None,
         record_video_path: None,
+        reference_lab_directory: None,
+        render_scene_path: None,
+        output_path: None,
+        benchmark_realtime_directory: None,
+        live_daemon: false,
+        render_mode: "reference".to_string(),
+        samples: 64,
         width: 1600,
         height: 900,
+        width_explicit: false,
+        height_explicit: false,
         frames_per_second: 60,
         seconds: 20.0,
         hud_enabled: true,
@@ -67,12 +89,42 @@ fn parse_cli_options() -> CliOptions {
                 options.record_video_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--reference-lab" if i + 1 < args.len() => {
+                options.reference_lab_directory = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--render-scene" if i + 1 < args.len() => {
+                options.render_scene_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--output" if i + 1 < args.len() => {
+                options.output_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--benchmark-realtime" if i + 1 < args.len() => {
+                options.benchmark_realtime_directory = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--live-daemon" => {
+                options.live_daemon = true;
+                i += 1;
+            }
+            "--mode" if i + 1 < args.len() => {
+                options.render_mode = args[i + 1].clone();
+                i += 2;
+            }
+            "--samples" if i + 1 < args.len() => {
+                options.samples = args[i + 1].parse().unwrap_or(64).max(1);
+                i += 2;
+            }
             "--width" if i + 1 < args.len() => {
-                options.width = args[i + 1].parse().unwrap_or(1600);
+                options.width = args[i + 1].parse().unwrap_or(1600).max(16);
+                options.width_explicit = true;
                 i += 2;
             }
             "--height" if i + 1 < args.len() => {
-                options.height = args[i + 1].parse().unwrap_or(900);
+                options.height = args[i + 1].parse().unwrap_or(900).max(16);
+                options.height_explicit = true;
                 i += 2;
             }
             "--frames-per-second" if i + 1 < args.len() => {
@@ -430,6 +482,77 @@ impl ApplicationHandler for InteractiveApp {
 
 fn main() -> Result<()> {
     let options = parse_cli_options();
+
+    if options.live_daemon {
+        let (device, queue) = create_headless_device()?;
+        return live_daemon::run_live_daemon(&device, &queue);
+    }
+
+    if let Some(ref lab_dir) = options.reference_lab_directory {
+        let (device, queue) = create_headless_device()?;
+        let width = if options.width_explicit {
+            options.width
+        } else {
+            640
+        };
+        let height = if options.height_explicit {
+            options.height
+        } else {
+            480
+        };
+        return path_tracer::run_reference_lab(
+            &device,
+            &queue,
+            lab_dir,
+            width,
+            height,
+            options.samples,
+        );
+    }
+
+    if let Some(ref scene_path) = options.render_scene_path {
+        let (device, queue) = create_headless_device()?;
+        let width = if options.width_explicit {
+            options.width
+        } else {
+            800
+        };
+        let height = if options.height_explicit {
+            options.height
+        } else {
+            600
+        };
+        let out_png = options
+            .output_path
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("render-output.png"));
+        return path_tracer::render_scene_file(
+            &device,
+            &queue,
+            scene_path,
+            &out_png,
+            width,
+            height,
+            options.samples,
+            &options.render_mode,
+        );
+    }
+
+    if let Some(ref bench_dir) = options.benchmark_realtime_directory {
+        let (device, queue) = create_headless_device()?;
+        let width = if options.width_explicit {
+            options.width
+        } else {
+            960
+        };
+        let height = if options.height_explicit {
+            options.height
+        } else {
+            540
+        };
+        return hybrid_realtime::run_realtime_benchmark(&device, &queue, bench_dir, width, height);
+    }
+
     let manifest = WorldManifest::load(&options.world_manifest_path)?;
     let presets = manifest.camera_presets();
     let keyframes = manifest.camera_keyframes();

@@ -1,0 +1,485 @@
+# Real-Time Hybrid Renderer (`16.67 ms` @ 60 FPS) Specification, Frame Planner,
+# Wang (2026) Surface-Point LOD Correspondence Reuse, ReSTIR DI/GI/PT Reservoir
+# State, SVGF Variance Reconstruction, and 12-Stage Frame Budget Audit.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+load @tool/graphics/render/game-pipeline
+  find combine-restir-reservoirs
+  find finalize-restir-weight
+  find restir-reservoir
+
+# Target 60 FPS frame budget in milliseconds.
+firm realtime-target-frame-milliseconds, 16.67
+
+# Packed 64-bit GPU visibility-buffer sample layout.
+form visibility-buffer-layout
+  link width, like number
+  link height, like number
+  link depth-bits, like number
+  link object-identity-bits, like number
+  link primitive-index-bits, like number
+  link material-index-bits, like number
+  link barycentric-bits, like number
+  link bytes-per-pixel, like number
+
+# Two-pass Hi-Z GPU meshlet culling configuration.
+form meshlet-cull-configuration
+  link maximum-triangles-per-meshlet, like number
+  link maximum-vertices-per-meshlet, like number
+  link enable-frustum-cull, like boolean
+  link enable-backface-cone-cull, like boolean
+  link enable-two-pass-hiz-occlusion, like boolean
+  link screen-error-threshold-pixels, like float
+
+# Hardware ray-query shadow and reflection dispatch parameters.
+form hardware-ray-query-dispatch
+  link viewport-width, like number
+  link viewport-height, like number
+  link shadow-rays-per-pixel, like number
+  link reflection-rays-per-pixel, like number
+  link reflection-roughness-cutoff, like float
+  link use-half-resolution-reflections, like boolean
+
+# Exact per-surface motion and LOD-correspondence record emitted for every
+# visible pixel to drive zero-popping ReSTIR and SVGF temporal reuse.
+form surface-motion-record
+  link object-identity, like number
+  link primitive-index, like number
+  link material-index, like number
+  link current-position, like vector-3
+  link previous-position, like vector-3
+  link current-normal, like vector-3
+  link previous-normal, like vector-3
+  link geometry-revision, like number
+  link lod-correspondence, like number
+  link history-confidence, like float
+
+# Result of Wang (2026) surface-point LOD correspondence temporal matching.
+form lod-correspondence-match
+  link reusable, like boolean
+  link correspondence-weight, like float
+  link normal-alignment, like float
+  link position-delta-meters, like float
+  link rejection-reason, like text
+
+# Extended ReSTIR DI/GI/PT reservoir tagged with persistent surface-point LOD
+# correspondence so temporal history survives smooth geometry LOD transitions.
+form hybrid-restir-reservoir
+  link mode-name, like text
+  link base-reservoir, like restir-reservoir
+  link path-length, like number
+  link lod-correspondence, like number
+  link object-identity, like number
+
+# SVGF spatial-temporal variance-guided filter state for one pixel.
+form svgf-reconstruction-state
+  link luminance-moment-1, like float
+  link luminance-moment-2, like float
+  link history-length, like number
+  link filtered-variance, like float
+  link temporal-alpha, like float
+
+# One timed stage inside the canonical 12-stage 60 FPS hybrid frame budget.
+form realtime-stage-budget
+  link stage-index, like number
+  link stage-name, like text
+  link estimated-milliseconds, like float
+  link uses-hardware-ray-query, like boolean
+
+# Full 12-stage real-time frame budget audit against `16.67 ms`.
+form realtime-frame-budget-audit
+  link target-frame-milliseconds, like float
+  link total-milliseconds, like float
+  link headroom-milliseconds, like float
+  link within-budget, like boolean
+  link stage-count, like number
+  link stages, like list realtime-stage-budget
+
+task dot-vector-3, mark private
+  take left, like vector-3
+  take right, like vector-3
+  like float
+
+  back
+    add
+      add(multiply(left.x, right.x), multiply(left.y, right.y))
+      multiply(left.z, right.z)
+
+task distance-vector-3, mark private
+  take left, like vector-3
+  take right, like vector-3
+  like float
+
+  firm dx, subtract(left.x, right.x)
+  firm dy, subtract(left.y, right.y)
+  firm dz, subtract(left.z, right.z)
+
+  back square-root(add(add(multiply(dx, dx), multiply(dy, dy)), multiply(dz, dz)))
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Construct the standard 64-bit visibility-buffer layout (`1920x1080` or custom).
+task make-default-visibility-buffer-layout
+  take width, like number
+  take height, like number
+  like visibility-buffer-layout
+
+  back
+    make visibility-buffer-layout
+      bind width
+      bind height
+      bind depth-bits, 32
+      bind object-identity-bits, 20
+      bind primitive-index-bits, 24
+      bind material-index-bits, 12
+      bind barycentric-bits, 8
+      bind bytes-per-pixel, 8
+
+# Construct default Nanite-style 64-triangle meshlet culling configuration.
+task make-default-meshlet-cull-configuration
+  like meshlet-cull-configuration
+
+  back
+    make meshlet-cull-configuration
+      bind maximum-triangles-per-meshlet, 124
+      bind maximum-vertices-per-meshlet, 64
+      bind enable-frustum-cull, true
+      bind enable-backface-cone-cull, true
+      bind enable-two-pass-hiz-occlusion, true
+      bind screen-error-threshold-pixels, 1.0
+
+# Construct default hardware ray-query shadow and reflection dispatch settings.
+task make-default-hardware-ray-query-dispatch
+  take viewport-width, like number
+  take viewport-height, like number
+  like hardware-ray-query-dispatch
+
+  back
+    make hardware-ray-query-dispatch
+      bind viewport-width
+      bind viewport-height
+      bind shadow-rays-per-pixel, 1
+      bind reflection-rays-per-pixel, 1
+      bind reflection-roughness-cutoff, 0.45
+      bind use-half-resolution-reflections, true
+
+# Evaluate Wang (2026) surface-point LOD correspondence reuse between the
+# current frame and previous frame `surface-motion-record`. Even when
+# `primitive-index` changes across an LOD switch, matching `object-identity`,
+# `lod-correspondence`, `geometry-revision`, normal alignment, and bounded
+# surface displacement allows clean temporal reuse with zero popping.
+task evaluate-lod-correspondence-reuse
+  take current-record, like surface-motion-record
+  take previous-record, like surface-motion-record
+  take maximum-position-delta-meters, like float
+  take minimum-normal-alignment, like float
+  like lod-correspondence-match
+
+  firm alignment
+    clamp-float
+      bind value, dot-vector-3(current-record.current-normal, previous-record.current-normal)
+      bind minimum-value, -1.0
+      bind maximum-value, 1.0
+
+  firm delta, distance-vector-3(current-record.previous-position, previous-record.current-position)
+
+  case is-different(current-record.object-identity, previous-record.object-identity)
+    back
+      make lod-correspondence-match
+        bind reusable, false
+        bind correspondence-weight, 0.0
+        bind normal-alignment, alignment
+        bind position-delta-meters, delta
+        bind rejection-reason, 'object-identity-mismatch'
+
+  case is-different(current-record.geometry-revision, previous-record.geometry-revision)
+    back
+      make lod-correspondence-match
+        bind reusable, false
+        bind correspondence-weight, 0.0
+        bind normal-alignment, alignment
+        bind position-delta-meters, delta
+        bind rejection-reason, 'geometry-revision-changed'
+
+  case is-different(current-record.lod-correspondence, previous-record.lod-correspondence)
+    back
+      make lod-correspondence-match
+        bind reusable, false
+        bind correspondence-weight, 0.0
+        bind normal-alignment, alignment
+        bind position-delta-meters, delta
+        bind rejection-reason, 'lod-correspondence-mismatch'
+
+  case is-below(alignment, minimum-normal-alignment)
+    back
+      make lod-correspondence-match
+        bind reusable, false
+        bind correspondence-weight, 0.0
+        bind normal-alignment, alignment
+        bind position-delta-meters, delta
+        bind rejection-reason, 'normal-alignment-below-threshold'
+
+  case is-above(delta, maximum-position-delta-meters)
+    back
+      make lod-correspondence-match
+        bind reusable, false
+        bind correspondence-weight, 0.0
+        bind normal-alignment, alignment
+        bind position-delta-meters, delta
+        bind rejection-reason, 'surface-displacement-exceeded'
+
+  firm safe-delta-limit, maximum-float(maximum-position-delta-meters, 0.0001)
+  firm distance-confidence, subtract(1.0, divide(delta, safe-delta-limit))
+  firm combined-weight
+    clamp-float
+      bind value, multiply(multiply(current-record.history-confidence, alignment), distance-confidence)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make lod-correspondence-match
+      bind reusable, true
+      bind correspondence-weight, combined-weight
+      bind normal-alignment, alignment
+      bind position-delta-meters, delta
+      bind rejection-reason, ''
+
+# Perform LOD-correspondence-aware temporal ReSTIR DI/GI/PT reservoir reuse.
+# Rejects history cleanly when `evaluate-lod-correspondence-reuse` fails;
+# otherwise merges the previous reservoir using the correspondence weight.
+task reuse-restir-with-lod-correspondence
+  take current-reservoir, like hybrid-restir-reservoir
+  take previous-reservoir, like hybrid-restir-reservoir
+  take current-record, like surface-motion-record
+  take previous-record, like surface-motion-record
+  take unit-sample, like float
+  like hybrid-restir-reservoir
+
+  firm match
+    evaluate-lod-correspondence-reuse
+      bind current-record
+      bind previous-record
+      bind maximum-position-delta-meters, 0.15
+      bind minimum-normal-alignment, 0.85
+
+  case not(match.reusable)
+    back current-reservoir
+
+  firm merged-base
+    combine-restir-reservoirs
+      bind primary, current-reservoir.base-reservoir
+      bind secondary, previous-reservoir.base-reservoir
+      bind jacobian-scale, match.correspondence-weight
+      bind unit-sample
+
+  back
+    make hybrid-restir-reservoir
+      bind mode-name, current-reservoir.mode-name
+      bind base-reservoir, merged-base
+      bind path-length, current-reservoir.path-length
+      bind lod-correspondence, current-record.lod-correspondence
+      bind object-identity, current-record.object-identity
+
+# Update SVGF temporal luminance moments and compute variance-guided alpha.
+task evaluate-svgf-variance-filter
+  take previous-state, like svgf-reconstruction-state
+  take current-luminance, like float
+  take correspondence-weight, like float
+  like svgf-reconstruction-state
+
+  firm clamped-weight
+    clamp-float
+      bind value, correspondence-weight
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  case is-maximum(clamped-weight, 0.01)
+    back
+      make svgf-reconstruction-state
+        bind luminance-moment-1, current-luminance
+        bind luminance-moment-2, multiply(current-luminance, current-luminance)
+        bind history-length, 1
+        bind filtered-variance, 0.0
+        bind temporal-alpha, 1.0
+
+  firm next-history
+    fork
+      case is-below(previous-state.history-length, 32)
+        add(previous-state.history-length, 1)
+      miss
+        32
+
+  firm base-alpha, maximum-float(0.05, divide(1.0, to-decimal-count(next-history)))
+  firm alpha, subtract(1.0, multiply(subtract(1.0, base-alpha), clamped-weight))
+  firm one-minus, subtract(1.0, alpha)
+
+  firm moment-1, add(multiply(one-minus, previous-state.luminance-moment-1), multiply(alpha, current-luminance))
+  firm moment-2, add(multiply(one-minus, previous-state.luminance-moment-2), multiply(alpha, multiply(current-luminance, current-luminance)))
+  firm raw-variance, subtract(moment-2, multiply(moment-1, moment-1))
+
+  back
+    make svgf-reconstruction-state
+      bind luminance-moment-1, moment-1
+      bind luminance-moment-2, moment-2
+      bind history-length, next-history
+      bind filtered-variance, maximum-float(raw-variance, 0.0)
+      bind temporal-alpha, alpha
+
+task to-decimal-count, mark private
+  take count, like number
+  like float
+
+  case is-below(count, 2)
+    back 1.0
+  case is-below(count, 4)
+    back 2.0
+  case is-below(count, 8)
+    back 4.0
+  case is-below(count, 16)
+    back 8.0
+  case is-below(count, 32)
+    back 16.0
+
+  back 32.0
+
+# Build the canonical 12-stage 60 FPS hybrid real-time frame budget schedule.
+task build-12-stage-frame-budget
+  like list realtime-stage-budget
+
+  flex stages, like list realtime-stage-budget
+    make list
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 1
+      bind stage-name, 'hiz-two-pass-meshlet-cull'
+      bind estimated-milliseconds, 0.95
+      bind uses-hardware-ray-query, false
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 2
+      bind stage-name, 'terrain-clipmap-and-visibility-raster'
+      bind estimated-milliseconds, 1.45
+      bind uses-hardware-ray-query, false
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 3
+      bind stage-name, 'sparse-brick-sdf-early-z-dda'
+      bind estimated-milliseconds, 1.35
+      bind uses-hardware-ray-query, false
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 4
+      bind stage-name, 'analytical-strand-subpixel-visibility'
+      bind estimated-milliseconds, 0.85
+      bind uses-hardware-ray-query, false
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 5
+      bind stage-name, 'visibility-material-resolve-and-motion'
+      bind estimated-milliseconds, 1.15
+      bind uses-hardware-ray-query, false
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 6
+      bind stage-name, 'hardware-ray-query-direct-shadows'
+      bind estimated-milliseconds, 1.65
+      bind uses-hardware-ray-query, true
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 7
+      bind stage-name, 'restir-di-gi-temporal-spatial-reuse'
+      bind estimated-milliseconds, 2.25
+      bind uses-hardware-ray-query, true
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 8
+      bind stage-name, 'hardware-ray-query-specular-reflections'
+      bind estimated-milliseconds, 1.55
+      bind uses-hardware-ray-query, true
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 9
+      bind stage-name, 'exponential-volumetric-froxel-integration'
+      bind estimated-milliseconds, 1.10
+      bind uses-hardware-ray-query, false
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 10
+      bind stage-name, 'svgf-variance-atrous-reconstruction'
+      bind estimated-milliseconds, 1.40
+      bind uses-hardware-ray-query, false
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 11
+      bind stage-name, 'temporal-antialiasing-and-upscale'
+      bind estimated-milliseconds, 0.90
+      bind uses-hardware-ray-query, false
+
+  stages.push
+    make realtime-stage-budget
+      bind stage-index, 12
+      bind stage-name, 'agx-tonemap-bloom-and-present'
+      bind estimated-milliseconds, 0.65
+      bind uses-hardware-ray-query, false
+
+  back stages
+
+# Audit any list of real-time stages against the `16.67 ms` (60 FPS) target.
+task audit-realtime-frame-budget
+  take stages, like list realtime-stage-budget
+  like realtime-frame-budget-audit
+
+  flex total, 0.0
+
+  walk stages
+    take stage
+
+    save total, add(total, maximum-float(stage.estimated-milliseconds, 0.0))
+
+  firm headroom, subtract(realtime-target-frame-milliseconds, total)
+
+  back
+    make realtime-frame-budget-audit
+      bind target-frame-milliseconds, realtime-target-frame-milliseconds
+      bind total-milliseconds, total
+      bind headroom-milliseconds, headroom
+      bind within-budget, is-maximum(total, realtime-target-frame-milliseconds)
+      bind stage-count, stages.length
+      bind stages
+
+# Expose finalized unbiased weight of a `hybrid-restir-reservoir`.
+task finalize-hybrid-restir-weight
+  take reservoir, like hybrid-restir-reservoir
+  like float
+
+  back finalize-restir-weight(reservoir.base-reservoir)
