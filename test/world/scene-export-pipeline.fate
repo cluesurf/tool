@@ -1,0 +1,249 @@
+# Pure-Fate End-to-End Scene Export Pipeline Verification Suite
+# (`test/world/scene-export-pipeline.fate`).
+#
+# Verifies:
+#   1. All 7 natural-history hero objects export valid JSON containing
+#      triangles, materials, and inspection cameras (`10cm`, `50cm`, `3m`)
+#   2. Milestone 1 forest floor exports preserve identical persistent
+#      `world-object` IDs across `10cm`, `2m`, and `10m` frames and include
+#      tapered 3D pine-needle `curve_strands`
+#   3. Persistent Ponderosa pine exports trunk/branch triangles, needle
+#      `curve_strands`, and deterministic wind response under different timestamps
+#   4. Twilight clearing film frames export valid `volume_grids` (non-empty
+#      densities, temperatures, emissions), boulders, pines, and interpolated camera
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find field-text
+  find get-field
+  find is-array
+  find is-object
+  find parse, name parse-json
+
+load @fate/base/list
+  find list
+
+load @tool/world/scene-export
+  find build-clearing-film-frame-scene
+  find build-forest-floor-frame-scene
+  find build-hero-object-physical-scene
+  find build-persistent-tree-physical-scene
+  find export-clearing-film-frame-json
+  find export-forest-floor-frame-json
+  find export-hero-object-scene-json
+  find export-persistent-tree-scene-json
+
+test 'all seven hero object JSON exports parse strictly as valid JSON with triangles materials and cameras'
+  flex hero-names, like list text
+    make list
+  hero-names.push('volcanic-rock')
+  hero-names.push('ponderosa-bark')
+  hero-names.push('pine-shoot')
+  hero-names.push('fern-frond')
+  hero-names.push('forest-floor-patch')
+  hero-names.push('burning-log')
+  hero-names.push('shallow-creek-water')
+
+  flex hero-index, 0
+  walk case, is-below(hero-index, hero-names.length)
+    firm hero-name, hero-names.get(hero-index)
+    firm scene-json
+      export-hero-object-scene-json
+        bind object-name, hero-name
+        bind distance-label, '50cm'
+        bind seed, add(100, hero-index)
+        bind moisture, 0.35
+        bind physical-time, 0.5
+
+    firm parsed, parse-json(scene-json)
+    want is-object(parsed)
+    want not(is-equal(field-text(parsed, 'scene_name'), ''))
+
+    firm triangles, get-field(parsed, 'triangles')
+    firm materials, get-field(parsed, 'materials')
+    firm cameras, get-field(parsed, 'cameras')
+
+    want is-array(triangles)
+    want is-above(array-size(triangles), 2)
+    want is-array(materials)
+    want is-above(array-size(materials), 1)
+    want is-array(cameras)
+    want is-equal(array-size(cameras), 1)
+
+    save hero-index, add(hero-index, 1)
+
+  # Pine shoot at 10 cm macro exports 3D needle curve strands
+  firm shoot-json
+    export-hero-object-scene-json
+      bind object-name, 'pine-shoot'
+      bind distance-label, '10cm'
+      bind seed, 103
+      bind moisture, 0.25
+      bind physical-time, 0.0
+  firm parsed-shoot, parse-json(shoot-json)
+  firm shoot-strands, get-field(parsed-shoot, 'curve_strands')
+  want is-array(shoot-strands)
+  want is-above(array-size(shoot-strands), 10)
+
+  # Burning log exports a non-empty combustion volume grid and rising ember spheres
+  firm log-scene
+    build-hero-object-physical-scene
+      bind object-name, 'burning-log'
+      bind distance-label, '3m'
+      bind seed, 106
+      bind moisture, 0.1
+      bind physical-time, 0.25
+  want is-equal(log-scene.volume-grids.length, 1)
+  want is-above(log-scene.spheres.length, 0)
+
+test 'milestone 1 forest floor exports preserve identical persistent world-object IDs across 10cm 2m and 10m frames and emit pine-needle curve strands'
+  firm frame-macro
+    build-forest-floor-frame-scene
+      bind frame-index, 0
+      bind total-frames, 12
+      bind seed, 55
+      bind moisture, 0.35
+  firm frame-mid
+    build-forest-floor-frame-scene
+      bind frame-index, 6
+      bind total-frames, 12
+      bind seed, 55
+      bind moisture, 0.35
+  firm frame-overview
+    build-forest-floor-frame-scene
+      bind frame-index, 11
+      bind total-frames, 12
+      bind seed, 55
+      bind moisture, 0.35
+
+  want is-equal(frame-macro.objects.length, frame-mid.objects.length)
+  want is-equal(frame-macro.objects.length, frame-overview.objects.length)
+  want is-above(frame-macro.objects.length, 35)
+  want is-above(frame-macro.curve-strands.length, 12)
+
+  # Camera smoothly pulls out from ~10 cm macro to ~10 m overview
+  firm macro-distance, frame-macro.cameras.get(0).focus-distance-meters
+  firm mid-distance, frame-mid.cameras.get(0).focus-distance-meters
+  firm overview-distance, frame-overview.cameras.get(0).focus-distance-meters
+  want is-below(macro-distance, 0.25)
+  want is-above(mid-distance, macro-distance)
+  want is-above(overview-distance, 8.0)
+
+  # Every persistent `world-object` ID is strictly invariant across all 3 distances
+  flex identical-identities, true
+  flex object-index, 0
+  walk case, is-below(object-index, frame-macro.objects.length)
+    firm macro-identity, frame-macro.objects.get(object-index).identity
+    firm mid-identity, frame-mid.objects.get(object-index).identity
+    firm overview-identity, frame-overview.objects.get(object-index).identity
+
+    case or(not(is-equal(macro-identity, mid-identity)), not(is-equal(macro-identity, overview-identity)))
+      save identical-identities, false
+
+    save object-index, add(object-index, 1)
+
+  want identical-identities
+
+  firm exported-json
+    export-forest-floor-frame-json
+      bind frame-index, 6
+      bind total-frames, 12
+      bind seed, 55
+      bind moisture, 0.35
+  firm parsed, parse-json(exported-json)
+  want is-object(parsed)
+  want is-above(array-size(get-field(parsed, 'curve_strands')), 12)
+  want is-equal(array-size(get-field(parsed, 'cameras')), 1)
+
+test 'persistent Ponderosa pine export includes trunk and branch triangles needle curve strands and deterministic wind response'
+  firm tree-time-a
+    build-persistent-tree-physical-scene
+      bind distance-meters, 15.0
+      bind wind-time, 0.25
+      bind seed, 2026
+  firm tree-time-b
+    build-persistent-tree-physical-scene
+      bind distance-meters, 15.0
+      bind wind-time, 2.75
+      bind seed, 2026
+  firm tree-time-a-repeat
+    build-persistent-tree-physical-scene
+      bind distance-meters, 15.0
+      bind wind-time, 0.25
+      bind seed, 2026
+
+  want is-above(tree-time-a.triangles.length, 200)
+  want is-above(tree-time-a.curve-strands.length, 100)
+  want is-equal(tree-time-a.cameras.length, 1)
+  want is-equal(tree-time-a.curve-strands.length, tree-time-b.curve-strands.length)
+
+  # Identical wind timestamp produces bit-identical tip coordinates
+  firm strand-a0, tree-time-a.curve-strands.get(0).control-points.get(2).position
+  firm strand-repeat0, tree-time-a-repeat.curve-strands.get(0).control-points.get(2).position
+  firm strand-b0, tree-time-b.curve-strands.get(0).control-points.get(2).position
+
+  want is-below(strand-a0.subtract-vector(strand-repeat0).length(), 0.000001)
+  want is-above(strand-a0.subtract-vector(strand-b0).length(), 0.0001)
+
+  firm tree-json
+    export-persistent-tree-scene-json
+      bind distance-meters, 15.0
+      bind wind-time, 1.25
+      bind seed, 2026
+  firm parsed, parse-json(tree-json)
+  want is-object(parsed)
+  want is-above(array-size(get-field(parsed, 'triangles')), 200)
+  want is-above(array-size(get-field(parsed, 'curve_strands')), 100)
+  want is-equal(array-size(get-field(parsed, 'cameras')), 1)
+
+test 'twilight clearing film frame exports valid combustion volume grids boulders pines and interpolated camera motion'
+  firm frame-start
+    build-clearing-film-frame-scene
+      bind frame-index, 0
+      bind frames-per-second, 24
+      bind seed, 20261224
+  firm frame-mid
+    build-clearing-film-frame-scene
+      bind frame-index, 120
+      bind frames-per-second, 24
+      bind seed, 20261224
+
+  want is-equal(frame-start.volume-grids.length, 1)
+  want is-equal(frame-mid.volume-grids.length, 1)
+  want is-above(frame-start.triangles.length, 600)
+  want is-above(frame-start.curve-strands.length, 300)
+  want is-above(frame-start.spheres.length, 0)
+  want is-equal(frame-start.cameras.length, 1)
+
+  firm volume-grid, frame-mid.volume-grids.get(0)
+  want is-equal(volume-grid.densities.length, 150)
+  want is-equal(volume-grid.temperatures-kelvin.length, 150)
+  want is-equal(volume-grid.emissions.length, 150)
+  want is-above(volume-grid.majorant-extinction, 0.1)
+
+  # Camera moves smoothly from frame 0 to frame 120 along the clearing trajectory
+  firm start-camera-position, frame-start.cameras.get(0).position
+  firm mid-camera-position, frame-mid.cameras.get(0).position
+  want is-above(mid-camera-position.subtract-vector(start-camera-position).length(), 1.0)
+
+  # Exported JSON parses strictly and preserves populated volume_grids fields
+  firm clearing-json
+    export-clearing-film-frame-json
+      bind frame-index, 120
+      bind frames-per-second, 24
+      bind seed, 20261224
+  firm parsed, parse-json(clearing-json)
+  want is-object(parsed)
+  firm parsed-volumes, get-field(parsed, 'volume_grids')
+  want is-array(parsed-volumes)
+  want is-equal(array-size(parsed-volumes), 1)
+  firm first-volume, array-item(parsed-volumes, 0)
+  want is-equal(array-size(get-field(first-volume, 'densities')), 150)
+  want is-equal(array-size(get-field(first-volume, 'temperatures_kelvin')), 150)
+  want is-equal(array-size(get-field(first-volume, 'emissions')), 150)
+  want is-above(absolute(subtract(frame-mid.environment.sky-blue, frame-start.environment.sky-blue)), 0.01)

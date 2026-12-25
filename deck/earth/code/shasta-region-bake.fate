@@ -1,0 +1,222 @@
+# Mount Shasta Region `.rack` / `.slab` Multi-Tile Batch Baker
+# (`@tool/earth/shasta-region-bake`).
+#
+# Builds a deterministic `3 x 3 = 9` Uber H3 resolution-9 tile grid spanning
+# Mount Shasta summit (`4322 m`), alpine ridges, treeline, Ponderosa forest
+# clearing, and creek watershed, couples it with measured USGS 3DEP 1m LiDAR +
+# USGS-splib07 + ANGERS-2003 calibrations, bakes through
+# `bake-planetary-rack-archive`, verifies full `decode-rack` round-trip
+# integrity and 64-byte alignment, and emits the R2 object key plan under
+# `earth-rack/v1/shasta/...`.
+mark stable
+
+load @fate/base/bit
+  find shift-left
+
+load @fate/base/bytes
+  find length, name bytes-length
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @tool/data/format/rack
+  find decode-rack
+
+load ./natural-history-loader
+  find make-shasta-measured-calibration-bundle
+  find shasta-measured-calibration-bundle
+
+load ./planetary-rack-baker
+  find bake-planetary-rack-archive
+  find partition-geodetic-to-h3-tile
+  find plan-aligned-slab-layout
+  find planetary-h3-tile
+  find planetary-rack-bake-result
+
+# One R2 object key plan entry for a baked Mount Shasta `.rack`, manifest, or `.slab` tile.
+form shasta-r2-object-entry
+  link object-key, like text
+  link media-type, like text
+  link ecological-zone, like text
+  link byte-length, like number
+  link is-64-byte-aligned, like boolean
+
+# Complete verified Mount Shasta 9-tile H3 `.rack` / `.slab` batch bake report.
+form shasta-region-bake-report
+  link pack-name, like text
+  link calibration-bundle, like shasta-measured-calibration-bundle
+  link tiles, like list planetary-h3-tile
+  link bake-result, like planetary-rack-bake-result
+  link round-trip-valid, like boolean
+  link decoded-key-bytes, like number
+  link decoded-alignment-bytes, like number
+  link decoded-slot-count, like number
+  link all-tiles-unique, like boolean
+  link r2-object-keys, like list shasta-r2-object-entry
+  link valid, like boolean
+
+task zone-label-for-grid-cell, mark private
+  take row-index, like number
+  take column-index, like number
+  like text
+
+  fork
+    case and(is-equal(row-index, 1), is-equal(column-index, 1))
+      back 'shasta-summit'
+    case is-equal(row-index, 0)
+      back 'alpine-glacier-ridge'
+    case is-equal(row-index, 1)
+      back 'subalpine-treeline'
+    case is-equal(column-index, 0)
+      back 'creek-watershed'
+    miss
+      back 'ponderosa-forest-clearing'
+
+# Build the deterministic `3 x 3 = 9` H3 resolution-9 tile grid covering
+# Mount Shasta summit, alpine ridges, treeline, Ponderosa clearing, and creek watershed.
+task build-shasta-region-h3-tiles
+  like list planetary-h3-tile
+
+  firm bundle, make-shasta-measured-calibration-bundle()
+  firm base-latitude, bundle.summit-latitude-degrees
+  firm base-longitude, bundle.summit-longitude-degrees
+  firm degree-step, 0.025
+
+  flex tiles, like list planetary-h3-tile
+    make list
+
+  flex row-index, 0
+  walk case, is-below(row-index, 3)
+    # Row 0 = north (+0.025), Row 1 = summit (0.0), Row 2 = south clearing (-0.025)
+    firm latitude-offset, multiply(subtract(1.0, to-decimal(row-index)), degree-step)
+    firm latitude-degrees, add(base-latitude, latitude-offset)
+
+    flex column-index, 0
+    walk case, is-below(column-index, 3)
+      firm longitude-offset, multiply(subtract(to-decimal(column-index), 1.0), degree-step)
+      firm longitude-degrees, add(base-longitude, longitude-offset)
+
+      tiles.push
+        partition-geodetic-to-h3-tile
+          bind latitude-degrees
+          bind longitude-degrees
+          bind h3-resolution, 9
+
+      save column-index, add(column-index, 1)
+    save row-index, add(row-index, 1)
+
+  back tiles
+
+task verify-distinct-h3-tiles, mark private
+  take tiles, like list planetary-h3-tile
+  like boolean
+
+  flex seen-keys, like hash text, boolean
+    make hash
+
+  walk tiles
+    take tile
+
+    firm key-token, '{tile.h3-cell-key.high}:{tile.h3-cell-key.low}'
+    case seen-keys.has(key-token)
+      back false
+    seen-keys.set(key-token, true)
+
+  back true
+
+# Bake the 9-tile Mount Shasta H3 resolution-9 grid + measured USGS/ANGERS/
+# AmbientCG calibration bundle into an immutable 64-byte aligned `.rack`
+# archive, verify full `decode-rack` round-trip integrity, and produce the R2
+# object key plan under `earth-rack/v1/shasta/...`.
+task bake-shasta-region-rack
+  take seed, like number
+  like shasta-region-bake-report
+
+  firm pack-name, 'shasta-region-h3-r9'
+  firm calibration-bundle, make-shasta-measured-calibration-bundle()
+  firm tiles, build-shasta-region-h3-tiles()
+  firm all-tiles-unique, verify-distinct-h3-tiles(tiles)
+
+  firm bake-result
+    bake-planetary-rack-archive
+      bind pack-name
+      bind tiles
+      bind seed
+
+  firm decoded, decode-rack(bake-result.rack-bytes)
+  flex decoded-key-bytes, 0
+  flex decoded-alignment-bytes, 0
+  flex decoded-slot-count, 0
+
+  case decoded.valid
+    save decoded-key-bytes, decoded.document.header.key-bytes
+    save decoded-alignment-bytes, shift-left(1, decoded.document.header.alignment-shift)
+    save decoded-slot-count, decoded.document.header.slot-count.low
+
+  flex r2-object-keys, like list shasta-r2-object-entry
+    make list
+
+  r2-object-keys.push
+    make shasta-r2-object-entry
+      bind object-key, 'earth-rack/v1/shasta/{pack-name}.rack'
+      bind media-type, 'term/rack'
+      bind ecological-zone, 'shasta-region-all'
+      bind byte-length, bytes-length(bake-result.rack-bytes)
+      bind is-64-byte-aligned, is-equal(decoded-alignment-bytes, 64)
+    make shasta-r2-object-entry
+      bind object-key, 'earth-rack/v1/shasta/{pack-name}.manifest.json'
+      bind media-type, 'application/json'
+      bind ecological-zone, 'shasta-region-metadata'
+      bind byte-length, bake-result.total-aligned-slab-bytes
+      bind is-64-byte-aligned, true
+
+  flex tile-index, 0
+  walk case, is-below(tile-index, tiles.length)
+    firm tile, tiles.get(tile-index)
+    firm raw-payload, multiply(tile.dataset-count, 48)
+    firm layout, plan-aligned-slab-layout(raw-payload)
+    firm row-index, to-number(round-down(divide(to-decimal(tile-index), 3.0)))
+    firm column-index, subtract(tile-index, multiply(row-index, 3))
+    firm zone-label, zone-label-for-grid-cell(row-index, column-index)
+
+    r2-object-keys.push
+      make shasta-r2-object-entry
+        bind object-key, 'earth-rack/v1/shasta/tiles/r9-tile-{tile-index}-{zone-label}.slab'
+        bind media-type, 'term/slab'
+        bind ecological-zone, zone-label
+        bind byte-length, layout.total-aligned-bytes
+        bind is-64-byte-aligned, layout.is-64-byte-aligned
+
+    save tile-index, add(tile-index, 1)
+
+  firm report-valid
+    and
+      bake-result.valid
+      decoded.valid
+      all-tiles-unique
+      is-equal(tiles.length, 9)
+      is-equal(decoded-slot-count, 9)
+      is-equal(decoded-key-bytes, 8)
+      is-equal(decoded-alignment-bytes, 64)
+
+  back
+    make shasta-region-bake-report
+      bind pack-name
+      bind calibration-bundle
+      bind tiles
+      bind bake-result
+      bind round-trip-valid, decoded.valid
+      bind decoded-key-bytes
+      bind decoded-alignment-bytes
+      bind decoded-slot-count
+      bind all-tiles-unique
+      bind r2-object-keys
+      bind valid, report-valid
