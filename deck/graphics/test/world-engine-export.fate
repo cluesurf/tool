@@ -7,6 +7,7 @@ mark stable
 
 load @fate/base/float
   find absolute
+  find square-root
   find to-decimal
 
 load @fate/base/list
@@ -19,11 +20,17 @@ load @tool/graphics/render/texture-pack
 load @tool/graphics/render/world-engine-export
   find build-world-sah-bvh
   find campfire-area-emitter
+  find cinema-frame-spec
+  find cull-world-scene-instances
+  find cull-world-shadow-instances
+  find decimate-world-lod-indices
   find denoise-world-hdr-frame
+  find extract-world-frustum-planes
   find generate-campfire-area-lights
   find pack-world-normal-mr-tile
   find pack-world-normal-rough-tile
   find plan-audit-timeline-shots
+  find plan-cinema-video-frames
   find plan-pathtrace-world-shots
   find resample-world-texture-tile
   find resolve-world-asset-candidates
@@ -415,3 +422,301 @@ test 'handles coincident-centroid boxes cleanly via 3-way quickselect median fal
     save index-sum, add(index-sum, primitive-identifier)
 
   want is-same(index-sum, 78)
+
+test 'extracts WebGPU z-in-0-to-1 frustum planes and culls world instances with distance and pixel LODs'
+  firm depth-m22, divide(100.0, -99.0)
+  firm depth-m23, divide(100.0, -99.0)
+  flex view-projection, like list, like float
+    make list
+
+  view-projection.push(1.0)
+  view-projection.push(0.0)
+  view-projection.push(0.0)
+  view-projection.push(0.0)
+  view-projection.push(0.0)
+  view-projection.push(1.0)
+  view-projection.push(0.0)
+  view-projection.push(0.0)
+  view-projection.push(0.0)
+  view-projection.push(0.0)
+  view-projection.push(depth-m22)
+  view-projection.push(-1.0)
+  view-projection.push(0.0)
+  view-projection.push(0.0)
+  view-projection.push(depth-m23)
+  view-projection.push(0.0)
+
+  firm planes, extract-world-frustum-planes(view-projection)
+
+  want is-same(planes.length, 24)
+  # WebGPU near plane (index 4 -> offsets 16..19) is row2: normal (0, 0, -1), d = -1.
+  want is-below(absolute(add(planes.get(18), 1.0)), 0.0001)
+  want is-below(absolute(add(planes.get(19), 1.0)), 0.0001)
+  # Far plane (index 5 -> offsets 20..23) is row3 - row2: normal (0, 0, +1), d = +100.
+  want is-below(absolute(subtract(planes.get(22), 1.0)), 0.0001)
+  want is-below(absolute(subtract(planes.get(23), 100.0)), 0.0001)
+
+  flex center-x, like list, like float
+    make list
+  flex center-y, like list, like float
+    make list
+  flex center-z, like list, like float
+    make list
+  flex radius, like list, like float
+    make list
+
+  # 0: near inside -> LOD0; 1: mid inside -> LOD1; 2: far inside -> LOD2;
+  # 3: tiny distant -> culled by pixel threshold; 4: behind camera -> culled;
+  # 5: outside right frustum plane -> culled; 6: beyond far plane -> culled.
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-5.0)
+  radius.push(1.0)
+
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-20.0)
+  radius.push(1.0)
+
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-50.0)
+  radius.push(1.0)
+
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-80.0)
+  radius.push(0.2)
+
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(5.0)
+  radius.push(1.0)
+
+  center-x.push(30.0)
+  center-y.push(0.0)
+  center-z.push(-5.0)
+  radius.push(1.0)
+
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-110.0)
+  radius.push(1.0)
+
+  firm lod-results
+    cull-world-scene-instances
+      bind view-projection-columns, view-projection
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind tan-half-fov, 1.0
+      bind viewport-height, 1000.0
+      bind center-x, center-x
+      bind center-y, center-y
+      bind center-z, center-z
+      bind radius, radius
+      bind lod1-distance, 12.0
+      bind lod2-distance, 35.0
+      bind minimum-pixels, 4.0
+
+  want is-same(lod-results.length, 7)
+  want is-same(lod-results.get(0), 0)
+  want is-same(lod-results.get(1), 1)
+  want is-same(lod-results.get(2), 2)
+  want is-same(lod-results.get(3), -1)
+  want is-same(lod-results.get(4), -1)
+  want is-same(lod-results.get(5), -1)
+  want is-same(lod-results.get(6), -1)
+
+test 'culls shadow cascade instances by minimum radius, camera distance, and orthographic light frustum'
+  # Right-handed WebGPU orthographic matrix: x, y in [-10, 10], z in [-20, 0] -> [0, 1].
+  flex light-matrix, like list, like float
+    make list
+
+  light-matrix.push(0.1)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(0.1)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(-0.05)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(0.0)
+  light-matrix.push(1.0)
+
+  flex center-x, like list, like float
+    make list
+  flex center-y, like list, like float
+    make list
+  flex center-z, like list, like float
+    make list
+  flex radius, like list, like float
+    make list
+
+  # 0: large inside caster (kept); 1: tiny caster (culled by minimum radius);
+  # 2: beyond maximum distance (culled); 3: outside right light plane (culled);
+  # 4: outside near light plane (culled).
+  center-x.push(2.0)
+  center-y.push(1.0)
+  center-z.push(-5.0)
+  radius.push(1.0)
+
+  center-x.push(1.0)
+  center-y.push(0.0)
+  center-z.push(-4.0)
+  radius.push(0.2)
+
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-18.0)
+  radius.push(1.0)
+
+  center-x.push(14.0)
+  center-y.push(0.0)
+  center-z.push(-5.0)
+  radius.push(1.0)
+
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(3.0)
+  radius.push(1.0)
+
+  firm shadow-results
+    cull-world-shadow-instances
+      bind light-vp-columns, light-matrix
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind maximum-distance, 15.0
+      bind minimum-radius, 0.5
+      bind center-x, center-x
+      bind center-y, center-y
+      bind center-z, center-z
+      bind radius, radius
+
+  want is-same(shadow-results.length, 5)
+  want is-same(shadow-results.get(0), 1)
+  want is-same(shadow-results.get(1), 0)
+  want is-same(shadow-results.get(2), 0)
+  want is-same(shadow-results.get(3), 0)
+  want is-same(shadow-results.get(4), 0)
+
+test 'decimates 120 triangles by 1/4 into 30 complete valid triangles and preserves minimum 1 triangle'
+  flex source-indices, like list, like number
+    make list
+  flex vertex-index, 0
+
+  walk case, is-below(vertex-index, 360)
+    source-indices.push(vertex-index)
+    save vertex-index, add(vertex-index, 1)
+
+  firm reduced
+    decimate-world-lod-indices
+      bind source-indices, source-indices
+      bind keep-numerator, 1
+      bind keep-denominator, 4
+
+  want is-same(reduced.length, 90)
+  want is-same(reduced.get(0), 0)
+  want is-same(reduced.get(1), 1)
+  want is-same(reduced.get(2), 2)
+
+  flex offset, 0
+
+  walk case, is-below(offset, reduced.length)
+    firm first-vertex, reduced.get(offset)
+    firm second-vertex, reduced.get(add(offset, 1))
+    firm third-vertex, reduced.get(add(offset, 2))
+
+    want is-minimum(first-vertex, 0)
+    want is-below(third-vertex, 360)
+    want is-same(second-vertex, add(first-vertex, 1))
+    want is-same(third-vertex, add(first-vertex, 2))
+    save offset, add(offset, 3)
+
+  # Tiny 2-triangle mesh with aggressive 1/8 reduction still keeps at least 1 triangle.
+  flex tiny-indices, like list, like number
+    make list
+
+  tiny-indices.push(10)
+  tiny-indices.push(11)
+  tiny-indices.push(12)
+  tiny-indices.push(13)
+  tiny-indices.push(14)
+  tiny-indices.push(15)
+
+  firm tiny-reduced
+    decimate-world-lod-indices
+      bind source-indices, tiny-indices
+      bind keep-numerator, 1
+      bind keep-denominator, 8
+
+  want is-minimum(tiny-reduced.length, 3)
+  want is-same(tiny-reduced.get(0), 10)
+  want is-same(tiny-reduced.get(1), 11)
+  want is-same(tiny-reduced.get(2), 12)
+
+test 'plans 24 smooth continuous Mount Shasta cinema video frames across all four acts'
+  firm frames
+    plan-cinema-video-frames
+      bind frame-count, 24
+      bind frames-per-second, 24.0
+
+  want is-same(frames.length, 24)
+
+  flex previous-elapsed, -1.0
+  flex previous-x, 0.0
+  flex previous-y, 0.0
+  flex previous-z, 0.0
+  flex frame-cursor, 0
+
+  walk case, is-below(frame-cursor, frames.length)
+    firm frame, frames.get(frame-cursor)
+
+    want is-same(frame.frame-index, frame-cursor)
+    want is-above(frame.elapsed-seconds, previous-elapsed)
+    want is-minimum(frame.position-y, 0.45)
+    want is-above(frame.focus-distance, 0.49)
+    want is-minimum(frame.aperture-radius, 0.002)
+    want is-maximum(frame.aperture-radius, 0.03)
+    want is-minimum(frame.fov-degrees, 30.0)
+    want is-maximum(frame.fov-degrees, 56.0)
+
+    # Stay safely outside the campfire hearth ring at (7.15, 2.55).
+    firm fire-dx, subtract(frame.position-x, 7.15)
+    firm fire-dz, subtract(frame.position-z, 2.55)
+    firm fire-distance, square-root(add(multiply(fire-dx, fire-dx), multiply(fire-dz, fire-dz)))
+
+    want is-above(fire-distance, 1.5)
+
+    case is-above(frame-cursor, 0)
+      firm step-x, subtract(frame.position-x, previous-x)
+      firm step-y, subtract(frame.position-y, previous-y)
+      firm step-z, subtract(frame.position-z, previous-z)
+      firm step-distance
+        square-root
+          add
+            add(multiply(step-x, step-x), multiply(step-y, step-y))
+            multiply(step-z, step-z)
+
+      want is-below(step-distance, 1.5)
+
+    save previous-elapsed, frame.elapsed-seconds
+    save previous-x, frame.position-x
+    save previous-y, frame.position-y
+    save previous-z, frame.position-z
+    save frame-cursor, add(frame-cursor, 1)
+
+  firm opening-frame, frames.get(0)
+  firm closing-frame, frames.get(23)
+
+  want is-below(absolute(opening-frame.elapsed-seconds), 0.0001)
+  want is-above(opening-frame.position-z, 6.0)
+  want is-below(absolute(subtract(closing-frame.elapsed-seconds, divide(23.0, 24.0))), 0.0001)
+  want is-below(closing-frame.target-z, -10.0)

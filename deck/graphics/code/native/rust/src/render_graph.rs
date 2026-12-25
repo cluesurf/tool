@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 
 pub const MSAA_SAMPLE_COUNT: u32 = 4;
-pub const SHADOW_MAP_SIZE: u32 = 2048;
+pub const SHADOW_MAP_SIZE: u32 = 1024;
 pub const SHADOW_CASCADE_COUNT: u32 = 2;
 
 #[repr(C)]

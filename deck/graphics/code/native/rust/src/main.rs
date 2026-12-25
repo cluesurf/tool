@@ -40,6 +40,7 @@ struct CliOptions {
     world_manifest_path: PathBuf,
     audit_directory: Option<PathBuf>,
     pathtrace_world_directory: Option<PathBuf>,
+    pathtrace_video_directory: Option<PathBuf>,
     record_video_path: Option<PathBuf>,
     reference_lab_directory: Option<PathBuf>,
     render_scene_path: Option<PathBuf>,
@@ -64,6 +65,7 @@ fn parse_cli_options() -> CliOptions {
         world_manifest_path: PathBuf::from("tmp/mount-shasta-world.json"),
         audit_directory: None,
         pathtrace_world_directory: None,
+        pathtrace_video_directory: None,
         record_video_path: None,
         reference_lab_directory: None,
         render_scene_path: None,
@@ -87,38 +89,15 @@ fn parse_cli_options() -> CliOptions {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--world" if i + 1 < args.len() => {
-                options.world_manifest_path = PathBuf::from(&args[i + 1]);
-                i += 2;
-            }
-            "--audit" if i + 1 < args.len() => {
-                options.audit_directory = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--pathtrace-world" if i + 1 < args.len() => {
-                options.pathtrace_world_directory = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--record-video" if i + 1 < args.len() => {
-                options.record_video_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--reference-lab" if i + 1 < args.len() => {
-                options.reference_lab_directory = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--render-scene" if i + 1 < args.len() => {
-                options.render_scene_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--output" if i + 1 < args.len() => {
-                options.output_path = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--benchmark-realtime" if i + 1 < args.len() => {
-                options.benchmark_realtime_directory = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
+            "--world" if i + 1 < args.len() => { options.world_manifest_path = PathBuf::from(&args[i + 1]); i += 2; }
+            "--audit" if i + 1 < args.len() => { options.audit_directory = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--pathtrace-world" if i + 1 < args.len() => { options.pathtrace_world_directory = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--pathtrace-video" if i + 1 < args.len() => { options.pathtrace_video_directory = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--record-video" if i + 1 < args.len() => { options.record_video_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--reference-lab" if i + 1 < args.len() => { options.reference_lab_directory = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--render-scene" if i + 1 < args.len() => { options.render_scene_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--output" if i + 1 < args.len() => { options.output_path = Some(PathBuf::from(&args[i + 1])); i += 2; }
+            "--benchmark-realtime" if i + 1 < args.len() => { options.benchmark_realtime_directory = Some(PathBuf::from(&args[i + 1])); i += 2; }
             "--scene" if i + 1 < args.len() => {
                 options.scene_filter.push(args[i + 1].trim().to_string());
                 i += 2;
@@ -556,7 +535,13 @@ fn main() -> Result<()> {
         let (device, queue) = create_headless_device()?;
         let width = if options.width_explicit { options.width } else { 960 };
         let height = if options.height_explicit { options.height } else { 540 };
-        return path_tracer::run_world_pathtrace_suite(&device, &queue, &manifest, &presets, &keyframes, pt_dir, width, height, options.samples);
+        return path_tracer::run_world_pathtrace_suite(&device, &queue, &manifest, &presets, &keyframes, pt_dir, width, height, options.samples, None);
+    }
+    if let Some(ref vid_dir) = options.pathtrace_video_directory {
+        let (device, queue) = create_headless_device()?;
+        let width = if options.width_explicit { options.width } else { 960 };
+        let height = if options.height_explicit { options.height } else { 540 };
+        return path_tracer::run_world_pathtrace_suite(&device, &queue, &manifest, &presets, &keyframes, vid_dir, width, height, options.samples, Some((options.frames_per_second, options.seconds)));
     }
 
     if options.audit_directory.is_some() || options.record_video_path.is_some() {

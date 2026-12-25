@@ -40,7 +40,7 @@ fn build_directional_light_matrix(center: Vec3, sun_dir: Vec3, half_extent: f32)
     let up = if dir.y.abs() > 0.96 { Vec3::X } else { Vec3::Y };
     // Texel-snap cascade origin so shadows NEVER swim when the camera moves!
     let light_view_raw = Mat4::look_at_rh(center + dir * 45.0, center, up);
-    let world_units_per_texel = (half_extent * 2.0) / 2048.0;
+    let world_units_per_texel = (half_extent * 2.0) / 1024.0;
     let light_space_center = light_view_raw.transform_point3(center);
     let snapped_x = (light_space_center.x / world_units_per_texel).floor() * world_units_per_texel;
     let snapped_y = (light_space_center.y / world_units_per_texel).floor() * world_units_per_texel;
@@ -836,129 +836,99 @@ impl Renderer3d {
         );
 
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("r3d.frame_bg"),
-            layout: &self.frame_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&ibl.irradiance_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&ibl.prefilter_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&ibl.brdf_lut_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&targets.shadow_array_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::Sampler(&self.env_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
-                },
+            label: Some("r3d.frame_bg"), layout: &self.frame_bgl, entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.frame_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&ibl.irradiance_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ibl.prefilter_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ibl.brdf_lut_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&targets.shadow_array_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
             ],
         });
-
         let sky_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("r3d.sky_bg"),
-            layout: &self.sky_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.frame_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&ibl.sky_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.env_sampler),
-                },
+            label: Some("r3d.sky_bg"), layout: &self.sky_bgl, entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.frame_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&ibl.sky_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.env_sampler) },
             ],
         });
-
         let composite_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("r3d.composite_bg"),
-            layout: &self.composite_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.composite_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&targets.hdr_resolve_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&targets.overlay_2d_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
-                },
+            label: Some("r3d.composite_bg"), layout: &self.composite_bgl, entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.composite_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&targets.hdr_resolve_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.overlay_2d_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
             ],
         });
 
-        // Pass 1 & 2: Two cascaded shadow map passes
+        // Pure-Fate frustum, screen-footprint LOD0/1/2, and shadow-cascade culling per batch
+        let vp_cols: Vec<f64> = view_proj.to_cols_array().iter().map(|&v| v as f64).collect();
+        let c0_cols: Vec<f64> = light_vp_0.to_cols_array().iter().map(|&v| v as f64).collect();
+        let c1_cols: Vec<f64> = light_vp_1.to_cols_array().iter().map(|&v| v as f64).collect();
+        let tan_hf = (camera.fov_degrees.to_radians() * 0.5).tan() as f64;
+        let vh = targets.height.max(1) as f64;
+        let (cx, cy, cz) = (camera.position.x as f64, camera.position.y as f64, camera.position.z as f64);
+        let mut main_lod_ranges: Vec<[(u32, u32); 3]> = Vec::with_capacity(scene.batches.len());
+        let mut c0_counts: Vec<u32> = Vec::with_capacity(scene.batches.len());
+        let mut c1_counts: Vec<u32> = Vec::with_capacity(scene.batches.len());
+        let mut tmp_inst: Vec<InstanceRaw> = Vec::new();
+        for batch in &scene.batches {
+            let codes = crate::cull_world_instances(&vp_cols, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, 12.0, 26.0, 2.0);
+            tmp_inst.clear();
+            let mut ranges = [(0u32, 0u32); 3];
+            for lod in 0..3usize {
+                let start = tmp_inst.len() as u32;
+                for (idx, &code) in codes.iter().enumerate() { if code == lod as i64 { tmp_inst.push(batch.instances[idx]); } }
+                ranges[lod] = (start, tmp_inst.len() as u32);
+            }
+            if !tmp_inst.is_empty() { queue.write_buffer(&batch.instance_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
+            main_lod_ranges.push(ranges);
+
+            let vis0 = crate::cull_shadow_cascade_instances(&c0_cols, cx, cy, cz, 16.0, 0.30, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
+            tmp_inst.clear();
+            for (idx, &v) in vis0.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
+            if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c0_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
+            c0_counts.push(tmp_inst.len() as u32);
+
+            if scene.asset_cast_far_shadow.get(batch.asset_index).copied().unwrap_or(false) {
+                let vis1 = crate::cull_shadow_cascade_instances(&c1_cols, cx, cy, cz, 48.0, 1.20, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
+                tmp_inst.clear();
+                for (idx, &v) in vis1.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
+                if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c1_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
+                c1_counts.push(tmp_inst.len() as u32);
+            } else { c1_counts.push(0); }
+        }
+
+        // Pass 1 & 2: Two cascaded shadow map passes (pure-Fate culled + LOD1/LOD2)
         for cascade_index in 0..2 {
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(if cascade_index == 0 {
-                    "rdg.shadow_cascade_0"
-                } else {
-                    "rdg.shadow_cascade_1"
-                }),
+                label: Some(if cascade_index == 0 { "rdg.shadow_cascade_0" } else { "rdg.shadow_cascade_1" }),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &targets.shadow_cascade_views[cascade_index],
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+                timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
-
             shadow_pass.set_bind_group(0, &self.shadow_frame_bg, &[]);
             shadow_pass.set_bind_group(2, &self.cascade_bind_groups[cascade_index], &[]);
-
-            for batch in &scene.batches {
-                if cascade_index == 1 && !scene.asset_cast_far_shadow.get(batch.asset_index).copied().unwrap_or(false) {
-                    continue;
-                }
+            for (bi, batch) in scene.batches.iter().enumerate() {
+                let count = if cascade_index == 0 { c0_counts[bi] } else { c1_counts[bi] };
+                if count == 0 { continue; }
                 let asset = &scene.assets[batch.asset_index];
                 let primitive = &asset.primitives[batch.primitive_index];
                 let material = &asset.materials[primitive.material_index];
-
-                if material.is_alpha_masked {
-                    shadow_pass.set_pipeline(&self.shadow_alpha_pipeline);
-                } else {
-                    shadow_pass.set_pipeline(&self.shadow_opaque_pipeline);
-                }
+                let (idx_off, idx_cnt) = primitive.lod_ranges[2];
+                if idx_cnt == 0 { continue; }
+                shadow_pass.set_pipeline(if material.is_alpha_masked { &self.shadow_alpha_pipeline } else { &self.shadow_opaque_pipeline });
                 shadow_pass.set_bind_group(1, &material.bind_group, &[]);
                 shadow_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
-                shadow_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
+                shadow_pass.set_vertex_buffer(1, if cascade_index == 0 { batch.shadow_c0_buffer.slice(..) } else { batch.shadow_c1_buffer.slice(..) });
                 shadow_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                shadow_pass.draw_indexed(0..primitive.index_count, 0, 0..batch.instance_count);
+                shadow_pass.draw_indexed(idx_off..idx_off + idx_cnt, 0, 0..count);
             }
         }
 
@@ -1020,35 +990,43 @@ impl Renderer3d {
                 main_pass.draw_indexed(0..massif_prim.index_count, 0, 0..1);
             }
 
-            // Opaque scanned assets first (trunks, branches, stumps, mossy/lichen boulders)
-            for batch in &scene.batches {
+            // Opaque scanned assets first (pure-Fate frustum culled + distance LOD0/1/2)
+            for (bi, batch) in scene.batches.iter().enumerate() {
                 let asset = &scene.assets[batch.asset_index];
                 let primitive = &asset.primitives[batch.primitive_index];
                 let material = &asset.materials[primitive.material_index];
-                if material.is_alpha_masked {
-                    continue;
-                }
+                if material.is_alpha_masked { continue; }
+                let lods = main_lod_ranges[bi];
+                if lods[0].0 == lods[0].1 && lods[1].0 == lods[1].1 && lods[2].0 == lods[2].1 { continue; }
                 main_pass.set_bind_group(1, &material.bind_group, &[]);
                 main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
                 main_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
                 main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                main_pass.draw_indexed(0..primitive.index_count, 0, 0..batch.instance_count);
+                for lod in 0..3usize {
+                    let (s, e) = lods[lod];
+                    let (io, ic) = primitive.lod_ranges[lod];
+                    if s < e && ic > 0 { main_pass.draw_indexed(io..io + ic, 0, s..e); }
+                }
             }
 
-            // Alpha-to-Coverage foliage (trees, oaks, ferns, lupine, sage, buckwheat)
+            // Alpha-to-Coverage foliage (pure-Fate frustum culled + distance LOD0/1/2)
             main_pass.set_pipeline(&self.scene_foliage_pipeline);
-            for batch in &scene.batches {
+            for (bi, batch) in scene.batches.iter().enumerate() {
                 let asset = &scene.assets[batch.asset_index];
                 let primitive = &asset.primitives[batch.primitive_index];
                 let material = &asset.materials[primitive.material_index];
-                if !material.is_alpha_masked {
-                    continue;
-                }
+                if !material.is_alpha_masked { continue; }
+                let lods = main_lod_ranges[bi];
+                if lods[0].0 == lods[0].1 && lods[1].0 == lods[1].1 && lods[2].0 == lods[2].1 { continue; }
                 main_pass.set_bind_group(1, &material.bind_group, &[]);
                 main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
                 main_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
                 main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                main_pass.draw_indexed(0..primitive.index_count, 0, 0..batch.instance_count);
+                for lod in 0..3usize {
+                    let (s, e) = lods[lod];
+                    let (io, ic) = primitive.lod_ranges[lod];
+                    if s < e && ic > 0 { main_pass.draw_indexed(io..io + ic, 0, s..e); }
+                }
             }
 
             // HDR Equirectangular Sky Dome + volumetric Cascade clouds (rendered where depth == 1.0)

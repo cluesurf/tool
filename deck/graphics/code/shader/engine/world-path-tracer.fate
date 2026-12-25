@@ -428,6 +428,7 @@ task build-bvh-push-children, mark private
   take origin-name, like text
   take inverse-direction-name, like text
   take node-name, like text
+  take padding-name, like text
   like list, like slang-statement
 
   flex statements, make list
@@ -442,6 +443,21 @@ task build-bvh-push-children, mark private
       bind type-name, 'uint'
       bind name, 'rc'
       bind init-expr, add-e(id('lc'), lit-uint(1))
+  firm left-min, mem(idx(id('bvh_nodes'), id('lc')), 'bounds_min')
+  firm left-max, mem(idx(id('bvh_nodes'), id('lc')), 'bounds_max')
+  firm right-min, mem(idx(id('bvh_nodes'), id('rc')), 'bounds_min')
+  firm right-max, mem(idx(id('bvh_nodes'), id('rc')), 'bounds_max')
+  flex left-min-expr, left-min
+  flex left-max-expr, left-max
+  flex right-min-expr, right-min
+  flex right-max-expr, right-max
+
+  case not(is-same(padding-name, ''))
+    save left-min-expr, sub-e(left-min, id(padding-name))
+    save left-max-expr, add-e(left-max, id(padding-name))
+    save right-min-expr, sub-e(right-min, id(padding-name))
+    save right-max-expr, add-e(right-max, id(padding-name))
+
   statements.push
     stmt-var
       bind type-name, 'float'
@@ -451,8 +467,8 @@ task build-bvh-push-children, mark private
           bind callee, 'intersect_aabb'
           bind a, id(origin-name)
           bind b, id(inverse-direction-name)
-          bind c, mem(idx(id('bvh_nodes'), id('lc')), 'bounds_min')
-          bind d, mem(idx(id('bvh_nodes'), id('lc')), 'bounds_max')
+          bind c, left-min-expr
+          bind d, left-max-expr
           bind e, id('t_min')
           bind f, mem(id('best'), 't')
   statements.push
@@ -464,8 +480,8 @@ task build-bvh-push-children, mark private
           bind callee, 'intersect_aabb'
           bind a, id(origin-name)
           bind b, id(inverse-direction-name)
-          bind c, mem(idx(id('bvh_nodes'), id('rc')), 'bounds_min')
-          bind d, mem(idx(id('bvh_nodes'), id('rc')), 'bounds_max')
+          bind c, right-min-expr
+          bind d, right-max-expr
           bind e, id('t_min')
           bind f, mem(id('best'), 't')
 
@@ -859,6 +875,11 @@ task build-intersect-world, mark private
       bind type-name, 'uint'
       bind name, 'blas_stack'
       bind count, 48
+  statements.push
+    stmt-var
+      bind type-name, 'float3'
+      bind name, 't_pad'
+      bind init-expr, splat-float3(lit-raw-float('0.025'))
 
   # Moller-Trumbore inner triangle test
   flex triangle-range-statements, make list
@@ -1060,6 +1081,25 @@ task build-intersect-world, mark private
           bind origin-name, 'ro_l'
           bind inverse-direction-name, 'inv_rd_l'
           bind node-name, 'b_node'
+          bind padding-name, ''
+
+  # Unified zero-drift per-instance foliage wind (exact ray-origin shift before unpadded BLAS)
+  flex instance-wind-statements, make list
+
+  instance-wind-statements.push
+    stmt-var
+      bind type-name, 'float3'
+      bind name, 'w_inst'
+      bind init-expr
+        call-2
+          bind callee, 'evaluate_foliage_wind'
+          bind a
+            make-float3
+              bind first, mem(mem(id('inst'), 'inv_row0'), 'w')
+              bind second, lit-float(0.0)
+              bind third, mem(mem(id('inst'), 'inv_row2'), 'w')
+          bind b, mem(mem(id('u'), 'time_exposure_fire'), 'x')
+  instance-wind-statements.push(stmt-set(id('ro_l'), sub-e(id('ro_l'), id('w_inst'))))
 
   # Instance loop inside TLAS leaf
   flex instance-loop-statements, make list
@@ -1095,6 +1135,13 @@ task build-intersect-world, mark private
           bind b, mem(id('inst'), 'inv_row1')
           bind c, mem(id('inst'), 'inv_row2')
           bind d, id('ro_w')
+  instance-loop-statements.push
+    stmt-if
+      bin
+        bind operator, '=='
+        bind left, id('surf_mode')
+        bind right, lit-uint(5)
+      instance-wind-statements
   instance-loop-statements.push
     stmt-var
       bind type-name, 'float3'
@@ -1168,8 +1215,8 @@ task build-intersect-world, mark private
           bind callee, 'intersect_aabb'
           bind a, id('ro_w')
           bind b, id('inv_rd_w')
-          bind c, mem(id('t_node'), 'bounds_min')
-          bind d, mem(id('t_node'), 'bounds_max')
+          bind c, sub-e(mem(id('t_node'), 'bounds_min'), id('t_pad'))
+          bind d, add-e(mem(id('t_node'), 'bounds_max'), id('t_pad'))
           bind e, id('t_min')
           bind f, mem(id('best'), 't')
   tlas-loop-statements.push
@@ -1194,6 +1241,7 @@ task build-intersect-world, mark private
           bind origin-name, 'ro_w'
           bind inverse-direction-name, 'inv_rd_w'
           bind node-name, 't_node'
+          bind padding-name, 't_pad'
 
   statements.push
     stmt-while
@@ -3407,6 +3455,48 @@ task build-cs-world-path-trace, mark private
       bind type-name, 'float'
       bind name, 'aspect'
       bind init-expr, mem(mem(id('u'), 'cam_forward_aspect'), 'w')
+
+  flex depth-of-field-statements, make list
+
+  depth-of-field-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'u_d1'
+      bind init-expr, call-1('rand_f32', id('seed'))
+  depth-of-field-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'u_d2'
+      bind init-expr, call-1('rand_f32', id('seed'))
+  depth-of-field-statements.push
+    stmt-var
+      bind type-name, 'float2'
+      bind name, 'disk'
+      bind init-expr
+        mul-e
+          call-2
+            bind callee, 'sample_concentric_disk'
+            bind a, id('u_d1')
+            bind b, id('u_d2')
+          id('aperture')
+  depth-of-field-statements.push
+    stmt-var
+      bind type-name, 'float3'
+      bind name, 'focus_p'
+      bind init-expr, add-e(id('ro'), mul-e(id('rd'), id('focus_dist')))
+  depth-of-field-statements.push
+    stmt-set
+      id('ro')
+      add-e
+        add-e
+          id('ro')
+          mul-e(mem(mem(id('u'), 'cam_right_aperture'), 'xyz'), mem(id('disk'), 'x'))
+        mul-e(mem(mem(id('u'), 'cam_up_focus'), 'xyz'), mem(id('disk'), 'y'))
+  depth-of-field-statements.push
+    stmt-set
+      id('rd')
+      call-1('normalize', sub-e(id('focus_p'), id('ro')))
+
   sample-loop-statements.push
     stmt-var
       bind type-name, 'float3'
@@ -3424,6 +3514,23 @@ task build-cs-world-path-trace, mark private
               mem(mem(id('u'), 'cam_forward_aspect'), 'xyz')
               mul-e(mem(mem(id('u'), 'cam_right_aperture'), 'xyz'), grp(mul-e(mul-e(id('ndc_x'), id('aspect')), id('tan_half_fov'))))
             mul-e(mem(mem(id('u'), 'cam_up_focus'), 'xyz'), grp(mul-e(id('ndc_y'), id('tan_half_fov'))))
+  sample-loop-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'aperture'
+      bind init-expr, mem(mem(id('u'), 'cam_right_aperture'), 'w')
+  sample-loop-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'focus_dist'
+      bind init-expr, max-call(mem(mem(id('u'), 'cam_up_focus'), 'w'), lit-raw-float('0.1'))
+  sample-loop-statements.push
+    stmt-if
+      bin
+        bind operator, '>'
+        bind left, id('aperture')
+        bind right, lit-raw-float('1e-4')
+      depth-of-field-statements
   sample-loop-statements.push
     stmt-var
       bind type-name, 'float3'
