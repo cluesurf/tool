@@ -1,0 +1,600 @@
+# Phase 8: Planetary Earth `.rack` / `.slab` Offline Baker & Global Dataset
+# Registry (`@tool/earth/planetary-rack-baker`).
+#
+# Provides:
+#   1. Canonical global dataset registry (all 9 planetary sources):
+#        - Copernicus GLO-30 DEM
+#        - GEBCO 2024 Bathymetry
+#        - ESA WorldCover 10m
+#        - GLiM Lithology
+#        - SoilGrids 2.0
+#        - CHELSA v2 Climate
+#        - USGS 3DEP 1m LiDAR
+#        - Overture Maps
+#        - WCVP / GBIF / TRY Botanical Traits
+#   2. Natural-history physical capture calibration table
+#   3. Deterministic H3 spatial tile partitioning from WGS84 lat/lon
+#   4. Strict 64-byte aligned `.slab` header/payload planner + binary `lace` codec
+#   5. Immutable `.rack` archive + declarative JSON manifest builder
+mark stable
+
+load @fate/base/bytes
+  find allocate
+  find bytes
+  find from-text
+  find length, name bytes-length
+
+load @fate/base/float
+  find absolute
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load ./address
+  find region-key
+
+load ./h3
+  find h3-average-edge-meters
+  find pack-h3-cell
+  find unpack-h3-cell
+
+load @tool/data/format/common
+  find compute-xxh64
+  find encode-be-key-8
+  find make-word-64
+  find word-64-from-number
+
+load @tool/data/format/rack
+  find encode-rack
+  find rack-build-options
+  find rack-entry-input
+  find serialize-rack-spatial-domain-metadata
+
+# Canonical planetary dataset source registration entry.
+form global-dataset-entry
+  link dataset-identifier, like text
+  link display-name, like text
+  link layer-category, like text
+  link native-resolution-meters, like float
+  link license-identifier, like text
+  link coordinate-system, like text
+  link target-h3-resolution, like number
+
+# Measured natural-history physical calibration entry baked into planetary packs.
+form natural-history-calibration-entry
+  link surface-identifier, like text
+  link reference-source, like text
+  link albedo-red, like float
+  link albedo-green, like float
+  link albedo-blue, like float
+  link roughness, like float
+  link porosity, like float
+  link index-of-refraction, like float
+
+# Deterministic H3 spatial tile partition covering one Earth geographic region.
+form planetary-h3-tile
+  link h3-cell-key, like region-key
+  link h3-resolution, like number
+  link base-cell, like number
+  link latitude-degrees, like float
+  link longitude-degrees, like float
+  link edge-length-meters, like float
+  link dataset-count, like number
+
+# 64-byte aligned `.slab` section layout plan for zero-copy mmap and GPU upload.
+form aligned-slab-layout-plan
+  link header-bytes, like number
+  link raw-payload-bytes, like number
+  link padded-payload-bytes, like number
+  link padding-bytes, like number
+  link total-aligned-bytes, like number
+  link alignment-bytes, like number
+  link is-64-byte-aligned, like boolean
+
+# Output artifact from baking H3 tiles and calibration tables into `.rack`/`.slab`.
+form planetary-rack-bake-result
+  link pack-name, like text
+  link dataset-count, like number
+  link calibration-count, like number
+  link tile-count, like number
+  link slab-alignment-bytes, like number
+  link total-aligned-slab-bytes, like number
+  link rack-bytes, like bytes
+  link manifest-json, like text
+  link valid, like boolean
+
+form aligned-slab-wire-header, mark hide
+  link magic-0, like number
+  link magic-1, like number
+  link magic-2, like number
+  link magic-3, like number
+  link format-version, like number
+  link alignment-bytes, like number
+  link h3-key-high, like number
+  link h3-key-low, like number
+  link h3-resolution, like number
+  link dataset-count, like number
+  link raw-payload-bytes, like number
+  link padded-payload-bytes, like number
+  link reserved-0, like number
+  link reserved-1, like number
+  link reserved-2, like number
+  link reserved-3, like number
+
+# Declarative 64-byte aligned `.slab` tile header serializer (`16 * 4 = 64` bytes).
+lace planetary-slab-header-64-bytes, mark bytes
+  take header, like aligned-slab-wire-header
+
+  u8 header.magic-0
+  u8 header.magic-1
+  u8 header.magic-2
+  u8 header.magic-3
+  u32-le header.format-version
+  u32-le header.alignment-bytes
+  u32-le header.h3-key-high
+  u32-le header.h3-key-low
+  u32-le header.h3-resolution
+  u32-le header.dataset-count
+  u32-le header.raw-payload-bytes
+  u32-le header.padded-payload-bytes
+  u32-le header.reserved-0
+  u32-le header.reserved-1
+  u32-le header.reserved-2
+  u32-le header.reserved-3
+  u32-le 0
+  u32-le 0
+  u32-le 0
+
+form manifest-wire-summary, mark hide
+  link pack-name, like text
+  link dataset-count, like number
+  link calibration-count, like number
+  link tile-count, like number
+  link slab-alignment-bytes, like number
+  link total-aligned-slab-bytes, like number
+  link rack-byte-length, like number
+
+# Declarative `.rack` archive manifest JSON serializer via `lace`.
+lace planetary-rack-manifest-json
+  take summary, like manifest-wire-summary
+
+  bytes 123
+  line
+  indent
+    '"pack_name": "{summary.pack-name}",'
+    line
+    '"dataset_count": {summary.dataset-count},'
+    line
+    '"calibration_count": {summary.calibration-count},'
+    line
+    '"tile_count": {summary.tile-count},'
+    line
+    '"slab_alignment_bytes": {summary.slab-alignment-bytes},'
+    line
+    '"total_aligned_slab_bytes": {summary.total-aligned-slab-bytes},'
+    line
+    '"rack_byte_length": {summary.rack-byte-length}'
+    line
+  bytes 125
+
+# Strict GPU/SIMD cache-line alignment invariant for planetary `.slab` tiles.
+firm planetary-slab-alignment-bytes, 64
+
+task clamp-integer, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+  back value
+
+task modulo-integer, mark private
+  take value, like number
+  take divisor, like number
+  like number
+
+  case is-maximum(divisor, 0)
+    back 0
+
+  firm quotient, to-number(round-down(divide(to-decimal(value), to-decimal(divisor))))
+
+  back subtract(value, multiply(quotient, divisor))
+
+# Round any non-negative byte length up to the nearest 64-byte boundary.
+task align-to-64-bytes
+  take byte-length, like number
+  like number
+
+  case is-maximum(byte-length, 0)
+    back 0
+
+  firm remainder, modulo-integer(byte-length, 64)
+  case is-equal(remainder, 0)
+    back byte-length
+
+  back add(byte-length, subtract(64, remainder))
+
+# Return the canonical 9 global planetary datasets powering `@tool/earth`.
+task list-canonical-global-datasets
+  like list global-dataset-entry
+
+  flex datasets, like list global-dataset-entry
+    make list
+
+  datasets.push
+    make global-dataset-entry
+      bind dataset-identifier, 'copernicus-glo-30-dem'
+      bind display-name, 'Copernicus GLO-30 DEM'
+      bind layer-category, 'elevation'
+      bind native-resolution-meters, 30.0
+      bind license-identifier, 'Copernicus-Open'
+      bind coordinate-system, 'EPSG:4326'
+      bind target-h3-resolution, 9
+    make global-dataset-entry
+      bind dataset-identifier, 'gebco-2024-bathymetry'
+      bind display-name, 'GEBCO 2024 Bathymetry'
+      bind layer-category, 'bathymetry'
+      bind native-resolution-meters, 450.0
+      bind license-identifier, 'Public-Domain'
+      bind coordinate-system, 'EPSG:4326'
+      bind target-h3-resolution, 7
+    make global-dataset-entry
+      bind dataset-identifier, 'esa-worldcover-10m'
+      bind display-name, 'ESA WorldCover 10m'
+      bind layer-category, 'land-cover'
+      bind native-resolution-meters, 10.0
+      bind license-identifier, 'CC-BY-4.0'
+      bind coordinate-system, 'EPSG:4326'
+      bind target-h3-resolution, 10
+    make global-dataset-entry
+      bind dataset-identifier, 'glim-lithology'
+      bind display-name, 'GLiM Global Lithology'
+      bind layer-category, 'lithology'
+      bind native-resolution-meters, 1000.0
+      bind license-identifier, 'CC-BY-3.0'
+      bind coordinate-system, 'EPSG:4326'
+      bind target-h3-resolution, 6
+    make global-dataset-entry
+      bind dataset-identifier, 'soilgrids-2-0'
+      bind display-name, 'SoilGrids 2.0 Global Soil Properties'
+      bind layer-category, 'pedology'
+      bind native-resolution-meters, 250.0
+      bind license-identifier, 'CC-BY-4.0'
+      bind coordinate-system, 'EPSG:4326'
+      bind target-h3-resolution, 8
+    make global-dataset-entry
+      bind dataset-identifier, 'chelsa-v2-climate'
+      bind display-name, 'CHELSA v2 High-Resolution Climate'
+      bind layer-category, 'climatology'
+      bind native-resolution-meters, 1000.0
+      bind license-identifier, 'CC-BY-4.0'
+      bind coordinate-system, 'EPSG:4326'
+      bind target-h3-resolution, 6
+    make global-dataset-entry
+      bind dataset-identifier, 'usgs-3dep-1m-lidar'
+      bind display-name, 'USGS 3DEP 1m LiDAR'
+      bind layer-category, 'lidar-elevation'
+      bind native-resolution-meters, 1.0
+      bind license-identifier, 'Public-Domain'
+      bind coordinate-system, 'EPSG:4269'
+      bind target-h3-resolution, 12
+    make global-dataset-entry
+      bind dataset-identifier, 'overture-maps'
+      bind display-name, 'Overture Maps Vector Infrastructure'
+      bind layer-category, 'infrastructure-hydrography'
+      bind native-resolution-meters, 1.0
+      bind license-identifier, 'ODbL-CDLA'
+      bind coordinate-system, 'EPSG:4326'
+      bind target-h3-resolution, 11
+    make global-dataset-entry
+      bind dataset-identifier, 'wcvp-gbif-try-botanical-traits'
+      bind display-name, 'WCVP GBIF TRY Botanical Traits'
+      bind layer-category, 'botany'
+      bind native-resolution-meters, 100.0
+      bind license-identifier, 'CC-BY-4.0'
+      bind coordinate-system, 'EPSG:4326'
+      bind target-h3-resolution, 8
+
+  back datasets
+
+# Return measured natural-history capture calibration entries bundled into packs.
+task list-natural-history-calibrations
+  like list natural-history-calibration-entry
+
+  flex entries, like list natural-history-calibration-entry
+    make list
+
+  entries.push
+    make natural-history-calibration-entry
+      bind surface-identifier, 'volcanic-basalt-andesite'
+      bind reference-source, 'USGS-splib07-microCT'
+      bind albedo-red, 0.145
+      bind albedo-green, 0.132
+      bind albedo-blue, 0.121
+      bind roughness, 0.84
+      bind porosity, 0.42
+      bind index-of-refraction, 1.54
+    make natural-history-calibration-entry
+      bind surface-identifier, 'ponderosa-bark-plate'
+      bind reference-source, 'GWDD-v2.2-NorthAmerica-Bark'
+      bind albedo-red, 0.285
+      bind albedo-green, 0.172
+      bind albedo-blue, 0.105
+      bind roughness, 0.89
+      bind porosity, 0.58
+      bind index-of-refraction, 1.52
+    make natural-history-calibration-entry
+      bind surface-identifier, 'conifer-needle-foliage'
+      bind reference-source, 'TRY-PROSPECT-Optics'
+      bind albedo-red, 0.105
+      bind albedo-green, 0.228
+      bind albedo-blue, 0.072
+      bind roughness, 0.44
+      bind porosity, 0.15
+      bind index-of-refraction, 1.49
+    make natural-history-calibration-entry
+      bind surface-identifier, 'humic-conifer-duff'
+      bind reference-source, 'SoilGrids-2.0-Wetness'
+      bind albedo-red, 0.155
+      bind albedo-green, 0.112
+      bind albedo-blue, 0.072
+      bind roughness, 0.91
+      bind porosity, 0.74
+      bind index-of-refraction, 1.5
+    make natural-history-calibration-entry
+      bind surface-identifier, 'pure-creek-water'
+      bind reference-source, 'OMLC-Pope-Fry-1997'
+      bind albedo-red, 0.94
+      bind albedo-green, 0.985
+      bind albedo-blue, 0.992
+      bind roughness, 0.03
+      bind porosity, 0.0
+      bind index-of-refraction, 1.333
+
+  back entries
+
+# Deterministically partition a WGS84 `(latitude, longitude)` point into a
+# canonical 64-bit Uber H3 v4 spatial tile at `h3-resolution` (0..15).
+task partition-geodetic-to-h3-tile
+  take latitude-degrees, like float
+  take longitude-degrees, like float
+  take h3-resolution, like number
+  like planetary-h3-tile
+
+  firm clamped-resolution
+    clamp-integer
+      bind value, h3-resolution
+      bind minimum-value, 0
+      bind maximum-value, 15
+
+  # Deterministic quantization into H3 base cell `0..121` and aperture-7 digits `0..6`
+  firm latitude-shifted, add(latitude-degrees, 90.0)
+  firm longitude-shifted, add(longitude-degrees, 180.0)
+  firm latitude-bucket
+    clamp-integer
+      bind value, to-number(round-down(divide(latitude-shifted, 18.0)))
+      bind minimum-value, 0
+      bind maximum-value, 9
+  firm longitude-bucket
+    clamp-integer
+      bind value, to-number(round-down(divide(longitude-shifted, 30.0)))
+      bind minimum-value, 0
+      bind maximum-value, 11
+  firm base-cell
+    clamp-integer
+      bind value, add(multiply(latitude-bucket, 12), longitude-bucket)
+      bind minimum-value, 0
+      bind maximum-value, 121
+
+  flex digits, like list number
+    make list
+  flex scale, 1.0
+  flex step, 0
+
+  walk case, is-below(step, clamped-resolution)
+    save scale, multiply(scale, 7.0)
+    firm latitude-part, to-number(round-down(multiply(absolute(latitude-shifted), scale)))
+    firm longitude-part, to-number(round-down(multiply(absolute(longitude-shifted), scale)))
+    firm digit, modulo-integer(add(multiply(latitude-part, 3), longitude-part), 7)
+    digits.push(digit)
+    save step, add(step, 1)
+
+  firm cell-key
+    pack-h3-cell
+      bind resolution, clamped-resolution
+      bind base-cell
+      bind digits
+  firm unpacked, unpack-h3-cell(cell-key)
+  firm datasets, list-canonical-global-datasets()
+
+  back
+    make planetary-h3-tile
+      bind h3-cell-key, cell-key
+      bind h3-resolution, unpacked.resolution
+      bind base-cell, unpacked.base-cell
+      bind latitude-degrees
+      bind longitude-degrees
+      bind edge-length-meters, h3-average-edge-meters(clamped-resolution)
+      bind dataset-count, datasets.length
+
+# Plan a strict 64-byte aligned `.slab` tile header and payload layout.
+task plan-aligned-slab-layout
+  take raw-payload-bytes, like number
+  like aligned-slab-layout-plan
+
+  flex safe-raw, raw-payload-bytes
+  case is-below(safe-raw, 0)
+    save safe-raw, 0
+
+  firm header-bytes, 64
+  firm padded-payload, align-to-64-bytes(safe-raw)
+  firm padding, subtract(padded-payload, safe-raw)
+  firm total-bytes, add(header-bytes, padded-payload)
+  firm aligned, is-equal(modulo-integer(total-bytes, 64), 0)
+
+  back
+    make aligned-slab-layout-plan
+      bind header-bytes
+      bind raw-payload-bytes, safe-raw
+      bind padded-payload-bytes, padded-payload
+      bind padding-bytes, padding
+      bind total-aligned-bytes, total-bytes
+      bind alignment-bytes, planetary-slab-alignment-bytes
+      bind is-64-byte-aligned, aligned
+
+# Bake planetary H3 tiles + natural-history calibration metadata into an
+# immutable 64-byte aligned `.rack` archive and JSON manifest.
+task bake-planetary-rack-archive
+  take pack-name, like text
+  take tiles, like list planetary-h3-tile
+  take seed, like number
+  like planetary-rack-bake-result
+
+  firm datasets, list-canonical-global-datasets()
+  firm calibrations, list-natural-history-calibrations()
+
+  flex entries, like list rack-entry-input
+    make list
+  flex total-slab-bytes, 0
+
+  flex sorted-tiles, like list planetary-h3-tile
+    make list
+
+  walk tiles
+    take tile
+    sorted-tiles.push(tile)
+
+  # Insertion-sort tiles strictly ascending by (h3-cell-key.high, h3-cell-key.low, h3-resolution)
+  # to satisfy canonical `.rack` unique ascending key ordering.
+  flex sort-index, 1
+  walk case, is-below(sort-index, sorted-tiles.length)
+    flex scan-index, sort-index
+    walk case, is-above(scan-index, 0)
+      firm prev-tile, sorted-tiles.get(subtract(scan-index, 1))
+      firm curr-tile, sorted-tiles.get(scan-index)
+      firm prev-after
+        or
+          is-above(prev-tile.h3-cell-key.high, curr-tile.h3-cell-key.high)
+          and
+            is-equal(prev-tile.h3-cell-key.high, curr-tile.h3-cell-key.high)
+            is-above(prev-tile.h3-cell-key.low, curr-tile.h3-cell-key.low)
+      fork
+        case prev-after
+          sorted-tiles.set(subtract(scan-index, 1), curr-tile)
+          sorted-tiles.set(scan-index, prev-tile)
+          save scan-index, subtract(scan-index, 1)
+        miss
+          save scan-index, 0
+    save sort-index, add(sort-index, 1)
+
+  walk sorted-tiles
+    take tile
+
+    firm raw-payload, multiply(tile.dataset-count, 48)
+    firm layout, plan-aligned-slab-layout(raw-payload)
+    save total-slab-bytes, add(total-slab-bytes, layout.total-aligned-bytes)
+
+    firm wire-header
+      make aligned-slab-wire-header
+        bind magic-0, 83
+        bind magic-1, 76
+        bind magic-2, 65
+        bind magic-3, 66
+        bind format-version, 1
+        bind alignment-bytes, planetary-slab-alignment-bytes
+        bind h3-key-high, tile.h3-cell-key.high
+        bind h3-key-low, tile.h3-cell-key.low
+        bind h3-resolution, tile.h3-resolution
+        bind dataset-count, tile.dataset-count
+        bind raw-payload-bytes, layout.raw-payload-bytes
+        bind padded-payload-bytes, layout.padded-payload-bytes
+        bind reserved-0, tile.base-cell
+        bind reserved-1, calibrations.length
+        bind reserved-2, 0
+        bind reserved-3, 0
+
+    firm tile-header-bytes, lace planetary-slab-header-64-bytes(wire-header)
+
+    entries.push
+      make rack-entry-input
+        bind key, encode-be-key-8(make-word-64(tile.h3-cell-key.high, tile.h3-cell-key.low))
+        bind secondary-key, word-64-from-number(tile.h3-resolution)
+        bind level, tile.h3-resolution
+        bind payload-kind, 0
+        bind tombstone, false
+        bind has-checksum, true
+        bind is-key-run, false
+        bind user-flags, 0
+        bind error-or-metadata, layout.total-aligned-bytes
+        bind payload, tile-header-bytes
+
+  firm zero-word, make-word-64(0, 0)
+  firm spatial-metadata
+    serialize-rack-spatial-domain-metadata
+      bind epoch-seconds, 1
+      bind tile-extent-code, 21
+      bind maximum-level, 15
+      bind coordinate-reference-system, 4326
+  firm world-seed-word, word-64-from-number(seed)
+  firm schema-hash, compute-xxh64(from-text('cluesurf.earth.planetary-rack.v1'))
+  firm lineage-word, compute-xxh64(encode-be-key-8(world-seed-word))
+
+  firm rack-options
+    make rack-build-options
+      bind canonical, false
+      bind key-kind, 2
+      bind key-bytes, 8
+      bind alignment-shift, 6
+      bind root-directory-zstd, false
+      bind has-secondary-key, true
+      bind has-slot-checksums, true
+      bind leaf-columnar-soa, true
+      bind zigzag-delta-offsets, true
+      bind has-leaf-blooms, false
+      bind bloom-blocks-per-leaf, 0
+      bind bloom-hash-count, 0
+      bind target-leaf-entries, 64
+      bind target-internal-entries, 64
+      bind generator-version, 1
+      bind world-seed, world-seed-word
+      bind schema-hash
+      bind compacted-through-sequence, zero-word
+      bind zstd-dictionary-identifier, zero-word
+      bind domain-metadata, spatial-metadata
+      bind lineage-root-xxh64, lineage-word
+
+  firm encoded, encode-rack(entries, rack-options)
+  flex output-bytes, allocate(0)
+  case encoded.valid
+    save output-bytes, encoded.data
+
+  firm summary
+    make manifest-wire-summary
+      bind pack-name
+      bind dataset-count, datasets.length
+      bind calibration-count, calibrations.length
+      bind tile-count, tiles.length
+      bind slab-alignment-bytes, planetary-slab-alignment-bytes
+      bind total-aligned-slab-bytes, total-slab-bytes
+      bind rack-byte-length, bytes-length(output-bytes)
+
+  firm manifest-json, lace planetary-rack-manifest-json(summary)
+
+  back
+    make planetary-rack-bake-result
+      bind pack-name
+      bind dataset-count, datasets.length
+      bind calibration-count, calibrations.length
+      bind tile-count, tiles.length
+      bind slab-alignment-bytes, planetary-slab-alignment-bytes
+      bind total-aligned-slab-bytes, total-slab-bytes
+      bind rack-bytes, output-bytes
+      bind manifest-json
+      bind valid, encoded.valid

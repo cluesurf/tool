@@ -1,0 +1,626 @@
+# Unified Campfire Combustion Volume (`@tool/physics/combustion-volume`).
+#
+# Single persistent 3D time-varying participating-media combustion grid from
+# which flames, water reflections, indirect lighting on rocks/bark/moss,
+# rising smoke plumes, volumetric shadows, glowing embers, and refractive
+# heat shimmer all emerge simultaneously without mismatched fake lights.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find power
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+# Single 3D combustion grid voxel storing thermochemical, flow, and optical state.
+form combustion-voxel
+  link temperature-kelvin, like float
+  link fuel, like float
+  link oxygen, like float
+  link soot, like float
+  link gas-density, like float
+  link velocity-x, like float
+  link velocity-y, like float
+  link velocity-z, like float
+  link emission-red, like float
+  link emission-green, like float
+  link emission-blue, like float
+  link extinction, like float
+
+# GPU-ready incandescent ember particle spawned deterministically from hot fuel cells.
+form ember-particle
+  link identity, like number
+  link position, like vector-3
+  link velocity, like vector-3
+  link temperature-kelvin, like float
+  link radius-meters, like float
+  link lifetime-seconds, like float
+  link age-seconds, like float
+  link emission-red, like float
+  link emission-green, like float
+  link emission-blue, like float
+
+# Unified time-varying campfire combustion volume and spawned ember particles.
+form combustion-volume-grid
+  link grid-x, like number
+  link grid-y, like number
+  link grid-z, like number
+  link voxel-size-meters, like float
+  link origin, like vector-3
+  link ambient-temperature-kelvin, like float
+  link physical-time, like float
+  link step-index, like number
+  link voxels, like list combustion-voxel
+  link embers, like list ember-particle
+
+# Aggregate conservation and radiance diagnostics for one combustion volume state.
+form combustion-step-summary
+  link total-fuel, like float
+  link total-soot, like float
+  link total-emission-luminance, like float
+  link peak-temperature-kelvin, like float
+  link mean-extinction, like float
+  link active-ember-count, like number
+
+# Declarative JSON metadata summary emitted cleanly via `lace`.
+lace combustion-summary-json
+  take summary, like combustion-step-summary
+
+  bytes 123
+  line
+  indent
+    '"total_fuel": {summary.total-fuel},'
+    line
+    '"total_soot": {summary.total-soot},'
+    line
+    '"total_emission_luminance": {summary.total-emission-luminance},'
+    line
+    '"peak_temperature_kelvin": {summary.peak-temperature-kelvin},'
+    line
+    '"mean_extinction": {summary.mean-extinction},'
+    line
+    '"active_ember_count": {summary.active-ember-count}'
+    line
+  bytes 125
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+task clamp-index, mark private
+  take value, like number
+  take maximum-exclusive, like number
+  like number
+
+  case is-below(value, 0)
+    back 0
+
+  case is-minimum(value, maximum-exclusive)
+    back subtract(maximum-exclusive, 1)
+
+  back value
+
+task flat-voxel-index, mark private
+  take x, like number
+  take y, like number
+  take z, like number
+  take grid-x, like number
+  take grid-y, like number
+  like number
+
+  back add(add(multiply(multiply(z, grid-y), grid-x), multiply(y, grid-x)), x)
+
+# Planck blackbody RGB emission approximation calibrated for wood fire
+# temperatures (`700 K` dull red ember bed to `2400 K` bright incandescent flame).
+task evaluate-blackbody-emission
+  take temperature-kelvin, like float
+  like vector-3
+
+  case is-maximum(temperature-kelvin, 650.0)
+    back
+      make-vector-3
+        bind x, 0.0
+        bind y, 0.0
+        bind z, 0.0
+
+  firm clamped-temperature
+    clamp-float
+      bind value, temperature-kelvin
+      bind minimum-value, 650.0
+      bind maximum-value, 3200.0
+  firm normalized, divide(subtract(clamped-temperature, 650.0), 1750.0)
+  firm stefan-intensity, multiply(14.5, power(normalized, 3.2))
+
+  firm red-weight
+    clamp-float
+      bind value, add(0.72, multiply(0.28, normalized))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm green-weight
+    clamp-float
+      bind value, multiply(0.88, power(normalized, 1.45))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm blue-weight
+    clamp-float
+      bind value, multiply(0.55, power(normalized, 2.8))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make-vector-3
+      bind x, multiply(stefan-intensity, red-weight)
+      bind y, multiply(stefan-intensity, green-weight)
+      bind z, multiply(stefan-intensity, blue-weight)
+
+# Compute physical volumetric extinction coefficient (`1/m`) from soot and gas density.
+task evaluate-voxel-extinction
+  take soot, like float
+  take gas-density, like float
+  like float
+
+  firm safe-soot, positive-floor(soot, 0.0)
+  firm safe-density, positive-floor(gas-density, 0.0)
+
+  back add(multiply(safe-soot, 4.8), multiply(safe-density, 0.04))
+
+# Initialize a calibrated campfire combustion volume grid centered on `origin`.
+# Base layer (`y == 0`) holds glowing hardwood fuel; ambient air holds 21% O2.
+task make-campfire-combustion-volume
+  take grid-x, like number
+  take grid-y, like number
+  take grid-z, like number
+  take voxel-size-meters, like float
+  take origin, like vector-3
+  like combustion-volume-grid
+
+  flex safe-x, grid-x
+  flex safe-y, grid-y
+  flex safe-z, grid-z
+
+  case is-below(safe-x, 3)
+    save safe-x, 3
+  case is-below(safe-y, 3)
+    save safe-y, 3
+  case is-below(safe-z, 3)
+    save safe-z, 3
+
+  firm safe-voxel-size, positive-floor(voxel-size-meters, 0.04)
+  firm ambient-kelvin, 286.0
+  firm center-x, multiply(subtract(to-decimal(safe-x), 1.0), 0.5)
+  firm center-z, multiply(subtract(to-decimal(safe-z), 1.0), 0.5)
+  firm hearth-radius, positive-floor(multiply(to-decimal(safe-x), 0.34), 0.8)
+
+  flex voxels, like list combustion-voxel
+    make list
+  flex embers, like list ember-particle
+    make list
+
+  flex z-index, 0
+  walk case, is-below(z-index, safe-z)
+    flex y-index, 0
+    walk case, is-below(y-index, safe-y)
+      flex x-index, 0
+      walk case, is-below(x-index, safe-x)
+        firm delta-x, subtract(to-decimal(x-index), center-x)
+        firm delta-z, subtract(to-decimal(z-index), center-z)
+        firm radial, square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+        firm hearth-profile
+          clamp-float
+            bind value, subtract(1.0, divide(radial, hearth-radius))
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+
+        flex temperature, ambient-kelvin
+        flex fuel-amount, 0.0
+        flex oxygen-amount, 0.21
+        flex soot-amount, 0.0
+        flex velocity-y, 0.0
+
+        case and(is-equal(y-index, 0), is-above(hearth-profile, 0.0))
+          save fuel-amount, multiply(0.95, hearth-profile)
+          save temperature, add(ambient-kelvin, multiply(1480.0, hearth-profile))
+          save soot-amount, multiply(0.32, hearth-profile)
+          save oxygen-amount
+            clamp-float
+              bind value, subtract(0.21, multiply(0.08, hearth-profile))
+              bind minimum-value, 0.05
+              bind maximum-value, 0.21
+          save velocity-y, multiply(1.4, hearth-profile)
+
+        case and(is-equal(y-index, 1), is-above(hearth-profile, 0.15))
+          save fuel-amount, multiply(0.45, hearth-profile)
+          save temperature, add(ambient-kelvin, multiply(1120.0, hearth-profile))
+          save soot-amount, multiply(0.26, hearth-profile)
+          save velocity-y, multiply(1.8, hearth-profile)
+
+        firm gas-density, divide(multiply(1.225, ambient-kelvin), positive-floor(temperature, 200.0))
+        firm emission, evaluate-blackbody-emission(temperature)
+        firm extinction, evaluate-voxel-extinction(soot-amount, gas-density)
+
+        voxels.push
+          make combustion-voxel
+            bind temperature-kelvin, temperature
+            bind fuel, fuel-amount
+            bind oxygen, oxygen-amount
+            bind soot, soot-amount
+            bind gas-density
+            bind velocity-x, 0.0
+            bind velocity-y
+            bind velocity-z, 0.0
+            bind emission-red, emission.x
+            bind emission-green, emission.y
+            bind emission-blue, emission.z
+            bind extinction
+
+        save x-index, add(x-index, 1)
+      save y-index, add(y-index, 1)
+    save z-index, add(z-index, 1)
+
+  # Seed initial deterministic incandescent embers rising from the hearth.
+  flex ember-index, 0
+  walk case, is-below(ember-index, 6)
+    firm angle, multiply(to-decimal(ember-index), 1.0471975512)
+    firm offset-radius, multiply(safe-voxel-size, 0.85)
+    firm ember-temperature, add(1280.0, multiply(to-decimal(ember-index), 65.0))
+    firm ember-emission, evaluate-blackbody-emission(ember-temperature)
+
+    embers.push
+      make ember-particle
+        bind identity, add(1000, ember-index)
+        bind position
+          make-vector-3
+            bind x, add(origin.x, multiply(cosine(angle), offset-radius))
+            bind y, add(origin.y, multiply(safe-voxel-size, add(0.5, multiply(0.25, to-decimal(ember-index)))))
+            bind z, add(origin.z, multiply(sine(angle), offset-radius))
+        bind velocity
+          make-vector-3
+            bind x, multiply(0.15, cosine(angle))
+            bind y, 1.35
+            bind z, multiply(0.15, sine(angle))
+        bind temperature-kelvin, ember-temperature
+        bind radius-meters, 0.0045
+        bind lifetime-seconds, 2.4
+        bind age-seconds, multiply(to-decimal(ember-index), 0.15)
+        bind emission-red, ember-emission.x
+        bind emission-green, ember-emission.y
+        bind emission-blue, ember-emission.z
+
+    save ember-index, add(ember-index, 1)
+
+  back
+    make combustion-volume-grid
+      bind grid-x, safe-x
+      bind grid-y, safe-y
+      bind grid-z, safe-z
+      bind voxel-size-meters, safe-voxel-size
+      bind origin
+      bind ambient-temperature-kelvin, ambient-kelvin
+      bind physical-time, 0.0
+      bind step-index, 0
+      bind voxels
+      bind embers
+
+# Advance the unified campfire combustion volume by `delta-time` seconds under
+# ambient wind velocity `ambient-wind`:
+#   - Fuel + O2 exothermic combustion releasing heat and soot
+#   - Thermal buoyancy acceleration `g * (T - T_amb) / T_amb`
+#   - Upwind advection of temperature, fuel, and soot with wind coupling
+#   - Radiative Stefan-Boltzmann cooling and Planck emission/extinction refresh
+#   - Deterministic ember particle transport and spawning
+task step-combustion-volume
+  take volume, like combustion-volume-grid
+  take ambient-wind, like vector-3
+  take delta-time, like float
+  like combustion-volume-grid
+
+  firm safe-delta-time
+    clamp-float
+      bind value, delta-time
+      bind minimum-value, 0.001
+      bind maximum-value, 0.1
+  firm next-time, add(volume.physical-time, safe-delta-time)
+  firm next-step, add(volume.step-index, 1)
+  firm grid-x, volume.grid-x
+  firm grid-y, volume.grid-y
+  firm grid-z, volume.grid-z
+  firm ambient-kelvin, volume.ambient-temperature-kelvin
+  firm gravity, 9.81
+  firm center-x, multiply(subtract(to-decimal(grid-x), 1.0), 0.5)
+  firm center-z, multiply(subtract(to-decimal(grid-z), 1.0), 0.5)
+  firm hearth-radius, positive-floor(multiply(to-decimal(grid-x), 0.34), 0.8)
+
+  flex next-voxels, like list combustion-voxel
+    make list
+
+  flex z-index, 0
+  walk case, is-below(z-index, grid-z)
+    flex y-index, 0
+    walk case, is-below(y-index, grid-y)
+      flex x-index, 0
+      walk case, is-below(x-index, grid-x)
+        firm current-index
+          flat-voxel-index
+            bind x, x-index
+            bind y, y-index
+            bind z, z-index
+            bind grid-x
+            bind grid-y
+        firm current, volume.voxels.get(current-index)
+
+        # Upwind donor voxel below for buoyant plume advection
+        firm below-y, clamp-index(subtract(y-index, 1), grid-y)
+        firm below-index
+          flat-voxel-index
+            bind x, x-index
+            bind y, below-y
+            bind z, z-index
+            bind grid-x
+            bind grid-y
+        firm donor-below, volume.voxels.get(below-index)
+
+        firm advect-blend
+          clamp-float
+            bind value, multiply(divide(positive-floor(donor-below.velocity-y, 0.0), volume.voxel-size-meters), multiply(safe-delta-time, 0.35))
+            bind minimum-value, 0.0
+            bind maximum-value, 0.55
+        flex advected-temperature, add(multiply(subtract(1.0, advect-blend), current.temperature-kelvin), multiply(advect-blend, donor-below.temperature-kelvin))
+        flex advected-fuel, add(multiply(subtract(1.0, advect-blend), current.fuel), multiply(advect-blend, donor-below.fuel))
+        flex advected-soot, add(multiply(subtract(1.0, advect-blend), current.soot), multiply(advect-blend, donor-below.soot))
+        flex advected-oxygen, add(multiply(subtract(1.0, advect-blend), current.oxygen), multiply(advect-blend, 0.21))
+
+        # Continuous wood pyrolysis replenishment in the glowing log base layer
+        firm delta-x, subtract(to-decimal(x-index), center-x)
+        firm delta-z, subtract(to-decimal(z-index), center-z)
+        firm radial, square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+        firm hearth-profile
+          clamp-float
+            bind value, subtract(1.0, divide(radial, hearth-radius))
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+        firm flicker, add(0.92, multiply(0.08, sine(add(multiply(next-time, 7.5), multiply(radial, 2.4)))))
+
+        case and(is-equal(y-index, 0), is-above(hearth-profile, 0.0))
+          save advected-fuel
+            clamp-float
+              bind value, add(advected-fuel, multiply(multiply(0.55, hearth-profile), safe-delta-time))
+              bind minimum-value, 0.0
+              bind maximum-value, 1.0
+          save advected-temperature, positive-floor(advected-temperature, add(ambient-kelvin, multiply(multiply(1250.0, hearth-profile), flicker)))
+
+        # Exothermic wood-gas combustion when temperature exceeds ignition threshold (620 K)
+        flex reaction-rate, 0.0
+        case and(is-above(advected-temperature, 620.0), is-above(advected-fuel, 0.001), is-above(advected-oxygen, 0.01))
+          firm thermal-factor
+            clamp-float
+              bind value, divide(subtract(advected-temperature, 620.0), 900.0)
+              bind minimum-value, 0.0
+              bind maximum-value, 1.0
+          save reaction-rate
+            clamp-float
+              bind value, multiply(multiply(multiply(advected-fuel, advected-oxygen), 4.2), multiply(thermal-factor, safe-delta-time))
+              bind minimum-value, 0.0
+              bind maximum-value, advected-fuel
+
+        firm remaining-fuel, positive-floor(subtract(advected-fuel, reaction-rate), 0.0)
+        firm remaining-oxygen
+          clamp-float
+            bind value, add(subtract(advected-oxygen, multiply(reaction-rate, 0.35)), multiply(subtract(0.21, advected-oxygen), multiply(safe-delta-time, 1.8)))
+            bind minimum-value, 0.02
+            bind maximum-value, 0.21
+        firm heat-release, multiply(reaction-rate, 3600.0)
+        firm radiative-cooling, multiply(subtract(advected-temperature, ambient-kelvin), multiply(safe-delta-time, 0.42))
+        firm next-temperature
+          clamp-float
+            bind value, subtract(add(advected-temperature, heat-release), radiative-cooling)
+            bind minimum-value, ambient-kelvin
+            bind maximum-value, 2600.0
+
+        firm soot-production, multiply(reaction-rate, 0.48)
+        firm soot-dissipation, multiply(advected-soot, multiply(safe-delta-time, 0.28))
+        firm next-soot
+          clamp-float
+            bind value, subtract(add(advected-soot, soot-production), soot-dissipation)
+            bind minimum-value, 0.0
+            bind maximum-value, 2.5
+
+        # Thermal buoyancy and ambient wind entrainment
+        firm buoyancy-acceleration, multiply(gravity, divide(subtract(next-temperature, ambient-kelvin), positive-floor(ambient-kelvin, 200.0)))
+        firm height-exposure
+          clamp-float
+            bind value, divide(to-decimal(y-index), positive-floor(to-decimal(grid-y), 1.0))
+            bind minimum-value, 0.1
+            bind maximum-value, 1.0
+        firm next-velocity-x, add(multiply(current.velocity-x, 0.85), multiply(multiply(ambient-wind.x, height-exposure), 0.15))
+        firm next-velocity-y
+          clamp-float
+            bind value, add(multiply(current.velocity-y, 0.92), multiply(buoyancy-acceleration, safe-delta-time))
+            bind minimum-value, 0.0
+            bind maximum-value, 8.5
+        firm next-velocity-z, add(multiply(current.velocity-z, 0.85), multiply(multiply(ambient-wind.z, height-exposure), 0.15))
+
+        firm next-density, divide(multiply(1.225, ambient-kelvin), positive-floor(next-temperature, 200.0))
+        firm emission, evaluate-blackbody-emission(next-temperature)
+        firm extinction, evaluate-voxel-extinction(next-soot, next-density)
+
+        next-voxels.push
+          make combustion-voxel
+            bind temperature-kelvin, next-temperature
+            bind fuel, remaining-fuel
+            bind oxygen, remaining-oxygen
+            bind soot, next-soot
+            bind gas-density, next-density
+            bind velocity-x, next-velocity-x
+            bind velocity-y, next-velocity-y
+            bind velocity-z, next-velocity-z
+            bind emission-red, emission.x
+            bind emission-green, emission.y
+            bind emission-blue, emission.z
+            bind extinction
+
+        save x-index, add(x-index, 1)
+      save y-index, add(y-index, 1)
+    save z-index, add(z-index, 1)
+
+  # Step existing ember particles and deterministically respawn expired embers
+  flex next-embers, like list ember-particle
+    make list
+
+  walk volume.embers
+    take ember
+
+    firm next-age, add(ember.age-seconds, safe-delta-time)
+    fork
+      case is-below(next-age, ember.lifetime-seconds)
+        firm swirl-angle, add(multiply(next-time, 3.2), to-decimal(ember.identity))
+        firm next-velocity
+          make-vector-3
+            bind x, add(multiply(ember.velocity.x, 0.92), add(multiply(ambient-wind.x, 0.08), multiply(0.18, cosine(swirl-angle))))
+            bind y
+              clamp-float
+                bind value, subtract(ember.velocity.y, multiply(0.15, safe-delta-time))
+                bind minimum-value, 0.35
+                bind maximum-value, 3.2
+            bind z, add(multiply(ember.velocity.z, 0.92), add(multiply(ambient-wind.z, 0.08), multiply(0.18, sine(swirl-angle))))
+        firm next-position, ember.position.add-vector(next-velocity.scale(safe-delta-time))
+        firm cooled-temperature, positive-floor(subtract(ember.temperature-kelvin, multiply(210.0, safe-delta-time)), ambient-kelvin)
+        firm next-emission, evaluate-blackbody-emission(cooled-temperature)
+
+        next-embers.push
+          make ember-particle
+            bind identity, ember.identity
+            bind position, next-position
+            bind velocity, next-velocity
+            bind temperature-kelvin, cooled-temperature
+            bind radius-meters, ember.radius-meters
+            bind lifetime-seconds, ember.lifetime-seconds
+            bind age-seconds, next-age
+            bind emission-red, next-emission.x
+            bind emission-green, next-emission.y
+            bind emission-blue, next-emission.z
+      miss
+        firm spawn-angle, multiply(to-decimal(add(ember.identity, next-step)), 1.37)
+        firm spawn-radius, multiply(volume.voxel-size-meters, 0.7)
+        firm spawn-temperature, 1520.0
+        firm spawn-emission, evaluate-blackbody-emission(spawn-temperature)
+
+        next-embers.push
+          make ember-particle
+            bind identity, ember.identity
+            bind position
+              make-vector-3
+                bind x, add(volume.origin.x, multiply(cosine(spawn-angle), spawn-radius))
+                bind y, add(volume.origin.y, multiply(volume.voxel-size-meters, 0.45))
+                bind z, add(volume.origin.z, multiply(sine(spawn-angle), spawn-radius))
+            bind velocity
+              make-vector-3
+                bind x, multiply(ambient-wind.x, 0.25)
+                bind y, 1.55
+                bind z, multiply(ambient-wind.z, 0.25)
+            bind temperature-kelvin, spawn-temperature
+            bind radius-meters, ember.radius-meters
+            bind lifetime-seconds, ember.lifetime-seconds
+            bind age-seconds, 0.0
+            bind emission-red, spawn-emission.x
+            bind emission-green, spawn-emission.y
+            bind emission-blue, spawn-emission.z
+
+  back
+    make combustion-volume-grid
+      bind grid-x
+      bind grid-y
+      bind grid-z
+      bind voxel-size-meters, volume.voxel-size-meters
+      bind origin, volume.origin
+      bind ambient-temperature-kelvin, ambient-kelvin
+      bind physical-time, next-time
+      bind step-index, next-step
+      bind voxels, next-voxels
+      bind embers, next-embers
+
+# Sample the unified combustion volume at any 3D world position (shared identically
+# across flame rendering, water reflections, indirect GI, shadows, and heat shimmer).
+task sample-combustion-volume
+  take volume, like combustion-volume-grid
+  take world-position, like vector-3
+  like combustion-voxel
+
+  firm half-x, multiply(multiply(to-decimal(volume.grid-x), volume.voxel-size-meters), 0.5)
+  firm half-z, multiply(multiply(to-decimal(volume.grid-z), volume.voxel-size-meters), 0.5)
+  firm local-x, divide(subtract(add(world-position.x, half-x), volume.origin.x), volume.voxel-size-meters)
+  firm local-y, divide(subtract(world-position.y, volume.origin.y), volume.voxel-size-meters)
+  firm local-z, divide(subtract(add(world-position.z, half-z), volume.origin.z), volume.voxel-size-meters)
+
+  firm x-index, clamp-index(to-number(round-down(local-x)), volume.grid-x)
+  firm y-index, clamp-index(to-number(round-down(local-y)), volume.grid-y)
+  firm z-index, clamp-index(to-number(round-down(local-z)), volume.grid-z)
+  firm voxel-index
+    flat-voxel-index
+      bind x, x-index
+      bind y, y-index
+      bind z, z-index
+      bind grid-x, volume.grid-x
+      bind grid-y, volume.grid-y
+
+  back volume.voxels.get(voxel-index)
+
+# Compute aggregate fuel, soot, blackbody radiance, peak temperature, and extinction.
+task summarize-combustion-volume
+  take volume, like combustion-volume-grid
+  like combustion-step-summary
+
+  flex total-fuel, 0.0
+  flex total-soot, 0.0
+  flex total-luminance, 0.0
+  flex peak-temperature, 0.0
+  flex total-extinction, 0.0
+
+  walk volume.voxels
+    take voxel
+
+    save total-fuel, add(total-fuel, voxel.fuel)
+    save total-soot, add(total-soot, voxel.soot)
+    firm voxel-luminance, add(add(multiply(0.2126, voxel.emission-red), multiply(0.7152, voxel.emission-green)), multiply(0.0722, voxel.emission-blue))
+    save total-luminance, add(total-luminance, voxel-luminance)
+    save total-extinction, add(total-extinction, voxel.extinction)
+    case is-above(voxel.temperature-kelvin, peak-temperature)
+      save peak-temperature, voxel.temperature-kelvin
+
+  firm count-float, positive-floor(to-decimal(volume.voxels.length), 1.0)
+
+  back
+    make combustion-step-summary
+      bind total-fuel
+      bind total-soot
+      bind total-emission-luminance, total-luminance
+      bind peak-temperature-kelvin, peak-temperature
+      bind mean-extinction, divide(total-extinction, count-float)
+      bind active-ember-count, volume.embers.length
+
+# Serialize combustion diagnostics into canonical JSON via declarative `lace`.
+task format-combustion-summary-json
+  take volume, like combustion-volume-grid
+  like text
+
+  firm summary, summarize-combustion-volume(volume)
+
+  back lace combustion-summary-json(summary)
