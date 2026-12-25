@@ -1,0 +1,449 @@
+# Pure-Fate binary OpenEXR 2.0 half-float (IEEE 754 binary16) scanline
+# serializer for `@tool/cinema/camera` built strictly on declarative
+# `lace, mark bytes` templates emitting magic bytes `0x76, 0x2f, 0x31, 0x01`.
+mark stable
+
+load @fate/base/bytes
+  find bytes
+  find from-text
+  find to-byte-list
+
+load @fate/base/float
+  find absolute
+  find is-infinite
+  find is-not-a-number
+  find logarithm-2
+  find power
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# One named half-float (`HALF`) OpenEXR channel buffer (`width * height` floats).
+form half-exr-channel
+  link name, like text
+  link values, like list float
+
+# Construct one half-float OpenEXR image channel.
+task make-half-exr-channel
+  take name, like text
+  take values, like list float
+  like half-exr-channel
+
+  back
+    make half-exr-channel
+      bind name
+      bind values
+
+form prepared-half-channel, mark private
+  link name-bytes, like bytes
+
+form half-window-box, mark private
+  link x-minimum, like number
+  link y-minimum, like number
+  link x-maximum, like number
+  link y-maximum, like number
+
+form packed-half-sample, mark private
+  link bits, like number
+
+form half-scanline-block-plan, mark private
+  link y-coordinate, like number
+  link pixel-data-size, like number
+  link pixel-words, like list packed-half-sample
+
+form half-exr-document-plan, mark private
+  link channels, like list prepared-half-channel
+  link window, like half-window-box
+  link scanline-height, like number
+  link scanline-block-bytes, like number
+  link scanline-blocks, like list half-scanline-block-plan
+
+# Convert a Fate `float` into its exact unsigned 16-bit IEEE 754 binary16
+# integer bit pattern (`0..65535`): e.g. `0.0 -> 0x0000`, `1.0 -> 0x3c00`,
+# `0.5 -> 0x3800`, `-2.0 -> 0xc000`, `+Inf -> 0x7c00`, `NaN -> 0x7e00`.
+task float-to-half-bits
+  take value, like float
+  like number
+
+  case is-not-a-number(value)
+    back 32256
+
+  case is-infinite(value)
+    fork
+      case is-below(value, 0.0)
+        back 64512
+      miss
+        back 31744
+
+  case is-same(value, 0.0)
+    back 0
+
+  flex sign-bit, 0
+
+  case is-below(value, 0.0)
+    save sign-bit, 32768
+
+  firm magnitude, absolute(value)
+  firm exponent-unbiased, to-number(round-down(logarithm-2(magnitude)))
+
+  case is-above(exponent-unbiased, 15)
+    back add(sign-bit, 31744)
+
+  # Subnormal IEEE 754 binary16 range (`exponent < -14`).
+  case is-below(exponent-unbiased, -14)
+    firm scaled, multiply(magnitude, power(2.0, 24.0))
+    flex subnormal-mantissa, to-number(round-down(add(scaled, 0.5)))
+
+    case is-below(subnormal-mantissa, 0)
+      save subnormal-mantissa, 0
+
+    case is-minimum(subnormal-mantissa, 1024)
+      back add(sign-bit, 1024)
+
+    back add(sign-bit, subnormal-mantissa)
+
+  # Normal binary16 range (`-14 <= exponent <= 15`).
+  flex biased-exponent, add(exponent-unbiased, 15)
+  firm normalized, divide(magnitude, power(2.0, to-decimal(exponent-unbiased)))
+  firm fraction, subtract(normalized, 1.0)
+  flex mantissa, to-number(round-down(add(multiply(fraction, 1024.0), 0.5)))
+
+  case is-below(mantissa, 0)
+    save mantissa, 0
+
+  case is-minimum(mantissa, 1024)
+    save mantissa, 0
+    save biased-exponent, add(biased-exponent, 1)
+
+    case is-minimum(biased-exponent, 31)
+      back add(sign-bit, 31744)
+
+  back add(sign-bit, add(multiply(biased-exponent, 1024), mantissa))
+
+# Emit one OpenEXR `chlist` channel record with pixel type `HALF` (`1`).
+lace half-exr-channel-entry-bytes, mark bytes
+  take channel, like prepared-half-channel
+
+  bytes channel.name-bytes
+  u8 0
+  u32-le 1
+  u8 0
+  u8 0
+  u8 0
+  u8 0
+  u32-le 1
+  u32-le 1
+
+# Emit one uncompressed OpenEXR half-float scanline pixel block (`u16-le` words).
+lace half-exr-scanline-block-bytes, mark bytes
+  take block, like half-scanline-block-plan
+
+  u32-le block.y-coordinate
+  u32-le block.pixel-data-size
+
+  walk block.pixel-words
+    take sample
+
+    u16-le sample.bits
+
+# Emit a complete spec-compliant OpenEXR 2.0 uncompressed half-float scanline file.
+lace openexr-half-document-bytes, mark bytes
+  take document, like half-exr-document-plan
+
+  # Magic number `0x76, 0x2f, 0x31, 0x01` + version 2 (single-part scanline).
+  bytes 0x76, 0x2f, 0x31, 0x01
+  u32-le 2
+
+  # `channels` (`chlist`) attribute in lexicographical order.
+  bytes 'channels'
+  u8 0
+  bytes 'chlist'
+  u8 0
+  span u32-le
+    walk document.channels
+      take channel
+
+      lace half-exr-channel-entry-bytes(channel)
+
+    u8 0
+
+  # `compression` = NO_COMPRESSION (`0`).
+  bytes 'compression'
+  u8 0
+  bytes 'compression'
+  u8 0
+  u32-le 1
+  u8 0
+
+  # `dataWindow` and `displayWindow` (`box2i`).
+  bytes 'dataWindow'
+  u8 0
+  bytes 'box2i'
+  u8 0
+  u32-le 16
+  u32-le document.window.x-minimum
+  u32-le document.window.y-minimum
+  u32-le document.window.x-maximum
+  u32-le document.window.y-maximum
+
+  bytes 'displayWindow'
+  u8 0
+  bytes 'box2i'
+  u8 0
+  u32-le 16
+  u32-le document.window.x-minimum
+  u32-le document.window.y-minimum
+  u32-le document.window.x-maximum
+  u32-le document.window.y-maximum
+
+  # `lineOrder` = INCREASING_Y (`0`).
+  bytes 'lineOrder'
+  u8 0
+  bytes 'lineOrder'
+  u8 0
+  u32-le 1
+  u8 0
+
+  # `pixelAspectRatio` = `1.0f` (`0x3f800000` = `1065353216`).
+  bytes 'pixelAspectRatio'
+  u8 0
+  bytes 'float'
+  u8 0
+  u32-le 4
+  u32-le 1065353216
+
+  # `screenWindowCenter` = `(0.0f, 0.0f)`.
+  bytes 'screenWindowCenter'
+  u8 0
+  bytes 'v2f'
+  u8 0
+  u32-le 8
+  u32-le 0
+  u32-le 0
+
+  # `screenWindowWidth` = `1.0f`.
+  bytes 'screenWindowWidth'
+  u8 0
+  bytes 'float'
+  u8 0
+  u32-le 4
+  u32-le 1065353216
+
+  # End-of-header null byte.
+  u8 0
+
+  # Scanline offset table (`height` 64-bit little-endian file offsets).
+  firm header-end-offset, sink.offset
+  firm first-scanline-offset, add(header-end-offset, multiply(document.scanline-height, 8))
+  flex offset-row, 0
+
+  meet is-below(offset-row, document.scanline-height)
+    u64-le add(first-scanline-offset, multiply(offset-row, document.scanline-block-bytes))
+    save offset-row, add(offset-row, 1)
+
+  # Uncompressed half-float scanline blocks.
+  walk document.scanline-blocks
+    take block
+
+    lace half-exr-scanline-block-bytes(block)
+
+task compare-ascii-names, mark private
+  take left, like text
+  take right, like text
+  like number
+
+  firm left-octets, to-byte-list(from-text(left))
+  firm right-octets, to-byte-list(from-text(right))
+  flex shared-length, left-octets.length
+
+  case is-below(right-octets.length, shared-length)
+    save shared-length, right-octets.length
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, shared-length)
+    firm left-byte, left-octets.get(cursor)
+    firm right-byte, right-octets.get(cursor)
+
+    case is-below(left-byte, right-byte)
+      back -1
+
+    case is-above(left-byte, right-byte)
+      back 1
+
+    save cursor, add(cursor, 1)
+
+  case is-below(left-octets.length, right-octets.length)
+    back -1
+
+  case is-above(left-octets.length, right-octets.length)
+    back 1
+
+  back 0
+
+task sort-half-channels, mark private
+  take channels, like list half-exr-channel
+  like list half-exr-channel
+
+  firm count, channels.length
+
+  case is-maximum(count, 1)
+    back channels
+
+  flex current, like list half-exr-channel
+    make list
+
+  walk channels
+    take entry
+
+    current.push(entry)
+
+  flex width, 1
+
+  walk case, is-below(width, count)
+    flex next-pass, like list half-exr-channel
+      make list
+    flex left-start, 0
+
+    walk case, is-below(left-start, count)
+      flex middle, add(left-start, width)
+
+      case is-above(middle, count)
+        save middle, count
+
+      flex right-end, add(left-start, multiply(width, 2))
+
+      case is-above(right-end, count)
+        save right-end, count
+
+      flex left-cursor, left-start
+      flex right-cursor, middle
+
+      walk case, and(is-below(left-cursor, middle), is-below(right-cursor, right-end))
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+
+        fork
+          case is-maximum(compare-ascii-names(left-item.name, right-item.name), 0)
+            next-pass.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next-pass.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, middle)
+        next-pass.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next-pass.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, add(left-start, multiply(width, 2))
+
+    save current, next-pass
+    save width, multiply(width, 2)
+
+  back current
+
+# Serialize `width x height` half-float channels into OpenEXR 2.0 binary `bytes`.
+task serialize-openexr-half-bytes
+  take width, like number
+  take height, like number
+  take channels, like list half-exr-channel
+  like bytes
+
+  flex safe-width, width
+
+  case is-maximum(safe-width, 0)
+    save safe-width, 1
+
+  flex safe-height, height
+
+  case is-maximum(safe-height, 0)
+    save safe-height, 1
+
+  firm sorted-channels, sort-half-channels(channels)
+  firm scanline-pixel-bytes, multiply(multiply(sorted-channels.length, safe-width), 2)
+  firm scanline-block-bytes, add(8, scanline-pixel-bytes)
+
+  flex prepared, like list prepared-half-channel
+    make list
+
+  walk sorted-channels
+    take channel
+
+    prepared.push
+      make prepared-half-channel
+        bind name-bytes, from-text(channel.name)
+
+  flex scanline-blocks, like list half-scanline-block-plan
+    make list
+  flex row-y, 0
+
+  walk case, is-below(row-y, safe-height)
+    firm row-start, multiply(row-y, safe-width)
+    flex pixel-words, like list packed-half-sample
+      make list
+
+    walk sorted-channels
+      take channel
+
+      firm value-count, channel.values.length
+      flex column-x, 0
+
+      walk case, is-below(column-x, safe-width)
+        firm flat-index, add(row-start, column-x)
+        flex sample, 0.0
+
+        case is-below(flat-index, value-count)
+          save sample, channel.values.get(flat-index)
+
+        pixel-words.push
+          make packed-half-sample
+            bind bits, float-to-half-bits(sample)
+        save column-x, add(column-x, 1)
+
+    scanline-blocks.push
+      make half-scanline-block-plan
+        bind y-coordinate, row-y
+        bind pixel-data-size, scanline-pixel-bytes
+        bind pixel-words
+
+    save row-y, add(row-y, 1)
+
+  firm window
+    make half-window-box
+      bind x-minimum, 0
+      bind y-minimum, 0
+      bind x-maximum, subtract(safe-width, 1)
+      bind y-maximum, subtract(safe-height, 1)
+
+  firm document-plan
+    make half-exr-document-plan
+      bind channels, prepared
+      bind window
+      bind scanline-height, safe-height
+      bind scanline-block-bytes
+      bind scanline-blocks
+
+  back lace openexr-half-document-bytes(document-plan)
+
+# Serialize an OpenEXR 2.0 half-float image and return its unsigned byte list
+# starting with magic bytes `[0x76, 0x2f, 0x31, 0x01]`.
+task serialize-openexr-half-byte-list
+  take width, like number
+  take height, like number
+  take channels, like list half-exr-channel
+  like list number
+
+  firm encoded
+    serialize-openexr-half-bytes
+      bind width, width
+      bind height, height
+      bind channels, channels
+
+  back to-byte-list(encoded)

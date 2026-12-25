@@ -1,0 +1,242 @@
+# Physical CMOS and digital cinema sensor model for `@tool/cinema/camera`:
+# ISO analog/digital gain, spectral RGB quantum efficiency curves, deterministic
+# Poisson-approximated photon shot noise, electronic read noise floor, and smooth
+# full-well highlight roll-off.
+mark stable
+
+load @fate/base/float
+  find square-root
+  find to-decimal
+
+load @tool/graphics/math
+  find clamp-float
+
+# Physical image sensor electro-optical characterization.
+form cinema-sensor-configuration
+  link sensor-name, like text
+  link iso-sensitivity, like float
+  link base-iso, like float
+  link quantum-efficiency-red, like float
+  link quantum-efficiency-green, like float
+  link quantum-efficiency-blue, like float
+  link read-noise-electrons, like float
+  link full-well-capacity-electrons, like float
+  link pixel-pitch-micrometers, like float
+  link dark-current-electrons-per-second, like float
+
+# Sensor-referred linear RGB pixel readout after noise and full-well roll-off.
+form sensor-rgb-response
+  link red, like float
+  link green, like float
+  link blue, like float
+  link highlight-compressed, like boolean
+
+# Large-format digital cinema CMOS sensor preset calibrated to ISO 800 base.
+task make-cinema-full-frame-sensor
+  take iso-sensitivity, like float
+  like cinema-sensor-configuration
+
+  firm safe-iso
+    clamp-float
+      bind value, iso-sensitivity
+      bind minimum-value, 100.0
+      bind maximum-value, 25600.0
+
+  back
+    make cinema-sensor-configuration
+      bind sensor-name, 'Large-Format Cinema CMOS'
+      bind iso-sensitivity, safe-iso
+      bind base-iso, 800.0
+      bind quantum-efficiency-red, 0.62
+      bind quantum-efficiency-green, 0.76
+      bind quantum-efficiency-blue, 0.58
+      bind read-noise-electrons, 2.4
+      bind full-well-capacity-electrons, 68000.0
+      bind pixel-pitch-micrometers, 8.25
+      bind dark-current-electrons-per-second, 0.45
+
+task sensor-hash-unit, mark private
+  take pixel-x, like number
+  take pixel-y, like number
+  take channel-index, like number
+  take frame-seed, like number
+  like float
+
+  firm mixed-a, modulo(add(multiply(add(pixel-x, 19), 73856093), multiply(add(pixel-y, 31), 19349663)), 2147483647)
+  firm mixed-b, modulo(add(mixed-a, multiply(add(channel-index, 7), 83492791)), 2147483647)
+  firm mixed-c, modulo(add(mixed-b, multiply(add(frame-seed, 11), 2654435761)), 2147483647)
+  flex non-negative, mixed-c
+
+  case is-below(non-negative, 0)
+    save non-negative, subtract(0, non-negative)
+
+  back divide(to-decimal(modulo(non-negative, 1000000)), 1000000.0)
+
+task sensor-gaussian-sample, mark private
+  take pixel-x, like number
+  take pixel-y, like number
+  take channel-index, like number
+  take frame-seed, like number
+  like float
+
+  flex sum, 0.0
+  flex tap, 0
+
+  walk case, is-below(tap, 6)
+    firm sample
+      sensor-hash-unit
+        bind pixel-x, pixel-x
+        bind pixel-y, pixel-y
+        bind channel-index, add(multiply(channel-index, 16), tap)
+        bind frame-seed, frame-seed
+
+    save sum, add(sum, sample)
+    save tap, add(tap, 1)
+
+  back multiply(subtract(sum, 3.0), 1.4142135623)
+
+task roll-off-full-well, mark private
+  take electrons, like float
+  take full-well, like float
+  like float
+
+  firm safe-electrons
+    clamp-float
+      bind value, electrons
+      bind minimum-value, 0.0
+      bind maximum-value, multiply(full-well, 64.0)
+  firm knee, multiply(full-well, 0.85)
+
+  case is-maximum(safe-electrons, knee)
+    back safe-electrons
+
+  # Smooth hyperbolic shoulder approaching full-well capacity asymptotically.
+  firm headroom, subtract(full-well, knee)
+  firm excess, subtract(safe-electrons, knee)
+  firm compressed, divide(multiply(headroom, excess), add(headroom, excess))
+
+  back add(knee, compressed)
+
+task simulate-sensor-channel, mark private
+  take irradiance, like float
+  take quantum-efficiency, like float
+  take exposure-seconds, like float
+  take sensor, like cinema-sensor-configuration
+  take pixel-x, like number
+  take pixel-y, like number
+  take channel-index, like number
+  take frame-seed, like number
+  like float
+
+  firm safe-irradiance
+    clamp-float
+      bind value, irradiance
+      bind minimum-value, 0.0
+      bind maximum-value, 1000000.0
+  firm safe-exposure
+    clamp-float
+      bind value, exposure-seconds
+      bind minimum-value, 0.0001
+      bind maximum-value, 60.0
+
+  firm pixel-area-scale, divide(multiply(sensor.pixel-pitch-micrometers, sensor.pixel-pitch-micrometers), 64.0)
+  firm incident-photons, multiply(multiply(safe-irradiance, safe-exposure), multiply(18000.0, pixel-area-scale))
+  firm expected-electrons, add(multiply(incident-photons, quantum-efficiency), multiply(sensor.dark-current-electrons-per-second, safe-exposure))
+
+  # Deterministic Poisson-approximated shot noise (sigma = sqrt(N)) + read noise.
+  firm clamped-electrons
+    clamp-float
+      bind value, expected-electrons
+      bind minimum-value, 0.0
+      bind maximum-value, sensor.full-well-capacity-electrons
+  firm shot-sigma, square-root(clamped-electrons)
+  firm shot-noise
+    multiply
+      shot-sigma
+      sensor-gaussian-sample
+        bind pixel-x, pixel-x
+        bind pixel-y, pixel-y
+        bind channel-index, channel-index
+        bind frame-seed, frame-seed
+  firm read-noise
+    multiply
+      sensor.read-noise-electrons
+      sensor-gaussian-sample
+        bind pixel-x, add(pixel-x, 101)
+        bind pixel-y, add(pixel-y, 53)
+        bind channel-index, add(channel-index, 3)
+        bind frame-seed, frame-seed
+
+  firm noisy-electrons, add(expected-electrons, add(shot-noise, read-noise))
+  firm rolled-electrons, roll-off-full-well(noisy-electrons, sensor.full-well-capacity-electrons)
+  firm clamped-base-iso
+    clamp-float
+      bind value, sensor.base-iso
+      bind minimum-value, 50.0
+      bind maximum-value, 6400.0
+  firm iso-gain, divide(sensor.iso-sensitivity, clamped-base-iso)
+  firm normalized-signal, divide(multiply(rolled-electrons, iso-gain), sensor.full-well-capacity-electrons)
+
+  back
+    clamp-float
+      bind value, normalized-signal
+      bind minimum-value, 0.0
+      bind maximum-value, 16.0
+
+# Evaluate a physical cinema sensor pixel from scene-referred linear RGB radiance.
+task evaluate-sensor-pixel
+  take sensor, like cinema-sensor-configuration
+  take scene-red, like float
+  take scene-green, like float
+  take scene-blue, like float
+  take exposure-seconds, like float
+  take pixel-x, like number
+  take pixel-y, like number
+  take frame-seed, like number
+  like sensor-rgb-response
+
+  firm out-red
+    simulate-sensor-channel
+      bind irradiance, scene-red
+      bind quantum-efficiency, sensor.quantum-efficiency-red
+      bind exposure-seconds, exposure-seconds
+      bind sensor, sensor
+      bind pixel-x, pixel-x
+      bind pixel-y, pixel-y
+      bind channel-index, 0
+      bind frame-seed, frame-seed
+
+  firm out-green
+    simulate-sensor-channel
+      bind irradiance, scene-green
+      bind quantum-efficiency, sensor.quantum-efficiency-green
+      bind exposure-seconds, exposure-seconds
+      bind sensor, sensor
+      bind pixel-x, pixel-x
+      bind pixel-y, pixel-y
+      bind channel-index, 1
+      bind frame-seed, frame-seed
+
+  firm out-blue
+    simulate-sensor-channel
+      bind irradiance, scene-blue
+      bind quantum-efficiency, sensor.quantum-efficiency-blue
+      bind exposure-seconds, exposure-seconds
+      bind sensor, sensor
+      bind pixel-x, pixel-x
+      bind pixel-y, pixel-y
+      bind channel-index, 2
+      bind frame-seed, frame-seed
+
+  firm compressed
+    or
+      is-above(out-red, 0.85)
+      is-above(out-green, 0.85)
+      is-above(out-blue, 0.85)
+
+  back
+    make sensor-rgb-response
+      bind red, out-red
+      bind green, out-green
+      bind blue, out-blue
+      bind highlight-compressed, compressed

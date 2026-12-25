@@ -1,0 +1,500 @@
+# Pure-Fate CPU ray-intersection oracle matching the GPU path tracer:
+# slab ray-AABB distance, watertight Moller-Trumbore ray-triangle intersection,
+# analytic ray-sphere and tapered botanical curve-strand intersection, and
+# stack-based nearest-child-first flat SAH BVH traversal for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/world-bvh
+  find world-bvh-node
+
+firm ray-miss-distance, 1000000000000000000000000000000.0
+
+# Watertight Moller-Trumbore triangle intersection result.
+form triangle-hit
+  link hit, like boolean
+  link distance, like float
+  link barycentric-u, like float
+  link barycentric-v, like float
+
+# Closest primitive hit returned by flat BVH triangle traversal.
+form bvh-hit-record
+  link hit, like boolean
+  link distance, like float
+  link primitive-index, like number
+  link barycentric-u, like float
+  link barycentric-v, like float
+
+task minimum-oracle-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-oracle-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task safe-inverse-component, mark private
+  take component, like float
+  like float
+
+  case is-above(absolute(component), 0.000000000001)
+    back divide(1.0, component)
+
+  case is-below(component, 0.0)
+    back -1000000000000.0
+
+  back 1000000000000.0
+
+# Slab ray-AABB intersection distance in `[minimum-distance, maximum-distance]`.
+# Returns `1e30` on miss.
+task intersect-ray-aabb-distance
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take inverse-direction-x, like float
+  take inverse-direction-y, like float
+  take inverse-direction-z, like float
+  take minimum-x, like float
+  take minimum-y, like float
+  take minimum-z, like float
+  take maximum-x, like float
+  take maximum-y, like float
+  take maximum-z, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like float
+
+  firm slab-x0, multiply(subtract(minimum-x, ray-origin-x), inverse-direction-x)
+  firm slab-x1, multiply(subtract(maximum-x, ray-origin-x), inverse-direction-x)
+  firm slab-y0, multiply(subtract(minimum-y, ray-origin-y), inverse-direction-y)
+  firm slab-y1, multiply(subtract(maximum-y, ray-origin-y), inverse-direction-y)
+  firm slab-z0, multiply(subtract(minimum-z, ray-origin-z), inverse-direction-z)
+  firm slab-z1, multiply(subtract(maximum-z, ray-origin-z), inverse-direction-z)
+
+  firm near-x, minimum-oracle-float(slab-x0, slab-x1)
+  firm far-x, maximum-oracle-float(slab-x0, slab-x1)
+  firm near-y, minimum-oracle-float(slab-y0, slab-y1)
+  firm far-y, maximum-oracle-float(slab-y0, slab-y1)
+  firm near-z, minimum-oracle-float(slab-z0, slab-z1)
+  firm far-z, maximum-oracle-float(slab-z0, slab-z1)
+
+  firm enter-xy, maximum-oracle-float(near-x, near-y)
+  firm enter-xyz, maximum-oracle-float(enter-xy, near-z)
+  firm enter-distance, maximum-oracle-float(enter-xyz, minimum-distance)
+
+  firm exit-xy, minimum-oracle-float(far-x, far-y)
+  firm exit-xyz, minimum-oracle-float(exit-xy, far-z)
+  firm exit-distance, minimum-oracle-float(exit-xyz, maximum-distance)
+
+  case is-minimum(exit-distance, enter-distance)
+    back enter-distance
+
+  back ray-miss-distance
+
+# Watertight Moller-Trumbore ray-triangle intersection matching `bvh.rs`.
+task intersect-ray-triangle-mt
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  take vertex-0-x, like float
+  take vertex-0-y, like float
+  take vertex-0-z, like float
+  take vertex-1-x, like float
+  take vertex-1-y, like float
+  take vertex-1-z, like float
+  take vertex-2-x, like float
+  take vertex-2-y, like float
+  take vertex-2-z, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like triangle-hit
+
+  firm miss-hit
+    make triangle-hit
+      bind hit, false
+      bind distance, ray-miss-distance
+      bind barycentric-u, 0.0
+      bind barycentric-v, 0.0
+
+  firm edge-1-x, subtract(vertex-1-x, vertex-0-x)
+  firm edge-1-y, subtract(vertex-1-y, vertex-0-y)
+  firm edge-1-z, subtract(vertex-1-z, vertex-0-z)
+  firm edge-2-x, subtract(vertex-2-x, vertex-0-x)
+  firm edge-2-y, subtract(vertex-2-y, vertex-0-y)
+  firm edge-2-z, subtract(vertex-2-z, vertex-0-z)
+
+  firm pvec-x, subtract(multiply(ray-direction-y, edge-2-z), multiply(ray-direction-z, edge-2-y))
+  firm pvec-y, subtract(multiply(ray-direction-z, edge-2-x), multiply(ray-direction-x, edge-2-z))
+  firm pvec-z, subtract(multiply(ray-direction-x, edge-2-y), multiply(ray-direction-y, edge-2-x))
+
+  firm determinant
+    add
+      add(multiply(edge-1-x, pvec-x), multiply(edge-1-y, pvec-y))
+      multiply(edge-1-z, pvec-z)
+
+  case is-below(absolute(determinant), 0.000000001)
+    back miss-hit
+
+  firm inverse-determinant, divide(1.0, determinant)
+  firm tvec-x, subtract(ray-origin-x, vertex-0-x)
+  firm tvec-y, subtract(ray-origin-y, vertex-0-y)
+  firm tvec-z, subtract(ray-origin-z, vertex-0-z)
+
+  firm barycentric-u
+    multiply
+      add(add(multiply(tvec-x, pvec-x), multiply(tvec-y, pvec-y)), multiply(tvec-z, pvec-z))
+      inverse-determinant
+
+  case or(is-below(barycentric-u, -0.000001), is-above(barycentric-u, 1.000001))
+    back miss-hit
+
+  firm qvec-x, subtract(multiply(tvec-y, edge-1-z), multiply(tvec-z, edge-1-y))
+  firm qvec-y, subtract(multiply(tvec-z, edge-1-x), multiply(tvec-x, edge-1-z))
+  firm qvec-z, subtract(multiply(tvec-x, edge-1-y), multiply(tvec-y, edge-1-x))
+
+  firm barycentric-v
+    multiply
+      add
+        add(multiply(ray-direction-x, qvec-x), multiply(ray-direction-y, qvec-y))
+        multiply(ray-direction-z, qvec-z)
+      inverse-determinant
+
+  case or(is-below(barycentric-v, -0.000001), is-above(add(barycentric-u, barycentric-v), 1.000001))
+    back miss-hit
+
+  firm hit-distance
+    multiply
+      add(add(multiply(edge-2-x, qvec-x), multiply(edge-2-y, qvec-y)), multiply(edge-2-z, qvec-z))
+      inverse-determinant
+
+  case or(is-below(hit-distance, minimum-distance), is-above(hit-distance, maximum-distance))
+    back miss-hit
+
+  back
+    make triangle-hit
+      bind hit, true
+      bind distance, hit-distance
+      bind barycentric-u, barycentric-u
+      bind barycentric-v, barycentric-v
+
+# Analytic ray-sphere intersection returning the nearest hit distance in
+# `[minimum-distance, maximum-distance]` or `1e30` on miss. Assumes unit `ray-direction`.
+task intersect-ray-sphere-analytic
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take radius, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like float
+
+  firm offset-x, subtract(ray-origin-x, center-x)
+  firm offset-y, subtract(ray-origin-y, center-y)
+  firm offset-z, subtract(ray-origin-z, center-z)
+
+  firm half-b
+    add
+      add(multiply(offset-x, ray-direction-x), multiply(offset-y, ray-direction-y))
+      multiply(offset-z, ray-direction-z)
+  firm coeff-c
+    subtract
+      add(add(multiply(offset-x, offset-x), multiply(offset-y, offset-y)), multiply(offset-z, offset-z))
+      multiply(radius, radius)
+  firm discriminant, subtract(multiply(half-b, half-b), coeff-c)
+
+  case is-below(discriminant, 0.0)
+    back ray-miss-distance
+
+  firm root, square-root(discriminant)
+  firm near-hit, subtract(subtract(0.0, half-b), root)
+
+  case and(is-minimum(near-hit, minimum-distance), is-maximum(near-hit, maximum-distance))
+    back near-hit
+
+  firm far-hit, add(subtract(0.0, half-b), root)
+
+  case and(is-minimum(far-hit, minimum-distance), is-maximum(far-hit, maximum-distance))
+    back far-hit
+
+  back ray-miss-distance
+
+# Analytic tapered cylinder/capsule intersection for sub-pixel botanical curve
+# strands (`bvh.rs` `intersect_curve_cpu`). Returns `1e30` on miss.
+task intersect-ray-tapered-curve
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  take point-0-x, like float
+  take point-0-y, like float
+  take point-0-z, like float
+  take radius-0, like float
+  take point-1-x, like float
+  take point-1-y, like float
+  take point-1-z, like float
+  take radius-1, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like float
+
+  firm axis-x, subtract(point-1-x, point-0-x)
+  firm axis-y, subtract(point-1-y, point-0-y)
+  firm axis-z, subtract(point-1-z, point-0-z)
+  firm axis-dot-axis
+    add(add(multiply(axis-x, axis-x), multiply(axis-y, axis-y)), multiply(axis-z, axis-z))
+
+  case is-below(axis-dot-axis, 0.0000000001)
+    back
+      intersect-ray-sphere-analytic
+        bind ray-origin-x, ray-origin-x
+        bind ray-origin-y, ray-origin-y
+        bind ray-origin-z, ray-origin-z
+        bind ray-direction-x, ray-direction-x
+        bind ray-direction-y, ray-direction-y
+        bind ray-direction-z, ray-direction-z
+        bind center-x, point-0-x
+        bind center-y, point-0-y
+        bind center-z, point-0-z
+        bind radius, maximum-oracle-float(radius-0, radius-1)
+        bind minimum-distance, minimum-distance
+        bind maximum-distance, maximum-distance
+
+  firm offset-x, subtract(ray-origin-x, point-0-x)
+  firm offset-y, subtract(ray-origin-y, point-0-y)
+  firm offset-z, subtract(ray-origin-z, point-0-z)
+
+  firm axis-dot-dir
+    add
+      add(multiply(axis-x, ray-direction-x), multiply(axis-y, ray-direction-y))
+      multiply(axis-z, ray-direction-z)
+  firm axis-dot-offset
+    add(add(multiply(axis-x, offset-x), multiply(axis-y, offset-y)), multiply(axis-z, offset-z))
+  firm dir-dot-offset
+    add
+      add(multiply(ray-direction-x, offset-x), multiply(ray-direction-y, offset-y))
+      multiply(ray-direction-z, offset-z)
+  firm offset-dot-offset
+    add(add(multiply(offset-x, offset-x), multiply(offset-y, offset-y)), multiply(offset-z, offset-z))
+
+  firm average-radius, multiply(0.5, add(radius-0, radius-1))
+  firm quad-a, subtract(axis-dot-axis, multiply(axis-dot-dir, axis-dot-dir))
+  firm quad-b, subtract(multiply(axis-dot-axis, dir-dot-offset), multiply(axis-dot-offset, axis-dot-dir))
+  firm quad-c
+    subtract
+      subtract(multiply(axis-dot-axis, offset-dot-offset), multiply(axis-dot-offset, axis-dot-offset))
+      multiply(multiply(average-radius, average-radius), axis-dot-axis)
+  firm discriminant, subtract(multiply(quad-b, quad-b), multiply(quad-a, quad-c))
+
+  case or(is-below(discriminant, 0.0), is-below(absolute(quad-a), 0.0000000001))
+    back ray-miss-distance
+
+  firm hit-distance, divide(subtract(subtract(0.0, quad-b), square-root(discriminant)), quad-a)
+
+  case or(is-below(hit-distance, minimum-distance), is-above(hit-distance, maximum-distance))
+    back ray-miss-distance
+
+  firm axial-projection, add(axis-dot-offset, multiply(hit-distance, axis-dot-dir))
+
+  case or(is-below(axial-projection, 0.0), is-above(axial-projection, axis-dot-axis))
+    back ray-miss-distance
+
+  back hit-distance
+
+# Trace a ray through a flat SAH BVH over packed triangle vertices
+# (`9` floats per triangle: `[v0x, v0y, v0z, v1x, v1y, v1z, v2x, v2y, v2z]`).
+task trace-flat-bvh-triangles
+  take nodes, like list, like world-bvh-node
+  take primitive-indices, like list, like number
+  take triangle-vertices, like list, like float
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like bvh-hit-record
+
+  case is-maximum(nodes.length, 0)
+    back
+      make bvh-hit-record
+        bind hit, false
+        bind distance, ray-miss-distance
+        bind primitive-index, -1
+        bind barycentric-u, 0.0
+        bind barycentric-v, 0.0
+
+  firm inverse-x, safe-inverse-component(ray-direction-x)
+  firm inverse-y, safe-inverse-component(ray-direction-y)
+  firm inverse-z, safe-inverse-component(ray-direction-z)
+
+  flex stack, like list, like number
+    make list
+
+  stack.push(0)
+
+  flex closest-distance, maximum-distance
+  flex found-hit, false
+  flex best-primitive, -1
+  flex best-u, 0.0
+  flex best-v, 0.0
+
+  walk case, is-above(stack.length, 0)
+    firm node-index, stack.pop()
+    firm node, nodes.get(node-index)
+    firm box-distance
+      intersect-ray-aabb-distance
+        bind ray-origin-x, ray-origin-x
+        bind ray-origin-y, ray-origin-y
+        bind ray-origin-z, ray-origin-z
+        bind inverse-direction-x, inverse-x
+        bind inverse-direction-y, inverse-y
+        bind inverse-direction-z, inverse-z
+        bind minimum-x, node.min-x
+        bind minimum-y, node.min-y
+        bind minimum-z, node.min-z
+        bind maximum-x, node.max-x
+        bind maximum-y, node.max-y
+        bind maximum-z, node.max-z
+        bind minimum-distance, minimum-distance
+        bind maximum-distance, closest-distance
+
+    case is-below(box-distance, ray-miss-distance)
+      fork
+        case is-above(node.primitive-count, 0)
+          firm first-index, node.left-first
+          firm end-index, add(first-index, node.primitive-count)
+          flex cursor, first-index
+
+          walk case, is-below(cursor, end-index)
+            firm triangle-index, primitive-indices.get(cursor)
+            firm vertex-base, multiply(triangle-index, 9)
+
+            case is-maximum(add(vertex-base, 9), triangle-vertices.length)
+              firm result
+                intersect-ray-triangle-mt
+                  bind ray-origin-x, ray-origin-x
+                  bind ray-origin-y, ray-origin-y
+                  bind ray-origin-z, ray-origin-z
+                  bind ray-direction-x, ray-direction-x
+                  bind ray-direction-y, ray-direction-y
+                  bind ray-direction-z, ray-direction-z
+                  bind vertex-0-x, triangle-vertices.get(vertex-base)
+                  bind vertex-0-y, triangle-vertices.get(add(vertex-base, 1))
+                  bind vertex-0-z, triangle-vertices.get(add(vertex-base, 2))
+                  bind vertex-1-x, triangle-vertices.get(add(vertex-base, 3))
+                  bind vertex-1-y, triangle-vertices.get(add(vertex-base, 4))
+                  bind vertex-1-z, triangle-vertices.get(add(vertex-base, 5))
+                  bind vertex-2-x, triangle-vertices.get(add(vertex-base, 6))
+                  bind vertex-2-y, triangle-vertices.get(add(vertex-base, 7))
+                  bind vertex-2-z, triangle-vertices.get(add(vertex-base, 8))
+                  bind minimum-distance, minimum-distance
+                  bind maximum-distance, closest-distance
+
+              case result.hit
+                save found-hit, true
+                save closest-distance, result.distance
+                save best-primitive, triangle-index
+                save best-u, result.barycentric-u
+                save best-v, result.barycentric-v
+
+            save cursor, add(cursor, 1)
+
+        miss
+          firm left-child, node.left-first
+          firm right-child, add(left-child, 1)
+
+          case is-below(right-child, nodes.length)
+            firm left-node, nodes.get(left-child)
+            firm right-node, nodes.get(right-child)
+
+            firm left-distance
+              intersect-ray-aabb-distance
+                bind ray-origin-x, ray-origin-x
+                bind ray-origin-y, ray-origin-y
+                bind ray-origin-z, ray-origin-z
+                bind inverse-direction-x, inverse-x
+                bind inverse-direction-y, inverse-y
+                bind inverse-direction-z, inverse-z
+                bind minimum-x, left-node.min-x
+                bind minimum-y, left-node.min-y
+                bind minimum-z, left-node.min-z
+                bind maximum-x, left-node.max-x
+                bind maximum-y, left-node.max-y
+                bind maximum-z, left-node.max-z
+                bind minimum-distance, minimum-distance
+                bind maximum-distance, closest-distance
+
+            firm right-distance
+              intersect-ray-aabb-distance
+                bind ray-origin-x, ray-origin-x
+                bind ray-origin-y, ray-origin-y
+                bind ray-origin-z, ray-origin-z
+                bind inverse-direction-x, inverse-x
+                bind inverse-direction-y, inverse-y
+                bind inverse-direction-z, inverse-z
+                bind minimum-x, right-node.min-x
+                bind minimum-y, right-node.min-y
+                bind minimum-z, right-node.min-z
+                bind maximum-x, right-node.max-x
+                bind maximum-y, right-node.max-y
+                bind maximum-z, right-node.max-z
+                bind minimum-distance, minimum-distance
+                bind maximum-distance, closest-distance
+
+            firm hit-left, is-below(left-distance, ray-miss-distance)
+            firm hit-right, is-below(right-distance, ray-miss-distance)
+
+            fork
+              case and(hit-left, hit-right)
+                fork
+                  case is-below(left-distance, right-distance)
+                    stack.push(right-child)
+                    stack.push(left-child)
+                  miss
+                    stack.push(left-child)
+                    stack.push(right-child)
+              case hit-left
+                stack.push(left-child)
+              case hit-right
+                stack.push(right-child)
+              miss
+                save found-hit, found-hit
+
+  back
+    make bvh-hit-record
+      bind hit, found-hit
+      bind distance, closest-distance
+      bind primitive-index, best-primitive
+      bind barycentric-u, best-u
+      bind barycentric-v, best-v

@@ -1,0 +1,397 @@
+# Pure-Fate GPU-ready frustum culling, shadow cascade culling, projected
+# pixel-footprint LOD selection, and deterministic triangle-preserving LOD
+# index decimation for `@tool/graphics`. Uses WebGPU/wgpu clip-space depth
+# (`z in [0, 1]`) Gribb-Hartmann planes across every backend.
+mark stable
+
+load @fate/base/float
+  find square-root
+
+load @fate/base/list
+  find list
+
+task maximum-culling-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-culling-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task append-normalized-plane, mark private
+  take planes, like list, like float
+  take plane-a, like float
+  take plane-b, like float
+  take plane-c, like float
+  take plane-d, like float
+
+  firm length-squared
+    add
+      add(multiply(plane-a, plane-a), multiply(plane-b, plane-b))
+      multiply(plane-c, plane-c)
+  firm plane-length, square-root(length-squared)
+
+  fork
+    case is-above(plane-length, 0.00000001)
+      firm inverse-length, divide(1.0, plane-length)
+
+      planes.push(multiply(plane-a, inverse-length))
+      planes.push(multiply(plane-b, inverse-length))
+      planes.push(multiply(plane-c, inverse-length))
+      planes.push(multiply(plane-d, inverse-length))
+    miss
+      planes.push(0.0)
+      planes.push(0.0)
+      planes.push(0.0)
+      planes.push(0.0)
+
+task is-sphere-inside-planes, mark private
+  take planes, like list, like float
+  take sphere-x, like float
+  take sphere-y, like float
+  take sphere-z, like float
+  take sphere-radius, like float
+  like boolean
+
+  firm negative-radius, subtract(0.0, sphere-radius)
+  flex plane-index, 0
+
+  walk case, is-below(plane-index, 6)
+    firm plane-offset, multiply(plane-index, 4)
+    firm plane-a, planes.get(plane-offset)
+    firm plane-b, planes.get(add(plane-offset, 1))
+    firm plane-c, planes.get(add(plane-offset, 2))
+    firm plane-d, planes.get(add(plane-offset, 3))
+    firm signed-distance
+      add
+        add(multiply(plane-a, sphere-x), multiply(plane-b, sphere-y))
+        add(multiply(plane-c, sphere-z), plane-d)
+
+    case is-below(signed-distance, negative-radius)
+      back false
+
+    save plane-index, add(plane-index, 1)
+
+  back true
+
+# Extract 6 normalized Gribb-Hartmann frustum planes from a 16-element
+# column-major 4x4 matrix for WebGPU/wgpu NDC (`x, y in [-1, 1]`, `z in [0, 1]`).
+# Returns 24 floats `[a0, b0, c0, d0, ..., a5, b5, c5, d5]` ordered as
+# Left, Right, Bottom, Top, Near (`row2`), Far (`row3 - row2`).
+task extract-frustum-planes
+  take view-projection-columns, like list, like float
+  like list, like float
+
+  flex planes, like list, like float
+    make list
+
+  case is-below(view-projection-columns.length, 16)
+    back planes
+
+  firm row-0-x, view-projection-columns.get(0)
+  firm row-0-y, view-projection-columns.get(4)
+  firm row-0-z, view-projection-columns.get(8)
+  firm row-0-w, view-projection-columns.get(12)
+
+  firm row-1-x, view-projection-columns.get(1)
+  firm row-1-y, view-projection-columns.get(5)
+  firm row-1-z, view-projection-columns.get(9)
+  firm row-1-w, view-projection-columns.get(13)
+
+  firm row-2-x, view-projection-columns.get(2)
+  firm row-2-y, view-projection-columns.get(6)
+  firm row-2-z, view-projection-columns.get(10)
+  firm row-2-w, view-projection-columns.get(14)
+
+  firm row-3-x, view-projection-columns.get(3)
+  firm row-3-y, view-projection-columns.get(7)
+  firm row-3-z, view-projection-columns.get(11)
+  firm row-3-w, view-projection-columns.get(15)
+
+  # Left plane: row3 + row0.
+  append-normalized-plane
+    bind planes, planes
+    bind plane-a, add(row-3-x, row-0-x)
+    bind plane-b, add(row-3-y, row-0-y)
+    bind plane-c, add(row-3-z, row-0-z)
+    bind plane-d, add(row-3-w, row-0-w)
+
+  # Right plane: row3 - row0.
+  append-normalized-plane
+    bind planes, planes
+    bind plane-a, subtract(row-3-x, row-0-x)
+    bind plane-b, subtract(row-3-y, row-0-y)
+    bind plane-c, subtract(row-3-z, row-0-z)
+    bind plane-d, subtract(row-3-w, row-0-w)
+
+  # Bottom plane: row3 + row1.
+  append-normalized-plane
+    bind planes, planes
+    bind plane-a, add(row-3-x, row-1-x)
+    bind plane-b, add(row-3-y, row-1-y)
+    bind plane-c, add(row-3-z, row-1-z)
+    bind plane-d, add(row-3-w, row-1-w)
+
+  # Top plane: row3 - row1.
+  append-normalized-plane
+    bind planes, planes
+    bind plane-a, subtract(row-3-x, row-1-x)
+    bind plane-b, subtract(row-3-y, row-1-y)
+    bind plane-c, subtract(row-3-z, row-1-z)
+    bind plane-d, subtract(row-3-w, row-1-w)
+
+  # Near plane for WebGPU z in [0, 1]: row2.
+  append-normalized-plane
+    bind planes, planes
+    bind plane-a, row-2-x
+    bind plane-b, row-2-y
+    bind plane-c, row-2-z
+    bind plane-d, row-2-w
+
+  # Far plane: row3 - row2.
+  append-normalized-plane
+    bind planes, planes
+    bind plane-a, subtract(row-3-x, row-2-x)
+    bind plane-b, subtract(row-3-y, row-2-y)
+    bind plane-c, subtract(row-3-z, row-2-z)
+    bind plane-d, subtract(row-3-w, row-2-w)
+
+  back planes
+
+# Frustum-cull world instances against a WebGPU view-projection matrix and
+# select LOD 0, 1, or 2 (or -1 when culled) using distance and projected
+# screen pixel diameter.
+task cull-world-instances
+  take view-projection-columns, like list, like float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take tan-half-fov, like float
+  take viewport-height, like float
+  take center-x, like list, like float
+  take center-y, like list, like float
+  take center-z, like list, like float
+  take radius, like list, like float
+  take lod1-distance, like float
+  take lod2-distance, like float
+  take minimum-pixels, like float
+  like list, like number
+
+  flex results, like list, like number
+    make list
+
+  firm count-xy, minimum-culling-number(center-x.length, center-y.length)
+  firm count-zr, minimum-culling-number(center-z.length, radius.length)
+  firm instance-count, minimum-culling-number(count-xy, count-zr)
+
+  case is-maximum(instance-count, 0)
+    back results
+
+  firm planes, extract-frustum-planes(view-projection-columns)
+
+  case is-below(planes.length, 24)
+    flex invalid-index, 0
+
+    walk case, is-below(invalid-index, instance-count)
+      results.push(-1)
+      save invalid-index, add(invalid-index, 1)
+
+    back results
+
+  firm fov-denominator, maximum-culling-float(multiply(2.0, tan-half-fov), 0.0001)
+  firm pixel-scale, divide(viewport-height, fov-denominator)
+  flex instance-index, 0
+
+  walk case, is-below(instance-index, instance-count)
+    firm sphere-x, center-x.get(instance-index)
+    firm sphere-y, center-y.get(instance-index)
+    firm sphere-z, center-z.get(instance-index)
+    firm sphere-radius, maximum-culling-float(radius.get(instance-index), 0.0)
+    firm visible
+      is-sphere-inside-planes
+        bind planes, planes
+        bind sphere-x, sphere-x
+        bind sphere-y, sphere-y
+        bind sphere-z, sphere-z
+        bind sphere-radius, sphere-radius
+
+    fork
+      case not(visible)
+        results.push(-1)
+      miss
+        firm delta-x, subtract(sphere-x, camera-x)
+        firm delta-y, subtract(sphere-y, camera-y)
+        firm delta-z, subtract(sphere-z, camera-z)
+        firm distance-squared
+          add
+            add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+            multiply(delta-z, delta-z)
+        firm distance, square-root(distance-squared)
+        firm effective-distance, maximum-culling-float(subtract(distance, sphere-radius), 0.25)
+        firm projected-pixels, multiply(divide(multiply(2.0, sphere-radius), effective-distance), pixel-scale)
+
+        fork
+          case is-below(projected-pixels, minimum-pixels)
+            results.push(-1)
+          case is-below(effective-distance, lod1-distance)
+            results.push(0)
+          case is-below(effective-distance, lod2-distance)
+            results.push(1)
+          miss
+            results.push(2)
+
+    save instance-index, add(instance-index, 1)
+
+  back results
+
+# Cull shadow-casting instances against an orthographic light-space cascade
+# frustum (`z in [0, 1]`), a maximum distance from the camera, and a minimum
+# bounding radius. Returns 1 for visible casters and 0 for culled instances.
+task cull-shadow-cascade-instances
+  take light-vp-columns, like list, like float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take maximum-distance, like float
+  take minimum-radius, like float
+  take center-x, like list, like float
+  take center-y, like list, like float
+  take center-z, like list, like float
+  take radius, like list, like float
+  like list, like number
+
+  flex visibility, like list, like number
+    make list
+
+  firm count-xy, minimum-culling-number(center-x.length, center-y.length)
+  firm count-zr, minimum-culling-number(center-z.length, radius.length)
+  firm instance-count, minimum-culling-number(count-xy, count-zr)
+
+  case is-maximum(instance-count, 0)
+    back visibility
+
+  firm planes, extract-frustum-planes(light-vp-columns)
+
+  case is-below(planes.length, 24)
+    flex invalid-index, 0
+
+    walk case, is-below(invalid-index, instance-count)
+      visibility.push(0)
+      save invalid-index, add(invalid-index, 1)
+
+    back visibility
+
+  flex instance-index, 0
+
+  walk case, is-below(instance-index, instance-count)
+    firm sphere-radius, radius.get(instance-index)
+
+    fork
+      case is-below(sphere-radius, minimum-radius)
+        visibility.push(0)
+      miss
+        firm sphere-x, center-x.get(instance-index)
+        firm sphere-y, center-y.get(instance-index)
+        firm sphere-z, center-z.get(instance-index)
+        firm delta-x, subtract(sphere-x, camera-x)
+        firm delta-y, subtract(sphere-y, camera-y)
+        firm delta-z, subtract(sphere-z, camera-z)
+        firm distance-squared
+          add
+            add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+            multiply(delta-z, delta-z)
+        firm distance, square-root(distance-squared)
+
+        fork
+          case is-above(subtract(distance, sphere-radius), maximum-distance)
+            visibility.push(0)
+          miss
+            firm inside-light
+              is-sphere-inside-planes
+                bind planes, planes
+                bind sphere-x, sphere-x
+                bind sphere-y, sphere-y
+                bind sphere-z, sphere-z
+                bind sphere-radius, sphere-radius
+
+            fork
+              case inside-light
+                visibility.push(1)
+              miss
+                visibility.push(0)
+
+    save instance-index, add(instance-index, 1)
+
+  back visibility
+
+# Build a deterministic uniform triangle-preserving LOD index buffer using an
+# exact Bresenham accumulator. Preserves complete 3-index triangles and always
+# keeps at least one triangle when `source-indices` contains at least 3 entries.
+task build-lod-triangle-indices
+  take source-indices, like list, like number
+  take keep-numerator, like number
+  take keep-denominator, like number
+  like list, like number
+
+  flex output, like list, like number
+    make list
+
+  firm total-indices, source-indices.length
+
+  case is-below(total-indices, 3)
+    back output
+
+  flex effective-denominator, keep-denominator
+
+  case is-maximum(effective-denominator, 0)
+    save effective-denominator, 1
+
+  case is-maximum(keep-numerator, 0)
+    output.push(source-indices.get(0))
+    output.push(source-indices.get(1))
+    output.push(source-indices.get(2))
+    back output
+
+  case is-minimum(keep-numerator, effective-denominator)
+    flex copy-offset, 0
+
+    walk case, is-maximum(add(copy-offset, 3), total-indices)
+      output.push(source-indices.get(copy-offset))
+      output.push(source-indices.get(add(copy-offset, 1)))
+      output.push(source-indices.get(add(copy-offset, 2)))
+      save copy-offset, add(copy-offset, 3)
+
+    back output
+
+  flex accumulator, subtract(effective-denominator, keep-numerator)
+  flex triangle-offset, 0
+
+  walk case, is-maximum(add(triangle-offset, 3), total-indices)
+    save accumulator, add(accumulator, keep-numerator)
+
+    case is-minimum(accumulator, effective-denominator)
+      save accumulator, subtract(accumulator, effective-denominator)
+      output.push(source-indices.get(triangle-offset))
+      output.push(source-indices.get(add(triangle-offset, 1)))
+      output.push(source-indices.get(add(triangle-offset, 2)))
+
+    save triangle-offset, add(triangle-offset, 3)
+
+  case is-same(output.length, 0)
+    output.push(source-indices.get(0))
+    output.push(source-indices.get(1))
+    output.push(source-indices.get(2))
+
+  back output

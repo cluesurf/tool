@@ -1,0 +1,175 @@
+# Shared Physical Surface Moisture Field (`@tool/physics/fields/moisture-field`).
+#
+# Models persistent surface wetness across stone, bark, soil, litter, and leaves:
+#   1. Canopy precipitation interception reducing direct throughfall
+#   2. Porous surface capillary absorption bounded by material porosity
+#   3. Runoff pooling in concave terrain depressions on gentle slopes
+#   4. Porosity-dependent evaporation and drying driven by VPD, wind, and irradiance
+mark stable
+
+load @fate/base/float
+  find exponent
+
+load @tool/graphics/math
+  find clamp-float
+
+# Persistent surface moisture state stored at a terrain cell or surface patch.
+form surface-moisture-state
+  link moisture-fraction, like float
+  link puddle-depth-meters, like float
+  link porosity, like float
+  link terrain-slope-radians, like float
+  link depression-concavity, like float
+  link canopy-interception-fraction, like float
+
+# Atmospheric forcing driving one moisture evolution time step.
+form moisture-forcing
+  link rainfall-millimeters-per-hour, like float
+  link vapor-pressure-deficit-pascals, like float
+  link wind-speed-meters-per-second, like float
+  link solar-irradiance-watts-per-square-meter, like float
+
+# Updated surface moisture diagnostics after one physical integration step.
+form moisture-step-result
+  link next-state, like surface-moisture-state
+  link throughfall-millimeters-per-hour, like float
+  link capillary-absorption-rate, like float
+  link evaporation-rate, like float
+  link runoff-pooling-rate, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+# Construct a dry porous surface moisture state with specified terrain geometry.
+task make-surface-moisture-state
+  take moisture-fraction, like float
+  take porosity, like float
+  take terrain-slope-radians, like float
+  take depression-concavity, like float
+  take canopy-interception-fraction, like float
+  like surface-moisture-state
+
+  back
+    make surface-moisture-state
+      bind moisture-fraction
+        clamp-float
+          bind value, moisture-fraction
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+      bind puddle-depth-meters, 0.0
+      bind porosity
+        clamp-float
+          bind value, porosity
+          bind minimum-value, 0.01
+          bind maximum-value, 1.0
+      bind terrain-slope-radians, positive-floor(terrain-slope-radians, 0.0)
+      bind depression-concavity
+        clamp-float
+          bind value, depression-concavity
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+      bind canopy-interception-fraction
+        clamp-float
+          bind value, canopy-interception-fraction
+          bind minimum-value, 0.0
+          bind maximum-value, 0.95
+
+# Compute effective precipitation reaching the surface after canopy interception.
+task compute-canopy-throughfall
+  take rainfall-millimeters-per-hour, like float
+  take canopy-interception-fraction, like float
+  like float
+
+  firm positive-rain, positive-floor(rainfall-millimeters-per-hour, 0.0)
+  firm interception
+    clamp-float
+      bind value, canopy-interception-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 0.95
+
+  # Heavy rain saturates canopy leaf storage, reducing effective interception fraction.
+  firm saturation-bypass, subtract(1.0, exponent(subtract(0.0, divide(positive-rain, 8.0))))
+  firm effective-interception, multiply(interception, subtract(1.0, multiply(0.45, saturation-bypass)))
+
+  back multiply(positive-rain, subtract(1.0, effective-interception))
+
+# Compute porosity-dependent evaporation rate (fraction per second).
+task compute-porosity-evaporation-rate
+  take state, like surface-moisture-state
+  take forcing, like moisture-forcing
+  like float
+
+  firm deficit-kilopascals, divide(positive-floor(forcing.vapor-pressure-deficit-pascals, 0.0), 1000.0)
+  firm wind-ventilation, add(0.35, multiply(0.28, positive-floor(forcing.wind-speed-meters-per-second, 0.0)))
+  firm radiative-drive, add(0.25, divide(positive-floor(forcing.solar-irradiance-watts-per-square-meter, 0.0), 650.0))
+
+  # High-porosity rock/soil holds deep capillary water longer than smooth impervious surfaces.
+  firm tortuosity-retention, add(0.35, multiply(0.65, subtract(1.0, state.porosity)))
+  firm base-evaporation, multiply(multiply(0.00018, deficit-kilopascals), multiply(wind-ventilation, radiative-drive))
+
+  back multiply(base-evaporation, tortuosity-retention)
+
+# Advance surface moisture, capillary uptake, evaporation, and depression pooling.
+task step-moisture-field
+  take state, like surface-moisture-state
+  take forcing, like moisture-forcing
+  take delta-seconds, like float
+  like moisture-step-result
+
+  firm step-seconds, positive-floor(delta-seconds, 0.0)
+  firm throughfall
+    compute-canopy-throughfall
+      bind rainfall-millimeters-per-hour, forcing.rainfall-millimeters-per-hour
+      bind canopy-interception-fraction, state.canopy-interception-fraction
+
+  # Capillary absorption rises with porosity and available unsaturated pore space.
+  firm unsaturated-capacity, positive-floor(subtract(1.0, state.moisture-fraction), 0.0)
+  firm rain-rate-per-second, divide(throughfall, 36000.0)
+  firm capillary-rate, multiply(multiply(rain-rate-per-second, add(0.4, multiply(1.8, state.porosity))), add(0.2, multiply(0.8, unsaturated-capacity)))
+
+  firm evaporation-rate
+    compute-porosity-evaporation-rate
+      bind state
+      bind forcing
+
+  firm raw-moisture, add(state.moisture-fraction, multiply(subtract(capillary-rate, evaporation-rate), step-seconds))
+  firm next-moisture
+    clamp-float
+      bind value, raw-moisture
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  # Excess rainfall on gentle concave depressions pools into shallow puddles.
+  firm excess-rain, positive-floor(subtract(rain-rate-per-second, capillary-rate), 0.0)
+  firm flat-slope-retention, exponent(subtract(0.0, multiply(state.terrain-slope-radians, 5.5)))
+  firm pooling-rate, multiply(multiply(excess-rain, state.depression-concavity), flat-slope-retention)
+  firm puddle-drainage, multiply(0.00008, add(0.2, state.porosity))
+  firm next-puddle
+    clamp-float
+      bind value, add(state.puddle-depth-meters, multiply(subtract(pooling-rate, add(evaporation-rate, puddle-drainage)), step-seconds))
+      bind minimum-value, 0.0
+      bind maximum-value, 0.18
+
+  firm next-state
+    make surface-moisture-state
+      bind moisture-fraction, next-moisture
+      bind puddle-depth-meters, next-puddle
+      bind porosity, state.porosity
+      bind terrain-slope-radians, state.terrain-slope-radians
+      bind depression-concavity, state.depression-concavity
+      bind canopy-interception-fraction, state.canopy-interception-fraction
+
+  back
+    make moisture-step-result
+      bind next-state
+      bind throughfall-millimeters-per-hour, throughfall
+      bind capillary-absorption-rate, capillary-rate
+      bind evaporation-rate
+      bind runoff-pooling-rate, pooling-rate

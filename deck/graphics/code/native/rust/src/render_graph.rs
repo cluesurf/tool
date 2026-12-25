@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 
 pub const MSAA_SAMPLE_COUNT: u32 = 4;
-pub const SHADOW_MAP_SIZE: u32 = 2048;
+pub const SHADOW_MAP_SIZE: u32 = 1024;
 pub const SHADOW_CASCADE_COUNT: u32 = 2;
 
 #[repr(C)]
@@ -187,35 +187,15 @@ impl RenderGraphTargets {
     }
 }
 
-/// Rolling frame-time governor (tracks frame rate cleanly for telemetry and budget awareness).
 pub struct FrameBudgetGovernor {
-    smoothed_frame_ms: f32,
-    frame_count: u64,
+    state: crate::FrameGovernorState,
 }
 
 impl FrameBudgetGovernor {
-    pub fn new() -> Self {
-        Self {
-            smoothed_frame_ms: 16.6,
-            frame_count: 0,
-        }
-    }
-
+    pub fn new() -> Self { Self { state: crate::make_frame_governor(16.6667) } }
     pub fn record_frame_seconds(&mut self, delta_seconds: f32) {
-        let frame_ms = (delta_seconds * 1000.0).clamp(0.5, 250.0);
-        if self.frame_count == 0 {
-            self.smoothed_frame_ms = frame_ms;
-        } else {
-            self.smoothed_frame_ms = self.smoothed_frame_ms * 0.90 + frame_ms * 0.10;
-        }
-        self.frame_count += 1;
+        self.state = crate::record_frame_sample(&self.state, (delta_seconds * 1000.0).clamp(0.5, 250.0) as f64);
     }
-
-    pub fn smoothed_frame_ms(&self) -> f32 {
-        self.smoothed_frame_ms
-    }
-
-    pub fn smoothed_fps(&self) -> f32 {
-        1000.0 / self.smoothed_frame_ms.max(0.1)
-    }
+    pub fn smoothed_frame_ms(&self) -> f32 { self.state.smoothed_frame_milliseconds as f32 }
+    pub fn smoothed_fps(&self) -> f32 { self.state.frames_per_second as f32 }
 }

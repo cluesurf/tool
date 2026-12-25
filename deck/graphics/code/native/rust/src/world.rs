@@ -243,7 +243,14 @@ pub struct DrawBatch {
     pub asset_index: usize,
     pub primitive_index: usize,
     pub instance_buffer: wgpu::Buffer,
+    pub shadow_c0_buffer: wgpu::Buffer,
+    pub shadow_c1_buffer: wgpu::Buffer,
     pub instance_count: u32,
+    pub instances: Vec<InstanceRaw>,
+    pub sphere_cx: Vec<f64>,
+    pub sphere_cy: Vec<f64>,
+    pub sphere_cz: Vec<f64>,
+    pub sphere_r: Vec<f64>,
 }
 
 pub struct WorldScene {
@@ -413,22 +420,9 @@ fn build_manifest_terrain(
         ],
     });
 
-    let primitive = GpuMeshPrimitive {
-        vertex_buffer,
-        index_buffer,
-        index_count: indices.len() as u32,
-        material_index: 0,
-        min_bounds: Vec3::new(-half_extent, -4.0, -half_extent),
-        max_bounds: Vec3::new(half_extent, 8.0, half_extent),
-    };
-    let material = GpuMaterial {
-        name: "world_terrain".to_string(),
-        bind_group,
-        is_alpha_masked: false,
-        double_sided: false,
-        _textures: owned_textures,
-        _uniform_buffer: uniform_buffer,
-    };
+    let ic = indices.len() as u32;
+    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3], material_index: 0, min_bounds: Vec3::new(-half_extent, -4.0, -half_extent), max_bounds: Vec3::new(half_extent, 8.0, half_extent) };
+    let material = GpuMaterial { name: "world_terrain".to_string(), bind_group, is_alpha_masked: false, double_sided: false, _textures: owned_textures, _uniform_buffer: uniform_buffer };
     Ok((primitive, material))
 }
 
@@ -523,22 +517,9 @@ fn build_manifest_water(
         ],
     });
 
-    let primitive = GpuMeshPrimitive {
-        vertex_buffer,
-        index_buffer,
-        index_count: indices.len() as u32,
-        material_index: 0,
-        min_bounds: Vec3::new(-4.0, -2.0, hy.z_minimum),
-        max_bounds: Vec3::new(16.0, 4.0, hy.z_maximum),
-    };
-    let material = GpuMaterial {
-        name: "world_flowing_water".to_string(),
-        bind_group,
-        is_alpha_masked: false,
-        double_sided: true,
-        _textures: Vec::new(),
-        _uniform_buffer: uniform_buffer,
-    };
+    let ic = indices.len() as u32;
+    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3], material_index: 0, min_bounds: Vec3::new(-4.0, -2.0, hy.z_minimum), max_bounds: Vec3::new(16.0, 4.0, hy.z_maximum) };
+    let material = GpuMaterial { name: "world_flowing_water".to_string(), bind_group, is_alpha_masked: false, double_sided: true, _textures: Vec::new(), _uniform_buffer: uniform_buffer };
     (primitive, material)
 }
 
@@ -699,22 +680,9 @@ fn build_manifest_massif(
         ],
     });
 
-    let primitive = GpuMeshPrimitive {
-        vertex_buffer,
-        index_buffer,
-        index_count: indices.len() as u32,
-        material_index: 0,
-        min_bounds: Vec3::new(massif.center_x - massif.span_x * 0.5, massif.base_y, massif.center_z - massif.span_z * 0.5),
-        max_bounds: Vec3::new(massif.center_x + massif.span_x * 0.5, massif.base_y + massif.peak_relief, massif.center_z + massif.span_z * 0.5),
-    };
-    let material = GpuMaterial {
-        name: "world_dem_ortho_massif".to_string(),
-        bind_group,
-        is_alpha_masked: false,
-        double_sided: false,
-        _textures: owned_textures,
-        _uniform_buffer: uniform_buffer,
-    };
+    let ic = indices.len() as u32;
+    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3], material_index: 0, min_bounds: Vec3::new(massif.center_x - massif.span_x * 0.5, massif.base_y, massif.center_z - massif.span_z * 0.5), max_bounds: Vec3::new(massif.center_x + massif.span_x * 0.5, massif.base_y + massif.peak_relief, massif.center_z + massif.span_z * 0.5) };
+    let material = GpuMaterial { name: "world_dem_ortho_massif".to_string(), bind_group, is_alpha_masked: false, double_sided: false, _textures: owned_textures, _uniform_buffer: uniform_buffer };
     Ok((primitive, material))
 }
 
@@ -832,22 +800,9 @@ fn build_manifest_campfire(
         ],
     });
 
-    let primitive = GpuMeshPrimitive {
-        vertex_buffer,
-        index_buffer,
-        index_count: indices.len() as u32,
-        material_index: 0,
-        min_bounds: Vec3::new(x0, y0, z0),
-        max_bounds: Vec3::new(x1, y1, z1),
-    };
-    let material = GpuMaterial {
-        name: "world_campfire_flames".to_string(),
-        bind_group,
-        is_alpha_masked: false,
-        double_sided: true,
-        _textures: Vec::new(),
-        _uniform_buffer: uniform_buffer,
-    };
+    let ic = indices.len() as u32;
+    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3], material_index: 0, min_bounds: Vec3::new(x0, y0, z0), max_bounds: Vec3::new(x1, y1, z1) };
+    let material = GpuMaterial { name: "world_campfire_flames".to_string(), bind_group, is_alpha_masked: false, double_sided: true, _textures: Vec::new(), _uniform_buffer: uniform_buffer };
     (world_center, primitive, material)
 }
 
@@ -914,56 +869,47 @@ impl WorldScene {
         });
         queue.write_buffer(&terrain_instance_buffer, 0, bytemuck::cast_slice(&terrain_instance));
 
-        // Group placements by (asset_index, mesh_index) into GPU instanced draw batches
-        let mut grouped: HashMap<(usize, usize), Vec<InstanceRaw>> = HashMap::new();
+        let mut grouped: HashMap<(usize, usize), Vec<(InstanceRaw, Mat4, Vec3)>> = HashMap::new();
         for p in &manifest.placements {
-            if p.asset_index >= assets.len() {
-                continue;
-            }
+            if p.asset_index >= assets.len() || assets[p.asset_index].mesh_min_y.is_empty() { continue; }
             let asset = &assets[p.asset_index];
-            if asset.mesh_min_y.is_empty() {
-                continue;
-            }
             let mesh_idx = p.mesh_index % asset.mesh_min_y.len();
-            let min_y = asset.mesh_min_y[mesh_idx];
             let scale = Vec3::from(p.scale);
-            let ground_y = manifest.terrain_height(p.x, p.z);
-            let y = ground_y - min_y * scale.y - p.sink_offset;
-            let rotation = Quat::from_rotation_y(p.yaw)
-                * Quat::from_rotation_x(p.tilt_x)
-                * Quat::from_rotation_z(p.tilt_z);
+            let y = manifest.terrain_height(p.x, p.z) - asset.mesh_min_y[mesh_idx] * scale.y - p.sink_offset;
+            let rotation = Quat::from_rotation_y(p.yaw) * Quat::from_rotation_x(p.tilt_x) * Quat::from_rotation_z(p.tilt_z);
             let model = Mat4::from_scale_rotation_translation(scale, rotation, Vec3::new(p.x, y, p.z));
-            grouped
-                .entry((p.asset_index, mesh_idx))
-                .or_default()
-                .push(InstanceRaw::from_matrix(model, Vec3::from(p.tint)));
+            grouped.entry((p.asset_index, mesh_idx)).or_default().push((InstanceRaw::from_matrix(model, Vec3::from(p.tint)), model, scale));
         }
-
         let mut keys: Vec<(usize, usize)> = grouped.keys().copied().collect();
         keys.sort_unstable();
-
         let mut batches = Vec::new();
         for (asset_index, mesh_index) in keys {
-            let instances = &grouped[&(asset_index, mesh_index)];
-            if instances.is_empty() {
-                continue;
-            }
+            let entries = &grouped[&(asset_index, mesh_index)];
+            if entries.is_empty() { continue; }
             let asset = &assets[asset_index];
             let (start, end) = asset.mesh_primitive_ranges[mesh_index];
-            let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("world.instances"),
-                size: (instances.len() * std::mem::size_of::<InstanceRaw>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            queue.write_buffer(&instance_buffer, 0, bytemuck::cast_slice(instances));
-
+            let raw_instances: Vec<InstanceRaw> = entries.iter().map(|e| e.0).collect();
+            let buf_size = (raw_instances.len() * std::mem::size_of::<InstanceRaw>()) as u64;
+            let mk_buf = |lbl: &str| {
+                let b = device.create_buffer(&wgpu::BufferDescriptor { label: Some(lbl), size: buf_size, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                queue.write_buffer(&b, 0, bytemuck::cast_slice(&raw_instances));
+                b
+            };
             for primitive_index in start..end {
+                let prim = &asset.primitives[primitive_index];
+                let local_c = 0.5 * (prim.min_bounds + prim.max_bounds);
+                let local_e = 0.5 * (prim.max_bounds - prim.min_bounds);
+                let (mut cx, mut cy, mut cz, mut rad) = (Vec::with_capacity(entries.len()), Vec::with_capacity(entries.len()), Vec::with_capacity(entries.len()), Vec::with_capacity(entries.len()));
+                for &(_, model, sc) in entries {
+                    let wc = model.transform_point3(local_c);
+                    cx.push(wc.x as f64); cy.push(wc.y as f64); cz.push(wc.z as f64);
+                    rad.push((local_e * sc.abs()).length().max(0.08) as f64);
+                }
                 batches.push(DrawBatch {
-                    asset_index,
-                    primitive_index,
-                    instance_buffer: instance_buffer.clone(),
-                    instance_count: instances.len() as u32,
+                    asset_index, primitive_index, instance_buffer: mk_buf("world.inst.main"),
+                    shadow_c0_buffer: mk_buf("world.inst.c0"), shadow_c1_buffer: mk_buf("world.inst.c1"),
+                    instance_count: raw_instances.len() as u32, instances: raw_instances.clone(),
+                    sphere_cx: cx, sphere_cy: cy, sphere_cz: cz, sphere_r: rad,
                 });
             }
         }

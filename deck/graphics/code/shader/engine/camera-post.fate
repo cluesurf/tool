@@ -1,0 +1,619 @@
+# Pure-Fate physical camera optical post-processing compute shader
+# (`cs_camera_post`) applying radial chromatic aberration, cos^4 natural lens
+# vignetting, warm optical halation bloom, calibrated ISO photon shot noise,
+# and AgX filmic ODT lowered through `@tool/grammar/text/slang/lace`.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @tool/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-numthreads
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-4
+  find decl-fn
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-plain
+  find grp
+  find id
+  find idx
+  find lit-float
+  find lit-int
+  find lit-raw-float
+  find lit-uint
+  find make-unit
+  find mem
+  find mul-e
+  find param-plain
+  find param-semantic
+  find stmt-if
+  find stmt-ret
+  find stmt-ret-void
+  find stmt-set
+  find stmt-var
+  find sub-e
+  find ty
+  find ty-gen
+
+# ---- Private AST Shorthands ----
+
+task make-float-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector2-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float2'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector3-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float3'
+      bind name, name
+      bind init-expr, expression
+
+task make-integer-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'int'
+      bind name, name
+      bind init-expr, expression
+
+task make-unsigned-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'uint'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector2, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'float2'
+      bind a, first
+      bind b, second
+
+task make-vector3, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'float3'
+      bind a, first
+      bind b, second
+      bind c, third
+
+task make-vector4, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    call-4
+      bind callee, 'float4'
+      bind a, first
+      bind b, second
+      bind c, third
+      bind d, fourth
+
+task splat-vector3, mark private
+  take scalar, like slang-expression
+  like slang-expression
+
+  back
+    make-vector3
+      bind first, scalar
+      bind second, scalar
+      bind third, scalar
+
+task maximum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'max'
+      bind a, left
+      bind b, right
+
+task dot-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'dot'
+      bind a, left
+      bind b, right
+
+task clamp-int-index, mark private
+  take value, like slang-expression
+  take upper-bound, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'clamp'
+      bind a, value
+      bind b, lit-int(0)
+      bind c, sub-e(upper-bound, lit-int(1))
+
+task clamp-range, mark private
+  take value, like slang-expression
+  take low, like slang-expression
+  take high, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'clamp'
+      bind a, value
+      bind b, low
+      bind c, high
+
+task greater-equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>='
+      bind left, left
+      bind right, right
+
+task logical-or-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '||'
+      bind left, left
+      bind right, right
+
+task bit-xor-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '^'
+      bind left, left
+      bind right, right
+
+task shift-right-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>>'
+      bind left, left
+      bind right, right
+
+# ---- Structs and Bindings ----
+
+task append-camera-post-structs-and-bindings, mark private
+  take declarations, like list, like slang-declaration
+
+  flex uniform-fields, make list
+
+  uniform-fields.push(field-plain('uint4', 'viewport_frame'))
+  uniform-fields.push(field-plain('float4', 'optics_params'))
+  uniform-fields.push(field-plain('float4', 'sensor_halation_params'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'CameraPostUniforms'
+      bind fields, uniform-fields
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 0
+      bind group-slot, 0
+      bind resource-type, ty-gen('ConstantBuffer', 'CameraPostUniforms')
+      bind name, 'u_post'
+  declarations.push
+    decl-resource
+      bind binding-slot, 1
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'float4')
+      bind name, 'hdr_input'
+  declarations.push
+    decl-resource
+      bind binding-slot, 2
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'float4')
+      bind name, 'ldr_output'
+
+# ---- Helpers: Hash, Sampling, AgX ODT ----
+
+task append-camera-post-helpers, mark private
+  take declarations, like list, like slang-declaration
+
+  flex hash-parameters, make list
+
+  hash-parameters.push(param-plain(ty('uint'), 'seed'))
+
+  flex hash-statements, make list
+
+  hash-statements.push(make-unsigned-variable('state', add-e(mul-e(id('seed'), lit-uint(747796405)), lit-uint(2891336453))))
+  hash-statements.push
+    make-unsigned-variable
+      bind name, 'word'
+      bind expression
+        mul-e
+          grp
+            bit-xor-of
+              grp(shift-right-of(id('state'), grp(add-e(grp(shift-right-of(id('state'), lit-uint(28))), lit-uint(4)))))
+              id('state')
+          lit-uint(277803737)
+  hash-statements.push(stmt-ret(bit-xor-of(grp(shift-right-of(id('word'), lit-uint(22))), id('word'))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('uint')
+      bind name, 'pcg_hash'
+      bind parameters, hash-parameters
+      bind return-semantic, make none
+      bind body, hash-statements
+
+  flex sample-parameters, make list
+
+  sample-parameters.push(param-plain(ty('float2'), 'uv'))
+  sample-parameters.push(param-plain(ty('int'), 'w'))
+  sample-parameters.push(param-plain(ty('int'), 'h'))
+
+  flex sample-statements, make list
+
+  sample-statements.push(make-integer-variable('px', clamp-int-index(call-1('int', mul-e(mem(id('uv'), 'x'), call-1('float', id('w')))), id('w'))))
+  sample-statements.push(make-integer-variable('py', clamp-int-index(call-1('int', mul-e(mem(id('uv'), 'y'), call-1('float', id('h')))), id('h'))))
+  sample-statements.push(make-unsigned-variable('flat', call-1('uint', add-e(mul-e(id('py'), id('w')), id('px')))))
+  sample-statements.push(stmt-ret(mem(idx(id('hdr_input'), id('flat')), 'xyz')))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'sample_hdr_clamped'
+      bind parameters, sample-parameters
+      bind return-semantic, make none
+      bind body, sample-statements
+
+  flex agx-parameters, make list
+
+  agx-parameters.push(param-plain(ty('float3'), 'color'))
+
+  flex agx-statements, make list
+
+  agx-statements.push(make-vector3-variable('safe_c', maximum-of(id('color'), splat-vector3(lit-raw-float('1e-6')))))
+  agx-statements.push
+    make-vector3-variable
+      bind name, 'inset_c'
+      bind expression
+        make-vector3
+          bind first
+            dot-of
+              id('safe_c')
+              make-vector3
+                bind first, lit-raw-float('0.84247906')
+                bind second, lit-raw-float('0.0784336')
+                bind third, lit-raw-float('0.07922375')
+          bind second
+            dot-of
+              id('safe_c')
+              make-vector3
+                bind first, lit-raw-float('0.04232824')
+                bind second, lit-raw-float('0.87846864')
+                bind third, lit-raw-float('0.07916613')
+          bind third
+            dot-of
+              id('safe_c')
+              make-vector3
+                bind first, lit-raw-float('0.04237565')
+                bind second, lit-raw-float('0.0784336')
+                bind third, lit-raw-float('0.87914297')
+  agx-statements.push(make-vector3-variable('log_c', call-1('log2', maximum-of(id('inset_c'), splat-vector3(lit-raw-float('1e-6'))))))
+  agx-statements.push
+    make-vector3-variable
+      bind name, 'norm_c'
+      bind expression
+        clamp-range
+          bind value, div-e(grp(sub-e(id('log_c'), splat-vector3(lit-raw-float('-12.47393')))), splat-vector3(lit-raw-float('16.5')))
+          bind low, splat-vector3(lit-float(0.0))
+          bind high, splat-vector3(lit-float(1.0))
+  agx-statements.push(make-vector3-variable('x2', mul-e(id('norm_c'), id('norm_c'))))
+  agx-statements.push(make-vector3-variable('x4', mul-e(id('x2'), id('x2'))))
+  agx-statements.push
+    make-vector3-variable
+      bind name, 'curved'
+      bind expression
+        add-e
+          add-e
+            sub-e(mul-e(splat-vector3(lit-raw-float('15.5')), mul-e(id('x4'), id('x2'))), mul-e(splat-vector3(lit-raw-float('40.14')), mul-e(id('x4'), id('norm_c'))))
+            sub-e(mul-e(splat-vector3(lit-raw-float('31.96')), id('x4')), mul-e(splat-vector3(lit-raw-float('6.868')), mul-e(id('x2'), id('norm_c'))))
+          add-e(mul-e(splat-vector3(lit-raw-float('0.4298')), id('x2')), add-e(mul-e(splat-vector3(lit-raw-float('0.1191')), id('norm_c')), splat-vector3(lit-raw-float('0.00232'))))
+  agx-statements.push
+    make-vector3-variable
+      bind name, 'outset_c'
+      bind expression
+        make-vector3
+          bind first
+            dot-of
+              id('curved')
+              make-vector3
+                bind first, lit-raw-float('1.19687900')
+                bind second, lit-raw-float('-0.09802088')
+                bind third, lit-raw-float('-0.09902975')
+          bind second
+            dot-of
+              id('curved')
+              make-vector3
+                bind first, lit-raw-float('-0.05289685')
+                bind second, lit-raw-float('1.15190313')
+                bind third, lit-raw-float('-0.09896118')
+          bind third
+            dot-of
+              id('curved')
+              make-vector3
+                bind first, lit-raw-float('-0.05297163')
+                bind second, lit-raw-float('-0.09804345')
+                bind third, lit-raw-float('1.15107367')
+  agx-statements.push
+    stmt-ret
+      clamp-range
+        bind value, id('outset_c')
+        bind low, splat-vector3(lit-float(0.0))
+        bind high, splat-vector3(lit-float(1.0))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'agx_filmic_odt'
+      bind parameters, agx-parameters
+      bind return-semantic, make none
+      bind body, agx-statements
+
+# ---- Compute Entry Point ----
+
+task append-camera-post-kernel, mark private
+  take declarations, like list, like slang-declaration
+
+  flex attributes, make list
+
+  attributes.push(attr-shader('compute'))
+  attributes.push
+    attr-numthreads
+      bind x, 8
+      bind y, 8
+      bind z, 1
+
+  flex parameters, make list
+
+  parameters.push
+    param-semantic
+      bind type-spec, ty('uint3')
+      bind name, 'gid'
+      bind semantic-name, 'SV_DispatchThreadID'
+
+  flex bounds-return-statements, make list
+
+  bounds-return-statements.push(stmt-ret-void())
+
+  flex statements, make list
+
+  statements.push(make-unsigned-variable('width', mem(mem(id('u_post'), 'viewport_frame'), 'x')))
+  statements.push(make-unsigned-variable('height', mem(mem(id('u_post'), 'viewport_frame'), 'y')))
+  statements.push(stmt-if(logical-or-of(greater-equal-of(mem(id('gid'), 'x'), id('width')), greater-equal-of(mem(id('gid'), 'y'), id('height'))), bounds-return-statements))
+  statements.push(make-integer-variable('w_i', call-1('int', id('width'))))
+  statements.push(make-integer-variable('h_i', call-1('int', id('height'))))
+  statements.push
+    make-vector2-variable
+      bind name, 'uv'
+      bind expression
+        make-vector2
+          bind first, div-e(grp(add-e(call-1('float', mem(id('gid'), 'x')), lit-float(0.5))), call-1('float', id('width')))
+          bind second, div-e(grp(add-e(call-1('float', mem(id('gid'), 'y')), lit-float(0.5))), call-1('float', id('height')))
+  statements.push(make-vector2-variable('centered', sub-e(id('uv'), make-vector2(lit-float(0.5), lit-float(0.5)))))
+  statements.push(make-float-variable('r2', dot-of(id('centered'), id('centered'))))
+  statements.push(make-float-variable('ca_strength', mem(mem(id('u_post'), 'optics_params'), 'x')))
+  statements.push(make-vector2-variable('ca_shift', mul-e(id('centered'), mul-e(id('ca_strength'), id('r2')))))
+  statements.push
+    make-vector3-variable
+      bind name, 'sample_r'
+      bind expression
+        call-3
+          bind callee, 'sample_hdr_clamped'
+          bind a, add-e(id('uv'), id('ca_shift'))
+          bind b, id('w_i')
+          bind c, id('h_i')
+  statements.push
+    make-vector3-variable
+      bind name, 'sample_g'
+      bind expression
+        call-3
+          bind callee, 'sample_hdr_clamped'
+          bind a, id('uv')
+          bind b, id('w_i')
+          bind c, id('h_i')
+  statements.push
+    make-vector3-variable
+      bind name, 'sample_b'
+      bind expression
+        call-3
+          bind callee, 'sample_hdr_clamped'
+          bind a, sub-e(id('uv'), id('ca_shift'))
+          bind b, id('w_i')
+          bind c, id('h_i')
+  statements.push
+    make-vector3-variable
+      bind name, 'color'
+      bind expression
+        make-vector3
+          bind first, mem(id('sample_r'), 'x')
+          bind second, mem(id('sample_g'), 'y')
+          bind third, mem(id('sample_b'), 'z')
+  statements.push(make-float-variable('halo_step', div-e(mem(mem(id('u_post'), 'sensor_halation_params'), 'z'), maximum-of(call-1('float', id('width')), lit-float(1.0)))))
+  statements.push
+    make-vector3-variable
+      bind name, 'h_l'
+      bind expression
+        call-3
+          bind callee, 'sample_hdr_clamped'
+          bind a, sub-e(id('uv'), make-vector2(id('halo_step'), lit-float(0.0)))
+          bind b, id('w_i')
+          bind c, id('h_i')
+  statements.push
+    make-vector3-variable
+      bind name, 'h_r'
+      bind expression
+        call-3
+          bind callee, 'sample_hdr_clamped'
+          bind a, add-e(id('uv'), make-vector2(id('halo_step'), lit-float(0.0)))
+          bind b, id('w_i')
+          bind c, id('h_i')
+  statements.push
+    make-vector3-variable
+      bind name, 'h_u'
+      bind expression
+        call-3
+          bind callee, 'sample_hdr_clamped'
+          bind a, sub-e(id('uv'), make-vector2(lit-float(0.0), id('halo_step')))
+          bind b, id('w_i')
+          bind c, id('h_i')
+  statements.push
+    make-vector3-variable
+      bind name, 'h_d'
+      bind expression
+        call-3
+          bind callee, 'sample_hdr_clamped'
+          bind a, add-e(id('uv'), make-vector2(lit-float(0.0), id('halo_step')))
+          bind b, id('w_i')
+          bind c, id('h_i')
+  statements.push(make-vector3-variable('halo_avg', mul-e(lit-raw-float('0.25'), grp(add-e(add-e(id('h_l'), id('h_r')), add-e(id('h_u'), id('h_d')))))))
+  statements.push(make-vector3-variable('halo_excess', maximum-of(sub-e(id('halo_avg'), splat-vector3(lit-float(1.0))), splat-vector3(lit-float(0.0)))))
+  statements.push
+    make-vector3-variable
+      bind name, 'warm_tint'
+      bind expression
+        make-vector3
+          bind first, lit-float(1.0)
+          bind second, lit-raw-float('0.42')
+          bind third, lit-raw-float('0.14')
+  statements.push(make-vector3-variable('color_halo', add-e(id('color'), mul-e(mul-e(id('halo_excess'), id('warm_tint')), mem(mem(id('u_post'), 'sensor_halation_params'), 'y')))))
+  statements.push(make-float-variable('vig_tan2', mul-e(id('r2'), mem(mem(id('u_post'), 'optics_params'), 'y'))))
+  statements.push(make-float-variable('cos2_theta', div-e(lit-float(1.0), add-e(lit-float(1.0), id('vig_tan2')))))
+  statements.push(make-float-variable('vignette', mul-e(id('cos2_theta'), id('cos2_theta'))))
+  statements.push(make-vector3-variable('exposed', mul-e(mul-e(id('color_halo'), id('vignette')), mem(mem(id('u_post'), 'optics_params'), 'z'))))
+  statements.push(make-unsigned-variable('pixel_index', add-e(mul-e(mem(id('gid'), 'y'), id('width')), mem(id('gid'), 'x'))))
+  statements.push(make-unsigned-variable('frame', mem(mem(id('u_post'), 'viewport_frame'), 'z')))
+  statements.push(make-unsigned-variable('h1', call-1('pcg_hash', add-e(mul-e(id('pixel_index'), lit-uint(31)), mul-e(id('frame'), lit-uint(1319))))))
+  statements.push(make-unsigned-variable('h2', call-1('pcg_hash', add-e(id('h1'), lit-uint(101)))))
+  statements.push(make-float-variable('u1', mul-e(call-1('float', id('h1')), div-e(lit-float(1.0), lit-raw-float('4294967296.0')))))
+  statements.push(make-float-variable('u2', mul-e(call-1('float', id('h2')), div-e(lit-float(1.0), lit-raw-float('4294967296.0')))))
+  statements.push(make-float-variable('tri_noise', sub-e(add-e(id('u1'), id('u2')), lit-float(1.0))))
+  statements.push
+    make-float-variable
+      bind name, 'luma'
+      bind expression
+        maximum-of
+          dot-of
+            id('exposed')
+            make-vector3
+              bind first, lit-raw-float('0.2126')
+              bind second, lit-raw-float('0.7152')
+              bind third, lit-raw-float('0.0722')
+          lit-raw-float('1e-4')
+  statements.push(make-float-variable('shot_sigma', mul-e(call-1('sqrt', id('luma')), mem(mem(id('u_post'), 'sensor_halation_params'), 'x'))))
+  statements.push(make-vector3-variable('noisy_hdr', maximum-of(add-e(id('exposed'), splat-vector3(mul-e(id('tri_noise'), id('shot_sigma')))), splat-vector3(lit-float(0.0)))))
+  statements.push(make-vector3-variable('filmic', call-1('agx_filmic_odt', id('noisy_hdr'))))
+  statements.push
+    stmt-set
+      bind target, idx(id('ldr_output'), id('pixel_index'))
+      bind value
+        make-vector4
+          bind first, mem(id('filmic'), 'x')
+          bind second, mem(id('filmic'), 'y')
+          bind third, mem(id('filmic'), 'z')
+          bind fourth, lit-float(1.0)
+  declarations.push
+    decl-fn
+      bind attributes, attributes
+      bind is-public, false
+      bind return-type, ty('void')
+      bind name, 'cs_camera_post'
+      bind parameters, parameters
+      bind return-semantic, make none
+      bind body, statements
+
+task build-camera-post-shader
+  like slang-unit
+
+  flex declarations, make list
+
+  append-camera-post-structs-and-bindings(declarations)
+  append-camera-post-helpers(declarations)
+  append-camera-post-kernel(declarations)
+  back make-unit(declarations)

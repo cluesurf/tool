@@ -1,0 +1,159 @@
+# PROSPECT-Inspired Leaf and Conifer Needle OpenPBR Material (`@tool/earth/material/pbr/leaf-needle`).
+#
+# Models two-sided foliar reflectance, backlit transmittance, waxy cuticle coat,
+# and pubescent trichome grazing sheen directly from biophysical pigment and
+# tissue properties:
+#   - Chlorophyll a+b concentration (ug/cm^2)
+#   - Carotenoid pigment concentration (ug/cm^2)
+#   - Leaf equivalent water thickness (g/cm^2)
+#   - Blade or needle structural thickness (millimeters)
+mark stable
+
+load @fate/base/float
+  find exponent
+
+load @tool/earth/material/pbr/types
+  find apply-snow-overlay
+  find clamp-range
+  find clamp-unit
+  find openpbr-bsdf-response
+  find physical-surface-state
+
+# Biophysical PROSPECT pigment and cellular structure parameters for a leaf or needle.
+form leaf-needle-parameters
+  link chlorophyll-ab-ug-per-cm2, like float
+  link carotenoid-ug-per-cm2, like float
+  link water-thickness-grams-per-cm2, like float
+  link thickness-millimeters, like float
+  link waxy-cuticle-weight, like float
+  link trichome-sheen-density, like float
+
+# Calibrated Ponderosa pine needle biophysical preset (high chlorophyll, waxy cuticle).
+task make-pine-needle-parameters
+  like leaf-needle-parameters
+
+  back
+    make leaf-needle-parameters
+      bind chlorophyll-ab-ug-per-cm2, 54.0
+      bind carotenoid-ug-per-cm2, 12.6
+      bind water-thickness-grams-per-cm2, 0.022
+      bind thickness-millimeters, 1.35
+      bind waxy-cuticle-weight, 0.58
+      bind trichome-sheen-density, 0.04
+
+# Calibrated deciduous oak broadleaf preset (moderate chlorophyll, strong backlit transmittance).
+task make-broadleaf-parameters
+  like leaf-needle-parameters
+
+  back
+    make leaf-needle-parameters
+      bind chlorophyll-ab-ug-per-cm2, 38.0
+      bind carotenoid-ug-per-cm2, 9.2
+      bind water-thickness-grams-per-cm2, 0.0115
+      bind thickness-millimeters, 0.24
+      bind waxy-cuticle-weight, 0.34
+      bind trichome-sheen-density, 0.16
+
+# Evaluate PROSPECT-inspired two-sided leaf/needle OpenPBR BSDF response with R + T <= 0.96.
+task evaluate-leaf-needle-material
+  take parameters, like leaf-needle-parameters
+  take state, like physical-surface-state
+  like openpbr-bsdf-response
+
+  firm chlorophyll
+    clamp-range
+      bind value, parameters.chlorophyll-ab-ug-per-cm2
+      bind minimum-value, 0.5
+      bind maximum-value, 100.0
+
+  firm carotenoid
+    clamp-range
+      bind value, parameters.carotenoid-ug-per-cm2
+      bind minimum-value, 0.2
+      bind maximum-value, 35.0
+
+  firm water
+    clamp-range
+      bind value, parameters.water-thickness-grams-per-cm2
+      bind minimum-value, 0.002
+      bind maximum-value, 0.06
+
+  firm thickness
+    clamp-range
+      bind value, parameters.thickness-millimeters
+      bind minimum-value, 0.08
+      bind maximum-value, 3.0
+
+  firm moisture, clamp-unit(state.moisture)
+  firm senescence, clamp-unit(state.weathering-age)
+  firm active-chlorophyll, multiply(chlorophyll, subtract(1.0, multiply(0.75, senescence)))
+
+  # Beer-Lambert pigment absorption: chlorophyll absorbs strongly in red (660 nm) and blue (450 nm).
+  firm red-transmittance, exponent(subtract(0.0, add(multiply(0.036, active-chlorophyll), multiply(0.006, carotenoid))))
+  firm green-transmittance, exponent(subtract(0.0, add(multiply(0.011, active-chlorophyll), multiply(0.012, carotenoid))))
+  firm blue-transmittance, exponent(subtract(0.0, add(multiply(0.044, active-chlorophyll), multiply(0.055, carotenoid))))
+
+  # Water and dry thickness attenuate overall internal scattering efficiency.
+  firm thickness-attenuation, exponent(subtract(0.0, add(multiply(0.45, thickness), multiply(8.0, water))))
+  firm wet-darkening, subtract(1.0, multiply(0.22, moisture))
+
+  firm raw-r, multiply(add(0.025, multiply(0.42, red-transmittance)), wet-darkening)
+  firm raw-g, multiply(add(0.04, multiply(0.48, green-transmittance)), wet-darkening)
+  firm raw-b, multiply(add(0.018, multiply(0.32, blue-transmittance)), wet-darkening)
+
+  # Thin broadleaves transmit more backlit green radiance than thick conifer needles.
+  firm raw-transmission, multiply(multiply(0.52, green-transmittance), thickness-attenuation)
+
+  # Enforce strict two-sided energy conservation: max(R) + T <= 0.96.
+  firm peak-reflectance
+    fork
+      case is-above(raw-g, raw-r)
+        raw-g
+      miss
+        raw-r
+
+  flex scale-factor, 1.0
+
+  case is-above(add(peak-reflectance, raw-transmission), 0.96)
+    save scale-factor, divide(0.96, add(peak-reflectance, raw-transmission))
+
+  firm base-r, clamp-unit(multiply(raw-r, scale-factor))
+  firm base-g, clamp-unit(multiply(raw-g, scale-factor))
+  firm base-b, clamp-unit(multiply(raw-b, scale-factor))
+  firm transmission-weight, clamp-unit(multiply(raw-transmission, scale-factor))
+
+  firm cuticle, clamp-unit(parameters.waxy-cuticle-weight)
+  firm trichome, clamp-unit(parameters.trichome-sheen-density)
+  firm final-roughness
+    clamp-range
+      bind value, subtract(state.roughness-base, multiply(0.32, add(multiply(0.5, cuticle), multiply(0.5, moisture))))
+      bind minimum-value, 0.12
+      bind maximum-value, 0.92
+
+  firm base-response
+    make openpbr-bsdf-response
+      bind base-r
+      bind base-g
+      bind base-b
+      bind roughness, final-roughness
+      bind metallic, 0.0
+      bind ior, 1.46
+      bind specular-weight, add(0.38, multiply(0.35, cuticle))
+      bind coat-weight, clamp-unit(add(multiply(0.48, cuticle), multiply(0.45, moisture)))
+      bind coat-roughness
+        clamp-range
+          bind value, subtract(0.26, multiply(0.16, moisture))
+          bind minimum-value, 0.05
+          bind maximum-value, 0.34
+      bind transmission-weight
+      bind subsurface-weight, clamp-unit(multiply(0.75, transmission-weight))
+      bind sheen-weight, clamp-unit(multiply(0.85, trichome))
+      bind anisotropy, 0.15
+      bind emission-r, 0.0
+      bind emission-g, 0.0
+      bind emission-b, 0.0
+
+  back
+    apply-snow-overlay
+      bind response, base-response
+      bind snow-coverage, state.snow-coverage

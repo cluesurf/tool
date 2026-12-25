@@ -1,0 +1,317 @@
+# Pure-Fate exact signed distance primitives (sphere, capsule, rounded box,
+# cone, torus), polynomial smooth CSG operators (smooth-min, smooth-max,
+# smooth-subtraction), and central-difference analytical normals for karst
+# caves, rock overhangs, and procedural erosion geology.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+form sdf-primitive
+  link kind, like text
+  link center, like vector-3
+  link endpoint, like vector-3
+  link dimensions, like vector-3
+  link radius, like float
+  link corner-radius, like float
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Exact signed distance from `query-point` to a sphere.
+task signed-distance-sphere
+  take query-point, like vector-3
+  take center, like vector-3
+  take radius, like float
+  like float
+
+  back subtract(query-point.subtract-vector(center).length(), radius)
+
+# Exact signed distance from `query-point` to a capsule segment `[start, finish]`.
+task signed-distance-capsule
+  take query-point, like vector-3
+  take start, like vector-3
+  take finish, like vector-3
+  take radius, like float
+  like float
+
+  firm point-to-start, query-point.subtract-vector(start)
+  firm segment-axis, finish.subtract-vector(start)
+  firm axis-length-squared, segment-axis.length-squared()
+
+  case is-maximum(axis-length-squared, 0.00000001)
+    back subtract(point-to-start.length(), radius)
+
+  firm projection
+    clamp-float
+      bind value, divide(point-to-start.dot(segment-axis), axis-length-squared)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm closest-offset, point-to-start.subtract-vector(segment-axis.scale(projection))
+
+  back subtract(closest-offset.length(), radius)
+
+# Exact signed distance from `query-point` to an axis-aligned rounded box.
+task signed-distance-rounded-box
+  take query-point, like vector-3
+  take center, like vector-3
+  take half-extents, like vector-3
+  take corner-radius, like float
+  like float
+
+  firm local, query-point.subtract-vector(center)
+  firm qx, subtract(absolute(local.x), half-extents.x)
+  firm qy, subtract(absolute(local.y), half-extents.y)
+  firm qz, subtract(absolute(local.z), half-extents.z)
+  firm outside-x, maximum-float(qx, 0.0)
+  firm outside-y, maximum-float(qy, 0.0)
+  firm outside-z, maximum-float(qz, 0.0)
+  firm outside-distance
+    square-root
+      add
+        add(multiply(outside-x, outside-x), multiply(outside-y, outside-y))
+        multiply(outside-z, outside-z)
+  firm inside-distance, minimum-float(maximum-float(qx, maximum-float(qy, qz)), 0.0)
+
+  back subtract(add(outside-distance, inside-distance), corner-radius)
+
+# Exact signed distance from `query-point` to an upright finite cone whose apex
+# sits at `center + (0, height, 0)` and circular base sits at `center.y` with
+# radius `base-radius`.
+task signed-distance-cone
+  take query-point, like vector-3
+  take center, like vector-3
+  take base-radius, like float
+  take height, like float
+  like float
+
+  firm local, query-point.subtract-vector(center)
+  firm radial, square-root(add(multiply(local.x, local.x), multiply(local.z, local.z)))
+  firm from-apex-y, subtract(local.y, height)
+  firm safe-height, maximum-float(height, 0.0001)
+  firm qx, radial
+  firm qy, from-apex-y
+  firm wx, base-radius
+  firm wy, subtract(0.0, safe-height)
+  firm w-len-sq, add(multiply(wx, wx), multiply(wy, wy))
+  firm side-t
+    clamp-float
+      bind value, divide(add(multiply(qx, wx), multiply(qy, wy)), w-len-sq)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm ax, subtract(qx, multiply(wx, side-t))
+  firm ay, subtract(qy, multiply(wy, side-t))
+  firm base-t
+    clamp-float
+      bind value, divide(qx, maximum-float(base-radius, 0.0001))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm bx, subtract(qx, multiply(base-radius, base-t))
+  firm by, subtract(qy, wy)
+  firm distance-squared
+    minimum-float
+      add(multiply(ax, ax), multiply(ay, ay))
+      add(multiply(bx, bx), multiply(by, by))
+  firm slant-cross, subtract(multiply(qx, wy), multiply(qy, wx))
+  firm inside-flag
+    maximum-float
+      multiply(subtract(0.0, 1.0), slant-cross)
+      multiply(subtract(qy, wy), subtract(0.0, 1.0))
+
+  fork
+    case is-below(inside-flag, 0.0)
+      back subtract(0.0, square-root(distance-squared))
+    miss
+      back square-root(distance-squared)
+
+# Exact signed distance from `query-point` to a torus lying in the XZ plane.
+task signed-distance-torus
+  take query-point, like vector-3
+  take center, like vector-3
+  take major-radius, like float
+  take minor-radius, like float
+  like float
+
+  firm local, query-point.subtract-vector(center)
+  firm radial-xz, square-root(add(multiply(local.x, local.x), multiply(local.z, local.z)))
+  firm tube-x, subtract(radial-xz, major-radius)
+  firm tube-y, local.y
+
+  back subtract(square-root(add(multiply(tube-x, tube-x), multiply(tube-y, tube-y))), minor-radius)
+
+# C1 polynomial smooth minimum CSG union (`smooth-radius > 0` blends seams).
+task smooth-minimum-polynomial
+  take distance-a, like float
+  take distance-b, like float
+  take smooth-radius, like float
+  like float
+
+  case is-maximum(smooth-radius, 0.000001)
+    back minimum-float(distance-a, distance-b)
+
+  firm overlap, maximum-float(subtract(smooth-radius, absolute(subtract(distance-a, distance-b))), 0.0)
+  firm normalized, divide(overlap, smooth-radius)
+  firm blend-offset, multiply(multiply(multiply(normalized, normalized), smooth-radius), 0.25)
+
+  back subtract(minimum-float(distance-a, distance-b), blend-offset)
+
+# C1 polynomial smooth maximum CSG intersection.
+task smooth-maximum-polynomial
+  take distance-a, like float
+  take distance-b, like float
+  take smooth-radius, like float
+  like float
+
+  back
+    subtract
+      0.0
+      smooth-minimum-polynomial
+        bind distance-a, subtract(0.0, distance-a)
+        bind distance-b, subtract(0.0, distance-b)
+        bind smooth-radius, smooth-radius
+
+# C1 polynomial smooth CSG subtraction (carves `carve-distance` out of
+# `base-distance` for karst tunnels and erosion cavities).
+task smooth-subtraction-polynomial
+  take base-distance, like float
+  take carve-distance, like float
+  take smooth-radius, like float
+  like float
+
+  back
+    smooth-maximum-polynomial
+      bind distance-a, base-distance
+      bind distance-b, subtract(0.0, carve-distance)
+      bind smooth-radius, smooth-radius
+
+# Dispatch evaluation of any `sdf-primitive` descriptor.
+task evaluate-sdf-primitive
+  take primitive, like sdf-primitive
+  take query-point, like vector-3
+  like float
+
+  case is-same(primitive.kind, 'sphere')
+    back
+      signed-distance-sphere
+        bind query-point, query-point
+        bind center, primitive.center
+        bind radius, primitive.radius
+
+  case is-same(primitive.kind, 'capsule')
+    back
+      signed-distance-capsule
+        bind query-point, query-point
+        bind start, primitive.center
+        bind finish, primitive.endpoint
+        bind radius, primitive.radius
+
+  case is-same(primitive.kind, 'rounded-box')
+    back
+      signed-distance-rounded-box
+        bind query-point, query-point
+        bind center, primitive.center
+        bind half-extents, primitive.dimensions
+        bind corner-radius, primitive.corner-radius
+
+  case is-same(primitive.kind, 'cone')
+    back
+      signed-distance-cone
+        bind query-point, query-point
+        bind center, primitive.center
+        bind base-radius, primitive.radius
+        bind height, primitive.dimensions.y
+
+  back
+    signed-distance-torus
+      bind query-point, query-point
+      bind center, primitive.center
+      bind major-radius, primitive.radius
+      bind minor-radius, primitive.corner-radius
+
+# Compute central-difference surface normal for any `sdf-primitive` at
+# `query-point` with step `epsilon`.
+task evaluate-sdf-normal
+  take primitive, like sdf-primitive
+  take query-point, like vector-3
+  take epsilon, like float
+  like vector-3
+
+  firm step, maximum-float(epsilon, 0.00001)
+  firm dx-plus
+    evaluate-sdf-primitive
+      bind primitive, primitive
+      bind query-point
+        make-vector-3
+          bind x, add(query-point.x, step)
+          bind y, query-point.y
+          bind z, query-point.z
+  firm dx-minus
+    evaluate-sdf-primitive
+      bind primitive, primitive
+      bind query-point
+        make-vector-3
+          bind x, subtract(query-point.x, step)
+          bind y, query-point.y
+          bind z, query-point.z
+  firm dy-plus
+    evaluate-sdf-primitive
+      bind primitive, primitive
+      bind query-point
+        make-vector-3
+          bind x, query-point.x
+          bind y, add(query-point.y, step)
+          bind z, query-point.z
+  firm dy-minus
+    evaluate-sdf-primitive
+      bind primitive, primitive
+      bind query-point
+        make-vector-3
+          bind x, query-point.x
+          bind y, subtract(query-point.y, step)
+          bind z, query-point.z
+  firm dz-plus
+    evaluate-sdf-primitive
+      bind primitive, primitive
+      bind query-point
+        make-vector-3
+          bind x, query-point.x
+          bind y, query-point.y
+          bind z, add(query-point.z, step)
+  firm dz-minus
+    evaluate-sdf-primitive
+      bind primitive, primitive
+      bind query-point
+        make-vector-3
+          bind x, query-point.x
+          bind y, query-point.y
+          bind z, subtract(query-point.z, step)
+  firm gradient
+    make-vector-3
+      bind x, subtract(dx-plus, dx-minus)
+      bind y, subtract(dy-plus, dy-minus)
+      bind z, subtract(dz-plus, dz-minus)
+
+  back gradient.normalize()

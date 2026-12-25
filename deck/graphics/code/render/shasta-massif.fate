@@ -1,0 +1,519 @@
+# Pure-Fate USGS 3DEP Mount Shasta stratovolcano DEM header parsing,
+# radial-skirt-tapered massif elevation evaluation with alpine micro-ridge
+# detail, central-difference surface normals, and strided massif mesh builder
+# for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# Parsed DEM grid dimensions and normalized elevation range in [0.0, 1.0].
+form dem-header
+  link width, like number
+  link height, like number
+  link minimum-elevation, like float
+  link maximum-elevation, like float
+
+# Unit surface normal at one Mount Shasta DEM grid vertex.
+form massif-normal
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+
+# Flat mesh buffers produced for the Mount Shasta massif backdrop.
+form massif-mesh
+  link positions, like list, like float
+  link normals, like list, like float
+  link uvs, like list, like float
+  link indices, like list, like number
+
+task minimum-massif-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-massif-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-massif-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-massif-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task smoothstep-massif, mark private
+  take edge-start, like float
+  take edge-end, like float
+  take value, like float
+  like float
+
+  firm span, subtract(edge-end, edge-start)
+
+  case is-maximum(absolute(span), 0.0000001)
+    case is-below(value, edge-start)
+      back 0.0
+
+    back 1.0
+
+  firm unit
+    clamp-float
+      bind value, divide(subtract(value, edge-start), span)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back multiply(multiply(unit, unit), subtract(3.0, multiply(2.0, unit)))
+
+task hash-massif-2d, mark private
+  take coordinate-x, like float
+  take coordinate-y, like float
+  like float
+
+  firm phase, add(multiply(coordinate-x, 127.1), multiply(coordinate-y, 311.7))
+  firm raw, multiply(sine(phase), 43758.5453)
+  firm fractional, subtract(raw, round-down(raw))
+
+  back absolute(fractional)
+
+task value-noise-massif, mark private
+  take coordinate-x, like float
+  take coordinate-y, like float
+  like float
+
+  firm integer-x, round-down(coordinate-x)
+  firm integer-y, round-down(coordinate-y)
+  firm fraction-x, subtract(coordinate-x, integer-x)
+  firm fraction-y, subtract(coordinate-y, integer-y)
+  firm blend-x, multiply(multiply(fraction-x, fraction-x), subtract(3.0, multiply(2.0, fraction-x)))
+  firm blend-y, multiply(multiply(fraction-y, fraction-y), subtract(3.0, multiply(2.0, fraction-y)))
+
+  firm corner-00, hash-massif-2d(integer-x, integer-y)
+  firm corner-10, hash-massif-2d(add(integer-x, 1.0), integer-y)
+  firm corner-01, hash-massif-2d(integer-x, add(integer-y, 1.0))
+  firm corner-11, hash-massif-2d(add(integer-x, 1.0), add(integer-y, 1.0))
+
+  firm bottom-row, add(corner-00, multiply(subtract(corner-10, corner-00), blend-x))
+  firm top-row, add(corner-01, multiply(subtract(corner-11, corner-01), blend-x))
+
+  back add(bottom-row, multiply(subtract(top-row, bottom-row), blend-y))
+
+task fractal-ridge-noise, mark private
+  take coordinate-x, like float
+  take coordinate-y, like float
+  like float
+
+  firm octave-0, multiply(value-noise-massif(coordinate-x, coordinate-y), 0.52)
+  firm octave-1
+    multiply
+      value-noise-massif
+        add(multiply(coordinate-x, 2.13), 7.1)
+        subtract(multiply(coordinate-y, 2.13), 3.7)
+      0.28
+  firm octave-2
+    multiply
+      value-noise-massif
+        subtract(multiply(coordinate-x, 4.71), 2.4)
+        add(multiply(coordinate-y, 4.71), 9.2)
+      0.14
+  firm octave-3
+    multiply
+      value-noise-massif
+        add(multiply(coordinate-x, 9.83), 1.9)
+        add(multiply(coordinate-y, 9.83), 4.3)
+      0.06
+
+  back add(add(octave-0, octave-1), add(octave-2, octave-3))
+
+task decode-little-endian-uint32, mark private
+  take bytes, like list, like number
+  take offset, like number
+  like number
+
+  firm byte-0, bytes.get(offset)
+  firm byte-1, bytes.get(add(offset, 1))
+  firm byte-2, bytes.get(add(offset, 2))
+  firm byte-3, bytes.get(add(offset, 3))
+
+  back
+    add
+      add(byte-0, multiply(byte-1, 256))
+      add(multiply(byte-2, 65536), multiply(byte-3, 16777216))
+
+# Parse a DEM binary buffer. Supports both explicit `DEM1` magic-headed buffers
+# (`['D','E','M','1', width_u32_le, height_u32_le, samples_u16_le...]`) and raw
+# square little-endian 16-bit elevation grids matching USGS Shasta DEM files.
+task parse-dem-header
+  take bytes, like list, like number
+  like dem-header
+
+  case is-below(bytes.length, 2)
+    back
+      make dem-header
+        bind width, 0
+        bind height, 0
+        bind minimum-elevation, 0.0
+        bind maximum-elevation, 0.0
+
+  flex grid-width, 0
+  flex grid-height, 0
+  flex sample-start-byte, 0
+
+  firm has-magic
+    and
+      is-minimum(bytes.length, 12)
+      is-same(bytes.get(0), 68)
+      is-same(bytes.get(1), 69)
+      is-same(bytes.get(2), 77)
+      is-same(bytes.get(3), 49)
+
+  fork
+    case has-magic
+      save grid-width, decode-little-endian-uint32(bytes, 4)
+      save grid-height, decode-little-endian-uint32(bytes, 8)
+      save sample-start-byte, 12
+    miss
+      firm total-samples, divide(bytes.length, 2)
+      firm side, to-number(round-down(square-root(to-decimal(total-samples))))
+
+      save grid-width, side
+      save grid-height, side
+      save sample-start-byte, 0
+
+  firm expected-samples, multiply(grid-width, grid-height)
+  firm available-samples, divide(subtract(bytes.length, sample-start-byte), 2)
+  firm scan-count, minimum-massif-number(expected-samples, available-samples)
+
+  case is-maximum(scan-count, 0)
+    back
+      make dem-header
+        bind width, grid-width
+        bind height, grid-height
+        bind minimum-elevation, 0.0
+        bind maximum-elevation, 0.0
+
+  flex minimum-elevation, 1.0
+  flex maximum-elevation, 0.0
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, scan-count)
+    firm byte-offset, add(sample-start-byte, multiply(sample-index, 2))
+    firm low-byte, bytes.get(byte-offset)
+    firm high-byte, bytes.get(add(byte-offset, 1))
+    firm raw-value, add(low-byte, multiply(high-byte, 256))
+    firm normalized, divide(to-decimal(raw-value), 65535.0)
+
+    save minimum-elevation, minimum-massif-float(minimum-elevation, normalized)
+    save maximum-elevation, maximum-massif-float(maximum-elevation, normalized)
+    save sample-index, add(sample-index, 1)
+
+  back
+    make dem-header
+      bind width, grid-width
+      bind height, grid-height
+      bind minimum-elevation, minimum-elevation
+      bind maximum-elevation, maximum-elevation
+
+# Evaluate the edge-tapered Mount Shasta elevation at grid coordinates
+# `(grid-x, grid-z)`, matching the radial skirt taper and alpine ridge detail.
+task evaluate-massif-elevation
+  take grid, like list, like float
+  take width, like number
+  take height, like number
+  take grid-x, like number
+  take grid-z, like number
+  take base-y, like float
+  take peak-relief, like float
+  like float
+
+  case or(is-below(width, 2), is-below(height, 2))
+    back base-y
+
+  firm clamped-x, maximum-massif-number(0, minimum-massif-number(grid-x, subtract(width, 1)))
+  firm clamped-z, maximum-massif-number(0, minimum-massif-number(grid-z, subtract(height, 1)))
+  firm sample-offset, add(multiply(clamped-z, width), clamped-x)
+
+  case is-minimum(sample-offset, grid.length)
+    back base-y
+
+  firm coordinate-u, divide(to-decimal(clamped-x), to-decimal(subtract(width, 1)))
+  firm coordinate-v, divide(to-decimal(clamped-z), to-decimal(subtract(height, 1)))
+  firm normalized-height, grid.get(sample-offset)
+
+  firm delta-x, multiply(subtract(coordinate-u, 0.5), 2.0)
+  firm delta-z, multiply(subtract(coordinate-v, 0.5), 2.0)
+  firm radial, square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+  firm skirt
+    subtract
+      1.0
+      smoothstep-massif
+        bind edge-start, 0.78
+        bind edge-end, 1.0
+        bind value, radial
+
+  firm ridge-noise
+    fractal-ridge-noise(multiply(coordinate-u, 26.0), multiply(coordinate-v, 26.0))
+  firm ridge-mask
+    smoothstep-massif
+      bind edge-start, 0.15
+      bind edge-end, 0.5
+      bind value, normalized-height
+  firm ridge-detail
+    multiply
+      multiply(subtract(ridge-noise, 0.5), 7.5)
+      ridge-mask
+
+  back
+    add
+      base-y
+      multiply(add(multiply(normalized-height, peak-relief), ridge-detail), skirt)
+
+# Compute the unit surface normal at DEM grid coordinate `(grid-x, grid-z)` via
+# clamped central differences over world span `(span-x, span-z)`.
+task build-massif-normal
+  take grid, like list, like float
+  take width, like number
+  take height, like number
+  take grid-x, like number
+  take grid-z, like number
+  take base-y, like float
+  take peak-relief, like float
+  take span-x, like float
+  take span-z, like float
+  like massif-normal
+
+  case or(is-below(width, 2), is-below(height, 2))
+    back
+      make massif-normal
+        bind normal-x, 0.0
+        bind normal-y, 1.0
+        bind normal-z, 0.0
+
+  firm cell-x, divide(span-x, to-decimal(subtract(width, 1)))
+  firm cell-z, divide(span-z, to-decimal(subtract(height, 1)))
+  firm x-minus, maximum-massif-number(0, subtract(grid-x, 1))
+  firm x-plus, minimum-massif-number(add(grid-x, 1), subtract(width, 1))
+  firm z-minus, maximum-massif-number(0, subtract(grid-z, 1))
+  firm z-plus, minimum-massif-number(add(grid-z, 1), subtract(height, 1))
+
+  firm height-x-plus
+    evaluate-massif-elevation
+      bind grid, grid
+      bind width, width
+      bind height, height
+      bind grid-x, x-plus
+      bind grid-z, grid-z
+      bind base-y, base-y
+      bind peak-relief, peak-relief
+  firm height-x-minus
+    evaluate-massif-elevation
+      bind grid, grid
+      bind width, width
+      bind height, height
+      bind grid-x, x-minus
+      bind grid-z, grid-z
+      bind base-y, base-y
+      bind peak-relief, peak-relief
+  firm height-z-plus
+    evaluate-massif-elevation
+      bind grid, grid
+      bind width, width
+      bind height, height
+      bind grid-x, grid-x
+      bind grid-z, z-plus
+      bind base-y, base-y
+      bind peak-relief, peak-relief
+  firm height-z-minus
+    evaluate-massif-elevation
+      bind grid, grid
+      bind width, width
+      bind height, height
+      bind grid-x, grid-x
+      bind grid-z, z-minus
+      bind base-y, base-y
+      bind peak-relief, peak-relief
+
+  firm delta-cells-x, to-decimal(maximum-massif-number(subtract(x-plus, x-minus), 1))
+  firm delta-cells-z, to-decimal(maximum-massif-number(subtract(z-plus, z-minus), 1))
+  firm slope-x, divide(subtract(height-x-plus, height-x-minus), multiply(delta-cells-x, cell-x))
+  firm slope-z, divide(subtract(height-z-plus, height-z-minus), multiply(delta-cells-z, cell-z))
+
+  firm raw-x, subtract(0.0, slope-x)
+  firm raw-z, subtract(0.0, slope-z)
+  firm length
+    square-root(add(add(multiply(raw-x, raw-x), 1.0), multiply(raw-z, raw-z)))
+  firm inverse-length, divide(1.0, maximum-massif-float(length, 0.000001))
+
+  back
+    make massif-normal
+      bind normal-x, multiply(raw-x, inverse-length)
+      bind normal-y, inverse-length
+      bind normal-z, multiply(raw-z, inverse-length)
+
+# Build a strided Mount Shasta massif mesh from a normalized DEM grid.
+task build-massif-mesh
+  take grid, like list, like float
+  take width, like number
+  take height, like number
+  take step, like number
+  take center-x, like float
+  take center-z, like float
+  take span-x, like float
+  take span-z, like float
+  take base-y, like float
+  take peak-relief, like float
+  like massif-mesh
+
+  flex positions, like list, like float
+    make list
+  flex normals, like list, like float
+    make list
+  flex uvs, like list, like float
+    make list
+  flex indices, like list, like number
+    make list
+
+  case or(is-below(width, 2), is-below(height, 2))
+    back
+      make massif-mesh
+        bind positions, positions
+        bind normals, normals
+        bind uvs, uvs
+        bind indices, indices
+
+  firm safe-step, maximum-massif-number(step, 1)
+  flex sample-xs, like list, like number
+    make list
+  flex sample-zs, like list, like number
+    make list
+
+  flex cursor-x, 0
+
+  walk case, is-below(cursor-x, width)
+    sample-xs.push(cursor-x)
+    save cursor-x, add(cursor-x, safe-step)
+
+  case is-different(sample-xs.get(subtract(sample-xs.length, 1)), subtract(width, 1))
+    sample-xs.push(subtract(width, 1))
+
+  flex cursor-z, 0
+
+  walk case, is-below(cursor-z, height)
+    sample-zs.push(cursor-z)
+    save cursor-z, add(cursor-z, safe-step)
+
+  case is-different(sample-zs.get(subtract(sample-zs.length, 1)), subtract(height, 1))
+    sample-zs.push(subtract(height, 1))
+
+  firm column-count, sample-xs.length
+  firm row-count, sample-zs.length
+  firm width-denominator, to-decimal(subtract(width, 1))
+  firm height-denominator, to-decimal(subtract(height, 1))
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, row-count)
+    firm grid-z, sample-zs.get(row-index)
+    firm coordinate-v, divide(to-decimal(grid-z), height-denominator)
+    firm world-z, add(center-z, multiply(subtract(coordinate-v, 0.5), span-z))
+    flex column-index, 0
+
+    walk case, is-below(column-index, column-count)
+      firm grid-x, sample-xs.get(column-index)
+      firm coordinate-u, divide(to-decimal(grid-x), width-denominator)
+      firm world-x, add(center-x, multiply(subtract(coordinate-u, 0.5), span-x))
+      firm world-y
+        evaluate-massif-elevation
+          bind grid, grid
+          bind width, width
+          bind height, height
+          bind grid-x, grid-x
+          bind grid-z, grid-z
+          bind base-y, base-y
+          bind peak-relief, peak-relief
+      firm vertex-normal
+        build-massif-normal
+          bind grid, grid
+          bind width, width
+          bind height, height
+          bind grid-x, grid-x
+          bind grid-z, grid-z
+          bind base-y, base-y
+          bind peak-relief, peak-relief
+          bind span-x, span-x
+          bind span-z, span-z
+
+      positions.push(world-x)
+      positions.push(world-y)
+      positions.push(world-z)
+      normals.push(vertex-normal.normal-x)
+      normals.push(vertex-normal.normal-y)
+      normals.push(vertex-normal.normal-z)
+      uvs.push(coordinate-u)
+      uvs.push(coordinate-v)
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  flex quad-z, 0
+
+  walk case, is-below(quad-z, subtract(row-count, 1))
+    flex quad-x, 0
+
+    walk case, is-below(quad-x, subtract(column-count, 1))
+      firm index-0, add(multiply(quad-z, column-count), quad-x)
+      firm index-1, add(index-0, 1)
+      firm index-2, add(index-0, column-count)
+      firm index-3, add(index-2, 1)
+
+      indices.push(index-0)
+      indices.push(index-2)
+      indices.push(index-1)
+      indices.push(index-1)
+      indices.push(index-2)
+      indices.push(index-3)
+      save quad-x, add(quad-x, 1)
+
+    save quad-z, add(quad-z, 1)
+
+  back
+    make massif-mesh
+      bind positions, positions
+      bind normals, normals
+      bind uvs, uvs
+      bind indices, indices

@@ -1,0 +1,244 @@
+# Pure-Fate bilinear heightfield elevation and gradient sampler with per-cell
+# bitmask cutout regions for 3D caves, lava tubes, and rock overhangs.
+mark stable
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+form heightfield-grid
+  link width, like number
+  link height, like number
+  link cell-size, like float
+  link origin-x, like float
+  link origin-z, like float
+  link elevations, like list, like float
+  link cutout-mask, like list, like number
+
+form heightfield-sample
+  link elevation, like float
+  link gradient-x, like float
+  link gradient-z, like float
+  link normal, like vector-3
+  link is-cutout, like boolean
+
+task power-of-two, mark private
+  take bit-position, like number
+  like number
+
+  flex result, 1
+  flex step, 0
+
+  walk case, is-below(step, bit-position)
+    save result, multiply(result, 2)
+    save step, add(step, 1)
+
+  back result
+
+task clamp-grid-index, mark private
+  take index-value, like number
+  take upper-limit, like number
+  like number
+
+  case is-below(index-value, 0)
+    back 0
+
+  case is-above(index-value, upper-limit)
+    back upper-limit
+
+  back index-value
+
+# Allocate a zeroed cutout bitmask (30 cells per word for strict cross-backend
+# signed-32-bit safety) for a `width x height` heightfield.
+task make-empty-cutout-mask
+  take width, like number
+  take height, like number
+  like list, like number
+
+  firm total-cells, multiply(width, height)
+  firm word-count, add(divide(total-cells, 30), 1)
+  flex mask, like list, like number
+    make list
+  flex word-index, 0
+
+  walk case, is-below(word-index, word-count)
+    mask.push(0)
+    save word-index, add(word-index, 1)
+
+  back mask
+
+# Query whether cell `(cell-x, cell-z)` is marked as a 3D cutout opening.
+task is-heightfield-cell-cutout
+  take grid, like heightfield-grid
+  take cell-x, like number
+  take cell-z, like number
+  like boolean
+
+  case
+    or
+      is-below(cell-x, 0)
+      is-below(cell-z, 0)
+      is-minimum(cell-x, grid.width)
+      is-minimum(cell-z, grid.height)
+    back false
+
+  firm flat-cell, add(multiply(cell-z, grid.width), cell-x)
+  firm word-index, divide(flat-cell, 30)
+
+  case is-minimum(word-index, grid.cutout-mask.length)
+    back false
+
+  firm bit-index, subtract(flat-cell, multiply(word-index, 30))
+  firm word-value, grid.cutout-mask.get(word-index)
+  firm bit-value, power-of-two(bit-index)
+  firm shifted, divide(word-value, bit-value)
+  firm parity, subtract(shifted, multiply(divide(shifted, 2), 2))
+
+  back is-same(parity, 1)
+
+# Mark cell `(cell-x, cell-z)` as a cutout region (for cave portals, lava
+# tubes, or undercut rock overhangs) in `cutout-mask`.
+task set-heightfield-cell-cutout
+  take grid, like heightfield-grid
+  take cell-x, like number
+  take cell-z, like number
+  like boolean
+
+  case
+    or
+      is-below(cell-x, 0)
+      is-below(cell-z, 0)
+      is-minimum(cell-x, grid.width)
+      is-minimum(cell-z, grid.height)
+    back false
+
+  firm already-cut
+    is-heightfield-cell-cutout
+      bind grid, grid
+      bind cell-x, cell-x
+      bind cell-z, cell-z
+
+  case already-cut
+    back true
+
+  firm flat-cell, add(multiply(cell-z, grid.width), cell-x)
+  firm word-index, divide(flat-cell, 30)
+
+  case is-minimum(word-index, grid.cutout-mask.length)
+    back false
+
+  firm bit-index, subtract(flat-cell, multiply(word-index, 30))
+  firm bit-value, power-of-two(bit-index)
+  firm current-word, grid.cutout-mask.get(word-index)
+
+  grid.cutout-mask.set(word-index, add(current-word, bit-value))
+  back true
+
+# Sample bilinear heightfield elevation, exact bilinear gradient `(dh/dx, dh/dz)`,
+# unit surface normal, and bitmask cutout status at world coordinates
+# `(world-x, world-z)`.
+task sample-heightfield-with-cutout
+  take grid, like heightfield-grid
+  take world-x, like float
+  take world-z, like float
+  like heightfield-sample
+
+  case
+    or
+      is-below(grid.width, 2)
+      is-below(grid.height, 2)
+      is-maximum(grid.cell-size, 0.00001)
+    back
+      make heightfield-sample
+        bind elevation, 0.0
+        bind gradient-x, 0.0
+        bind gradient-z, 0.0
+        bind normal
+          make-vector-3
+            bind x, 0.0
+            bind y, 1.0
+            bind z, 0.0
+        bind is-cutout, false
+
+  firm maximum-x-coordinate, to-decimal(subtract(grid.width, 1))
+  firm maximum-z-coordinate, to-decimal(subtract(grid.height, 1))
+  firm local-x
+    clamp-float
+      bind value, divide(subtract(world-x, grid.origin-x), grid.cell-size)
+      bind minimum-value, 0.0
+      bind maximum-value, maximum-x-coordinate
+  firm local-z
+    clamp-float
+      bind value, divide(subtract(world-z, grid.origin-z), grid.cell-size)
+      bind minimum-value, 0.0
+      bind maximum-value, maximum-z-coordinate
+  firm x0
+    clamp-grid-index
+      bind index-value, to-number(round-down(local-x))
+      bind upper-limit, subtract(grid.width, 2)
+  firm z0
+    clamp-grid-index
+      bind index-value, to-number(round-down(local-z))
+      bind upper-limit, subtract(grid.height, 2)
+  firm x1, add(x0, 1)
+  firm z1, add(z0, 1)
+  firm fraction-x
+    clamp-float
+      bind value, subtract(local-x, to-decimal(x0))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm fraction-z
+    clamp-float
+      bind value, subtract(local-z, to-decimal(z0))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm h00, grid.elevations.get(add(multiply(z0, grid.width), x0))
+  firm h10, grid.elevations.get(add(multiply(z0, grid.width), x1))
+  firm h01, grid.elevations.get(add(multiply(z1, grid.width), x0))
+  firm h11, grid.elevations.get(add(multiply(z1, grid.width), x1))
+  firm one-minus-x, subtract(1.0, fraction-x)
+  firm one-minus-z, subtract(1.0, fraction-z)
+  firm elevation
+    add
+      multiply(one-minus-z, add(multiply(one-minus-x, h00), multiply(fraction-x, h10)))
+      multiply(fraction-z, add(multiply(one-minus-x, h01), multiply(fraction-x, h11)))
+  firm inverse-cell, divide(1.0, grid.cell-size)
+  firm gradient-x
+    multiply
+      add
+        multiply(one-minus-z, subtract(h10, h00))
+        multiply(fraction-z, subtract(h11, h01))
+      inverse-cell
+  firm gradient-z
+    multiply
+      add
+        multiply(one-minus-x, subtract(h01, h00))
+        multiply(fraction-x, subtract(h11, h10))
+      inverse-cell
+  firm raw-normal
+    make-vector-3
+      bind x, subtract(0.0, gradient-x)
+      bind y, 1.0
+      bind z, subtract(0.0, gradient-z)
+  firm cutout-flag
+    is-heightfield-cell-cutout
+      bind grid, grid
+      bind cell-x, x0
+      bind cell-z, z0
+
+  back
+    make heightfield-sample
+      bind elevation, elevation
+      bind gradient-x, gradient-x
+      bind gradient-z, gradient-z
+      bind normal, raw-normal.normalize()
+      bind is-cutout, cutout-flag

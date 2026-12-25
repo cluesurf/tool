@@ -1,43 +1,106 @@
 # Single-entry pure-Fate export facade for the unified world engine.
 # Compiling this module with `fate build --emit rust` emits all asset path
-# resolution, shot planning, campfire area-light synthesis, texture resampling
-# and channel packing, star-preserving HDR denoising, and 12-bin SAH BVH
-# construction into one clean Rust file callable from the thin GPU driver.
+# resolution, shot planning, cinema video trajectory planning, campfire
+# area-light synthesis, texture resampling and channel packing, star-preserving
+# HDR denoising, 12-bin SAH BVH construction, and GPU-ready frustum/shadow
+# culling and LOD decimation into one clean Rust file callable from the thin
+# GPU driver.
 mark stable
 
 load @fate/base/list
   find list
 
 bear @tool/graphics/engine/asset-resolver
+bear @tool/graphics/engine/cinema-planner
 bear @tool/graphics/engine/shot-planner
 bear @tool/graphics/render/hdr-denoise
 bear @tool/graphics/render/texture-pack
 bear @tool/graphics/render/world-bvh
+bear @tool/graphics/render/world-culling
 bear @tool/graphics/render/world-lights
 
 load @tool/graphics/engine/asset-resolver
   find build-asset-path-candidates
+
+load @tool/graphics/engine/cinema-planner
+  find build-cinema-video-frames
+  find cinema-frame-spec
 
 load @tool/graphics/engine/shot-planner
   find build-audit-timeline-shots
   find build-pathtrace-shots
   find world-shot-spec
 
+load @tool/graphics/lab/lab-registry
+  find build-lab-scene-by-name
+  find list-lab-scene-names
+
+load @tool/graphics/lab/lab-types
+  find lab-scene
+
+load @tool/graphics/render/camera-math
+  find build-look-at-matrix-rh
+  find build-perspective-matrix-webgpu
+  find build-texel-snapped-shadow-matrix
+
 load @tool/graphics/render/hdr-denoise
   find denoise-hdr-buffer
+
+load @tool/graphics/render/ibl-prefilter
+  find extract-dominant-sky-direction
+  find sky-light-summary
+
+load @tool/graphics/render/mesh-tangents
+  find compute-mesh-tangents
+
+load @tool/graphics/render/pipeline-governor
+  find frame-governor-state
+  find make-frame-governor
+  find record-frame-sample
+
+load @tool/graphics/render/scene-protocol
+  find dirty-pixel-rect
+  find project-world-aabb-to-dirty-rect
+
+load @tool/graphics/render/shasta-massif
+  find build-massif-mesh
+  find massif-mesh
 
 load @tool/graphics/render/texture-pack
   find pack-normal-metallic-roughness-tile
   find pack-normal-roughness-tile
   find resample-rgba-tile
 
+load @tool/graphics/render/visual-metrics
+  find compute-image-rms-psnr
+  find compute-temporal-flicker-metric
+  find image-error-metrics
+
 load @tool/graphics/render/world-bvh
   find build-sah-world-bvh
   find world-bvh-result
 
+load @tool/graphics/render/world-bvh-oracle
+  find intersect-ray-aabb-distance
+  find intersect-ray-sphere-analytic
+  find intersect-ray-tapered-curve
+  find intersect-ray-triangle-mt
+  find triangle-hit
+
+load @tool/graphics/render/world-culling
+  find build-lod-triangle-indices
+  find cull-shadow-cascade-instances
+  find cull-world-instances
+  find extract-frustum-planes
+
 load @tool/graphics/render/world-lights
   find build-campfire-area-lights
   find campfire-area-emitter
+
+load @tool/graphics/render/world-terrain
+  find shasta-creek-center-x
+  find synthesize-creek-ripple-normal-tile
+  find woodland-terrain-height
 
 # Resolve ordered portable candidate paths for one manifest asset path.
 task resolve-world-asset-candidates
@@ -164,3 +227,456 @@ task build-world-sah-bvh
       bind max-x, max-x
       bind max-y, max-y
       bind max-z, max-z
+
+# Extract 6 normalized WebGPU clip-space frustum planes from a column-major 4x4 matrix.
+task extract-world-frustum-planes
+  take view-projection-columns, like list, like float
+  like list, like float
+
+  back extract-frustum-planes(view-projection-columns)
+
+# Frustum-cull world instances and assign LOD 0, 1, 2, or -1 (culled).
+task cull-world-scene-instances
+  take view-projection-columns, like list, like float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take tan-half-fov, like float
+  take viewport-height, like float
+  take center-x, like list, like float
+  take center-y, like list, like float
+  take center-z, like list, like float
+  take radius, like list, like float
+  take lod1-distance, like float
+  take lod2-distance, like float
+  take minimum-pixels, like float
+  like list, like number
+
+  back
+    cull-world-instances
+      bind view-projection-columns, view-projection-columns
+      bind camera-x, camera-x
+      bind camera-y, camera-y
+      bind camera-z, camera-z
+      bind tan-half-fov, tan-half-fov
+      bind viewport-height, viewport-height
+      bind center-x, center-x
+      bind center-y, center-y
+      bind center-z, center-z
+      bind radius, radius
+      bind lod1-distance, lod1-distance
+      bind lod2-distance, lod2-distance
+      bind minimum-pixels, minimum-pixels
+
+# Cull shadow-casting instances against an orthographic light cascade frustum.
+task cull-world-shadow-instances
+  take light-vp-columns, like list, like float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take maximum-distance, like float
+  take minimum-radius, like float
+  take center-x, like list, like float
+  take center-y, like list, like float
+  take center-z, like list, like float
+  take radius, like list, like float
+  like list, like number
+
+  back
+    cull-shadow-cascade-instances
+      bind light-vp-columns, light-vp-columns
+      bind camera-x, camera-x
+      bind camera-y, camera-y
+      bind camera-z, camera-z
+      bind maximum-distance, maximum-distance
+      bind minimum-radius, minimum-radius
+      bind center-x, center-x
+      bind center-y, center-y
+      bind center-z, center-z
+      bind radius, radius
+
+# Build a deterministic triangle-preserving LOD index subset via Bresenham selection.
+task decimate-world-lod-indices
+  take source-indices, like list, like number
+  take keep-numerator, like number
+  take keep-denominator, like number
+  like list, like number
+
+  back
+    build-lod-triangle-indices
+      bind source-indices, source-indices
+      bind keep-numerator, keep-numerator
+      bind keep-denominator, keep-denominator
+
+# Plan smooth Catmull-Rom cinema trajectory frames over the Mount Shasta clearing.
+task plan-cinema-video-frames
+  take frame-count, like number
+  take frames-per-second, like float
+  like list, like cinema-frame-spec
+
+  back
+    build-cinema-video-frames
+      bind frame-count, frame-count
+      bind frames-per-second, frames-per-second
+
+# Evaluate Mount Shasta creek centerline X at Z.
+task evaluate-shasta-creek-center
+  take coordinate-z, like float
+  like float
+
+  back shasta-creek-center-x(coordinate-z)
+
+# Evaluate Mount Shasta woodland terrain height at (X, Z).
+task evaluate-woodland-height
+  take coordinate-x, like float
+  take coordinate-z, like float
+  like float
+
+  back woodland-terrain-height(coordinate-x, coordinate-z)
+
+# Synthesize seamless creek micro-ripple RGBA8 normal tile.
+task generate-creek-ripple-tile
+  take tile-size, like number
+  like list, like number
+
+  back synthesize-creek-ripple-normal-tile(tile-size)
+
+# Build a texel-snapped directional shadow cascade projection matrix.
+task compute-snapped-shadow-matrix
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take sun-x, like float
+  take sun-y, like float
+  take sun-z, like float
+  take half-extent, like float
+  take shadow-map-size, like number
+  like list, like float
+
+  back
+    build-texel-snapped-shadow-matrix
+      bind center-x, center-x
+      bind center-y, center-y
+      bind center-z, center-z
+      bind sun-x, sun-x
+      bind sun-y, sun-y
+      bind sun-z, sun-z
+      bind half-extent, half-extent
+      bind shadow-map-size, shadow-map-size
+
+# Create a fresh real-time frame-budget governor.
+task create-world-frame-governor
+  take target-frame-milliseconds, like float
+  like frame-governor-state
+
+  back make-frame-governor(target-frame-milliseconds)
+
+# Step the real-time frame-budget governor with one measured frame duration.
+task step-world-frame-governor
+  take state, like frame-governor-state
+  take frame-milliseconds, like float
+  like frame-governor-state
+
+  back record-frame-sample(state, frame-milliseconds)
+
+# Project a 3D world AABB into a padded screen-space dirty pixel rectangle.
+task project-world-dirty-rect
+  take view-projection-columns, like list, like float
+  take minimum-x, like float
+  take minimum-y, like float
+  take minimum-z, like float
+  take maximum-x, like float
+  take maximum-y, like float
+  take maximum-z, like float
+  take screen-width, like number
+  take screen-height, like number
+  take pad-pixels, like number
+  like dirty-pixel-rect
+
+  back
+    project-world-aabb-to-dirty-rect
+      bind view-projection-columns, view-projection-columns
+      bind minimum-x, minimum-x
+      bind minimum-y, minimum-y
+      bind minimum-z, minimum-z
+      bind maximum-x, maximum-x
+      bind maximum-y, maximum-y
+      bind maximum-z, maximum-z
+      bind screen-width, screen-width
+      bind screen-height, screen-height
+      bind pad-pixels, pad-pixels
+
+# List all 20 canonical pure-Fate Visual Laboratory scene names.
+task list-visual-lab-scenes
+  like list, like text
+
+  back list-lab-scene-names()
+
+# Build any of the 20 pure-Fate Visual Laboratory scenes by canonical name.
+task build-visual-lab-scene
+  take scene-name, like text
+  like lab-scene
+
+  back build-lab-scene-by-name(scene-name)
+
+# Compute RMS error, PSNR (dB), max error, and NaN count between two RGB buffers.
+task evaluate-image-rms-psnr
+  take reference-rgb, like list, like float
+  take candidate-rgb, like list, like float
+  like image-error-metrics
+
+  back compute-image-rms-psnr(reference-rgb, candidate-rgb)
+
+# Compute normalized second-order temporal flicker across three consecutive frames.
+task evaluate-temporal-flicker
+  take previous-rgb, like list, like float
+  take current-rgb, like list, like float
+  take next-rgb, like list, like float
+  like float
+
+  back
+    compute-temporal-flicker-metric
+      bind previous-rgb, previous-rgb
+      bind current-rgb, current-rgb
+      bind next-rgb, next-rgb
+
+# Build the Mount Shasta massif backdrop mesh from a normalized DEM grid.
+task build-shasta-massif-mesh
+  take grid, like list, like float
+  take width, like number
+  take height, like number
+  take step, like number
+  take center-x, like float
+  take center-z, like float
+  take span-x, like float
+  take span-z, like float
+  take base-y, like float
+  take peak-relief, like float
+  like massif-mesh
+
+  back
+    build-massif-mesh
+      bind grid, grid
+      bind width, width
+      bind height, height
+      bind step, step
+      bind center-x, center-x
+      bind center-z, center-z
+      bind span-x, span-x
+      bind span-z, span-z
+      bind base-y, base-y
+      bind peak-relief, peak-relief
+
+# Extract dominant sun direction, tint, and horizon fog from equirectangular HDR RGB.
+task extract-sky-light-summary
+  take hdr-rgb, like list, like float
+  take width, like number
+  take height, like number
+  like sky-light-summary
+
+  back
+    extract-dominant-sky-direction
+      bind hdr-rgb, hdr-rgb
+      bind width, width
+      bind height, height
+
+# Build right-handed look-at view matrix columns.
+task compute-camera-look-at
+  take eye-x, like float
+  take eye-y, like float
+  take eye-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take up-x, like float
+  take up-y, like float
+  take up-z, like float
+  like list, like float
+
+  back
+    build-look-at-matrix-rh
+      bind eye-x, eye-x
+      bind eye-y, eye-y
+      bind eye-z, eye-z
+      bind target-x, target-x
+      bind target-y, target-y
+      bind target-z, target-z
+      bind up-x, up-x
+      bind up-y, up-y
+      bind up-z, up-z
+
+# Build WebGPU clip-space perspective projection matrix columns.
+task compute-camera-perspective
+  take field-of-view-degrees, like float
+  take aspect-ratio, like float
+  take near-plane, like float
+  take far-plane, like float
+  like list, like float
+
+  back
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, field-of-view-degrees
+      bind aspect-ratio, aspect-ratio
+      bind near-plane, near-plane
+      bind far-plane, far-plane
+
+# Compute Gram-Schmidt orthogonalized mesh tangents and bitangent handedness.
+task compute-world-mesh-tangents
+  take positions, like list, like float
+  take normals, like list, like float
+  take uvs, like list, like float
+  take indices, like list, like number
+  like list, like float
+
+  back
+    compute-mesh-tangents
+      bind positions, positions
+      bind normals, normals
+      bind uvs, uvs
+      bind indices, indices
+
+# Pure-Fate CPU ray-AABB slab intersection distance oracle.
+task oracle-ray-aabb
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take inverse-direction-x, like float
+  take inverse-direction-y, like float
+  take inverse-direction-z, like float
+  take minimum-x, like float
+  take minimum-y, like float
+  take minimum-z, like float
+  take maximum-x, like float
+  take maximum-y, like float
+  take maximum-z, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like float
+
+  back
+    intersect-ray-aabb-distance
+      bind ray-origin-x, ray-origin-x
+      bind ray-origin-y, ray-origin-y
+      bind ray-origin-z, ray-origin-z
+      bind inverse-direction-x, inverse-direction-x
+      bind inverse-direction-y, inverse-direction-y
+      bind inverse-direction-z, inverse-direction-z
+      bind minimum-x, minimum-x
+      bind minimum-y, minimum-y
+      bind minimum-z, minimum-z
+      bind maximum-x, maximum-x
+      bind maximum-y, maximum-y
+      bind maximum-z, maximum-z
+      bind minimum-distance, minimum-distance
+      bind maximum-distance, maximum-distance
+
+# Pure-Fate CPU watertight Moller-Trumbore ray-triangle oracle.
+task oracle-ray-triangle
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  take vertex-0-x, like float
+  take vertex-0-y, like float
+  take vertex-0-z, like float
+  take vertex-1-x, like float
+  take vertex-1-y, like float
+  take vertex-1-z, like float
+  take vertex-2-x, like float
+  take vertex-2-y, like float
+  take vertex-2-z, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like triangle-hit
+
+  back
+    intersect-ray-triangle-mt
+      bind ray-origin-x, ray-origin-x
+      bind ray-origin-y, ray-origin-y
+      bind ray-origin-z, ray-origin-z
+      bind ray-direction-x, ray-direction-x
+      bind ray-direction-y, ray-direction-y
+      bind ray-direction-z, ray-direction-z
+      bind vertex-0-x, vertex-0-x
+      bind vertex-0-y, vertex-0-y
+      bind vertex-0-z, vertex-0-z
+      bind vertex-1-x, vertex-1-x
+      bind vertex-1-y, vertex-1-y
+      bind vertex-1-z, vertex-1-z
+      bind vertex-2-x, vertex-2-x
+      bind vertex-2-y, vertex-2-y
+      bind vertex-2-z, vertex-2-z
+      bind minimum-distance, minimum-distance
+      bind maximum-distance, maximum-distance
+
+# Pure-Fate CPU analytic ray-sphere oracle.
+task oracle-ray-sphere
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take radius, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like float
+
+  back
+    intersect-ray-sphere-analytic
+      bind ray-origin-x, ray-origin-x
+      bind ray-origin-y, ray-origin-y
+      bind ray-origin-z, ray-origin-z
+      bind ray-direction-x, ray-direction-x
+      bind ray-direction-y, ray-direction-y
+      bind ray-direction-z, ray-direction-z
+      bind center-x, center-x
+      bind center-y, center-y
+      bind center-z, center-z
+      bind radius, radius
+      bind minimum-distance, minimum-distance
+      bind maximum-distance, maximum-distance
+
+# Pure-Fate CPU analytic tapered curve-strand oracle.
+task oracle-ray-curve
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  take point-0-x, like float
+  take point-0-y, like float
+  take point-0-z, like float
+  take radius-0, like float
+  take point-1-x, like float
+  take point-1-y, like float
+  take point-1-z, like float
+  take radius-1, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like float
+
+  back
+    intersect-ray-tapered-curve
+      bind ray-origin-x, ray-origin-x
+      bind ray-origin-y, ray-origin-y
+      bind ray-origin-z, ray-origin-z
+      bind ray-direction-x, ray-direction-x
+      bind ray-direction-y, ray-direction-y
+      bind ray-direction-z, ray-direction-z
+      bind point-0-x, point-0-x
+      bind point-0-y, point-0-y
+      bind point-0-z, point-0-z
+      bind radius-0, radius-0
+      bind point-1-x, point-1-x
+      bind point-1-y, point-1-y
+      bind point-1-z, point-1-z
+      bind radius-1, radius-1
+      bind minimum-distance, minimum-distance
+      bind maximum-distance, maximum-distance

@@ -1,0 +1,270 @@
+# Pure-Fate anisotropic SGGX microflake distribution fitting, directional
+# projected area `sigma(omega)` evaluation, and Tree64 foliage brick
+# compression preserving silhouette and Beer-Lambert shadow transmittance
+# across distant conifer canopies.
+mark stable
+
+load @fate/base/float
+  find exponent
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+form sggx-distribution
+  link sxx, like float
+  link syy, like float
+  link szz, like float
+  link sxy, like float
+  link sxz, like float
+  link syz, like float
+  link density, like float
+  link roughness, like float
+
+form needle-orientation-sample
+  link direction, like vector-3
+  link area-weight, like float
+
+form tree64-sggx-brick
+  link sggx, like sggx-distribution
+  link albedo, like vector-3
+  link transmittance, like float
+  link occupied-children, like number
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Fit an anisotropic symmetric 3x3 SGGX projection tensor from a cluster of
+# oriented conifer needle axes (`direction` = unit needle tangent axis,
+# `area-weight` = needle surface area). A cylinder/needle oriented along `t`
+# projects maximally perpendicular to `t` (`I - t t^T`), blended with an
+# isotropic cross-section floor `roughness^2 * I` so `sigma(omega) > 0`
+# everywhere.
+task fit-sggx-from-needle-cluster
+  take samples, like list, like needle-orientation-sample
+  take voxel-volume, like float
+  take cross-section-roughness, like float
+  like sggx-distribution
+
+  firm safe-volume, maximum-float(voxel-volume, 0.0001)
+  firm floor-alpha
+    clamp-float
+      bind value, multiply(cross-section-roughness, cross-section-roughness)
+      bind minimum-value, 0.02
+      bind maximum-value, 1.0
+
+  case is-same(samples.length, 0)
+    back
+      make sggx-distribution
+        bind sxx, floor-alpha
+        bind syy, floor-alpha
+        bind szz, floor-alpha
+        bind sxy, 0.0
+        bind sxz, 0.0
+        bind syz, 0.0
+        bind density, 0.0
+        bind roughness, cross-section-roughness
+
+  flex total-area, 0.0
+  flex sum-xx, 0.0
+  flex sum-yy, 0.0
+  flex sum-zz, 0.0
+  flex sum-xy, 0.0
+  flex sum-xz, 0.0
+  flex sum-yz, 0.0
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, samples.length)
+    firm sample, samples.get(sample-index)
+    firm weight, maximum-float(sample.area-weight, 0.0)
+    firm tangent, sample.direction.normalize()
+
+    case is-above(weight, 0.0)
+      # Projected cross-section tensor of a fiber along `tangent`:
+      # `S_i = (1 - floor-alpha) * (I - t t^T) + floor-alpha * I`.
+      firm aniso, subtract(1.0, floor-alpha)
+      firm xx, add(floor-alpha, multiply(aniso, subtract(1.0, multiply(tangent.x, tangent.x))))
+      firm yy, add(floor-alpha, multiply(aniso, subtract(1.0, multiply(tangent.y, tangent.y))))
+      firm zz, add(floor-alpha, multiply(aniso, subtract(1.0, multiply(tangent.z, tangent.z))))
+      firm xy, subtract(0.0, multiply(aniso, multiply(tangent.x, tangent.y)))
+      firm xz, subtract(0.0, multiply(aniso, multiply(tangent.x, tangent.z)))
+      firm yz, subtract(0.0, multiply(aniso, multiply(tangent.y, tangent.z)))
+
+      save total-area, add(total-area, weight)
+      save sum-xx, add(sum-xx, multiply(weight, xx))
+      save sum-yy, add(sum-yy, multiply(weight, yy))
+      save sum-zz, add(sum-zz, multiply(weight, zz))
+      save sum-xy, add(sum-xy, multiply(weight, xy))
+      save sum-xz, add(sum-xz, multiply(weight, xz))
+      save sum-yz, add(sum-yz, multiply(weight, yz))
+
+    save sample-index, add(sample-index, 1)
+
+  case is-maximum(total-area, 0.000001)
+    back
+      make sggx-distribution
+        bind sxx, floor-alpha
+        bind syy, floor-alpha
+        bind szz, floor-alpha
+        bind sxy, 0.0
+        bind sxz, 0.0
+        bind syz, 0.0
+        bind density, 0.0
+        bind roughness, cross-section-roughness
+
+  firm inverse-area, divide(1.0, total-area)
+
+  back
+    make sggx-distribution
+      bind sxx, multiply(sum-xx, inverse-area)
+      bind syy, multiply(sum-yy, inverse-area)
+      bind szz, multiply(sum-zz, inverse-area)
+      bind sxy, multiply(sum-xy, inverse-area)
+      bind sxz, multiply(sum-xz, inverse-area)
+      bind syz, multiply(sum-yz, inverse-area)
+      bind density, divide(total-area, safe-volume)
+      bind roughness, cross-section-roughness
+
+# Evaluate directional projected microflake area `sigma(omega) = sqrt(omega^T S omega)`.
+task evaluate-sggx-projected-area
+  take distribution, like sggx-distribution
+  take view-direction, like vector-3
+  like float
+
+  firm omega, view-direction.normalize()
+  firm diag-term
+    add
+      add
+        multiply(multiply(omega.x, omega.x), distribution.sxx)
+        multiply(multiply(omega.y, omega.y), distribution.syy)
+      multiply(multiply(omega.z, omega.z), distribution.szz)
+  firm cross-term
+    multiply
+      2.0
+      add
+        add
+          multiply(multiply(omega.x, omega.y), distribution.sxy)
+          multiply(multiply(omega.x, omega.z), distribution.sxz)
+        multiply(multiply(omega.y, omega.z), distribution.syz)
+
+  back square-root(maximum-float(add(diag-term, cross-term), 0.000001))
+
+# Evaluate directional Beer-Lambert shadow transmittance through an SGGX brick.
+task evaluate-brick-directional-transmittance
+  take brick, like tree64-sggx-brick
+  take direction, like vector-3
+  take path-length, like float
+  like float
+
+  firm sigma
+    evaluate-sggx-projected-area
+      bind distribution, brick.sggx
+      bind view-direction, direction
+  firm optical-depth, multiply(multiply(brick.sggx.density, sigma), maximum-float(path-length, 0.0))
+
+  back exponent(subtract(0.0, optical-depth))
+
+# Compress child Tree64 foliage bricks into one parent SGGX brick via
+# density-weighted tensor aggregation so macro silhouette opacity and shadow
+# transmittance remain consistent across LODs.
+task compress-tree64-sggx-brick
+  take children, like list, like tree64-sggx-brick
+  take child-volume-ratio, like float
+  like tree64-sggx-brick
+
+  firm safe-ratio
+    clamp-float
+      bind value, child-volume-ratio
+      bind minimum-value, 0.001
+      bind maximum-value, 1.0
+  flex weight-sum, 0.0
+  flex sxx-sum, 0.0
+  flex syy-sum, 0.0
+  flex szz-sum, 0.0
+  flex sxy-sum, 0.0
+  flex sxz-sum, 0.0
+  flex syz-sum, 0.0
+  flex roughness-sum, 0.0
+  flex albedo-x-sum, 0.0
+  flex albedo-y-sum, 0.0
+  flex albedo-z-sum, 0.0
+  flex transmittance-sum, 0.0
+  flex occupied-count, 0
+  flex child-index, 0
+
+  walk case, is-below(child-index, children.length)
+    firm child, children.get(child-index)
+    firm child-density, maximum-float(child.sggx.density, 0.0)
+
+    case is-above(child-density, 0.00001)
+      save occupied-count, add(occupied-count, 1)
+      save weight-sum, add(weight-sum, child-density)
+      save sxx-sum, add(sxx-sum, multiply(child-density, child.sggx.sxx))
+      save syy-sum, add(syy-sum, multiply(child-density, child.sggx.syy))
+      save szz-sum, add(szz-sum, multiply(child-density, child.sggx.szz))
+      save sxy-sum, add(sxy-sum, multiply(child-density, child.sggx.sxy))
+      save sxz-sum, add(sxz-sum, multiply(child-density, child.sggx.sxz))
+      save syz-sum, add(syz-sum, multiply(child-density, child.sggx.syz))
+      save roughness-sum, add(roughness-sum, multiply(child-density, child.sggx.roughness))
+      save albedo-x-sum, add(albedo-x-sum, multiply(child-density, child.albedo.x))
+      save albedo-y-sum, add(albedo-y-sum, multiply(child-density, child.albedo.y))
+      save albedo-z-sum, add(albedo-z-sum, multiply(child-density, child.albedo.z))
+      save transmittance-sum, add(transmittance-sum, multiply(child-density, child.transmittance))
+
+    save child-index, add(child-index, 1)
+
+  case is-maximum(weight-sum, 0.00001)
+    back
+      make tree64-sggx-brick
+        bind sggx
+          make sggx-distribution
+            bind sxx, 0.333333
+            bind syy, 0.333333
+            bind szz, 0.333333
+            bind sxy, 0.0
+            bind sxz, 0.0
+            bind syz, 0.0
+            bind density, 0.0
+            bind roughness, 0.5
+        bind albedo
+          make-vector-3
+            bind x, 0.0
+            bind y, 0.0
+            bind z, 0.0
+        bind transmittance, 0.0
+        bind occupied-children, 0
+
+  firm inverse-weight, divide(1.0, weight-sum)
+  firm aggregate-density, multiply(weight-sum, safe-ratio)
+
+  back
+    make tree64-sggx-brick
+      bind sggx
+        make sggx-distribution
+          bind sxx, multiply(sxx-sum, inverse-weight)
+          bind syy, multiply(syy-sum, inverse-weight)
+          bind szz, multiply(szz-sum, inverse-weight)
+          bind sxy, multiply(sxy-sum, inverse-weight)
+          bind sxz, multiply(sxz-sum, inverse-weight)
+          bind syz, multiply(syz-sum, inverse-weight)
+          bind density, aggregate-density
+          bind roughness, multiply(roughness-sum, inverse-weight)
+      bind albedo
+        make-vector-3
+          bind x, multiply(albedo-x-sum, inverse-weight)
+          bind y, multiply(albedo-y-sum, inverse-weight)
+          bind z, multiply(albedo-z-sum, inverse-weight)
+      bind transmittance, multiply(transmittance-sum, inverse-weight)
+      bind occupied-children, occupied-count

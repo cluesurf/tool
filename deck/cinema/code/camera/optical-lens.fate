@@ -1,0 +1,228 @@
+# Multi-element thick optical lens model for `@tool/cinema/camera`:
+# focal length, f-stop, aperture blade count, principal-plane separation,
+# focus breathing, thick-lens circle-of-confusion radius, N-bladed polygonal
+# aperture bokeh sampling, and radial lateral chromatic dispersion shift.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find pi
+  find round-down
+  find sine
+  find to-decimal
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-2
+  find vector-2
+
+# Multi-element thick cinema lens configuration.
+form thick-lens-model
+  link name, like text
+  link focal-length-millimeters, like float
+  link f-stop, like float
+  link aperture-blade-count, like number
+  link principal-plane-separation-millimeters, like float
+  link focus-distance-meters, like float
+  link focus-breathing-factor, like float
+  link sensor-width-millimeters, like float
+  link lateral-chromatic-aberration, like float
+  link anamorphic-squeeze, like float
+
+# Lateral chromatic aberration radial UV shift per RGB primary channel.
+form chromatic-radial-shift
+  link red-radial-offset, like float
+  link green-radial-offset, like float
+  link blue-radial-offset, like float
+
+# Preset 50mm cinema spherical prime with 9-blade iris and subtle focus breathing.
+task make-cinema-prime-50mm-thick-lens
+  like thick-lens-model
+
+  back
+    make thick-lens-model
+      bind name, 'Cinema Prime 50mm T1.4'
+      bind focal-length-millimeters, 50.0
+      bind f-stop, 1.4
+      bind aperture-blade-count, 9
+      bind principal-plane-separation-millimeters, 14.5
+      bind focus-distance-meters, 4.0
+      bind focus-breathing-factor, 0.045
+      bind sensor-width-millimeters, 36.0
+      bind lateral-chromatic-aberration, 0.0024
+      bind anamorphic-squeeze, 1.0
+
+# Preset 90mm cinema macro thick lens for close-up botanical inspection.
+task make-macro-90mm-thick-lens
+  like thick-lens-model
+
+  back
+    make thick-lens-model
+      bind name, 'Cinema Macro 90mm T2.8'
+      bind focal-length-millimeters, 90.0
+      bind f-stop, 2.8
+      bind aperture-blade-count, 11
+      bind principal-plane-separation-millimeters, 22.0
+      bind focus-distance-meters, 0.35
+      bind focus-breathing-factor, 0.12
+      bind sensor-width-millimeters, 36.0
+      bind lateral-chromatic-aberration, 0.0012
+      bind anamorphic-squeeze, 1.0
+
+# Compute effective focal length accounting for internal-focus breathing at
+# `lens.focus-distance-meters` (focal length contracts slightly at close focus).
+task effective-focal-length-millimeters
+  take lens, like thick-lens-model
+  like float
+
+  firm safe-focal
+    clamp-float
+      bind value, lens.focal-length-millimeters
+      bind minimum-value, 4.0
+      bind maximum-value, 1200.0
+  firm safe-focus-millimeters
+    clamp-float
+      bind value, multiply(lens.focus-distance-meters, 1000.0)
+      bind minimum-value, add(safe-focal, 50.0)
+      bind maximum-value, 1000000.0
+  firm safe-breathing
+    clamp-float
+      bind value, lens.focus-breathing-factor
+      bind minimum-value, 0.0
+      bind maximum-value, 0.4
+
+  firm magnification, divide(safe-focal, subtract(safe-focus-millimeters, safe-focal))
+  firm clamped-magnification
+    clamp-float
+      bind value, magnification
+      bind minimum-value, 0.0
+      bind maximum-value, 1.5
+  firm breathing-scale, subtract(1.0, multiply(safe-breathing, clamped-magnification))
+
+  back multiply(safe-focal, breathing-scale)
+
+# Compute thick-lens circle-of-confusion radius in millimeters on the sensor
+# plane for a world subject at `object-distance-meters`.
+task thick-lens-circle-of-confusion-radius-millimeters
+  take lens, like thick-lens-model
+  take object-distance-meters, like float
+  like float
+
+  firm effective-focal, effective-focal-length-millimeters(lens)
+  firm safe-f-stop
+    clamp-float
+      bind value, lens.f-stop
+      bind minimum-value, 0.7
+      bind maximum-value, 64.0
+
+  firm half-separation, multiply(lens.principal-plane-separation-millimeters, 0.5)
+  firm focus-object-millimeters, subtract(multiply(lens.focus-distance-meters, 1000.0), half-separation)
+  firm subject-object-millimeters, subtract(multiply(object-distance-meters, 1000.0), half-separation)
+  firm focus-minus-focal, subtract(focus-object-millimeters, effective-focal)
+
+  firm invalid-geometry
+    or
+      is-maximum(subject-object-millimeters, add(effective-focal, 1.0))
+      is-maximum(focus-minus-focal, 1.0)
+
+  case invalid-geometry
+    back 0.0
+
+  firm entrance-pupil-radius, divide(effective-focal, multiply(2.0, safe-f-stop))
+  firm image-distance-focus, divide(multiply(effective-focal, focus-object-millimeters), focus-minus-focal)
+  firm image-distance-subject, divide(multiply(effective-focal, subject-object-millimeters), subtract(subject-object-millimeters, effective-focal))
+  firm defocus-distance, absolute(subtract(image-distance-subject, image-distance-focus))
+
+  back multiply(entrance-pupil-radius, divide(defocus-distance, image-distance-subject))
+
+# Sample an N-bladed polygonal aperture bokeh point on the normalized pupil
+# disk from uniform `[0, 1]^2` inputs `(sample-u, sample-v)`.
+task sample-polygonal-bokeh-point
+  take lens, like thick-lens-model
+  take sample-u, like float
+  take sample-v, like float
+  like vector-2
+
+  firm clamped-u
+    clamp-float
+      bind value, sample-u
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm clamped-v
+    clamp-float
+      bind value, sample-v
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm offset-x, subtract(multiply(2.0, clamped-u), 1.0)
+  firm offset-y, subtract(multiply(2.0, clamped-v), 1.0)
+
+  case and(is-same(offset-x, 0.0), is-same(offset-y, 0.0))
+    back make-vector-2(0.0, 0.0)
+
+  firm pi-value, pi()
+  firm quarter-pi, divide(pi-value, 4.0)
+  firm half-pi, divide(pi-value, 2.0)
+  flex radius, 0.0
+  flex angle, 0.0
+
+  fork
+    case is-above(absolute(offset-x), absolute(offset-y))
+      save radius, offset-x
+      save angle, multiply(quarter-pi, divide(offset-y, offset-x))
+    miss
+      save radius, offset-y
+      save angle, subtract(half-pi, multiply(quarter-pi, divide(offset-x, offset-y)))
+
+  case is-below(radius, 0.0)
+    save radius, subtract(0.0, radius)
+    save angle, add(angle, pi-value)
+
+  firm two-pi, multiply(2.0, pi-value)
+  firm wrapped-turns, round-down(divide(angle, two-pi))
+  firm positive-angle, subtract(angle, multiply(wrapped-turns, two-pi))
+  flex polygon-radius, radius
+
+  case is-minimum(lens.aperture-blade-count, 3)
+    firm blades, to-decimal(lens.aperture-blade-count)
+    firm sector-angle, divide(two-pi, blades)
+    firm half-sector, divide(pi-value, blades)
+    firm sector-index, round-down(divide(positive-angle, sector-angle))
+    firm local-angle, subtract(positive-angle, multiply(sector-index, sector-angle))
+    firm divisor, cosine(subtract(local-angle, half-sector))
+
+    case is-above(absolute(divisor), 0.0001)
+      save polygon-radius, multiply(radius, divide(cosine(half-sector), divisor))
+
+  firm safe-squeeze
+    clamp-float
+      bind value, lens.anamorphic-squeeze
+      bind minimum-value, 0.5
+      bind maximum-value, 4.0
+
+  firm pupil-x, divide(multiply(polygon-radius, cosine(positive-angle)), safe-squeeze)
+  firm pupil-y, multiply(polygon-radius, sine(positive-angle))
+
+  back make-vector-2(pupil-x, pupil-y)
+
+# Compute lateral chromatic radial dispersion shift per RGB channel at
+# normalized sensor radius `normalized-radius` in `[0.0, 1.0]`.
+task lateral-chromatic-radial-shift
+  take lens, like thick-lens-model
+  take normalized-radius, like float
+  like chromatic-radial-shift
+
+  firm safe-radius
+    clamp-float
+      bind value, normalized-radius
+      bind minimum-value, 0.0
+      bind maximum-value, 1.5
+  firm cubic-term, multiply(safe-radius, multiply(safe-radius, safe-radius))
+  firm base-shift, multiply(lens.lateral-chromatic-aberration, add(multiply(0.65, safe-radius), multiply(0.35, cubic-term)))
+
+  back
+    make chromatic-radial-shift
+      bind red-radial-offset, base-shift
+      bind green-radial-offset, 0.0
+      bind blue-radial-offset, subtract(0.0, multiply(base-shift, 1.15))

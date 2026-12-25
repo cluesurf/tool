@@ -1,0 +1,278 @@
+# Natural-history capture calibration for `@tool/world/studio`:
+# measured photogrammetry and LiDAR asset statistics (mean, variance, skew,
+# aspect-ratio bounds, roughness moments) synthesizing statistically faithful
+# volcanic boulders, fallen logs, and flora instances with deterministic seeds.
+mark stable
+
+load @fate/base/float
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# Empirical statistical distribution captured from photogrammetry or LiDAR scans.
+form scan-asset-statistics
+  link asset-category, like text
+  link sample-count, like number
+  link length-mean-meters, like float
+  link length-variance, like float
+  link length-skew, like float
+  link aspect-ratio-minimum, like float
+  link aspect-ratio-maximum, like float
+  link roughness-mean, like float
+  link roughness-variance, like float
+
+# Synthesized asset instance honoring captured natural-history scan statistics.
+form calibrated-asset-instance
+  link identity, like number
+  link asset-category, like text
+  link seed, like number
+  link length-meters, like float
+  link width-meters, like float
+  link height-meters, like float
+  link aspect-ratio, like float
+  link roughness, like float
+  link yaw-radians, like float
+  link slope-fit-radians, like float
+
+# Diagnostic summary verifying a synthesized batch stays inside captured bounds.
+form calibration-batch-summary
+  link instance-count, like number
+  link empirical-length-mean, like float
+  link minimum-aspect-ratio, like float
+  link maximum-aspect-ratio, like float
+  link all-within-bounds, like boolean
+
+# Measured Mount Shasta volcanic andesite boulder LiDAR scan statistics.
+task volcanic-boulder-scan-statistics
+  like scan-asset-statistics
+
+  back
+    make scan-asset-statistics
+      bind asset-category, 'volcanic-boulder'
+      bind sample-count, 320
+      bind length-mean-meters, 1.35
+      bind length-variance, 0.24
+      bind length-skew, 0.42
+      bind aspect-ratio-minimum, 0.58
+      bind aspect-ratio-maximum, 0.94
+      bind roughness-mean, 0.84
+      bind roughness-variance, 0.008
+
+# Measured fallen Ponderosa pine nurse-log photogrammetry statistics.
+task fallen-log-scan-statistics
+  like scan-asset-statistics
+
+  back
+    make scan-asset-statistics
+      bind asset-category, 'fallen-log'
+      bind sample-count, 180
+      bind length-mean-meters, 5.4
+      bind length-variance, 1.44
+      bind length-skew, 0.25
+      bind aspect-ratio-minimum, 0.08
+      bind aspect-ratio-maximum, 0.18
+      bind roughness-mean, 0.88
+      bind roughness-variance, 0.005
+
+# Measured lower-montane understory flora cluster statistics.
+task montane-flora-scan-statistics
+  like scan-asset-statistics
+
+  back
+    make scan-asset-statistics
+      bind asset-category, 'montane-flora'
+      bind sample-count, 540
+      bind length-mean-meters, 0.68
+      bind length-variance, 0.048
+      bind length-skew, 0.31
+      bind aspect-ratio-minimum, 0.65
+      bind aspect-ratio-maximum, 1.15
+      bind roughness-mean, 0.54
+      bind roughness-variance, 0.012
+
+# Deterministic hash mapping `(seed, channel)` into `[0.0, 1.0)`.
+task deterministic-unit-sample
+  take seed, like number
+  take channel, like number
+  like float
+
+  firm mixed-a, modulo(add(multiply(add(seed, 37), 1103515245), multiply(add(channel, 13), 12345)), 2147483647)
+  firm mixed-b, modulo(add(multiply(mixed-a, 48271), 97531), 2147483647)
+  firm positive-value
+    fork
+      case is-below(mixed-b, 0)
+        subtract(0, mixed-b)
+      miss
+        mixed-b
+
+  back divide(to-decimal(modulo(positive-value, 1000000)), 1000000.0)
+
+# Approximate zero-mean unit-variance Gaussian sample via 6-sample Irwin-Hall sum.
+task deterministic-normal-sample, mark private
+  take seed, like number
+  take channel-base, like number
+  like float
+
+  flex sum, 0.0
+  flex offset, 0
+
+  walk case, is-below(offset, 6)
+    save sum, add(sum, deterministic-unit-sample(seed, add(channel-base, offset)))
+    save offset, add(offset, 1)
+
+  # Mean of 6 uniforms is 3.0; variance is 6 / 12 = 0.5, so scale by sqrt(2).
+  back multiply(subtract(sum, 3.0), 1.4142135623)
+
+# Synthesize one statistically calibrated asset instance from captured scan moments.
+task synthesize-calibrated-instance
+  take statistics, like scan-asset-statistics
+  take instance-index, like number
+  take world-seed, like number
+  like calibrated-asset-instance
+
+  firm instance-seed, add(multiply(world-seed, 1009), multiply(add(instance-index, 1), 7919))
+  firm standard-normal, deterministic-normal-sample(instance-seed, 0)
+  firm clamped-normal
+    clamp-float
+      bind value, standard-normal
+      bind minimum-value, -2.5
+      bind maximum-value, 2.5
+
+  # Cornish-Fisher first-order skewness adjustment: z + (skew / 6) * (z^2 - 1).
+  firm z-squared, multiply(clamped-normal, clamped-normal)
+  firm skewed-normal, add(clamped-normal, multiply(divide(statistics.length-skew, 6.0), subtract(z-squared, 1.0)))
+  firm clamped-length-variance
+    clamp-float
+      bind value, statistics.length-variance
+      bind minimum-value, 0.0001
+      bind maximum-value, 100.0
+  firm length-sigma, square-root(clamped-length-variance)
+  firm raw-length, add(statistics.length-mean-meters, multiply(length-sigma, skewed-normal))
+  firm length-meters
+    clamp-float
+      bind value, raw-length
+      bind minimum-value, multiply(statistics.length-mean-meters, 0.35)
+      bind maximum-value, multiply(statistics.length-mean-meters, 2.6)
+
+  firm aspect-unit, deterministic-unit-sample(instance-seed, 10)
+  firm aspect-span, subtract(statistics.aspect-ratio-maximum, statistics.aspect-ratio-minimum)
+  firm aspect-ratio
+    clamp-float
+      bind value, add(statistics.aspect-ratio-minimum, multiply(aspect-unit, aspect-span))
+      bind minimum-value, statistics.aspect-ratio-minimum
+      bind maximum-value, statistics.aspect-ratio-maximum
+
+  firm width-meters, multiply(length-meters, aspect-ratio)
+  firm height-unit, deterministic-unit-sample(instance-seed, 11)
+  firm height-factor, add(0.55, multiply(height-unit, 0.45))
+  firm height-meters, multiply(width-meters, height-factor)
+
+  firm roughness-normal, deterministic-normal-sample(instance-seed, 20)
+  firm clamped-roughness-variance
+    clamp-float
+      bind value, statistics.roughness-variance
+      bind minimum-value, 0.00001
+      bind maximum-value, 1.0
+  firm roughness-sigma, square-root(clamped-roughness-variance)
+  firm roughness
+    clamp-float
+      bind value, add(statistics.roughness-mean, multiply(roughness-sigma, roughness-normal))
+      bind minimum-value, 0.08
+      bind maximum-value, 0.99
+
+  firm yaw-radians, multiply(deterministic-unit-sample(instance-seed, 30), 6.2831853071)
+  firm slope-fit-radians, multiply(subtract(deterministic-unit-sample(instance-seed, 31), 0.5), 0.32)
+  firm identity, add(multiply(add(world-seed, 1), 10000), add(instance-index, 1))
+
+  back
+    make calibrated-asset-instance
+      bind identity
+      bind asset-category, statistics.asset-category
+      bind seed, instance-seed
+      bind length-meters
+      bind width-meters
+      bind height-meters
+      bind aspect-ratio
+      bind roughness
+      bind yaw-radians
+      bind slope-fit-radians
+
+# Synthesize a deterministic batch of `count` statistically calibrated instances.
+task synthesize-calibrated-batch
+  take statistics, like scan-asset-statistics
+  take count, like number
+  take world-seed, like number
+  like list calibrated-asset-instance
+
+  flex batch, like list calibrated-asset-instance
+    make list
+  flex cursor, 0
+
+  walk case, is-below(cursor, count)
+    firm instance
+      synthesize-calibrated-instance
+        bind statistics, statistics
+        bind instance-index, cursor
+        bind world-seed, world-seed
+
+    batch.push(instance)
+    save cursor, add(cursor, 1)
+
+  back batch
+
+# Verify that all synthesized instances respect captured aspect-ratio and positive-dimension bounds.
+task verify-batch-statistics-bounds
+  take statistics, like scan-asset-statistics
+  take batch, like list calibrated-asset-instance
+  like calibration-batch-summary
+
+  case is-same(batch.length, 0)
+    back
+      make calibration-batch-summary
+        bind instance-count, 0
+        bind empirical-length-mean, 0.0
+        bind minimum-aspect-ratio, 0.0
+        bind maximum-aspect-ratio, 0.0
+        bind all-within-bounds, false
+
+  flex length-sum, 0.0
+  flex observed-minimum-aspect, 9999.0
+  flex observed-maximum-aspect, 0.0
+  flex within-bounds, true
+  flex cursor, 0
+
+  walk case, is-below(cursor, batch.length)
+    firm item, batch.get(cursor)
+    save length-sum, add(length-sum, item.length-meters)
+
+    case is-below(item.aspect-ratio, observed-minimum-aspect)
+      save observed-minimum-aspect, item.aspect-ratio
+
+    case is-above(item.aspect-ratio, observed-maximum-aspect)
+      save observed-maximum-aspect, item.aspect-ratio
+
+    firm out-of-range
+      or
+        is-below(item.aspect-ratio, subtract(statistics.aspect-ratio-minimum, 0.0001))
+        is-above(item.aspect-ratio, add(statistics.aspect-ratio-maximum, 0.0001))
+        is-maximum(item.length-meters, 0.0)
+        is-maximum(item.roughness, 0.0)
+        is-above(item.roughness, 1.0)
+
+    case out-of-range
+      save within-bounds, false
+
+    save cursor, add(cursor, 1)
+
+  back
+    make calibration-batch-summary
+      bind instance-count, batch.length
+      bind empirical-length-mean, divide(length-sum, to-decimal(batch.length))
+      bind minimum-aspect-ratio, observed-minimum-aspect
+      bind maximum-aspect-ratio, observed-maximum-aspect
+      bind all-within-bounds, within-bounds

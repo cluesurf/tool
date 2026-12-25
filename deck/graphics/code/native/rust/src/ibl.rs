@@ -70,58 +70,24 @@ pub(crate) fn load_hdr_equirect(path: &Path) -> Result<(u32, u32, Vec<u16>, Vec3
 
     let floats: &[f32] = bytemuck::cast_slice(&rgb_bytes);
     let mut half_rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-
-    // Find brightest upper-hemisphere sun patch and horizon fog color directly from the real sky
-    let mut peak_luma = 0.0f32;
-    let mut peak_dir = Vec3::new(0.45, 0.72, 0.52).normalize();
-    let mut peak_color = Vec3::new(1.0, 0.94, 0.84);
-    let mut horizon_sum = Vec3::ZERO;
-    let mut horizon_count = 0.0f32;
-
-    for y in 0..height {
-        let v = (y as f32 + 0.5) / (height as f32);
-        let theta = v * std::f32::consts::PI;
-        let sin_theta = theta.sin();
-        let cos_theta = theta.cos();
-
-        for x in 0..width {
-            let idx = ((y as usize) * (width as usize) + (x as usize)) * 3;
-            let r = floats[idx].clamp(0.0, 65000.0);
-            let g = floats[idx + 1].clamp(0.0, 65000.0);
-            let b = floats[idx + 2].clamp(0.0, 65000.0);
-
-            half_rgba.push(f32_to_f16_bits(r));
-            half_rgba.push(f32_to_f16_bits(g));
-            half_rgba.push(f32_to_f16_bits(b));
-            half_rgba.push(f32_to_f16_bits(1.0));
-
-            if cos_theta > 0.22 {
-                let luma = r * 0.2126 + g * 0.7152 + b * 0.0722;
-                if luma > peak_luma {
-                    peak_luma = luma;
-                    let u = (x as f32 + 0.5) / (width as f32);
-                    let phi = (u - 0.5) * std::f32::consts::TAU;
-                    peak_dir = Vec3::new(sin_theta * phi.cos(), cos_theta, sin_theta * phi.sin())
-                        .normalize();
-                    let max_c = r.max(g).max(b).max(1e-4);
-                    peak_color = Vec3::new(r / max_c, g / max_c, b / max_c)
-                        .lerp(Vec3::new(1.0, 0.95, 0.86), 0.35);
-                }
-            }
-
-            if (0.42..=0.52).contains(&v) {
-                horizon_sum += Vec3::new(r.min(4.0), g.min(4.0), b.min(4.0));
-                horizon_count += 1.0;
+    let stride = if width > 1024 { 2usize } else { 1usize };
+    let sw = (width as usize) / stride;
+    let sh = (height as usize) / stride;
+    let mut sky_rgb = Vec::with_capacity(sw * sh * 3);
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let idx = (y * (width as usize) + x) * 3;
+            let (r, g, b) = (floats[idx].clamp(0.0, 65000.0), floats[idx + 1].clamp(0.0, 65000.0), floats[idx + 2].clamp(0.0, 65000.0));
+            half_rgba.extend_from_slice(&[f32_to_f16_bits(r), f32_to_f16_bits(g), f32_to_f16_bits(b), f32_to_f16_bits(1.0)]);
+            if y % stride == 0 && x % stride == 0 && (y / stride) < sh && (x / stride) < sw {
+                sky_rgb.extend_from_slice(&[r as f64, g as f64, b as f64]);
             }
         }
     }
-
-    let fog_color = if horizon_count > 1.0 {
-        (horizon_sum / horizon_count) * 0.55
-    } else {
-        Vec3::new(0.28, 0.34, 0.35)
-    };
-
+    let summary = crate::extract_sky_light_summary(&sky_rgb, sw as i64, sh as i64);
+    let peak_dir = Vec3::new(summary.sun_direction_x as f32, summary.sun_direction_y as f32, summary.sun_direction_z as f32);
+    let peak_color = Vec3::new(summary.sun_color_red as f32, summary.sun_color_green as f32, summary.sun_color_blue as f32);
+    let fog_color = Vec3::new(summary.fog_color_red as f32, summary.fog_color_green as f32, summary.fog_color_blue as f32);
     Ok((width, height, half_rgba, peak_dir, peak_color, fog_color))
 }
 

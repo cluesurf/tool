@@ -1,0 +1,212 @@
+# Shared Physical Irradiance Field (`@tool/physics/fields/irradiance-field`).
+#
+# Evaluates physically grounded incident radiation across day, twilight, and night:
+#   1. Direct solar and lunar irradiance with atmospheric optical airmass attenuation
+#   2. Beer-Lambert canopy transmittance from leaf area index and extinction coefficient
+#   3. Twilight Rayleigh and starlight sky dome illuminance
+#   4. Local emissive fire irradiance with inverse-square geometric attenuation
+mark stable
+
+load @fate/base/float
+  find exponent
+  find power
+  find sine
+  find square-root
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+firm solar-constant-watts-per-square-meter, 1361.0
+firm full-moon-irradiance-watts-per-square-meter, 0.0032
+firm starlight-floor-watts-per-square-meter, 0.00018
+
+# Local emissive fire light source contributing warm thermal irradiance.
+form fire-irradiance-source
+  link position, like vector-3
+  link radiant-power-watts, like float
+  link spectrum-red, like float
+  link spectrum-green, like float
+  link spectrum-blue, like float
+
+# Sky, sun, moon, and canopy forcing parameters for incident irradiance evaluation.
+form irradiance-field-configuration
+  link solar-elevation-radians, like float
+  link lunar-elevation-radians, like float
+  link lunar-phase-fraction, like float
+  link atmospheric-turbidity, like float
+  link cloud-cover-fraction, like float
+  link canopy-leaf-area-index, like float
+  link canopy-extinction-coefficient, like float
+  link fire-source, like fire-irradiance-source
+
+# Evaluated broadband and spectral irradiance components in watts per square meter.
+form irradiance-field-sample
+  link direct-solar-watts-per-square-meter, like float
+  link direct-lunar-watts-per-square-meter, like float
+  link canopy-transmittance, like float
+  link sky-dome-watts-per-square-meter, like float
+  link fire-watts-per-square-meter, like float
+  link total-watts-per-square-meter, like float
+  link red-watts-per-square-meter, like float
+  link green-watts-per-square-meter, like float
+  link blue-watts-per-square-meter, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+# Compute atmospheric optical airmass from celestial elevation angle in radians.
+task compute-optical-airmass
+  take elevation-radians, like float
+  like float
+
+  firm sin-elevation, positive-floor(sine(elevation-radians), 0.02)
+  firm raw-airmass, divide(1.0, add(sin-elevation, multiply(0.15, power(add(multiply(elevation-radians, 57.2957795), 3.885), -1.253))))
+
+  back
+    clamp-float
+      bind value, raw-airmass
+      bind minimum-value, 1.0
+      bind maximum-value, 38.0
+
+# Compute Beer-Lambert canopy attenuation factor from LAI and solar elevation.
+task compute-canopy-transmittance
+  take leaf-area-index, like float
+  take extinction-coefficient, like float
+  take elevation-radians, like float
+  like float
+
+  firm clamped-lai, positive-floor(leaf-area-index, 0.0)
+  firm clamped-k, positive-floor(extinction-coefficient, 0.1)
+  firm sin-elevation, positive-floor(sine(elevation-radians), 0.18)
+  firm optical-depth, divide(multiply(clamped-k, clamped-lai), sin-elevation)
+
+  back exponent(subtract(0.0, optical-depth))
+
+# Evaluate twilight Rayleigh scattering and starlight diffuse sky dome irradiance.
+task compute-sky-dome-irradiance
+  take solar-elevation-radians, like float
+  take cloud-cover-fraction, like float
+  like float
+
+  firm elevation-degrees, multiply(solar-elevation-radians, 57.2957795)
+
+  # Smooth atmospheric twilight transition from astronomical twilight (-18 deg) to daylight.
+  firm day-factor
+    clamp-float
+      bind value, divide(add(elevation-degrees, 6.0), 36.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm twilight-factor
+    clamp-float
+      bind value, divide(add(elevation-degrees, 18.0), 18.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm bounded-clouds
+    clamp-float
+      bind value, cloud-cover-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm daylight-diffuse, multiply(145.0, power(day-factor, 1.4))
+  firm twilight-glow, multiply(1.8, power(twilight-factor, 3.2))
+  firm cloud-modulation, subtract(1.0, multiply(0.55, bounded-clouds))
+
+  back add(starlight-floor-watts-per-square-meter, multiply(add(daylight-diffuse, twilight-glow), cloud-modulation))
+
+# Evaluate local fire emissive irradiance at a world point via inverse-square attenuation.
+task compute-fire-irradiance
+  take fire-source, like fire-irradiance-source
+  take world-position, like vector-3
+  like float
+
+  case is-maximum(fire-source.radiant-power-watts, 0.0)
+    back 0.0
+
+  firm offset, world-position.subtract-vector(fire-source.position)
+  firm distance-squared, add(offset.length-squared(), 0.25)
+  firm four-pi, 12.566370614
+
+  back divide(fire-source.radiant-power-watts, multiply(four-pi, distance-squared))
+
+# Evaluate complete incident irradiance field at a world point.
+task evaluate-irradiance-field
+  take configuration, like irradiance-field-configuration
+  take world-position, like vector-3
+  like irradiance-field-sample
+
+  firm bounded-cloud-cover
+    clamp-float
+      bind value, configuration.cloud-cover-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm cloud-attenuation, subtract(1.0, multiply(0.75, bounded-cloud-cover))
+  firm turbidity, positive-floor(configuration.atmospheric-turbidity, 1.0)
+
+  flex direct-solar, 0.0
+
+  case is-above(configuration.solar-elevation-radians, 0.0)
+    firm airmass, compute-optical-airmass(configuration.solar-elevation-radians)
+    firm atmospheric-transmission, exponent(subtract(0.0, multiply(multiply(0.11, turbidity), airmass)))
+    save direct-solar, multiply(multiply(solar-constant-watts-per-square-meter, sine(configuration.solar-elevation-radians)), multiply(atmospheric-transmission, cloud-attenuation))
+
+  flex direct-lunar, 0.0
+
+  case is-above(configuration.lunar-elevation-radians, 0.0)
+    firm lunar-phase
+      clamp-float
+        bind value, configuration.lunar-phase-fraction
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    firm lunar-airmass, compute-optical-airmass(configuration.lunar-elevation-radians)
+    firm lunar-transmission, exponent(subtract(0.0, multiply(0.14, lunar-airmass)))
+    save direct-lunar, multiply(multiply(full-moon-irradiance-watts-per-square-meter, lunar-phase), multiply(sine(configuration.lunar-elevation-radians), multiply(lunar-transmission, cloud-attenuation)))
+
+  firm canopy-transmittance
+    compute-canopy-transmittance
+      bind leaf-area-index, configuration.canopy-leaf-area-index
+      bind extinction-coefficient, configuration.canopy-extinction-coefficient
+      bind elevation-radians, positive-floor(configuration.solar-elevation-radians, 0.35)
+
+  firm sky-dome
+    compute-sky-dome-irradiance
+      bind solar-elevation-radians, configuration.solar-elevation-radians
+      bind cloud-cover-fraction, configuration.cloud-cover-fraction
+
+  firm attenuated-solar, multiply(direct-solar, canopy-transmittance)
+  firm attenuated-lunar, multiply(direct-lunar, canopy-transmittance)
+  firm attenuated-sky, multiply(sky-dome, add(0.25, multiply(0.75, canopy-transmittance)))
+
+  firm fire-irradiance
+    compute-fire-irradiance
+      bind fire-source, configuration.fire-source
+      bind world-position
+
+  firm total-irradiance, add(add(attenuated-solar, attenuated-lunar), add(attenuated-sky, fire-irradiance))
+
+  firm red-channel, add(add(multiply(attenuated-solar, 1.02), multiply(attenuated-sky, 0.78)), multiply(fire-irradiance, configuration.fire-source.spectrum-red))
+  firm green-channel, add(add(multiply(attenuated-solar, 0.99), multiply(attenuated-sky, 0.92)), multiply(fire-irradiance, configuration.fire-source.spectrum-green))
+  firm blue-channel, add(add(multiply(attenuated-solar, 0.94), multiply(attenuated-sky, 1.24)), multiply(fire-irradiance, configuration.fire-source.spectrum-blue))
+
+  back
+    make irradiance-field-sample
+      bind direct-solar-watts-per-square-meter, attenuated-solar
+      bind direct-lunar-watts-per-square-meter, attenuated-lunar
+      bind canopy-transmittance
+      bind sky-dome-watts-per-square-meter, attenuated-sky
+      bind fire-watts-per-square-meter, fire-irradiance
+      bind total-watts-per-square-meter, total-irradiance
+      bind red-watts-per-square-meter, red-channel
+      bind green-watts-per-square-meter, green-channel
+      bind blue-watts-per-square-meter, blue-channel

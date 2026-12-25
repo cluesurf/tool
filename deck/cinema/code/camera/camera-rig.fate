@@ -1,0 +1,217 @@
+# Physical cinema camera rigs for `@tool/cinema/camera`:
+# dolly track, jib crane arc, critically-damped steadicam spring stabilizer,
+# subtle multi-harmonic handheld micro-shake, and smooth rack-focus puller.
+mark stable
+
+load @fate/base/float
+  find cosine
+  find sine
+  find to-decimal
+
+load @tool/graphics/math
+  find clamp-float
+  find interpolate-float
+
+# Evaluated physical cinema camera rig pose.
+form camera-rig-pose
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link target-x, like float
+  link target-y, like float
+  link target-z, like float
+  link roll-radians, like float
+  link focus-distance-meters, like float
+
+# Dynamic second-order spring-damper state for a steadicam stabilizer rig.
+form steadicam-damper-state
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link velocity-x, like float
+  link velocity-y, like float
+  link velocity-z, like float
+  link stiffness, like float
+  link damping, like float
+
+task smooth-s-curve, mark private
+  take progress, like float
+  like float
+
+  firm u
+    clamp-float
+      bind value, progress
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm u3, multiply(u, multiply(u, u))
+
+  # Quintic smootherstep `6u^5 - 15u^4 + 10u^3` for zero acceleration jerk.
+  back multiply(u3, add(multiply(u, subtract(multiply(u, 6.0), 15.0)), 10.0))
+
+# Evaluate a physical cinema dolly track moving smoothly along a rail from start to end.
+task evaluate-dolly-track
+  take start-x, like float
+  take start-y, like float
+  take start-z, like float
+  take end-x, like float
+  take end-y, like float
+  take end-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take progress, like float
+  take focus-distance-meters, like float
+  like camera-rig-pose
+
+  firm eased, smooth-s-curve(progress)
+
+  back
+    make camera-rig-pose
+      bind position-x
+        interpolate-float
+          bind start, start-x
+          bind finish, end-x
+          bind progress, eased
+      bind position-y
+        interpolate-float
+          bind start, start-y
+          bind finish, end-y
+          bind progress, eased
+      bind position-z
+        interpolate-float
+          bind start, start-z
+          bind finish, end-z
+          bind progress, eased
+      bind target-x
+      bind target-y
+      bind target-z
+      bind roll-radians, 0.0
+      bind focus-distance-meters
+
+# Evaluate a jib crane arc sweeping in azimuth and elevation around a pivot base.
+task evaluate-jib-crane-arc
+  take pivot-x, like float
+  take pivot-y, like float
+  take pivot-z, like float
+  take arm-length-meters, like float
+  take start-azimuth-radians, like float
+  take end-azimuth-radians, like float
+  take start-elevation-radians, like float
+  take end-elevation-radians, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take progress, like float
+  take focus-distance-meters, like float
+  like camera-rig-pose
+
+  firm eased, smooth-s-curve(progress)
+  firm azimuth
+    interpolate-float
+      bind start, start-azimuth-radians
+      bind finish, end-azimuth-radians
+      bind progress, eased
+  firm elevation
+    interpolate-float
+      bind start, start-elevation-radians
+      bind finish, end-elevation-radians
+      bind progress, eased
+  firm safe-arm
+    clamp-float
+      bind value, arm-length-meters
+      bind minimum-value, 0.5
+      bind maximum-value, 30.0
+  firm horizontal-reach, multiply(safe-arm, cosine(elevation))
+
+  back
+    make camera-rig-pose
+      bind position-x, add(pivot-x, multiply(horizontal-reach, cosine(azimuth)))
+      bind position-y, add(pivot-y, multiply(safe-arm, sine(elevation)))
+      bind position-z, add(pivot-z, multiply(horizontal-reach, sine(azimuth)))
+      bind target-x
+      bind target-y
+      bind target-z
+      bind roll-radians, 0.0
+      bind focus-distance-meters
+
+# Step a spring-damped steadicam rig smoothly toward `(desired-x, desired-y, desired-z)`
+# over `delta-seconds` using semi-implicit Euler integration.
+task step-steadicam-damper
+  take state, like steadicam-damper-state
+  take desired-x, like float
+  take desired-y, like float
+  take desired-z, like float
+  take delta-seconds, like float
+  like steadicam-damper-state
+
+  firm time-step
+    clamp-float
+      bind value, delta-seconds
+      bind minimum-value, 0.0001
+      bind maximum-value, 0.1
+
+  firm acceleration-x, subtract(multiply(state.stiffness, subtract(desired-x, state.position-x)), multiply(state.damping, state.velocity-x))
+  firm acceleration-y, subtract(multiply(state.stiffness, subtract(desired-y, state.position-y)), multiply(state.damping, state.velocity-y))
+  firm acceleration-z, subtract(multiply(state.stiffness, subtract(desired-z, state.position-z)), multiply(state.damping, state.velocity-z))
+
+  firm next-velocity-x, add(state.velocity-x, multiply(acceleration-x, time-step))
+  firm next-velocity-y, add(state.velocity-y, multiply(acceleration-y, time-step))
+  firm next-velocity-z, add(state.velocity-z, multiply(acceleration-z, time-step))
+
+  back
+    make steadicam-damper-state
+      bind position-x, add(state.position-x, multiply(next-velocity-x, time-step))
+      bind position-y, add(state.position-y, multiply(next-velocity-y, time-step))
+      bind position-z, add(state.position-z, multiply(next-velocity-z, time-step))
+      bind velocity-x, next-velocity-x
+      bind velocity-y, next-velocity-y
+      bind velocity-z, next-velocity-z
+      bind stiffness, state.stiffness
+      bind damping, state.damping
+
+# Apply deterministic subtle multi-harmonic handheld micro-shake to a camera pose.
+task evaluate-handheld-micro-shake
+  take base-pose, like camera-rig-pose
+  take time-seconds, like float
+  take amplitude-meters, like float
+  take seed, like number
+  like camera-rig-pose
+
+  firm safe-amplitude
+    clamp-float
+      bind value, amplitude-meters
+      bind minimum-value, 0.0
+      bind maximum-value, 0.25
+  firm phase, multiply(to-decimal(seed), 0.713)
+
+  firm sway-x, multiply(safe-amplitude, add(multiply(0.65, sine(add(multiply(time-seconds, 1.9), phase))), multiply(0.35, cosine(add(multiply(time-seconds, 4.3), multiply(phase, 1.7))))))
+  firm sway-y, multiply(safe-amplitude, add(multiply(0.7, cosine(add(multiply(time-seconds, 2.3), multiply(phase, 0.8)))), multiply(0.3, sine(add(multiply(time-seconds, 5.1), phase)))))
+  firm sway-z, multiply(safe-amplitude, multiply(0.45, sine(add(multiply(time-seconds, 1.4), multiply(phase, 2.1)))))
+  firm roll-delta, multiply(safe-amplitude, multiply(0.2, sine(add(multiply(time-seconds, 1.6), phase))))
+
+  back
+    make camera-rig-pose
+      bind position-x, add(base-pose.position-x, sway-x)
+      bind position-y, add(base-pose.position-y, sway-y)
+      bind position-z, add(base-pose.position-z, sway-z)
+      bind target-x, base-pose.target-x
+      bind target-y, base-pose.target-y
+      bind target-z, base-pose.target-z
+      bind roll-radians, add(base-pose.roll-radians, roll-delta)
+      bind focus-distance-meters, base-pose.focus-distance-meters
+
+# Compute a smooth cinema rack-focus pull distance between `near-focus-meters`
+# and `far-focus-meters` using quintic S-curve easing.
+task evaluate-rack-focus-pull
+  take near-focus-meters, like float
+  take far-focus-meters, like float
+  take progress, like float
+  like float
+
+  firm eased, smooth-s-curve(progress)
+
+  back
+    interpolate-float
+      bind start, near-focus-meters
+      bind finish, far-focus-meters
+      bind progress, eased

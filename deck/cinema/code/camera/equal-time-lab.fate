@@ -1,0 +1,252 @@
+# Automated equal-time rendering quality laboratory for `@tool/cinema/camera`:
+# compares Reference, Cinematic, and Real-Time frame outputs under strict time
+# budget normalization, computing RMS error, PSNR (dB), temporal flicker,
+# high-frequency detail retention ratio, and fail-closed regression verdicts.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find natural-logarithm
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# Frame measurement record emitted by any solver tier (Reference, Cinematic, Real-Time).
+form render-tier-frame-report
+  link tier-name, like text
+  link scene-name, like text
+  link render-milliseconds, like float
+  link time-budget-milliseconds, like float
+  link luminance-values, like list float
+  link previous-luminance, like list float
+  link next-luminance, like list float
+  link high-frequency-energy, like float
+
+# Threshold specification governing pass/fail regression gating.
+form equal-time-lab-thresholds
+  link maximum-time-ratio, like float
+  link maximum-rms-error, like float
+  link minimum-psnr-decibels, like float
+  link maximum-temporal-flicker, like float
+  link minimum-detail-retention, like float
+
+# Equal-time comparison verdict comparing candidate tier against Reference oracle.
+form equal-time-lab-verdict
+  link tier-name, like text
+  link scene-name, like text
+  link normalized-time-ratio, like float
+  link rms-error, like float
+  link psnr-decibels, like float
+  link temporal-flicker, like float
+  link detail-retention-ratio, like float
+  link passed, like boolean
+  link failure-reason, like text
+
+# Strict production regression thresholds for equal-time laboratory gates.
+task make-default-equal-time-thresholds
+  like equal-time-lab-thresholds
+
+  back
+    make equal-time-lab-thresholds
+      bind maximum-time-ratio, 1.05
+      bind maximum-rms-error, 0.045
+      bind minimum-psnr-decibels, 27.0
+      bind maximum-temporal-flicker, 0.025
+      bind minimum-detail-retention, 0.85
+
+# Compute root-mean-square error between candidate and reference luminance buffers.
+task compute-rms-error
+  take candidate-luminance, like list float
+  take reference-luminance, like list float
+  like float
+
+  flex count, candidate-luminance.length
+
+  case is-below(reference-luminance.length, count)
+    save count, reference-luminance.length
+
+  case is-maximum(count, 0)
+    back 1.0
+
+  flex squared-sum, 0.0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm delta, subtract(candidate-luminance.get(index), reference-luminance.get(index))
+    save squared-sum, add(squared-sum, multiply(delta, delta))
+    save index, add(index, 1)
+
+  back square-root(divide(squared-sum, to-decimal(count)))
+
+# Compute peak signal-to-noise ratio in decibels (`20 * log10(peak / rms)`).
+task compute-psnr-decibels
+  take rms-error, like float
+  take peak-signal, like float
+  like float
+
+  case is-maximum(rms-error, 0.000001)
+    back 120.0
+
+  firm safe-peak
+    clamp-float
+      bind value, peak-signal
+      bind minimum-value, 0.001
+      bind maximum-value, 10000.0
+  firm ratio, divide(safe-peak, rms-error)
+  firm log10-ratio, divide(natural-logarithm(ratio), 2.302585092994046)
+
+  back multiply(20.0, log10-ratio)
+
+# Compute normalized second-order temporal flicker `mean(|prev - 2*curr + next|) / sqrt(6)`.
+task compute-frame-temporal-flicker
+  take previous-luminance, like list float
+  take current-luminance, like list float
+  take next-luminance, like list float
+  like float
+
+  flex count, current-luminance.length
+
+  case is-below(previous-luminance.length, count)
+    save count, previous-luminance.length
+
+  case is-below(next-luminance.length, count)
+    save count, next-luminance.length
+
+  case is-maximum(count, 0)
+    back 0.0
+
+  flex accumulator, 0.0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm second-difference
+      add
+        subtract(previous-luminance.get(index), multiply(2.0, current-luminance.get(index)))
+        next-luminance.get(index)
+    save accumulator, add(accumulator, absolute(second-difference))
+    save index, add(index, 1)
+
+  back divide(divide(accumulator, to-decimal(count)), 2.449489742783178)
+
+# Run the fail-closed equal-time quality laboratory gate comparing a candidate
+# tier report against an authoritative Reference frame report.
+task evaluate-equal-time-regression
+  take reference-report, like render-tier-frame-report
+  take candidate-report, like render-tier-frame-report
+  take thresholds, like equal-time-lab-thresholds
+  like equal-time-lab-verdict
+
+  firm safe-budget
+    clamp-float
+      bind value, candidate-report.time-budget-milliseconds
+      bind minimum-value, 0.001
+      bind maximum-value, 10000000.0
+  firm normalized-time-ratio, divide(candidate-report.render-milliseconds, safe-budget)
+  firm rms-error, compute-rms-error(candidate-report.luminance-values, reference-report.luminance-values)
+  firm psnr-decibels, compute-psnr-decibels(rms-error, 1.0)
+  firm temporal-flicker
+    compute-frame-temporal-flicker
+      bind previous-luminance, candidate-report.previous-luminance
+      bind current-luminance, candidate-report.luminance-values
+      bind next-luminance, candidate-report.next-luminance
+  firm safe-reference-detail
+    clamp-float
+      bind value, reference-report.high-frequency-energy
+      bind minimum-value, 0.0001
+      bind maximum-value, 1000000.0
+  firm detail-retention-ratio, divide(candidate-report.high-frequency-energy, safe-reference-detail)
+
+  case is-different(reference-report.scene-name, candidate-report.scene-name)
+    back
+      make equal-time-lab-verdict
+        bind tier-name, candidate-report.tier-name
+        bind scene-name, candidate-report.scene-name
+        bind normalized-time-ratio
+        bind rms-error
+        bind psnr-decibels
+        bind temporal-flicker
+        bind detail-retention-ratio
+        bind passed, false
+        bind failure-reason, 'scene-name-mismatch'
+
+  case is-above(normalized-time-ratio, thresholds.maximum-time-ratio)
+    back
+      make equal-time-lab-verdict
+        bind tier-name, candidate-report.tier-name
+        bind scene-name, candidate-report.scene-name
+        bind normalized-time-ratio
+        bind rms-error
+        bind psnr-decibels
+        bind temporal-flicker
+        bind detail-retention-ratio
+        bind passed, false
+        bind failure-reason, 'time-budget-exceeded'
+
+  case is-above(rms-error, thresholds.maximum-rms-error)
+    back
+      make equal-time-lab-verdict
+        bind tier-name, candidate-report.tier-name
+        bind scene-name, candidate-report.scene-name
+        bind normalized-time-ratio
+        bind rms-error
+        bind psnr-decibels
+        bind temporal-flicker
+        bind detail-retention-ratio
+        bind passed, false
+        bind failure-reason, 'rms-error-exceeded'
+
+  case is-below(psnr-decibels, thresholds.minimum-psnr-decibels)
+    back
+      make equal-time-lab-verdict
+        bind tier-name, candidate-report.tier-name
+        bind scene-name, candidate-report.scene-name
+        bind normalized-time-ratio
+        bind rms-error
+        bind psnr-decibels
+        bind temporal-flicker
+        bind detail-retention-ratio
+        bind passed, false
+        bind failure-reason, 'psnr-below-threshold'
+
+  case is-above(temporal-flicker, thresholds.maximum-temporal-flicker)
+    back
+      make equal-time-lab-verdict
+        bind tier-name, candidate-report.tier-name
+        bind scene-name, candidate-report.scene-name
+        bind normalized-time-ratio
+        bind rms-error
+        bind psnr-decibels
+        bind temporal-flicker
+        bind detail-retention-ratio
+        bind passed, false
+        bind failure-reason, 'temporal-flicker-exceeded'
+
+  case is-below(detail-retention-ratio, thresholds.minimum-detail-retention)
+    back
+      make equal-time-lab-verdict
+        bind tier-name, candidate-report.tier-name
+        bind scene-name, candidate-report.scene-name
+        bind normalized-time-ratio
+        bind rms-error
+        bind psnr-decibels
+        bind temporal-flicker
+        bind detail-retention-ratio
+        bind passed, false
+        bind failure-reason, 'detail-retention-regressed'
+
+  back
+    make equal-time-lab-verdict
+      bind tier-name, candidate-report.tier-name
+      bind scene-name, candidate-report.scene-name
+      bind normalized-time-ratio
+      bind rms-error
+      bind psnr-decibels
+      bind temporal-flicker
+      bind detail-retention-ratio
+      bind passed, true
+      bind failure-reason, 'none'

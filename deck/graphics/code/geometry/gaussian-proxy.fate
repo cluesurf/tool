@@ -1,0 +1,258 @@
+# Pure-Fate 3D Gaussian splat proxy evaluation (`mean`, `scale`, `quaternion`,
+# `opacity`, `sh-dc`) and analytical 2D screen-space covariance ellipse
+# footprint projection for distant and captured world proxies.
+mark stable
+
+load @fate/base/float
+  find exponent
+  find square-root
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+firm sh-c0-constant, 0.28209479177
+
+form gaussian-quaternion
+  link x, like float
+  link y, like float
+  link z, like float
+  link w, like float
+
+form gaussian-splat-proxy
+  link mean, like vector-3
+  link scale, like vector-3
+  link quaternion, like gaussian-quaternion
+  link opacity, like float
+  link sh-dc, like vector-3
+
+form gaussian-screen-ellipse
+  link center-x, like float
+  link center-y, like float
+  link major-radius-pixels, like float
+  link minor-radius-pixels, like float
+  link depth, like float
+  link opacity, like float
+  link color, like vector-3
+  link visible, like boolean
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task normalize-quaternion, mark private
+  take rotation, like gaussian-quaternion
+  like gaussian-quaternion
+
+  firm length-squared
+    add
+      add(multiply(rotation.x, rotation.x), multiply(rotation.y, rotation.y))
+      add(multiply(rotation.z, rotation.z), multiply(rotation.w, rotation.w))
+
+  case is-maximum(length-squared, 0.00000001)
+    back
+      make gaussian-quaternion
+        bind x, 0.0
+        bind y, 0.0
+        bind z, 0.0
+        bind w, 1.0
+
+  firm inverse-length, divide(1.0, square-root(length-squared))
+
+  back
+    make gaussian-quaternion
+      bind x, multiply(rotation.x, inverse-length)
+      bind y, multiply(rotation.y, inverse-length)
+      bind z, multiply(rotation.z, inverse-length)
+      bind w, multiply(rotation.w, inverse-length)
+
+task rotate-vector-by-quaternion, mark private
+  take rotation, like gaussian-quaternion
+  take vector, like vector-3
+  like vector-3
+
+  firm q, normalize-quaternion(rotation)
+  firm q-vec
+    make-vector-3
+      bind x, q.x
+      bind y, q.y
+      bind z, q.z
+  firm t-vec, q-vec.cross(vector).scale(2.0)
+
+  back vector.add-vector(t-vec.scale(q.w)).add-vector(q-vec.cross(t-vec))
+
+task rotate-vector-by-inverse-quaternion, mark private
+  take rotation, like gaussian-quaternion
+  take vector, like vector-3
+  like vector-3
+
+  firm q, normalize-quaternion(rotation)
+  firm conjugate
+    make gaussian-quaternion
+      bind x, subtract(0.0, q.x)
+      bind y, subtract(0.0, q.y)
+      bind z, subtract(0.0, q.z)
+      bind w, q.w
+
+  back rotate-vector-by-quaternion(conjugate, vector)
+
+# Evaluate the 3D Gaussian density `opacity * exp(-0.5 * ||S^-1 R^T (p - mu)||^2)`
+# at `query-point`.
+task evaluate-gaussian-density-at
+  take proxy, like gaussian-splat-proxy
+  take query-point, like vector-3
+  like float
+
+  firm offset, query-point.subtract-vector(proxy.mean)
+  firm local, rotate-vector-by-inverse-quaternion(proxy.quaternion, offset)
+  firm inv-sx, divide(1.0, maximum-float(proxy.scale.x, 0.0001))
+  firm inv-sy, divide(1.0, maximum-float(proxy.scale.y, 0.0001))
+  firm inv-sz, divide(1.0, maximum-float(proxy.scale.z, 0.0001))
+  firm nx, multiply(local.x, inv-sx)
+  firm ny, multiply(local.y, inv-sy)
+  firm nz, multiply(local.z, inv-sz)
+  firm mahalanobis-squared, add(add(multiply(nx, nx), multiply(ny, ny)), multiply(nz, nz))
+  firm clamped-opacity
+    clamp-float
+      bind value, proxy.opacity
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back multiply(clamped-opacity, exponent(multiply(-0.5, mahalanobis-squared)))
+
+# Evaluate the DC spherical harmonics color `clamp(sh-dc * C0 + 0.5, 0, 1)`.
+task evaluate-gaussian-sh-dc-color
+  take sh-dc, like vector-3
+  like vector-3
+
+  firm red
+    clamp-float
+      bind value, add(multiply(sh-dc.x, sh-c0-constant), 0.5)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm green
+    clamp-float
+      bind value, add(multiply(sh-dc.y, sh-c0-constant), 0.5)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm blue
+    clamp-float
+      bind value, add(multiply(sh-dc.z, sh-c0-constant), 0.5)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make-vector-3
+      bind x, red
+      bind y, green
+      bind z, blue
+
+# Project a 3D anisotropic Gaussian splat proxy onto an image plane, returning
+# its pixel center, 3-sigma major/minor ellipse radii in pixels, depth, and
+# evaluated DC color.
+task project-gaussian-screen-ellipse
+  take proxy, like gaussian-splat-proxy
+  take camera-origin, like vector-3
+  take camera-right, like vector-3
+  take camera-up, like vector-3
+  take camera-forward, like vector-3
+  take focal-length-pixels, like float
+  take viewport-width, like float
+  take viewport-height, like float
+  like gaussian-screen-ellipse
+
+  firm relative, proxy.mean.subtract-vector(camera-origin)
+  firm cam-x, relative.dot(camera-right)
+  firm cam-y, relative.dot(camera-up)
+  firm cam-z, relative.dot(camera-forward)
+  firm evaluated-color, evaluate-gaussian-sh-dc-color(proxy.sh-dc)
+
+  case is-maximum(cam-z, 0.05)
+    back
+      make gaussian-screen-ellipse
+        bind center-x, 0.0
+        bind center-y, 0.0
+        bind major-radius-pixels, 0.0
+        bind minor-radius-pixels, 0.0
+        bind depth, cam-z
+        bind opacity, 0.0
+        bind color, evaluated-color
+        bind visible, false
+
+  firm inverse-z, divide(1.0, cam-z)
+  firm center-x, add(multiply(viewport-width, 0.5), multiply(multiply(cam-x, inverse-z), focal-length-pixels))
+  firm center-y, subtract(multiply(viewport-height, 0.5), multiply(multiply(cam-y, inverse-z), focal-length-pixels))
+
+  # Compute rotated scaled principal axes in world space, then project into
+  # camera space and apply EWA Jacobian `J = [f/z, 0, -f*x/z^2; 0, f/z, -f*y/z^2]`.
+  firm axis-0
+    rotate-vector-by-quaternion
+      bind rotation, proxy.quaternion
+      bind vector
+        make-vector-3
+          bind x, maximum-float(proxy.scale.x, 0.0001)
+          bind y, 0.0
+          bind z, 0.0
+  firm axis-1
+    rotate-vector-by-quaternion
+      bind rotation, proxy.quaternion
+      bind vector
+        make-vector-3
+          bind x, 0.0
+          bind y, maximum-float(proxy.scale.y, 0.0001)
+          bind z, 0.0
+  firm axis-2
+    rotate-vector-by-quaternion
+      bind rotation, proxy.quaternion
+      bind vector
+        make-vector-3
+          bind x, 0.0
+          bind y, 0.0
+          bind z, maximum-float(proxy.scale.z, 0.0001)
+
+  firm f-over-z, multiply(focal-length-pixels, inverse-z)
+  firm jx-z, subtract(0.0, multiply(multiply(f-over-z, cam-x), inverse-z))
+  firm jy-z, subtract(0.0, multiply(multiply(f-over-z, cam-y), inverse-z))
+
+  # Screen-space projected axis vectors `u_k = J * axis_k_cam`.
+  firm u0-x, add(multiply(f-over-z, axis-0.dot(camera-right)), multiply(jx-z, axis-0.dot(camera-forward)))
+  firm u0-y, add(multiply(f-over-z, axis-0.dot(camera-up)), multiply(jy-z, axis-0.dot(camera-forward)))
+  firm u1-x, add(multiply(f-over-z, axis-1.dot(camera-right)), multiply(jx-z, axis-1.dot(camera-forward)))
+  firm u1-y, add(multiply(f-over-z, axis-1.dot(camera-up)), multiply(jy-z, axis-1.dot(camera-forward)))
+  firm u2-x, add(multiply(f-over-z, axis-2.dot(camera-right)), multiply(jx-z, axis-2.dot(camera-forward)))
+  firm u2-y, add(multiply(f-over-z, axis-2.dot(camera-up)), multiply(jy-z, axis-2.dot(camera-forward)))
+
+  # 2x2 covariance `C = sum_k u_k u_k^T + 0.3 * I` (low-pass EWA dilation).
+  firm cxx, add(add(add(multiply(u0-x, u0-x), multiply(u1-x, u1-x)), multiply(u2-x, u2-x)), 0.3)
+  firm cyy, add(add(add(multiply(u0-y, u0-y), multiply(u1-y, u1-y)), multiply(u2-y, u2-y)), 0.3)
+  firm cxy, add(add(multiply(u0-x, u0-y), multiply(u1-x, u1-y)), multiply(u2-x, u2-y))
+  firm half-trace, multiply(add(cxx, cyy), 0.5)
+  firm half-diff, multiply(subtract(cxx, cyy), 0.5)
+  firm radical, square-root(maximum-float(add(multiply(half-diff, half-diff), multiply(cxy, cxy)), 0.0))
+  firm lambda-major, maximum-float(add(half-trace, radical), 0.0001)
+  firm lambda-minor, maximum-float(subtract(half-trace, radical), 0.0001)
+  firm major-radius, multiply(3.0, square-root(lambda-major))
+  firm minor-radius, multiply(3.0, square-root(lambda-minor))
+  firm clamped-opacity
+    clamp-float
+      bind value, proxy.opacity
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make gaussian-screen-ellipse
+      bind center-x, center-x
+      bind center-y, center-y
+      bind major-radius-pixels, major-radius
+      bind minor-radius-pixels, minor-radius
+      bind depth, cam-z
+      bind opacity, clamped-opacity
+      bind color, evaluated-color
+      bind visible, true

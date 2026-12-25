@@ -1,0 +1,989 @@
+# Pure-Fate deterministic unit test suite covering all 9 graphics core CPU
+# algorithm modules: world-terrain, shasta-massif, camera-math, ibl-prefilter,
+# mesh-tangents, world-bvh-oracle, visual-metrics, scene-protocol, and
+# pipeline-governor.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find round-down
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/camera-math
+  find build-look-at-matrix-rh
+  find build-orthographic-matrix-webgpu
+  find build-perspective-matrix-webgpu
+  find build-texel-snapped-shadow-matrix
+  find compute-camera-basis
+  find multiply-matrix-4
+
+load @tool/graphics/render/ibl-prefilter
+  find convolve-irradiance-texel
+  find extract-dominant-sky-direction
+  find hammersley-2d
+  find importance-sample-ggx
+  find integrate-brdf-lut-texel
+
+load @tool/graphics/render/mesh-tangents
+  find compute-mesh-tangents
+  find downsample-rgba-mip-level
+  find partition-meshlets
+
+load @tool/graphics/render/pipeline-governor
+  find make-frame-governor
+  find record-frame-sample
+
+load @tool/graphics/render/scene-protocol
+  find classify-daemon-command
+  find daemon-command-kind
+  find make-session-undo-stack
+  find pop-session-mutation
+  find project-world-aabb-to-dirty-rect
+  find push-session-mutation
+
+load @tool/graphics/render/shasta-massif
+  find build-massif-mesh
+  find build-massif-normal
+  find evaluate-massif-elevation
+  find parse-dem-header
+
+load @tool/graphics/render/visual-metrics
+  find compute-image-rms-psnr
+  find compute-temporal-flicker-metric
+  find encode-radiance-rgbe-pixel
+  find locate-worst-error-tile
+  find tonemap-aces-filmic-rgb
+
+load @tool/graphics/render/world-bvh
+  find build-sah-world-bvh
+
+load @tool/graphics/render/world-bvh-oracle
+  find intersect-ray-aabb-distance
+  find intersect-ray-sphere-analytic
+  find intersect-ray-tapered-curve
+  find intersect-ray-triangle-mt
+  find trace-flat-bvh-triangles
+
+load @tool/graphics/render/world-terrain
+  find build-terrain-height-grid
+  find creek-wetness-factor
+  find shasta-creek-center-x
+  find synthesize-creek-ripple-normal-tile
+  find woodland-terrain-height
+
+test 'world-terrain matches Shasta creek centerline, channel carve, bank wetness, ripple tile, and height grid'
+  firm creek-at-zero, shasta-creek-center-x(0.0)
+  firm creek-past-bend, shasta-creek-center-x(-28.0)
+
+  # At z = 0: 4.5 + 1.85 * sin(0.35) + 0.72 * sin(-0.5) ~ 4.7885.
+  want is-below(absolute(subtract(creek-at-zero, 4.7885)), 0.01)
+  # Past z = -18, quadratic bend (+0.018 * 10^2 = +1.8) swings creek right.
+  want is-above(creek-past-bend, creek-at-zero)
+
+  firm center-height, woodland-terrain-height(creek-at-zero, 0.0)
+  firm bank-height, woodland-terrain-height(add(creek-at-zero, 2.0), 0.0)
+
+  want is-below(center-height, subtract(bank-height, 0.35))
+
+  firm center-wetness, creek-wetness-factor(creek-at-zero, 0.0)
+  firm far-wetness, creek-wetness-factor(add(creek-at-zero, 6.0), 0.0)
+  firm out-of-range-wetness, creek-wetness-factor(creek-at-zero, 70.0)
+
+  want is-below(absolute(subtract(center-wetness, 1.0)), 0.0001)
+  want is-below(far-wetness, 0.001)
+  want is-below(out-of-range-wetness, 0.001)
+
+  firm ripple-tile, synthesize-creek-ripple-normal-tile(8)
+
+  want is-same(ripple-tile.length, 256)
+  want is-above(ripple-tile.get(2), 200)
+  want is-same(ripple-tile.get(3), 255)
+
+  firm grid
+    build-terrain-height-grid
+      bind grid-resolution, 4
+      bind half-extent, 20.0
+      bind uv-repeat, 4.0
+
+  want is-same(grid.positions.length, 75)
+  want is-same(grid.normals.length, 75)
+  want is-same(grid.uvs.length, 50)
+  want is-same(grid.indices.length, 96)
+  want is-above(grid.normals.get(1), 0.8)
+
+test 'shasta-massif parses raw and headed DEM bytes, tapers skirt elevation, and builds unit normals and mesh'
+  flex empty-bytes, like list, like number
+    make list
+
+  firm empty-header, parse-dem-header(empty-bytes)
+
+  want is-same(empty-header.width, 0)
+  want is-same(empty-header.height, 0)
+
+  # Raw 2x2 16-bit LE grid: [0, 32768, 32768, 65535].
+  flex raw-bytes, like list, like number
+    make list
+
+  raw-bytes.push(0)
+  raw-bytes.push(0)
+  raw-bytes.push(0)
+  raw-bytes.push(128)
+  raw-bytes.push(0)
+  raw-bytes.push(128)
+  raw-bytes.push(255)
+  raw-bytes.push(255)
+
+  firm raw-header, parse-dem-header(raw-bytes)
+
+  want is-same(raw-header.width, 2)
+  want is-same(raw-header.height, 2)
+  want is-below(raw-header.minimum-elevation, 0.001)
+  want is-above(raw-header.maximum-elevation, 0.999)
+
+  # Explicit DEM1 headered 3x2 grid.
+  flex headed-bytes, like list, like number
+    make list
+
+  headed-bytes.push(68)
+  headed-bytes.push(69)
+  headed-bytes.push(77)
+  headed-bytes.push(49)
+  headed-bytes.push(3)
+  headed-bytes.push(0)
+  headed-bytes.push(0)
+  headed-bytes.push(0)
+  headed-bytes.push(2)
+  headed-bytes.push(0)
+  headed-bytes.push(0)
+  headed-bytes.push(0)
+  flex sample-init, 0
+
+  walk case, is-below(sample-init, 6)
+    headed-bytes.push(0)
+    headed-bytes.push(multiply(add(sample-init, 1), 30))
+    save sample-init, add(sample-init, 1)
+
+  firm headed-header, parse-dem-header(headed-bytes)
+
+  want is-same(headed-header.width, 3)
+  want is-same(headed-header.height, 2)
+  want is-above(headed-header.maximum-elevation, headed-header.minimum-elevation)
+
+  # 5x5 synthetic summit DEM with central peak 1.0 and border 0.2.
+  flex dem-grid, like list, like float
+    make list
+  flex row, 0
+
+  walk case, is-below(row, 5)
+    flex column, 0
+
+    walk case, is-below(column, 5)
+      fork
+        case and(is-same(row, 2), is-same(column, 2))
+          dem-grid.push(1.0)
+        miss
+          dem-grid.push(0.2)
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  firm summit-y
+    evaluate-massif-elevation
+      bind grid, dem-grid
+      bind width, 5
+      bind height, 5
+      bind grid-x, 2
+      bind grid-z, 2
+      bind base-y, -8.0
+      bind peak-relief, 278.0
+  firm corner-y
+    evaluate-massif-elevation
+      bind grid, dem-grid
+      bind width, 5
+      bind height, 5
+      bind grid-x, 0
+      bind grid-z, 0
+      bind base-y, -8.0
+      bind peak-relief, 278.0
+
+  want is-above(summit-y, 260.0)
+  want is-below(absolute(subtract(corner-y, -8.0)), 0.001)
+
+  firm slope-normal
+    build-massif-normal
+      bind grid, dem-grid
+      bind width, 5
+      bind height, 5
+      bind grid-x, 1
+      bind grid-z, 2
+      bind base-y, -8.0
+      bind peak-relief, 278.0
+      bind span-x, 1420.0
+      bind span-z, 1420.0
+  firm normal-magnitude
+    square-root
+      add
+        add
+          multiply(slope-normal.normal-x, slope-normal.normal-x)
+          multiply(slope-normal.normal-y, slope-normal.normal-y)
+        multiply(slope-normal.normal-z, slope-normal.normal-z)
+
+  want is-below(absolute(subtract(normal-magnitude, 1.0)), 0.0001)
+  want is-above(slope-normal.normal-y, 0.5)
+
+  firm mesh
+    build-massif-mesh
+      bind grid, dem-grid
+      bind width, 5
+      bind height, 5
+      bind step, 2
+      bind center-x, 24.0
+      bind center-z, -740.0
+      bind span-x, 1420.0
+      bind span-z, 1420.0
+      bind base-y, -8.0
+      bind peak-relief, 278.0
+
+  # Stride 2 over 5 points visits [0, 2, 4] -> 3x3 = 9 vertices, 4 quads = 24 indices.
+  want is-same(mesh.positions.length, 27)
+  want is-same(mesh.normals.length, 27)
+  want is-same(mesh.uvs.length, 18)
+  want is-same(mesh.indices.length, 24)
+
+test 'camera-math produces orthonormal basis, WebGPU Z in [0, 1] projections, and texel-snapped shadow stability'
+  firm basis
+    compute-camera-basis
+      bind origin-x, 0.0
+      bind origin-y, 2.0
+      bind origin-z, 10.0
+      bind target-x, 3.0
+      bind target-y, 1.0
+      bind target-z, -4.0
+
+  firm forward-dot-right
+    add
+      add(multiply(basis.forward-x, basis.right-x), multiply(basis.forward-y, basis.right-y))
+      multiply(basis.forward-z, basis.right-z)
+  firm forward-dot-up
+    add
+      add(multiply(basis.forward-x, basis.up-x), multiply(basis.forward-y, basis.up-y))
+      multiply(basis.forward-z, basis.up-z)
+  firm right-dot-up
+    add
+      add(multiply(basis.right-x, basis.up-x), multiply(basis.right-y, basis.up-y))
+      multiply(basis.right-z, basis.up-z)
+
+  want is-below(absolute(forward-dot-right), 0.0001)
+  want is-below(absolute(forward-dot-up), 0.0001)
+  want is-below(absolute(right-dot-up), 0.0001)
+
+  firm perspective
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, 60.0
+      bind aspect-ratio, 1.5
+      bind near-plane, 0.5
+      bind far-plane, 100.0
+
+  want is-same(perspective.length, 16)
+  # Map view point (0, 0, -near) -> clip z = m10*(-near) + m14, clip w = near -> ndc z = 0.0.
+  firm near-ndc-z, divide(add(multiply(perspective.get(10), -0.5), perspective.get(14)), 0.5)
+  firm far-ndc-z, divide(add(multiply(perspective.get(10), -100.0), perspective.get(14)), 100.0)
+
+  want is-below(absolute(near-ndc-z), 0.0001)
+  want is-below(absolute(subtract(far-ndc-z, 1.0)), 0.0001)
+
+  firm view
+    build-look-at-matrix-rh
+      bind eye-x, 0.0
+      bind eye-y, 0.0
+      bind eye-z, 5.0
+      bind target-x, 0.0
+      bind target-y, 0.0
+      bind target-z, 0.0
+      bind up-x, 0.0
+      bind up-y, 1.0
+      bind up-z, 0.0
+
+  firm vp, multiply-matrix-4(perspective, view)
+
+  want is-same(vp.length, 16)
+
+  firm ortho
+    build-orthographic-matrix-webgpu
+      bind left, -10.0
+      bind right, 10.0
+      bind bottom, -10.0
+      bind top, 10.0
+      bind near-plane, 1.0
+      bind far-plane, 101.0
+
+  # z = -1 -> 0.0, z = -101 -> 1.0.
+  firm ortho-near, add(multiply(ortho.get(10), -1.0), ortho.get(14))
+  firm ortho-far, add(multiply(ortho.get(10), -101.0), ortho.get(14))
+
+  want is-below(absolute(ortho-near), 0.0001)
+  want is-below(absolute(subtract(ortho-far, 1.0)), 0.0001)
+
+  # Texel-snap stability: shifting camera center by a tiny fractional distance
+  # moves any fixed world point's shadow-map texel coordinate by an EXACT integer.
+  firm shadow-a
+    build-texel-snapped-shadow-matrix
+      bind center-x, 1.13
+      bind center-y, 0.42
+      bind center-z, -2.71
+      bind sun-x, 0.45
+      bind sun-y, 0.72
+      bind sun-z, 0.52
+      bind half-extent, 32.0
+      bind shadow-map-size, 1024
+  firm shadow-b
+    build-texel-snapped-shadow-matrix
+      bind center-x, 1.17
+      bind center-y, 0.43
+      bind center-z, -2.69
+      bind sun-x, 0.45
+      bind sun-y, 0.72
+      bind sun-z, 0.52
+      bind half-extent, 32.0
+      bind shadow-map-size, 1024
+
+  # Project world origin (0, 0, 0) into shadow-map texel units: delta must be integer.
+  firm texel-x-a, multiply(add(multiply(shadow-a.get(12), 0.5), 0.5), 1024.0)
+  firm texel-x-b, multiply(add(multiply(shadow-b.get(12), 0.5), 0.5), 1024.0)
+  firm texel-delta-x, absolute(subtract(texel-x-b, texel-x-a))
+  firm fractional-shift-x, absolute(subtract(texel-delta-x, round-down(add(texel-delta-x, 0.5))))
+
+  want is-below(fractional-shift-x, 0.001)
+
+test 'ibl-prefilter verifies Hammersley radical inverse, GGX sampling, BRDF LUT, sky sun peak, and irradiance integral'
+  firm h0, hammersley-2d(0, 8)
+  firm h1, hammersley-2d(1, 8)
+  firm h2, hammersley-2d(2, 8)
+  firm h3, hammersley-2d(3, 8)
+
+  want is-below(absolute(h0.v), 0.0001)
+  want is-below(absolute(subtract(h1.v, 0.5)), 0.0001)
+  want is-below(absolute(subtract(h2.v, 0.25)), 0.0001)
+  want is-below(absolute(subtract(h3.v, 0.75)), 0.0001)
+
+  firm ggx-dir
+    importance-sample-ggx
+      bind sample-u, 0.25
+      bind sample-v, 0.5
+      bind roughness, 0.4
+  firm ggx-len
+    square-root
+      add(add(multiply(ggx-dir.x, ggx-dir.x), multiply(ggx-dir.y, ggx-dir.y)), multiply(ggx-dir.z, ggx-dir.z))
+
+  want is-below(absolute(subtract(ggx-len, 1.0)), 0.0001)
+  want is-minimum(ggx-dir.z, 0.0)
+
+  firm brdf-mirror
+    integrate-brdf-lut-texel
+      bind normal-dot-view, 0.95
+      bind roughness, 0.05
+      bind sample-count, 64
+
+  want is-above(brdf-mirror.scale, 0.85)
+  want is-below(add(brdf-mirror.scale, brdf-mirror.bias), 1.05)
+
+  # Build an 8x4 uniform white HDR sky (1.0, 1.0, 1.0) with one bright sun pixel in row 0.
+  flex sky, like list, like float
+    make list
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, 32)
+    fork
+      case is-same(pixel-index, 5)
+        sky.push(40.0)
+        sky.push(36.0)
+        sky.push(28.0)
+      miss
+        sky.push(1.0)
+        sky.push(1.0)
+        sky.push(1.0)
+
+    save pixel-index, add(pixel-index, 1)
+
+  firm summary
+    extract-dominant-sky-direction
+      bind hdr-rgb, sky
+      bind width, 8
+      bind height, 4
+
+  want is-above(summary.sun-direction-y, 0.7)
+  want is-above(summary.sun-color-red, summary.sun-color-blue)
+
+  # Uniform 1.0 HDR sky irradiance integrates to pi * 1.0 = pi.
+  flex uniform-sky, like list, like float
+    make list
+  flex fill-index, 0
+
+  walk case, is-below(fill-index, 96)
+    uniform-sky.push(1.0)
+    save fill-index, add(fill-index, 1)
+
+  firm irradiance
+    convolve-irradiance-texel
+      bind hdr-rgb, uniform-sky
+      bind width, 8
+      bind height, 4
+      bind normal-x, 0.0
+      bind normal-y, 1.0
+      bind normal-z, 0.0
+      bind sample-steps, 16
+
+  want is-below(absolute(subtract(irradiance.red, 1.0)), 0.08)
+  want is-above(irradiance.red, 0.9)
+
+test 'mesh-tangents computes orthogonal tangents with handedness, mip downsampling, and bounded meshlets'
+  # Unit quad on XY plane facing +Z with standard UVs (right-handed +X tangent).
+  flex positions, like list, like float
+    make list
+  flex normals, like list, like float
+    make list
+  flex uvs, like list, like float
+    make list
+  flex indices, like list, like number
+    make list
+
+  positions.push(0.0)
+  positions.push(0.0)
+  positions.push(0.0)
+  positions.push(1.0)
+  positions.push(0.0)
+  positions.push(0.0)
+  positions.push(1.0)
+  positions.push(1.0)
+  positions.push(0.0)
+  positions.push(0.0)
+  positions.push(1.0)
+  positions.push(0.0)
+
+  flex vertex-init, 0
+
+  walk case, is-below(vertex-init, 4)
+    normals.push(0.0)
+    normals.push(0.0)
+    normals.push(1.0)
+    save vertex-init, add(vertex-init, 1)
+
+  uvs.push(0.0)
+  uvs.push(0.0)
+  uvs.push(1.0)
+  uvs.push(0.0)
+  uvs.push(1.0)
+  uvs.push(1.0)
+  uvs.push(0.0)
+  uvs.push(1.0)
+
+  indices.push(0)
+  indices.push(1)
+  indices.push(2)
+  indices.push(0)
+  indices.push(2)
+  indices.push(3)
+
+  firm tangents
+    compute-mesh-tangents
+      bind positions, positions
+      bind normals, normals
+      bind uvs, uvs
+      bind indices, indices
+
+  want is-same(tangents.length, 16)
+  want is-above(tangents.get(0), 0.99)
+  want is-below(absolute(tangents.get(1)), 0.001)
+  want is-below(absolute(subtract(tangents.get(3), 1.0)), 0.001)
+
+  # Downsample 2x2 sRGB foliage tile with 50% alpha -> alpha boosted to ~143.
+  flex rgba, like list, like number
+    make list
+
+  rgba.push(50)
+  rgba.push(160)
+  rgba.push(40)
+  rgba.push(255)
+  rgba.push(50)
+  rgba.push(160)
+  rgba.push(40)
+  rgba.push(255)
+  rgba.push(50)
+  rgba.push(160)
+  rgba.push(40)
+  rgba.push(0)
+  rgba.push(50)
+  rgba.push(160)
+  rgba.push(40)
+  rgba.push(0)
+
+  firm mip
+    downsample-rgba-mip-level
+      bind source-rgba, rgba
+      bind width, 2
+      bind height, 2
+      bind is-srgb, true
+      bind is-normal, false
+
+  want is-same(mip.length, 4)
+  want is-above(mip.get(3), 138)
+  want is-below(mip.get(3), 148)
+
+  # Partition 2 triangles with maximum-triangles = 1 -> 2 bounded meshlets.
+  firm clusters
+    partition-meshlets
+      bind positions, positions
+      bind indices, indices
+      bind maximum-vertices, 4
+      bind maximum-triangles, 1
+
+  want is-same(clusters.length, 2)
+  want is-same(clusters.get(0).first-triangle, 0)
+  want is-same(clusters.get(0).triangle-count, 1)
+  want is-same(clusters.get(1).first-triangle, 1)
+  want is-above(clusters.get(0).radius, 0.5)
+  want is-above(clusters.get(0).cone-axis-z, 0.99)
+
+test 'world-bvh-oracle verifies slab AABB, Moller-Trumbore triangle, sphere, curve, and SAH BVH traversal'
+  firm aabb-hit
+    intersect-ray-aabb-distance
+      bind ray-origin-x, 0.0
+      bind ray-origin-y, 0.0
+      bind ray-origin-z, 5.0
+      bind inverse-direction-x, 1000000000000.0
+      bind inverse-direction-y, 1000000000000.0
+      bind inverse-direction-z, -1.0
+      bind minimum-x, -1.0
+      bind minimum-y, -1.0
+      bind minimum-z, -1.0
+      bind maximum-x, 1.0
+      bind maximum-y, 1.0
+      bind maximum-z, 1.0
+      bind minimum-distance, 0.001
+      bind maximum-distance, 100.0
+  firm aabb-miss
+    intersect-ray-aabb-distance
+      bind ray-origin-x, 5.0
+      bind ray-origin-y, 0.0
+      bind ray-origin-z, 5.0
+      bind inverse-direction-x, 1000000000000.0
+      bind inverse-direction-y, 1000000000000.0
+      bind inverse-direction-z, -1.0
+      bind minimum-x, -1.0
+      bind minimum-y, -1.0
+      bind minimum-z, -1.0
+      bind maximum-x, 1.0
+      bind maximum-y, 1.0
+      bind maximum-z, 1.0
+      bind minimum-distance, 0.001
+      bind maximum-distance, 100.0
+
+  want is-below(absolute(subtract(aabb-hit, 4.0)), 0.0001)
+  want is-above(aabb-miss, 1000000.0)
+
+  firm tri-hit
+    intersect-ray-triangle-mt
+      bind ray-origin-x, 0.25
+      bind ray-origin-y, 0.25
+      bind ray-origin-z, 4.0
+      bind ray-direction-x, 0.0
+      bind ray-direction-y, 0.0
+      bind ray-direction-z, -1.0
+      bind vertex-0-x, 0.0
+      bind vertex-0-y, 0.0
+      bind vertex-0-z, 0.0
+      bind vertex-1-x, 1.0
+      bind vertex-1-y, 0.0
+      bind vertex-1-z, 0.0
+      bind vertex-2-x, 0.0
+      bind vertex-2-y, 1.0
+      bind vertex-2-z, 0.0
+      bind minimum-distance, 0.001
+      bind maximum-distance, 100.0
+
+  want is-same(tri-hit.hit, true)
+  want is-below(absolute(subtract(tri-hit.distance, 4.0)), 0.0001)
+  want is-below(absolute(subtract(tri-hit.barycentric-u, 0.25)), 0.0001)
+  want is-below(absolute(subtract(tri-hit.barycentric-v, 0.25)), 0.0001)
+
+  firm sphere-hit
+    intersect-ray-sphere-analytic
+      bind ray-origin-x, 0.0
+      bind ray-origin-y, 0.0
+      bind ray-origin-z, 5.0
+      bind ray-direction-x, 0.0
+      bind ray-direction-y, 0.0
+      bind ray-direction-z, -1.0
+      bind center-x, 0.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius, 1.5
+      bind minimum-distance, 0.001
+      bind maximum-distance, 100.0
+
+  want is-below(absolute(subtract(sphere-hit, 3.5)), 0.0001)
+
+  firm curve-hit
+    intersect-ray-tapered-curve
+      bind ray-origin-x, 0.0
+      bind ray-origin-y, 0.5
+      bind ray-origin-z, 3.0
+      bind ray-direction-x, 0.0
+      bind ray-direction-y, 0.0
+      bind ray-direction-z, -1.0
+      bind point-0-x, 0.0
+      bind point-0-y, 0.0
+      bind point-0-z, 0.0
+      bind radius-0, 0.2
+      bind point-1-x, 0.0
+      bind point-1-y, 1.0
+      bind point-1-z, 0.0
+      bind radius-1, 0.2
+      bind minimum-distance, 0.001
+      bind maximum-distance, 100.0
+
+  want is-below(absolute(subtract(curve-hit, 2.8)), 0.001)
+
+  # Build a 2-triangle SAH BVH (triangle 0 at z = -2, triangle 1 at z = -5) and trace both hit and miss.
+  flex item-indices, like list, like number
+    make list
+  flex min-x, like list, like float
+    make list
+  flex min-y, like list, like float
+    make list
+  flex min-z, like list, like float
+    make list
+  flex max-x, like list, like float
+    make list
+  flex max-y, like list, like float
+    make list
+  flex max-z, like list, like float
+    make list
+  flex tri-verts, like list, like float
+    make list
+
+  item-indices.push(0)
+  min-x.push(-1.0)
+  min-y.push(-1.0)
+  min-z.push(-2.01)
+  max-x.push(1.0)
+  max-y.push(1.0)
+  max-z.push(-1.99)
+  tri-verts.push(-1.0)
+  tri-verts.push(-1.0)
+  tri-verts.push(-2.0)
+  tri-verts.push(1.0)
+  tri-verts.push(-1.0)
+  tri-verts.push(-2.0)
+  tri-verts.push(0.0)
+  tri-verts.push(1.0)
+  tri-verts.push(-2.0)
+
+  item-indices.push(1)
+  min-x.push(-1.0)
+  min-y.push(-1.0)
+  min-z.push(-5.01)
+  max-x.push(1.0)
+  max-y.push(1.0)
+  max-z.push(-4.99)
+  tri-verts.push(-1.0)
+  tri-verts.push(-1.0)
+  tri-verts.push(-5.0)
+  tri-verts.push(1.0)
+  tri-verts.push(-1.0)
+  tri-verts.push(-5.0)
+  tri-verts.push(0.0)
+  tri-verts.push(1.0)
+  tri-verts.push(-5.0)
+
+  firm bvh
+    build-sah-world-bvh
+      bind item-indices, item-indices
+      bind min-x, min-x
+      bind min-y, min-y
+      bind min-z, min-z
+      bind max-x, max-x
+      bind max-y, max-y
+      bind max-z, max-z
+
+  firm hit-record
+    trace-flat-bvh-triangles
+      bind nodes, bvh.nodes
+      bind primitive-indices, bvh.primitive-indices
+      bind triangle-vertices, tri-verts
+      bind ray-origin-x, 0.0
+      bind ray-origin-y, 0.0
+      bind ray-origin-z, 0.0
+      bind ray-direction-x, 0.0
+      bind ray-direction-y, 0.0
+      bind ray-direction-z, -1.0
+      bind minimum-distance, 0.001
+      bind maximum-distance, 100.0
+  firm miss-record
+    trace-flat-bvh-triangles
+      bind nodes, bvh.nodes
+      bind primitive-indices, bvh.primitive-indices
+      bind triangle-vertices, tri-verts
+      bind ray-origin-x, 10.0
+      bind ray-origin-y, 0.0
+      bind ray-origin-z, 0.0
+      bind ray-direction-x, 0.0
+      bind ray-direction-y, 0.0
+      bind ray-direction-z, -1.0
+      bind minimum-distance, 0.001
+      bind maximum-distance, 100.0
+
+  want is-same(hit-record.hit, true)
+  want is-same(hit-record.primitive-index, 0)
+  want is-below(absolute(subtract(hit-record.distance, 2.0)), 0.0001)
+  want is-same(miss-record.hit, false)
+
+test 'visual-metrics computes RMS/PSNR, temporal flicker, worst error tile, ACES tonemap, and RGBE encoding'
+  flex ref-frame, like list, like float
+    make list
+  flex same-frame, like list, like float
+    make list
+  flex offset-frame, like list, like float
+    make list
+  flex channel-index, 0
+
+  walk case, is-below(channel-index, 12)
+    ref-frame.push(0.5)
+    same-frame.push(0.5)
+    offset-frame.push(0.6)
+    save channel-index, add(channel-index, 1)
+
+  firm identical-metrics, compute-image-rms-psnr(ref-frame, same-frame)
+  firm shifted-metrics, compute-image-rms-psnr(ref-frame, offset-frame)
+
+  want is-below(identical-metrics.rms, 0.000001)
+  want is-below(absolute(subtract(identical-metrics.psnr-db, 99.0)), 0.001)
+  want is-same(identical-metrics.nan-count, 0)
+  want is-below(absolute(subtract(shifted-metrics.rms, 0.1)), 0.0001)
+  want is-below(absolute(subtract(shifted-metrics.psnr-db, 20.0)), 0.01)
+
+  # Linear ramp across 3 frames has zero second-difference flicker; strobe has positive flicker.
+  flex frame-0, like list, like float
+    make list
+  flex frame-1, like list, like float
+    make list
+  flex frame-2, like list, like float
+    make list
+
+  frame-0.push(0.2)
+  frame-1.push(0.5)
+  frame-2.push(0.8)
+
+  firm smooth-flicker
+    compute-temporal-flicker-metric
+      bind previous-rgb, frame-0
+      bind current-rgb, frame-1
+      bind next-rgb, frame-2
+  firm strobe-flicker
+    compute-temporal-flicker-metric
+      bind previous-rgb, frame-0
+      bind current-rgb, frame-2
+      bind next-rgb, frame-0
+
+  want is-below(smooth-flicker, 0.0001)
+  want is-above(strobe-flicker, 0.4)
+
+  # 4x4 image divided into 2x2 tiles with planted error at pixel (3, 3) -> tile (2, 2).
+  flex tile-ref, like list, like float
+    make list
+  flex tile-cand, like list, like float
+    make list
+  flex pixel-i, 0
+
+  walk case, is-below(pixel-i, 16)
+    tile-ref.push(0.4)
+    tile-ref.push(0.4)
+    tile-ref.push(0.4)
+
+    fork
+      case is-same(pixel-i, 15)
+        tile-cand.push(0.9)
+        tile-cand.push(0.9)
+        tile-cand.push(0.9)
+      miss
+        tile-cand.push(0.4)
+        tile-cand.push(0.4)
+        tile-cand.push(0.4)
+
+    save pixel-i, add(pixel-i, 1)
+
+  firm worst-tile
+    locate-worst-error-tile
+      bind reference-rgb, tile-ref
+      bind candidate-rgb, tile-cand
+      bind width, 4
+      bind height, 4
+      bind tile-size, 2
+
+  want is-same(worst-tile.tile-x, 2)
+  want is-same(worst-tile.tile-y, 2)
+  want is-above(worst-tile.tile-rms, 0.2)
+
+  firm dark-pixel
+    tonemap-aces-filmic-rgb
+      bind red, 0.0
+      bind green, 0.0
+      bind blue, 0.0
+      bind exposure, 1.0
+  firm bright-pixel
+    tonemap-aces-filmic-rgb
+      bind red, 4.0
+      bind green, 2.0
+      bind blue, 0.5
+      bind exposure, 1.0
+
+  want is-same(dark-pixel.red, 0)
+  want is-above(bright-pixel.red, bright-pixel.green)
+  want is-above(bright-pixel.green, bright-pixel.blue)
+
+  firm black-rgbe
+    encode-radiance-rgbe-pixel
+      bind red, 0.0
+      bind green, 0.0
+      bind blue, 0.0
+  firm unit-rgbe
+    encode-radiance-rgbe-pixel
+      bind red, 1.0
+      bind green, 0.5
+      bind blue, 0.25
+
+  want is-same(black-rgbe.exponent, 0)
+  want is-same(unit-rgbe.red, 128)
+  want is-same(unit-rgbe.green, 64)
+  want is-same(unit-rgbe.blue, 32)
+  want is-same(unit-rgbe.exponent, 129)
+
+test 'scene-protocol projects dirty rects with behind-camera rejection, manages undo stack, and classifies commands'
+  firm perspective
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, 60.0
+      bind aspect-ratio, 1.0
+      bind near-plane, 0.5
+      bind far-plane, 100.0
+  firm view
+    build-look-at-matrix-rh
+      bind eye-x, 0.0
+      bind eye-y, 0.0
+      bind eye-z, 6.0
+      bind target-x, 0.0
+      bind target-y, 0.0
+      bind target-z, 0.0
+      bind up-x, 0.0
+      bind up-y, 1.0
+      bind up-z, 0.0
+  firm vp, multiply-matrix-4(perspective, view)
+
+  firm front-rect
+    project-world-aabb-to-dirty-rect
+      bind view-projection-columns, vp
+      bind minimum-x, -0.5
+      bind minimum-y, -0.5
+      bind minimum-z, -0.5
+      bind maximum-x, 0.5
+      bind maximum-y, 0.5
+      bind maximum-z, 0.5
+      bind screen-width, 640
+      bind screen-height, 640
+      bind pad-pixels, 16
+  firm behind-rect
+    project-world-aabb-to-dirty-rect
+      bind view-projection-columns, vp
+      bind minimum-x, -0.5
+      bind minimum-y, -0.5
+      bind minimum-z, 12.0
+      bind maximum-x, 0.5
+      bind maximum-y, 0.5
+      bind maximum-z, 14.0
+      bind screen-width, 640
+      bind screen-height, 640
+      bind pad-pixels, 16
+
+  want is-same(front-rect.visible, true)
+  want is-above(front-rect.width, 32)
+  want is-above(front-rect.height, 32)
+  want is-same(behind-rect.visible, false)
+
+  firm stack-0, make-session-undo-stack()
+  firm empty-pop, pop-session-mutation(stack-0)
+
+  want is-same(empty-pop.found, false)
+
+  firm stack-1
+    push-session-mutation
+      bind stack, stack-0
+      bind object-name, 'campfire'
+      bind field-name, 'intensity'
+      bind old-value, '10.0'
+      bind new-value, '14.5'
+  firm stack-2
+    push-session-mutation
+      bind stack, stack-1
+      bind object-name, 'sun'
+      bind field-name, 'elevation'
+      bind old-value, '22.0'
+      bind new-value, '35.0'
+
+  firm pop-1, pop-session-mutation(stack-2)
+  firm pop-2, pop-session-mutation(pop-1.stack)
+
+  want is-same(pop-1.found, true)
+  want is-same(pop-1.entry.object-name, 'sun')
+  want is-same(pop-2.found, true)
+  want is-same(pop-2.entry.object-name, 'campfire')
+  want is-same(pop-2.stack.entries.length, 0)
+
+  flex saw-open, false
+
+  sift classify-daemon-command('  OPEN shasta.json  ')
+    case command-open
+      save saw-open, true
+    miss
+      save saw-open, false
+
+  flex saw-unknown, false
+
+  sift classify-daemon-command('invalid-verb 123')
+    case command-unknown
+      save saw-unknown, true
+    miss
+      save saw-unknown, false
+
+  want is-same(saw-open, true)
+  want is-same(saw-unknown, true)
+
+test 'pipeline-governor scales resolution down under sustained overload and recovers under headroom'
+  flex state, make-frame-governor(16.6667)
+
+  want is-below(absolute(subtract(state.resolution-scale, 1.0)), 0.0001)
+  want is-below(absolute(subtract(state.frames-per-second, 60.0)), 0.05)
+
+  flex overload-step, 0
+
+  walk case, is-below(overload-step, 10)
+    save state, record-frame-sample(state, 28.0)
+    save overload-step, add(overload-step, 1)
+
+  want is-above(state.budget-pressure-ratio, 1.2)
+  want is-below(state.resolution-scale, 0.8)
+  want is-minimum(state.resolution-scale, 0.5)
+  want is-above(state.lod-bias, 0.1)
+
+  firm lowered-scale, state.resolution-scale
+  flex recover-step, 0
+
+  walk case, is-below(recover-step, 20)
+    save state, record-frame-sample(state, 9.0)
+    save recover-step, add(recover-step, 1)
+
+  want is-above(state.resolution-scale, lowered-scale)
+  want is-maximum(state.resolution-scale, 1.0)
+  want is-below(state.lod-bias, 0.01)

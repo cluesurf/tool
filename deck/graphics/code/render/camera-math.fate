@@ -1,0 +1,394 @@
+# Pure-Fate right-handed camera basis, WebGPU clip-space (`z in [0, 1]`)
+# perspective and orthographic projection matrices, column-major 4x4 matrix
+# multiplication, and texel-snapped directional shadow cascade matrices for
+# `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find pi
+  find round-down
+  find square-root
+  find tangent
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+# Orthonormal right-handed camera basis vectors in world space.
+form camera-basis
+  link forward-x, like float
+  link forward-y, like float
+  link forward-z, like float
+  link right-x, like float
+  link right-y, like float
+  link right-z, like float
+  link up-x, like float
+  link up-y, like float
+  link up-z, like float
+
+task maximum-camera-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task normalize-triple-length, mark private
+  take component-x, like float
+  take component-y, like float
+  take component-z, like float
+  like float
+
+  back
+    square-root
+      add
+        add(multiply(component-x, component-x), multiply(component-y, component-y))
+        multiply(component-z, component-z)
+
+# Compute an orthonormal right-handed camera basis (`forward`, `right`, `up`)
+# looking from `(origin-x, origin-y, origin-z)` toward `(target-x, target-y, target-z)`.
+task compute-camera-basis
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  like camera-basis
+
+  firm delta-x, subtract(target-x, origin-x)
+  firm delta-y, subtract(target-y, origin-y)
+  firm delta-z, subtract(target-z, origin-z)
+  firm forward-length
+    normalize-triple-length
+      bind component-x, delta-x
+      bind component-y, delta-y
+      bind component-z, delta-z
+
+  flex forward-x, 0.0
+  flex forward-y, 0.0
+  flex forward-z, -1.0
+
+  case is-above(forward-length, 0.000001)
+    firm inverse-forward, divide(1.0, forward-length)
+
+    save forward-x, multiply(delta-x, inverse-forward)
+    save forward-y, multiply(delta-y, inverse-forward)
+    save forward-z, multiply(delta-z, inverse-forward)
+
+  flex reference-up-x, 0.0
+  flex reference-up-y, 1.0
+  flex reference-up-z, 0.0
+
+  case is-above(absolute(forward-y), 0.99)
+    save reference-up-x, 1.0
+    save reference-up-y, 0.0
+    save reference-up-z, 0.0
+
+  firm raw-right-x, subtract(multiply(forward-y, reference-up-z), multiply(forward-z, reference-up-y))
+  firm raw-right-y, subtract(multiply(forward-z, reference-up-x), multiply(forward-x, reference-up-z))
+  firm raw-right-z, subtract(multiply(forward-x, reference-up-y), multiply(forward-y, reference-up-x))
+  firm right-length
+    normalize-triple-length
+      bind component-x, raw-right-x
+      bind component-y, raw-right-y
+      bind component-z, raw-right-z
+  firm inverse-right, divide(1.0, maximum-camera-float(right-length, 0.000001))
+
+  firm right-x, multiply(raw-right-x, inverse-right)
+  firm right-y, multiply(raw-right-y, inverse-right)
+  firm right-z, multiply(raw-right-z, inverse-right)
+
+  firm raw-up-x, subtract(multiply(right-y, forward-z), multiply(right-z, forward-y))
+  firm raw-up-y, subtract(multiply(right-z, forward-x), multiply(right-x, forward-z))
+  firm raw-up-z, subtract(multiply(right-x, forward-y), multiply(right-y, forward-x))
+  firm up-length
+    normalize-triple-length
+      bind component-x, raw-up-x
+      bind component-y, raw-up-y
+      bind component-z, raw-up-z
+  firm inverse-up, divide(1.0, maximum-camera-float(up-length, 0.000001))
+
+  back
+    make camera-basis
+      bind forward-x, forward-x
+      bind forward-y, forward-y
+      bind forward-z, forward-z
+      bind right-x, right-x
+      bind right-y, right-y
+      bind right-z, right-z
+      bind up-x, multiply(raw-up-x, inverse-up)
+      bind up-y, multiply(raw-up-y, inverse-up)
+      bind up-z, multiply(raw-up-z, inverse-up)
+
+# Build a 16-float column-major right-handed WebGPU perspective projection
+# matrix mapping view-space depth into clip-space `z in [0, 1]`.
+task build-perspective-matrix-webgpu
+  take field-of-view-degrees, like float
+  take aspect-ratio, like float
+  take near-plane, like float
+  take far-plane, like float
+  like list, like float
+
+  firm safe-aspect, maximum-camera-float(aspect-ratio, 0.1)
+  firm half-radians, multiply(field-of-view-degrees, divide(pi(), 360.0))
+  firm focal-length, divide(1.0, maximum-camera-float(tangent(half-radians), 0.00001))
+  firm depth-span, subtract(near-plane, far-plane)
+  firm entry-22, divide(far-plane, depth-span)
+  firm entry-23, divide(multiply(far-plane, near-plane), depth-span)
+
+  flex columns, like list, like float
+    make list
+
+  columns.push(divide(focal-length, safe-aspect))
+  columns.push(0.0)
+  columns.push(0.0)
+  columns.push(0.0)
+
+  columns.push(0.0)
+  columns.push(focal-length)
+  columns.push(0.0)
+  columns.push(0.0)
+
+  columns.push(0.0)
+  columns.push(0.0)
+  columns.push(entry-22)
+  columns.push(-1.0)
+
+  columns.push(0.0)
+  columns.push(0.0)
+  columns.push(entry-23)
+  columns.push(0.0)
+
+  back columns
+
+# Build a 16-float column-major right-handed view matrix matching `glam::Mat4::look_at_rh`.
+task build-look-at-matrix-rh
+  take eye-x, like float
+  take eye-y, like float
+  take eye-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take up-x, like float
+  take up-y, like float
+  take up-z, like float
+  like list, like float
+
+  firm delta-x, subtract(target-x, eye-x)
+  firm delta-y, subtract(target-y, eye-y)
+  firm delta-z, subtract(target-z, eye-z)
+  firm forward-length
+    normalize-triple-length
+      bind component-x, delta-x
+      bind component-y, delta-y
+      bind component-z, delta-z
+  firm inverse-forward, divide(1.0, maximum-camera-float(forward-length, 0.000001))
+  firm forward-x, multiply(delta-x, inverse-forward)
+  firm forward-y, multiply(delta-y, inverse-forward)
+  firm forward-z, multiply(delta-z, inverse-forward)
+
+  firm raw-side-x, subtract(multiply(forward-y, up-z), multiply(forward-z, up-y))
+  firm raw-side-y, subtract(multiply(forward-z, up-x), multiply(forward-x, up-z))
+  firm raw-side-z, subtract(multiply(forward-x, up-y), multiply(forward-y, up-x))
+  firm side-length
+    normalize-triple-length
+      bind component-x, raw-side-x
+      bind component-y, raw-side-y
+      bind component-z, raw-side-z
+  firm inverse-side, divide(1.0, maximum-camera-float(side-length, 0.000001))
+  firm side-x, multiply(raw-side-x, inverse-side)
+  firm side-y, multiply(raw-side-y, inverse-side)
+  firm side-z, multiply(raw-side-z, inverse-side)
+
+  firm camera-up-x, subtract(multiply(side-y, forward-z), multiply(side-z, forward-y))
+  firm camera-up-y, subtract(multiply(side-z, forward-x), multiply(side-x, forward-z))
+  firm camera-up-z, subtract(multiply(side-x, forward-y), multiply(side-y, forward-x))
+
+  firm dot-side-eye
+    add(add(multiply(side-x, eye-x), multiply(side-y, eye-y)), multiply(side-z, eye-z))
+  firm dot-up-eye
+    add(add(multiply(camera-up-x, eye-x), multiply(camera-up-y, eye-y)), multiply(camera-up-z, eye-z))
+  firm dot-forward-eye
+    add(add(multiply(forward-x, eye-x), multiply(forward-y, eye-y)), multiply(forward-z, eye-z))
+
+  flex columns, like list, like float
+    make list
+
+  columns.push(side-x)
+  columns.push(camera-up-x)
+  columns.push(subtract(0.0, forward-x))
+  columns.push(0.0)
+
+  columns.push(side-y)
+  columns.push(camera-up-y)
+  columns.push(subtract(0.0, forward-y))
+  columns.push(0.0)
+
+  columns.push(side-z)
+  columns.push(camera-up-z)
+  columns.push(subtract(0.0, forward-z))
+  columns.push(0.0)
+
+  columns.push(subtract(0.0, dot-side-eye))
+  columns.push(subtract(0.0, dot-up-eye))
+  columns.push(dot-forward-eye)
+  columns.push(1.0)
+
+  back columns
+
+# Build a 16-float column-major right-handed WebGPU orthographic projection
+# matrix mapping depth into clip-space `z in [0, 1]`.
+task build-orthographic-matrix-webgpu
+  take left, like float
+  take right, like float
+  take bottom, like float
+  take top, like float
+  take near-plane, like float
+  take far-plane, like float
+  like list, like float
+
+  firm width-span, subtract(right, left)
+  firm height-span, subtract(top, bottom)
+  firm depth-span, subtract(near-plane, far-plane)
+
+  flex columns, like list, like float
+    make list
+
+  columns.push(divide(2.0, width-span))
+  columns.push(0.0)
+  columns.push(0.0)
+  columns.push(0.0)
+
+  columns.push(0.0)
+  columns.push(divide(2.0, height-span))
+  columns.push(0.0)
+  columns.push(0.0)
+
+  columns.push(0.0)
+  columns.push(0.0)
+  columns.push(divide(1.0, depth-span))
+  columns.push(0.0)
+
+  columns.push(divide(subtract(0.0, add(right, left)), width-span))
+  columns.push(divide(subtract(0.0, add(top, bottom)), height-span))
+  columns.push(divide(near-plane, depth-span))
+  columns.push(1.0)
+
+  back columns
+
+# Multiply two 16-float column-major 4x4 matrices (`left-columns * right-columns`).
+task multiply-matrix-4
+  take left-columns, like list, like float
+  take right-columns, like list, like float
+  like list, like float
+
+  flex result, like list, like float
+    make list
+
+  case or(is-below(left-columns.length, 16), is-below(right-columns.length, 16))
+    back result
+
+  flex column, 0
+
+  walk case, is-below(column, 4)
+    firm right-column-offset, multiply(column, 4)
+    flex row, 0
+
+    walk case, is-below(row, 4)
+      flex total, 0.0
+      flex inner, 0
+
+      walk case, is-below(inner, 4)
+        firm left-value, left-columns.get(add(multiply(inner, 4), row))
+        firm right-value, right-columns.get(add(right-column-offset, inner))
+
+        save total, add(total, multiply(left-value, right-value))
+        save inner, add(inner, 1)
+
+      result.push(total)
+      save row, add(row, 1)
+
+    save column, add(column, 1)
+
+  back result
+
+# Build a texel-snapped orthographic directional shadow cascade matrix so
+# shadow-map texels remain locked to the world-space light grid during camera
+# translation, eliminating edge shimmer and shadow swimming.
+task build-texel-snapped-shadow-matrix
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take sun-x, like float
+  take sun-y, like float
+  take sun-z, like float
+  take half-extent, like float
+  take shadow-map-size, like number
+  like list, like float
+
+  firm sun-length
+    normalize-triple-length
+      bind component-x, sun-x
+      bind component-y, sun-y
+      bind component-z, sun-z
+  firm inverse-sun, divide(1.0, maximum-camera-float(sun-length, 0.000001))
+  firm direction-x, multiply(sun-x, inverse-sun)
+  firm direction-y, multiply(sun-y, inverse-sun)
+  firm direction-z, multiply(sun-z, inverse-sun)
+
+  flex up-x, 0.0
+  flex up-y, 1.0
+  flex up-z, 0.0
+
+  case is-above(absolute(direction-y), 0.96)
+    save up-x, 1.0
+    save up-y, 0.0
+    save up-z, 0.0
+
+  firm eye-x, add(center-x, multiply(direction-x, 45.0))
+  firm eye-y, add(center-y, multiply(direction-y, 45.0))
+  firm eye-z, add(center-z, multiply(direction-z, 45.0))
+
+  firm light-view
+    build-look-at-matrix-rh
+      bind eye-x, eye-x
+      bind eye-y, eye-y
+      bind eye-z, eye-z
+      bind target-x, center-x
+      bind target-y, center-y
+      bind target-z, center-z
+      bind up-x, up-x
+      bind up-y, up-y
+      bind up-z, up-z
+
+  firm safe-extent, maximum-camera-float(half-extent, 0.001)
+  firm safe-map-size, maximum-camera-float(to-decimal(shadow-map-size), 1.0)
+  firm world-units-per-texel, divide(multiply(safe-extent, 2.0), safe-map-size)
+
+  # Snap world origin `(0, 0, 0)` in light view space (stored directly in column 3)
+  # to an integer texel boundary so fractional shifts of `center` cancel identically.
+  firm origin-light-x, light-view.get(12)
+  firm origin-light-y, light-view.get(13)
+  firm snapped-x, multiply(round-down(divide(origin-light-x, world-units-per-texel)), world-units-per-texel)
+  firm snapped-y, multiply(round-down(divide(origin-light-y, world-units-per-texel)), world-units-per-texel)
+  firm delta-x, subtract(snapped-x, origin-light-x)
+  firm delta-y, subtract(snapped-y, origin-light-y)
+
+  flex projection
+    build-orthographic-matrix-webgpu
+      bind left, subtract(0.0, safe-extent)
+      bind right, safe-extent
+      bind bottom, subtract(0.0, safe-extent)
+      bind top, safe-extent
+      bind near-plane, 1.0
+      bind far-plane, 110.0
+
+  projection.set(12, add(projection.get(12), divide(delta-x, safe-extent)))
+  projection.set(13, add(projection.get(13), divide(delta-y, safe-extent)))
+
+  back multiply-matrix-4(projection, light-view)

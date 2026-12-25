@@ -1,0 +1,512 @@
+# Pure-Fate Image-Based Lighting (IBL) prefiltering primitives: Hammersley
+# low-discrepancy sequences, GGX importance sampling, split-sum BRDF LUT
+# integration, equirectangular HDR dominant sun/fog extraction, and diffuse
+# irradiance hemisphere convolution for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-cosine
+  find arc-tangent-of
+  find cosine
+  find pi
+  find power
+  find round-down
+  find sine
+  find square-root
+  find tau
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# Two-dimensional unit-square sample coordinates in `[0, 1)^2`.
+form sample-point-2d
+  link u, like float
+  link v, like float
+
+# Three-dimensional unit direction vector.
+form direction-3d
+  link x, like float
+  link y, like float
+  link z, like float
+
+# Split-sum environment BRDF integration pair `(F0 scale, F0 bias)`.
+form brdf-lut-pair
+  link scale, like float
+  link bias, like float
+
+# Dominant directional sun vector, normalized sun tint, and horizon fog color
+# extracted from a real equirectangular HDRI sky map.
+form sky-light-summary
+  link sun-direction-x, like float
+  link sun-direction-y, like float
+  link sun-direction-z, like float
+  link sun-color-red, like float
+  link sun-color-green, like float
+  link sun-color-blue, like float
+  link fog-color-red, like float
+  link fog-color-green, like float
+  link fog-color-blue, like float
+
+# Linear scene-radiance RGB irradiance sample.
+form irradiance-rgb
+  link red, like float
+  link green, like float
+  link blue, like float
+
+task maximum-ibl-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-ibl-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-ibl-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-ibl-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task radical-inverse-base-2, mark private
+  take sample-index, like number
+  like float
+
+  flex remaining, maximum-ibl-number(sample-index, 0)
+  flex weight, 0.5
+  flex accumulator, 0.0
+  flex step, 0
+
+  walk case, and(is-above(remaining, 0), is-below(step, 32))
+    case is-same(modulo(remaining, 2), 1)
+      save accumulator, add(accumulator, weight)
+
+    save remaining, divide(remaining, 2)
+    save weight, multiply(weight, 0.5)
+    save step, add(step, 1)
+
+  back accumulator
+
+task geometry-schlick-ggx-ibl, mark private
+  take normal-dot-vector, like float
+  take roughness, like float
+  like float
+
+  firm alpha, roughness
+  firm geometry-k, divide(multiply(alpha, alpha), 2.0)
+  firm denominator, add(multiply(normal-dot-vector, subtract(1.0, geometry-k)), geometry-k)
+
+  back divide(normal-dot-vector, maximum-ibl-float(denominator, 0.00001))
+
+task geometry-smith-ibl, mark private
+  take normal-dot-view, like float
+  take normal-dot-light, like float
+  take roughness, like float
+  like float
+
+  firm ggx-view, geometry-schlick-ggx-ibl(normal-dot-view, roughness)
+  firm ggx-light, geometry-schlick-ggx-ibl(normal-dot-light, roughness)
+
+  back multiply(ggx-view, ggx-light)
+
+# Generate the `sample-index`-th 2D Hammersley low-discrepancy point out of
+# `sample-count` total samples using an exact arithmetic base-2 Van der Corput
+# radical inverse.
+task hammersley-2d
+  take sample-index, like number
+  take sample-count, like number
+  like sample-point-2d
+
+  firm safe-count, maximum-ibl-number(sample-count, 1)
+  firm safe-index, maximum-ibl-number(sample-index, 0)
+
+  back
+    make sample-point-2d
+      bind u, divide(to-decimal(safe-index), to-decimal(safe-count))
+      bind v, radical-inverse-base-2(safe-index)
+
+# Importance-sample a tangent-space microfacet half-vector `H` distributed
+# according to the Trowbridge-Reitz GGX NDF for surface `roughness`.
+task importance-sample-ggx
+  take sample-u, like float
+  take sample-v, like float
+  take roughness, like float
+  like direction-3d
+
+  firm alpha, multiply(roughness, roughness)
+  firm alpha-squared, multiply(alpha, alpha)
+  firm azimuth, multiply(tau(), sample-u)
+  firm denominator, add(1.0, multiply(subtract(alpha-squared, 1.0), sample-v))
+  firm cosine-theta
+    square-root
+      clamp-float
+        bind value, divide(subtract(1.0, sample-v), maximum-ibl-float(denominator, 0.000001))
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+  firm sine-theta
+    square-root(maximum-ibl-float(subtract(1.0, multiply(cosine-theta, cosine-theta)), 0.0))
+
+  back
+    make direction-3d
+      bind x, multiply(cosine(azimuth), sine-theta)
+      bind y, multiply(sine(azimuth), sine-theta)
+      bind z, cosine-theta
+
+# Integrate one texel of the Karis split-sum GGX environment BRDF lookup table
+# at cosine view angle `normal-dot-view` and perceptual `roughness`.
+task integrate-brdf-lut-texel
+  take normal-dot-view, like float
+  take roughness, like float
+  take sample-count, like number
+  like brdf-lut-pair
+
+  firm safe-ndotv
+    clamp-float
+      bind value, normal-dot-view
+      bind minimum-value, 0.001
+      bind maximum-value, 1.0
+  firm safe-roughness
+    clamp-float
+      bind value, roughness
+      bind minimum-value, 0.02
+      bind maximum-value, 1.0
+  firm safe-samples, maximum-ibl-number(sample-count, 1)
+
+  firm view-x, square-root(maximum-ibl-float(subtract(1.0, multiply(safe-ndotv, safe-ndotv)), 0.0))
+  firm view-z, safe-ndotv
+
+  flex scale-sum, 0.0
+  flex bias-sum, 0.0
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, safe-samples)
+    firm sample, hammersley-2d(sample-index, safe-samples)
+    firm half-vector
+      importance-sample-ggx
+        bind sample-u, sample.u
+        bind sample-v, sample.v
+        bind roughness, safe-roughness
+
+    firm view-dot-half, add(multiply(view-x, half-vector.x), multiply(view-z, half-vector.z))
+    firm light-z, subtract(multiply(multiply(2.0, view-dot-half), half-vector.z), view-z)
+    firm normal-dot-light, maximum-ibl-float(light-z, 0.0)
+    firm normal-dot-half, maximum-ibl-float(half-vector.z, 0.0)
+    firm clamped-view-dot-half, maximum-ibl-float(view-dot-half, 0.0)
+
+    case is-above(normal-dot-light, 0.0)
+      firm geometry
+        geometry-smith-ibl
+          bind normal-dot-view, safe-ndotv
+          bind normal-dot-light, normal-dot-light
+          bind roughness, safe-roughness
+      firm geometry-visibility
+        divide
+          multiply(geometry, clamped-view-dot-half)
+          maximum-ibl-float(multiply(normal-dot-half, safe-ndotv), 0.00001)
+      firm fresnel-factor, power(subtract(1.0, clamped-view-dot-half), 5.0)
+
+      save scale-sum, add(scale-sum, multiply(subtract(1.0, fresnel-factor), geometry-visibility))
+      save bias-sum, add(bias-sum, multiply(fresnel-factor, geometry-visibility))
+
+    save sample-index, add(sample-index, 1)
+
+  firm inverse-samples, divide(1.0, to-decimal(safe-samples))
+
+  back
+    make brdf-lut-pair
+      bind scale, multiply(scale-sum, inverse-samples)
+      bind bias, multiply(bias-sum, inverse-samples)
+
+# Extract the brightest upper-hemisphere sun direction, normalized sun color,
+# and horizon atmospheric fog color from a flat equirectangular `[r, g, b, ...]`
+# HDR sky buffer, matching `ibl.rs`.
+task extract-dominant-sky-direction
+  take hdr-rgb, like list, like float
+  take width, like number
+  take height, like number
+  like sky-light-summary
+
+  flex peak-luminance, 0.0
+  flex peak-direction-x, 0.45399
+  flex peak-direction-y, 0.72638
+  flex peak-direction-z, 0.52461
+  flex peak-color-red, 1.0
+  flex peak-color-green, 0.94
+  flex peak-color-blue, 0.84
+  flex horizon-red, 0.0
+  flex horizon-green, 0.0
+  flex horizon-blue, 0.0
+  flex horizon-count, 0.0
+
+  firm expected-floats, multiply(multiply(width, height), 3)
+
+  case or(is-maximum(width, 0), is-maximum(height, 0), is-below(hdr-rgb.length, expected-floats))
+    back
+      make sky-light-summary
+        bind sun-direction-x, peak-direction-x
+        bind sun-direction-y, peak-direction-y
+        bind sun-direction-z, peak-direction-z
+        bind sun-color-red, peak-color-red
+        bind sun-color-green, peak-color-green
+        bind sun-color-blue, peak-color-blue
+        bind fog-color-red, 0.28
+        bind fog-color-green, 0.34
+        bind fog-color-blue, 0.35
+
+  firm width-float, to-decimal(width)
+  firm height-float, to-decimal(height)
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    firm coordinate-v, divide(add(to-decimal(pixel-y), 0.5), height-float)
+    firm theta, multiply(coordinate-v, pi())
+    firm sine-theta, sine(theta)
+    firm cosine-theta, cosine(theta)
+    firm is-horizon-band
+      and(is-minimum(coordinate-v, 0.42), is-maximum(coordinate-v, 0.52))
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm offset, multiply(add(multiply(pixel-y, width), pixel-x), 3)
+      firm red
+        clamp-float
+          bind value, hdr-rgb.get(offset)
+          bind minimum-value, 0.0
+          bind maximum-value, 65000.0
+      firm green
+        clamp-float
+          bind value, hdr-rgb.get(add(offset, 1))
+          bind minimum-value, 0.0
+          bind maximum-value, 65000.0
+      firm blue
+        clamp-float
+          bind value, hdr-rgb.get(add(offset, 2))
+          bind minimum-value, 0.0
+          bind maximum-value, 65000.0
+
+      case is-above(cosine-theta, 0.22)
+        firm luminance
+          add
+            add(multiply(red, 0.2126), multiply(green, 0.7152))
+            multiply(blue, 0.0722)
+
+        case is-above(luminance, peak-luminance)
+          save peak-luminance, luminance
+
+          firm coordinate-u, divide(add(to-decimal(pixel-x), 0.5), width-float)
+          firm phi, multiply(subtract(coordinate-u, 0.5), tau())
+          firm raw-x, multiply(sine-theta, cosine(phi))
+          firm raw-y, cosine-theta
+          firm raw-z, multiply(sine-theta, sine(phi))
+          firm direction-length
+            square-root
+              add(add(multiply(raw-x, raw-x), multiply(raw-y, raw-y)), multiply(raw-z, raw-z))
+          firm inverse-length, divide(1.0, maximum-ibl-float(direction-length, 0.000001))
+
+          save peak-direction-x, multiply(raw-x, inverse-length)
+          save peak-direction-y, multiply(raw-y, inverse-length)
+          save peak-direction-z, multiply(raw-z, inverse-length)
+
+          firm maximum-channel
+            maximum-ibl-float(maximum-ibl-float(red, green), maximum-ibl-float(blue, 0.0001))
+          firm normalized-red, divide(red, maximum-channel)
+          firm normalized-green, divide(green, maximum-channel)
+          firm normalized-blue, divide(blue, maximum-channel)
+
+          save peak-color-red, add(multiply(normalized-red, 0.65), multiply(1.0, 0.35))
+          save peak-color-green, add(multiply(normalized-green, 0.65), multiply(0.95, 0.35))
+          save peak-color-blue, add(multiply(normalized-blue, 0.65), multiply(0.86, 0.35))
+
+      case is-horizon-band
+        save horizon-red, add(horizon-red, minimum-ibl-float(red, 4.0))
+        save horizon-green, add(horizon-green, minimum-ibl-float(green, 4.0))
+        save horizon-blue, add(horizon-blue, minimum-ibl-float(blue, 4.0))
+        save horizon-count, add(horizon-count, 1.0)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  flex fog-red, 0.28
+  flex fog-green, 0.34
+  flex fog-blue, 0.35
+
+  case is-above(horizon-count, 1.0)
+    firm fog-scale, divide(0.55, horizon-count)
+
+    save fog-red, multiply(horizon-red, fog-scale)
+    save fog-green, multiply(horizon-green, fog-scale)
+    save fog-blue, multiply(horizon-blue, fog-scale)
+
+  back
+    make sky-light-summary
+      bind sun-direction-x, peak-direction-x
+      bind sun-direction-y, peak-direction-y
+      bind sun-direction-z, peak-direction-z
+      bind sun-color-red, peak-color-red
+      bind sun-color-green, peak-color-green
+      bind sun-color-blue, peak-color-blue
+      bind fog-color-red, fog-red
+      bind fog-color-green, fog-green
+      bind fog-color-blue, fog-blue
+
+# Convolve one diffuse irradiance texel over the upper hemisphere oriented
+# around `(normal-x, normal-y, normal-z)` from an equirectangular HDR sky map.
+task convolve-irradiance-texel
+  take hdr-rgb, like list, like float
+  take width, like number
+  take height, like number
+  take normal-x, like float
+  take normal-y, like float
+  take normal-z, like float
+  take sample-steps, like number
+  like irradiance-rgb
+
+  firm expected-floats, multiply(multiply(width, height), 3)
+
+  case or(is-maximum(width, 0), is-maximum(height, 0), is-below(hdr-rgb.length, expected-floats))
+    back
+      make irradiance-rgb
+        bind red, 0.0
+        bind green, 0.0
+        bind blue, 0.0
+
+  firm normal-length
+    square-root
+      add(add(multiply(normal-x, normal-x), multiply(normal-y, normal-y)), multiply(normal-z, normal-z))
+  firm inverse-normal, divide(1.0, maximum-ibl-float(normal-length, 0.000001))
+  firm unit-nx, multiply(normal-x, inverse-normal)
+  firm unit-ny, multiply(normal-y, inverse-normal)
+  firm unit-nz, multiply(normal-z, inverse-normal)
+
+  flex reference-x, 0.0
+  flex reference-y, 1.0
+  flex reference-z, 0.0
+
+  case is-above(absolute(unit-ny), 0.99)
+    save reference-x, 1.0
+    save reference-y, 0.0
+    save reference-z, 0.0
+
+  firm raw-right-x, subtract(multiply(reference-y, unit-nz), multiply(reference-z, unit-ny))
+  firm raw-right-y, subtract(multiply(reference-z, unit-nx), multiply(reference-x, unit-nz))
+  firm raw-right-z, subtract(multiply(reference-x, unit-ny), multiply(reference-y, unit-nx))
+  firm right-length
+    square-root
+      add
+        add(multiply(raw-right-x, raw-right-x), multiply(raw-right-y, raw-right-y))
+        multiply(raw-right-z, raw-right-z)
+  firm inverse-right, divide(1.0, maximum-ibl-float(right-length, 0.000001))
+  firm right-x, multiply(raw-right-x, inverse-right)
+  firm right-y, multiply(raw-right-y, inverse-right)
+  firm right-z, multiply(raw-right-z, inverse-right)
+
+  firm up-x, subtract(multiply(unit-ny, right-z), multiply(unit-nz, right-y))
+  firm up-y, subtract(multiply(unit-nz, right-x), multiply(unit-nx, right-z))
+  firm up-z, subtract(multiply(unit-nx, right-y), multiply(unit-ny, right-x))
+
+  firm azimuth-steps, maximum-ibl-number(sample-steps, 4)
+  firm elevation-steps, maximum-ibl-number(divide(azimuth-steps, 2), 2)
+  firm azimuth-delta, divide(tau(), to-decimal(azimuth-steps))
+  firm elevation-delta, divide(multiply(0.5, pi()), to-decimal(elevation-steps))
+  firm width-float, to-decimal(width)
+  firm height-float, to-decimal(height)
+
+  flex sum-red, 0.0
+  flex sum-green, 0.0
+  flex sum-blue, 0.0
+  flex total-samples, 0.0
+  flex elevation-index, 0
+
+  walk case, is-below(elevation-index, elevation-steps)
+    firm theta, multiply(add(to-decimal(elevation-index), 0.5), elevation-delta)
+    firm sine-theta, sine(theta)
+    firm cosine-theta, cosine(theta)
+    firm weight, multiply(cosine-theta, sine-theta)
+    flex azimuth-index, 0
+
+    walk case, is-below(azimuth-index, azimuth-steps)
+      firm phi, multiply(add(to-decimal(azimuth-index), 0.5), azimuth-delta)
+      firm tangent-x, multiply(sine-theta, cosine(phi))
+      firm tangent-y, multiply(sine-theta, sine(phi))
+      firm tangent-z, cosine-theta
+
+      firm sample-x
+        add
+          add(multiply(tangent-x, right-x), multiply(tangent-y, up-x))
+          multiply(tangent-z, unit-nx)
+      firm sample-y
+        add
+          add(multiply(tangent-x, right-y), multiply(tangent-y, up-y))
+          multiply(tangent-z, unit-ny)
+      firm sample-z
+        add
+          add(multiply(tangent-x, right-z), multiply(tangent-y, up-z))
+          multiply(tangent-z, unit-nz)
+
+      firm sample-phi, arc-tangent-of(sample-z, sample-x)
+      firm clamped-y
+        clamp-float
+          bind value, sample-y
+          bind minimum-value, -1.0
+          bind maximum-value, 1.0
+      firm sample-theta, arc-cosine(clamped-y)
+
+      firm sample-u, add(divide(sample-phi, tau()), 0.5)
+      firm sample-v, divide(sample-theta, pi())
+      firm texel-x
+        maximum-ibl-number
+          0
+          minimum-ibl-number(to-number(round-down(multiply(sample-u, width-float))), subtract(width, 1))
+      firm texel-y
+        maximum-ibl-number
+          0
+          minimum-ibl-number(to-number(round-down(multiply(sample-v, height-float))), subtract(height, 1))
+      firm offset, multiply(add(multiply(texel-y, width), texel-x), 3)
+
+      save sum-red, add(sum-red, multiply(hdr-rgb.get(offset), weight))
+      save sum-green, add(sum-green, multiply(hdr-rgb.get(add(offset, 1)), weight))
+      save sum-blue, add(sum-blue, multiply(hdr-rgb.get(add(offset, 2)), weight))
+      save total-samples, add(total-samples, 1.0)
+      save azimuth-index, add(azimuth-index, 1)
+
+    save elevation-index, add(elevation-index, 1)
+
+  firm scale, divide(pi(), maximum-ibl-float(total-samples, 1.0))
+
+  back
+    make irradiance-rgb
+      bind red, multiply(sum-red, scale)
+      bind green, multiply(sum-green, scale)
+      bind blue, multiply(sum-blue, scale)

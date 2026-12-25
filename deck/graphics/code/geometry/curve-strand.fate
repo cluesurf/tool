@@ -1,0 +1,219 @@
+# Pure-Fate cubic B-spline curve strand evaluation, analytical derivative
+# tangents, tapered radius envelopes, and tight bounding boxes for hair, fur,
+# grass blades, and ponderosa pine needles.
+mark stable
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+form strand-control-point
+  link position, like vector-3
+  link radius, like float
+
+form strand-sample
+  link position, like vector-3
+  link tangent, like vector-3
+  link radius, like float
+
+form strand-bounding-box
+  link minimum-corner, like vector-3
+  link maximum-corner, like vector-3
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Evaluate one uniform cubic B-spline segment over 4 control points at local
+# parameter `local-t in [0, 1]`, returning position, normalized derivative
+# tangent, and cubic B-spline interpolated radius.
+task evaluate-cubic-bspline-segment
+  take point-0, like strand-control-point
+  take point-1, like strand-control-point
+  take point-2, like strand-control-point
+  take point-3, like strand-control-point
+  take local-t, like float
+  like strand-sample
+
+  firm clamped-t
+    clamp-float
+      bind value, local-t
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm one-minus-t, subtract(1.0, clamped-t)
+  firm t-squared, multiply(clamped-t, clamped-t)
+  firm t-cubed, multiply(t-squared, clamped-t)
+  firm sixth, divide(1.0, 6.0)
+
+  # Uniform cubic B-spline basis functions B0..B3.
+  firm b0, multiply(multiply(multiply(one-minus-t, one-minus-t), one-minus-t), sixth)
+  firm b1, multiply(add(subtract(multiply(3.0, t-cubed), multiply(6.0, t-squared)), 4.0), sixth)
+  firm b2, multiply(add(add(subtract(0.0, multiply(3.0, t-cubed)), multiply(3.0, t-squared)), add(multiply(3.0, clamped-t), 1.0)), sixth)
+  firm b3, multiply(t-cubed, sixth)
+
+  # First derivatives dB0/dt..dB3/dt.
+  firm d0, multiply(-0.5, multiply(one-minus-t, one-minus-t))
+  firm d1, subtract(multiply(1.5, t-squared), multiply(2.0, clamped-t))
+  firm d2, add(add(multiply(-1.5, t-squared), clamped-t), 0.5)
+  firm d3, multiply(0.5, t-squared)
+
+  firm position-01, point-0.position.scale(b0).add-vector(point-1.position.scale(b1))
+  firm position-23, point-2.position.scale(b2).add-vector(point-3.position.scale(b3))
+  firm position, position-01.add-vector(position-23)
+  firm tangent-01, point-0.position.scale(d0).add-vector(point-1.position.scale(d1))
+  firm tangent-23, point-2.position.scale(d2).add-vector(point-3.position.scale(d3))
+  firm raw-tangent, tangent-01.add-vector(tangent-23)
+  firm tangent, raw-tangent.normalize()
+  firm radius
+    maximum-float
+      add
+        add(multiply(point-0.radius, b0), multiply(point-1.radius, b1))
+        add(multiply(point-2.radius, b2), multiply(point-3.radius, b3))
+      0.0
+
+  back
+    make strand-sample
+      bind position, position
+      bind tangent, tangent
+      bind radius, radius
+
+# Evaluate a smooth root-to-tip tapered radius envelope for hair, grass, and
+# conifer needles (`base-radius` at `parameter = 0`, `tip-radius` at `1`).
+task evaluate-tapered-radius
+  take base-radius, like float
+  take tip-radius, like float
+  take parameter, like float
+  like float
+
+  firm clamped
+    clamp-float
+      bind value, parameter
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm smooth-factor, multiply(multiply(clamped, clamped), subtract(3.0, multiply(2.0, clamped)))
+
+  back maximum-float(add(base-radius, multiply(subtract(tip-radius, base-radius), smooth-factor)), 0.0)
+
+# Evaluate a multi-point cubic B-spline strand at global `parameter in [0, 1]`.
+# Clamps endpoints automatically so strands with 4+ control points evaluate
+# smoothly from root to tip.
+task evaluate-curve-strand
+  take control-points, like list, like strand-control-point
+  take parameter, like float
+  like strand-sample
+
+  firm point-count, control-points.length
+
+  case is-below(point-count, 4)
+    back
+      make strand-sample
+        bind position
+          make-vector-3
+            bind x, 0.0
+            bind y, 0.0
+            bind z, 0.0
+        bind tangent
+          make-vector-3
+            bind x, 0.0
+            bind y, 1.0
+            bind z, 0.0
+        bind radius, 0.0
+
+  firm segment-count, subtract(point-count, 3)
+  firm clamped
+    clamp-float
+      bind value, parameter
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm scaled, multiply(clamped, to-decimal(segment-count))
+  flex segment-index, to-number(round-down(scaled))
+
+  case is-minimum(segment-index, segment-count)
+    save segment-index, subtract(segment-count, 1)
+
+  firm local-t, subtract(scaled, to-decimal(segment-index))
+
+  back
+    evaluate-cubic-bspline-segment
+      bind point-0, control-points.get(segment-index)
+      bind point-1, control-points.get(add(segment-index, 1))
+      bind point-2, control-points.get(add(segment-index, 2))
+      bind point-3, control-points.get(add(segment-index, 3))
+      bind local-t, local-t
+
+# Compute the conservative tight AABB of a cubic B-spline strand using the
+# convex-hull property of B-spline control points inflated by each point's
+# radius.
+task compute-strand-bounding-box
+  take control-points, like list, like strand-control-point
+  like strand-bounding-box
+
+  case is-same(control-points.length, 0)
+    firm origin
+      make-vector-3
+        bind x, 0.0
+        bind y, 0.0
+        bind z, 0.0
+
+    back
+      make strand-bounding-box
+        bind minimum-corner, origin
+        bind maximum-corner, origin
+
+  firm first, control-points.get(0)
+  flex minimum-x, subtract(first.position.x, first.radius)
+  flex minimum-y, subtract(first.position.y, first.radius)
+  flex minimum-z, subtract(first.position.z, first.radius)
+  flex maximum-x, add(first.position.x, first.radius)
+  flex maximum-y, add(first.position.y, first.radius)
+  flex maximum-z, add(first.position.z, first.radius)
+  flex point-index, 1
+
+  walk case, is-below(point-index, control-points.length)
+    firm control, control-points.get(point-index)
+
+    save minimum-x, minimum-float(minimum-x, subtract(control.position.x, control.radius))
+    save minimum-y, minimum-float(minimum-y, subtract(control.position.y, control.radius))
+    save minimum-z, minimum-float(minimum-z, subtract(control.position.z, control.radius))
+    save maximum-x, maximum-float(maximum-x, add(control.position.x, control.radius))
+    save maximum-y, maximum-float(maximum-y, add(control.position.y, control.radius))
+    save maximum-z, maximum-float(maximum-z, add(control.position.z, control.radius))
+    save point-index, add(point-index, 1)
+
+  back
+    make strand-bounding-box
+      bind minimum-corner
+        make-vector-3
+          bind x, minimum-x
+          bind y, minimum-y
+          bind z, minimum-z
+      bind maximum-corner
+        make-vector-3
+          bind x, maximum-x
+          bind y, maximum-y
+          bind z, maximum-z

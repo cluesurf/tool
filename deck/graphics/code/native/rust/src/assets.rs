@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec3};
 use image::GenericImageView;
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,26 +22,10 @@ impl Vertex {
             array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 24,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 40,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 40, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
             ],
         }
     }
@@ -50,23 +34,13 @@ impl Vertex {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct InstanceRaw {
-    pub model_col_0: [f32; 4],
-    pub model_col_1: [f32; 4],
-    pub model_col_2: [f32; 4],
-    pub model_col_3: [f32; 4],
-    pub instance_tint: [f32; 4],
+    pub model_col_0: [f32; 4], pub model_col_1: [f32; 4], pub model_col_2: [f32; 4], pub model_col_3: [f32; 4], pub instance_tint: [f32; 4],
 }
 
 impl InstanceRaw {
     pub fn from_matrix(matrix: Mat4, tint: Vec3) -> Self {
         let cols = matrix.to_cols_array_2d();
-        Self {
-            model_col_0: cols[0],
-            model_col_1: cols[1],
-            model_col_2: cols[2],
-            model_col_3: cols[3],
-            instance_tint: [tint.x, tint.y, tint.z, 1.0],
-        }
+        Self { model_col_0: cols[0], model_col_1: cols[1], model_col_2: cols[2], model_col_3: cols[3], instance_tint: [tint.x, tint.y, tint.z, 1.0] }
     }
 
     pub fn layout() -> wgpu::VertexBufferLayout<'static> {
@@ -74,31 +48,11 @@ impl InstanceRaw {
             array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 64,
-                    shader_location: 8,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
+                wgpu::VertexAttribute { offset: 0, shader_location: 4, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 16, shader_location: 5, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 32, shader_location: 6, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 48, shader_location: 7, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 64, shader_location: 8, format: wgpu::VertexFormat::Float32x4 },
             ],
         }
     }
@@ -106,12 +60,8 @@ impl InstanceRaw {
 
 #[allow(dead_code)]
 pub struct GpuMaterial {
-    pub name: String,
-    pub bind_group: wgpu::BindGroup,
-    pub is_alpha_masked: bool,
-    pub double_sided: bool,
-    pub _textures: Vec<wgpu::Texture>,
-    pub _uniform_buffer: wgpu::Buffer,
+    pub name: String, pub bind_group: wgpu::BindGroup, pub is_alpha_masked: bool, pub double_sided: bool,
+    pub _textures: Vec<wgpu::Texture>, pub _uniform_buffer: wgpu::Buffer,
 }
 
 #[allow(dead_code)]
@@ -119,6 +69,7 @@ pub struct GpuMeshPrimitive {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub index_count: u32,
+    pub lod_ranges: [(u32, u32); 3],
     pub material_index: usize,
     pub min_bounds: Vec3,
     pub max_bounds: Vec3,
@@ -392,59 +343,20 @@ pub fn load_image_texture(
 }
 
 fn compute_tangents(vertices: &mut [Vertex], indices: &[u32]) {
-    let mut tan1 = vec![Vec3::ZERO; vertices.len()];
-    let mut tan2 = vec![Vec3::ZERO; vertices.len()];
-
-    for tri in indices.chunks_exact(3) {
-        let i0 = tri[0] as usize;
-        let i1 = tri[1] as usize;
-        let i2 = tri[2] as usize;
-        let p0 = Vec3::from(vertices[i0].position);
-        let p1 = Vec3::from(vertices[i1].position);
-        let p2 = Vec3::from(vertices[i2].position);
-        let uv0 = Vec2::from(vertices[i0].uv);
-        let uv1 = Vec2::from(vertices[i1].uv);
-        let uv2 = Vec2::from(vertices[i2].uv);
-
-        let e1 = p1 - p0;
-        let e2 = p2 - p0;
-        let d1 = uv1 - uv0;
-        let d2 = uv2 - uv0;
-
-        let denom = d1.x * d2.y - d2.x * d1.y;
-        if denom.abs() < 1e-8 {
-            continue;
-        }
-        let inv = 1.0 / denom;
-        let sdir = (e1 * d2.y - e2 * d1.y) * inv;
-        let tdir = (e2 * d1.x - e1 * d2.x) * inv;
-
-        tan1[i0] += sdir;
-        tan1[i1] += sdir;
-        tan1[i2] += sdir;
-        tan2[i0] += tdir;
-        tan2[i1] += tdir;
-        tan2[i2] += tdir;
+    let mut positions = Vec::with_capacity(vertices.len() * 3);
+    let mut normals = Vec::with_capacity(vertices.len() * 3);
+    let mut uvs = Vec::with_capacity(vertices.len() * 2);
+    for v in vertices.iter() {
+        positions.extend_from_slice(&[v.position[0] as f64, v.position[1] as f64, v.position[2] as f64]);
+        normals.extend_from_slice(&[v.normal[0] as f64, v.normal[1] as f64, v.normal[2] as f64]);
+        uvs.extend_from_slice(&[v.uv[0] as f64, v.uv[1] as f64]);
     }
-
-    for i in 0..vertices.len() {
-        let n = Vec3::from(vertices[i].normal).normalize_or_zero();
-        let t = tan1[i];
-        let ortho = (t - n * n.dot(t)).normalize_or_zero();
-        if ortho.length_squared() > 1e-6 {
-            let sign = if n.cross(t).dot(tan2[i]) < 0.0 {
-                -1.0
-            } else {
-                1.0
-            };
-            vertices[i].tangent = [ortho.x, ortho.y, ortho.z, sign];
-        } else {
-            let fallback = if n.y.abs() < 0.99 {
-                Vec3::Y.cross(n).normalize()
-            } else {
-                Vec3::X.cross(n).normalize()
-            };
-            vertices[i].tangent = [fallback.x, fallback.y, fallback.z, 1.0];
+    let idx_i64: Vec<i64> = indices.iter().map(|&i| i as i64).collect();
+    let out = crate::compute_world_mesh_tangents(&positions, &normals, &uvs, &idx_i64);
+    let out_ref = out.borrow();
+    for (i, v) in vertices.iter_mut().enumerate() {
+        if i * 4 + 3 < out_ref.len() {
+            v.tangent = [out_ref[i * 4] as f32, out_ref[i * 4 + 1] as f32, out_ref[i * 4 + 2] as f32, out_ref[i * 4 + 3] as f32];
         }
     }
 }
@@ -794,22 +706,34 @@ pub fn load_gltf_asset(
             });
             queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&vertices));
 
+            let material_index = primitive.material().index().unwrap_or(0);
+            let is_masked = materials.get(material_index).map(|m| m.is_alpha_masked).unwrap_or(false);
+            let lod0_count = indices.len() as u32;
+            let mut all_indices = indices;
+            let lod_ranges = if lod0_count > 6_000 {
+                let (d1, d2) = if is_masked { (2, 4) } else { (3, 8) };
+                let src_i64: Vec<i64> = all_indices.iter().map(|&v| v as i64).collect();
+                let lod1: Vec<u32> = crate::build_lod_triangle_indices(&src_i64, 1, d1).into_iter().map(|v| v as u32).collect();
+                let lod2: Vec<u32> = crate::build_lod_triangle_indices(&src_i64, 1, d2).into_iter().map(|v| v as u32).collect();
+                let lod1_off = all_indices.len() as u32;
+                let lod1_cnt = lod1.len() as u32;
+                all_indices.extend_from_slice(&lod1);
+                let lod2_off = all_indices.len() as u32;
+                let lod2_cnt = lod2.len() as u32;
+                all_indices.extend_from_slice(&lod2);
+                [(0, lod0_count), (lod1_off, lod1_cnt), (lod2_off, lod2_cnt)]
+            } else {
+                [(0, lod0_count), (0, lod0_count), (0, lod0_count)]
+            };
             let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh.indices"),
-                size: (indices.len() * std::mem::size_of::<u32>()) as u64,
+                size: (all_indices.len() * std::mem::size_of::<u32>()) as u64,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&indices));
-
-            let material_index = primitive.material().index().unwrap_or(0);
+            queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&all_indices));
             primitives.push(GpuMeshPrimitive {
-                vertex_buffer,
-                index_buffer,
-                index_count: indices.len() as u32,
-                material_index,
-                min_bounds,
-                max_bounds,
+                vertex_buffer, index_buffer, index_count: lod0_count, lod_ranges, material_index, min_bounds, max_bounds,
             });
         }
 
@@ -829,32 +753,12 @@ pub fn load_gltf_asset(
     })
 }
 
-/// Centerline X coordinate of the snowmelt mountain creek meandering through the Mount Shasta glade
-/// and curving naturally behind the forested right bend past z = -18m so it never ends in bare ground.
 pub fn shasta_creek_center_x(z: f32) -> f32 {
-    let bend = (-18.0 - z).max(0.0);
-    4.5 + 1.85 * (z * 0.07 + 0.35).sin() + 0.72 * (z * 0.15 - 0.5).sin() + bend * bend * 0.018
+    crate::shasta_creek_center_x(z as f64) as f32
 }
 
-/// Smooth Mount Shasta lower-montane terrain elevation with carved glacial snowmelt creek and gentle forested valley.
 pub fn woodland_terrain_height(x: f32, z: f32) -> f32 {
-    let gentle_undulation =
-        (x * 0.09).sin() * (z * 0.08).cos() * 0.24 + ((x * 0.21 + z * 0.17).sin()) * 0.08;
-
-    // Gentle valley flanks rising softly beneath the conifer treeline (never bare towering mud berms)
-    let lateral = (x.abs() - 24.0).max(0.0);
-    let valley_flanks = (lateral * lateral * 0.0014).min(4.2);
-
-    // Carve crisp natural snowmelt creek channel
-    let creek_x = shasta_creek_center_x(z);
-    let dist_to_creek = (x - creek_x).abs();
-    let half_width = 1.48f32;
-    let t = (dist_to_creek / half_width).clamp(0.0, 1.0);
-    let smooth_bank = t * t * (3.0 - 2.0 * t);
-    let creek_active = if z > -58.0 && z < 60.0 { 1.0 } else { 0.0 };
-    let creek_carve = (1.0 - smooth_bank) * 0.58 * creek_active;
-
-    gentle_undulation + valley_flanks - creek_carve
+    crate::woodland_terrain_height(x as f64, z as f64) as f32
 }
 
 /// Builds a high-resolution real-PBR displaced Mount Shasta pine-needle forest floor (`forest_ground_04`).
@@ -1029,13 +933,10 @@ pub fn build_woodland_terrain(
         ],
     });
 
+    let ic = indices.len() as u32;
     let primitive = GpuMeshPrimitive {
-        vertex_buffer,
-        index_buffer,
-        index_count: indices.len() as u32,
-        material_index: 0,
-        min_bounds: Vec3::new(-half_extent, -2.0, -half_extent),
-        max_bounds: Vec3::new(half_extent, 2.0, half_extent),
+        vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3],
+        material_index: 0, min_bounds: Vec3::new(-half_extent, -2.0, -half_extent), max_bounds: Vec3::new(half_extent, 2.0, half_extent),
     };
 
     let material = GpuMaterial {
@@ -1113,27 +1014,11 @@ pub fn build_shasta_creek_water(
     });
     queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&indices));
 
-    // Seamless 256x256 micro-ripple tangent normal map for crisp mountain stream reflections
     let n_size = 256u32;
-    let mut ripple_rgba = vec![0u8; (n_size * n_size * 4) as usize];
-    for py in 0..n_size {
-        let v = (py as f32) / (n_size as f32) * std::f32::consts::TAU;
-        for px in 0..n_size {
-            let u = (px as f32) / (n_size as f32) * std::f32::consts::TAU;
-            let dx = (u * 3.0 + v * 2.0).cos() * 0.14
-                + (u * 7.0 - v * 5.0).cos() * 0.09
-                + (u * 13.0 + v * 9.0).sin() * 0.05;
-            let dy = (v * 4.0 - u * 2.0).cos() * 0.12
-                + (v * 9.0 + u * 6.0).sin() * 0.08
-                + (v * 15.0 - u * 11.0).cos() * 0.04;
-            let n = Vec3::new(-dx, -dy, 1.0).normalize();
-            let dst = ((py * n_size + px) * 4) as usize;
-            ripple_rgba[dst] = ((n.x * 0.5 + 0.5) * 255.0) as u8;
-            ripple_rgba[dst + 1] = ((n.y * 0.5 + 0.5) * 255.0) as u8;
-            ripple_rgba[dst + 2] = ((n.z * 0.5 + 0.5) * 255.0) as u8;
-            ripple_rgba[dst + 3] = 255;
-        }
-    }
+    let ripple_rgba: Vec<u8> = crate::synthesize_creek_ripple_normal_tile(n_size as i64)
+        .into_iter()
+        .map(|v| v.clamp(0, 255) as u8)
+        .collect();
     let ripple_tex = upload_rgba8_mipmapped(
         device,
         queue,
@@ -1191,13 +1076,10 @@ pub fn build_shasta_creek_water(
         ],
     });
 
+    let ic = indices.len() as u32;
     let primitive = GpuMeshPrimitive {
-        vertex_buffer,
-        index_buffer,
-        index_count: indices.len() as u32,
-        material_index: 0,
-        min_bounds: Vec3::new(-4.0, -2.0, z_min),
-        max_bounds: Vec3::new(12.0, 4.0, z_max),
+        vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3],
+        material_index: 0, min_bounds: Vec3::new(-4.0, -2.0, z_min), max_bounds: Vec3::new(12.0, 4.0, z_max),
     };
     let material = GpuMaterial {
         name: "shasta_snowmelt_creek_water".to_string(),

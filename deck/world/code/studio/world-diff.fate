@@ -1,0 +1,351 @@
+# Deterministic `.roll` sparse-delta edit journal for `@tool/world/studio`:
+# append-only placement, transform move, material reassignment, and delete
+# mutations supporting deterministic forward replay and exact rollback to any
+# historical revision against an immutable base world.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @tool/world/studio/world-hierarchy
+  find level-geology
+  find make-studio-world-object
+  find studio-world-object
+  find studio-world-scene
+
+# Mutation operation stored inside a `.roll` sparse-delta edit journal.
+form world-mutation-kind
+  case mutation-place
+  case mutation-move
+  case mutation-material
+  case mutation-delete
+
+# Single immutable journal entry stamped with a monotonic revision number.
+form world-delta-entry
+  link revision, like number
+  link kind, like world-mutation-kind
+  link target-identity, like number
+  link placed-object, like studio-world-object
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link scale, like float
+  link yaw, like float
+  link material-reference, like text
+
+# Append-only sparse-delta `.roll` journal anchored to a base world revision.
+form world-roll-journal
+  link world-identifier, like text
+  link base-revision, like number
+  link current-revision, like number
+  link entries, like list world-delta-entry
+
+task placeholder-object, mark private
+  take target-identity, like number
+  like studio-world-object
+
+  back
+    make-studio-world-object
+      bind identity, target-identity
+      bind parent-identity, 0
+      bind seed, 0
+      bind level, make level-geology
+      bind name, 'delta-placeholder'
+      bind position-x, 0.0
+      bind position-y, 0.0
+      bind position-z, 0.0
+      bind scale, 1.0
+      bind yaw, 0.0
+      bind geometry-reference, 'none'
+      bind material-reference, 'none'
+      bind bounds-radius, 0.1
+      bind revision, 0
+
+# Create an empty `.roll` edit journal anchored at `base-scene.revision`.
+task create-world-roll-journal
+  take base-scene, like studio-world-scene
+  like world-roll-journal
+
+  flex empty-entries, like list world-delta-entry
+    make list
+
+  back
+    make world-roll-journal
+      bind world-identifier, base-scene.world-identifier
+      bind base-revision, base-scene.revision
+      bind current-revision, base-scene.revision
+      bind entries, empty-entries
+
+task append-entry-immutable, mark private
+  take journal, like world-roll-journal
+  take entry, like world-delta-entry
+  like world-roll-journal
+
+  flex next-entries, like list world-delta-entry
+    make list
+
+  walk journal.entries
+    take existing
+
+    next-entries.push(existing)
+
+  next-entries.push(entry)
+
+  back
+    make world-roll-journal
+      bind world-identifier, journal.world-identifier
+      bind base-revision, journal.base-revision
+      bind current-revision, entry.revision
+      bind entries, next-entries
+
+# Append a placement mutation introducing a new persistent world object.
+task append-place-mutation
+  take journal, like world-roll-journal
+  take placed-object, like studio-world-object
+  like world-roll-journal
+
+  firm next-revision, add(journal.current-revision, 1)
+  firm entry
+    make world-delta-entry
+      bind revision, next-revision
+      bind kind, make mutation-place
+      bind target-identity, placed-object.identity
+      bind placed-object
+      bind position-x, placed-object.position-x
+      bind position-y, placed-object.position-y
+      bind position-z, placed-object.position-z
+      bind scale, placed-object.scale
+      bind yaw, placed-object.yaw
+      bind material-reference, placed-object.material-reference
+
+  back append-entry-immutable(journal, entry)
+
+# Append a transform move mutation updating position, scale, and yaw of `target-identity`.
+task append-move-mutation
+  take journal, like world-roll-journal
+  take target-identity, like number
+  take position-x, like float
+  take position-y, like float
+  take position-z, like float
+  take scale, like float
+  take yaw, like float
+  like world-roll-journal
+
+  firm next-revision, add(journal.current-revision, 1)
+  firm entry
+    make world-delta-entry
+      bind revision, next-revision
+      bind kind, make mutation-move
+      bind target-identity
+      bind placed-object, placeholder-object(target-identity)
+      bind position-x
+      bind position-y
+      bind position-z
+      bind scale
+      bind yaw
+      bind material-reference, ''
+
+  back append-entry-immutable(journal, entry)
+
+# Append a material reassignment mutation targeting `target-identity`.
+task append-material-mutation
+  take journal, like world-roll-journal
+  take target-identity, like number
+  take material-reference, like text
+  like world-roll-journal
+
+  firm next-revision, add(journal.current-revision, 1)
+  firm entry
+    make world-delta-entry
+      bind revision, next-revision
+      bind kind, make mutation-material
+      bind target-identity
+      bind placed-object, placeholder-object(target-identity)
+      bind position-x, 0.0
+      bind position-y, 0.0
+      bind position-z, 0.0
+      bind scale, 1.0
+      bind yaw, 0.0
+      bind material-reference
+
+  back append-entry-immutable(journal, entry)
+
+# Append a deletion mutation removing `target-identity` from active scene state.
+task append-delete-mutation
+  take journal, like world-roll-journal
+  take target-identity, like number
+  like world-roll-journal
+
+  firm next-revision, add(journal.current-revision, 1)
+  firm entry
+    make world-delta-entry
+      bind revision, next-revision
+      bind kind, make mutation-delete
+      bind target-identity
+      bind placed-object, placeholder-object(target-identity)
+      bind position-x, 0.0
+      bind position-y, 0.0
+      bind position-z, 0.0
+      bind scale, 1.0
+      bind yaw, 0.0
+      bind material-reference, ''
+
+  back append-entry-immutable(journal, entry)
+
+task apply-single-delta, mark private
+  take current-objects, like list studio-world-object
+  take entry, like world-delta-entry
+  like list studio-world-object
+
+  flex updated, like list studio-world-object
+    make list
+
+  firm mutation-kind, entry.kind
+
+  sift mutation-kind
+    case mutation-place
+      flex replaced, false
+
+      walk current-objects
+        take item
+
+        fork
+          case is-same(item.identity, entry.target-identity)
+            updated.push
+              make-studio-world-object
+                bind identity, entry.placed-object.identity
+                bind parent-identity, entry.placed-object.parent-identity
+                bind seed, entry.placed-object.seed
+                bind level, entry.placed-object.level
+                bind name, entry.placed-object.name
+                bind position-x, entry.placed-object.position-x
+                bind position-y, entry.placed-object.position-y
+                bind position-z, entry.placed-object.position-z
+                bind scale, entry.placed-object.scale
+                bind yaw, entry.placed-object.yaw
+                bind geometry-reference, entry.placed-object.geometry-reference
+                bind material-reference, entry.placed-object.material-reference
+                bind bounds-radius, entry.placed-object.bounds-radius
+                bind revision, entry.revision
+            save replaced, true
+          miss
+            updated.push(item)
+
+      case not(replaced)
+        updated.push
+          make-studio-world-object
+            bind identity, entry.placed-object.identity
+            bind parent-identity, entry.placed-object.parent-identity
+            bind seed, entry.placed-object.seed
+            bind level, entry.placed-object.level
+            bind name, entry.placed-object.name
+            bind position-x, entry.placed-object.position-x
+            bind position-y, entry.placed-object.position-y
+            bind position-z, entry.placed-object.position-z
+            bind scale, entry.placed-object.scale
+            bind yaw, entry.placed-object.yaw
+            bind geometry-reference, entry.placed-object.geometry-reference
+            bind material-reference, entry.placed-object.material-reference
+            bind bounds-radius, entry.placed-object.bounds-radius
+            bind revision, entry.revision
+
+      back updated
+    case mutation-move
+      walk current-objects
+        take item
+
+        fork
+          case is-same(item.identity, entry.target-identity)
+            updated.push
+              make-studio-world-object
+                bind identity, item.identity
+                bind parent-identity, item.parent-identity
+                bind seed, item.seed
+                bind level, item.level
+                bind name, item.name
+                bind position-x, entry.position-x
+                bind position-y, entry.position-y
+                bind position-z, entry.position-z
+                bind scale, entry.scale
+                bind yaw, entry.yaw
+                bind geometry-reference, item.geometry-reference
+                bind material-reference, item.material-reference
+                bind bounds-radius, item.bounds-radius
+                bind revision, entry.revision
+          miss
+            updated.push(item)
+
+      back updated
+    case mutation-material
+      walk current-objects
+        take item
+
+        fork
+          case is-same(item.identity, entry.target-identity)
+            updated.push
+              make-studio-world-object
+                bind identity, item.identity
+                bind parent-identity, item.parent-identity
+                bind seed, item.seed
+                bind level, item.level
+                bind name, item.name
+                bind position-x, item.position-x
+                bind position-y, item.position-y
+                bind position-z, item.position-z
+                bind scale, item.scale
+                bind yaw, item.yaw
+                bind geometry-reference, item.geometry-reference
+                bind material-reference, entry.material-reference
+                bind bounds-radius, item.bounds-radius
+                bind revision, entry.revision
+          miss
+            updated.push(item)
+
+      back updated
+    case mutation-delete
+      walk current-objects
+        take item
+
+        case is-different(item.identity, entry.target-identity)
+          updated.push(item)
+
+      back updated
+
+# Replay the `.roll` journal against `base-scene` up to `target-revision`.
+# Passing an earlier `target-revision` performs exact deterministic rollback.
+task replay-world-journal-up-to
+  take base-scene, like studio-world-scene
+  take journal, like world-roll-journal
+  take target-revision, like number
+  like studio-world-scene
+
+  flex current-objects, like list studio-world-object
+    make list
+
+  walk base-scene.objects
+    take item
+
+    current-objects.push(item)
+
+  flex applied-revision, base-scene.revision
+  flex index, 0
+
+  walk case, is-below(index, journal.entries.length)
+    firm entry, journal.entries.get(index)
+
+    case is-maximum(entry.revision, target-revision)
+      save current-objects, apply-single-delta(current-objects, entry)
+      save applied-revision, entry.revision
+
+    save index, add(index, 1)
+
+  back
+    make studio-world-scene
+      bind world-identifier, base-scene.world-identifier
+      bind biome-name, base-scene.biome-name
+      bind sky-elevation-degrees, base-scene.sky-elevation-degrees
+      bind sun-azimuth-degrees, base-scene.sun-azimuth-degrees
+      bind fog-density, base-scene.fog-density
+      bind ambient-kelvin, base-scene.ambient-kelvin
+      bind objects, current-objects
+      bind revision, applied-revision

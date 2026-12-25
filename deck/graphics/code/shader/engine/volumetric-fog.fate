@@ -1,0 +1,450 @@
+# Pure-Fate 3D froxel volumetric fog, Mie/Rayleigh scattering, and buoyant
+# campfire smoke integration compute shader (`cs_froxel_scatter`) lowered
+# deterministically through `@tool/grammar/text/slang/lace`.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @tool/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-numthreads
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-4
+  find decl-const
+  find decl-fn
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-plain
+  find grp
+  find id
+  find idx
+  find lit-float
+  find lit-raw-float
+  find lit-uint
+  find make-unit
+  find mem
+  find mul-e
+  find param-plain
+  find param-semantic
+  find stmt-add-assign
+  find stmt-for-uint
+  find stmt-if
+  find stmt-mul-assign
+  find stmt-ret
+  find stmt-ret-void
+  find stmt-set
+  find stmt-var
+  find sub-e
+  find ty
+  find ty-gen
+  find un
+
+# ---- Private AST Shorthands ----
+
+task make-float-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector3-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float3'
+      bind name, name
+      bind init-expr, expression
+
+task make-unsigned-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'uint'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector3, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'float3'
+      bind a, first
+      bind b, second
+      bind c, third
+
+task make-vector4, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    call-4
+      bind callee, 'float4'
+      bind a, first
+      bind b, second
+      bind c, third
+      bind d, fourth
+
+task maximum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'max'
+      bind a, left
+      bind b, right
+
+task dot-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'dot'
+      bind a, left
+      bind b, right
+
+task power-of, mark private
+  take base-value, like slang-expression
+  take exponent-value, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'pow'
+      bind a, base-value
+      bind b, exponent-value
+
+task greater-equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>='
+      bind left, left
+      bind right, right
+
+task logical-or-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '||'
+      bind left, left
+      bind right, right
+
+# ---- Structs and Bindings ----
+
+task append-froxel-structs-and-bindings, mark private
+  take declarations, like list, like slang-declaration
+
+  declarations.push
+    decl-const
+      bind type-name, 'float'
+      bind name, 'INV_FOUR_PI'
+      bind init-expr, lit-raw-float('0.07957747154')
+
+  flex uniform-fields, make list
+
+  uniform-fields.push(field-plain('uint4', 'froxel_dims_frame'))
+  uniform-fields.push(field-plain('float4', 'cam_origin_near'))
+  uniform-fields.push(field-plain('float4', 'cam_forward_far'))
+  uniform-fields.push(field-plain('float4', 'cam_right_fov'))
+  uniform-fields.push(field-plain('float4', 'cam_up_aspect'))
+  uniform-fields.push(field-plain('float4', 'sun_dir_g'))
+  uniform-fields.push(field-plain('float4', 'sun_color_density'))
+  uniform-fields.push(field-plain('float4', 'campfire_pos_radius'))
+  uniform-fields.push(field-plain('float4', 'campfire_color_time'))
+  uniform-fields.push(field-plain('float4', 'atmosphere_scales'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'FroxelUniforms'
+      bind fields, uniform-fields
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 0
+      bind group-slot, 0
+      bind resource-type, ty-gen('ConstantBuffer', 'FroxelUniforms')
+      bind name, 'u_fog'
+  declarations.push
+    decl-resource
+      bind binding-slot, 1
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'float4')
+      bind name, 'froxel_volume'
+
+# ---- Helpers: Phase Functions and Exponential Slicing ----
+
+task append-froxel-helpers, mark private
+  take declarations, like list, like slang-declaration
+
+  flex hg-parameters, make list
+
+  hg-parameters.push(param-plain(ty('float'), 'cos_theta'))
+  hg-parameters.push(param-plain(ty('float'), 'g'))
+
+  flex hg-statements, make list
+
+  hg-statements.push(make-float-variable('g2', mul-e(id('g'), id('g'))))
+  hg-statements.push(make-float-variable('denom', maximum-of(sub-e(add-e(lit-float(1.0), id('g2')), mul-e(mul-e(lit-float(2.0), id('g')), id('cos_theta'))), lit-raw-float('1e-4'))))
+  hg-statements.push(stmt-ret(mul-e(id('INV_FOUR_PI'), div-e(grp(sub-e(lit-float(1.0), id('g2'))), power-of(id('denom'), lit-raw-float('1.5'))))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'henyey_greenstein'
+      bind parameters, hg-parameters
+      bind return-semantic, make none
+      bind body, hg-statements
+
+  flex rayleigh-parameters, make list
+
+  rayleigh-parameters.push(param-plain(ty('float'), 'cos_theta'))
+
+  flex rayleigh-statements, make list
+
+  rayleigh-statements.push(stmt-ret(mul-e(mul-e(lit-raw-float('0.75'), id('INV_FOUR_PI')), grp(add-e(lit-float(1.0), mul-e(id('cos_theta'), id('cos_theta')))))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'rayleigh_phase'
+      bind parameters, rayleigh-parameters
+      bind return-semantic, make none
+      bind body, rayleigh-statements
+
+  flex slice-parameters, make list
+
+  slice-parameters.push(param-plain(ty('float'), 'slice_t'))
+  slice-parameters.push(param-plain(ty('float'), 'z_near'))
+  slice-parameters.push(param-plain(ty('float'), 'z_far'))
+
+  flex slice-statements, make list
+
+  slice-statements.push(make-float-variable('ratio', div-e(maximum-of(id('z_far'), add-e(id('z_near'), lit-raw-float('0.01'))), maximum-of(id('z_near'), lit-raw-float('0.01')))))
+  slice-statements.push(stmt-ret(mul-e(id('z_near'), power-of(id('ratio'), id('slice_t')))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'froxel_slice_depth'
+      bind parameters, slice-parameters
+      bind return-semantic, make none
+      bind body, slice-statements
+
+# ---- Compute Entry Point ----
+
+task append-froxel-kernel, mark private
+  take declarations, like list, like slang-declaration
+
+  flex attributes, make list
+
+  attributes.push(attr-shader('compute'))
+  attributes.push
+    attr-numthreads
+      bind x, 8
+      bind y, 8
+      bind z, 1
+
+  flex parameters, make list
+
+  parameters.push
+    param-semantic
+      bind type-spec, ty('uint3')
+      bind name, 'gid'
+      bind semantic-name, 'SV_DispatchThreadID'
+
+  flex bounds-return-statements, make list
+
+  bounds-return-statements.push(stmt-ret-void())
+
+  flex slice-loop-statements, make list
+
+  slice-loop-statements.push(make-float-variable('t0', div-e(call-1('float', id('z')), call-1('float', id('depth_slices')))))
+  slice-loop-statements.push(make-float-variable('t1', div-e(call-1('float', add-e(id('z'), lit-uint(1))), call-1('float', id('depth_slices')))))
+  slice-loop-statements.push
+    make-float-variable
+      bind name, 'z0'
+      bind expression
+        call-3
+          bind callee, 'froxel_slice_depth'
+          bind a, id('t0')
+          bind b, id('z_near')
+          bind c, id('z_far')
+  slice-loop-statements.push
+    make-float-variable
+      bind name, 'z1'
+      bind expression
+        call-3
+          bind callee, 'froxel_slice_depth'
+          bind a, id('t1')
+          bind b, id('z_near')
+          bind c, id('z_far')
+  slice-loop-statements.push(make-float-variable('z_mid', mul-e(lit-float(0.5), grp(add-e(id('z0'), id('z1'))))))
+  slice-loop-statements.push(make-float-variable('step_len', maximum-of(sub-e(id('z1'), id('z0')), lit-raw-float('1e-3'))))
+  slice-loop-statements.push(make-vector3-variable('wp', add-e(id('ro'), mul-e(id('rd'), id('z_mid')))))
+  slice-loop-statements.push(make-float-variable('height_falloff', call-1('exp', un('-', mul-e(maximum-of(mem(id('wp'), 'y'), lit-float(0.0)), mem(mem(id('u_fog'), 'atmosphere_scales'), 'x'))))))
+  slice-loop-statements.push(make-float-variable('base_mie', mul-e(mem(mem(id('u_fog'), 'sun_color_density'), 'w'), id('height_falloff'))))
+  slice-loop-statements.push(make-float-variable('base_ray', mul-e(mul-e(mem(mem(id('u_fog'), 'atmosphere_scales'), 'y'), id('height_falloff')), lit-raw-float('0.35'))))
+  slice-loop-statements.push(make-vector3-variable('fire_pos', mem(mem(id('u_fog'), 'campfire_pos_radius'), 'xyz')))
+  slice-loop-statements.push(make-float-variable('fire_rad', maximum-of(mem(mem(id('u_fog'), 'campfire_pos_radius'), 'w'), lit-raw-float('0.25'))))
+  slice-loop-statements.push(make-float-variable('rise_y', maximum-of(sub-e(mem(id('wp'), 'y'), mem(id('fire_pos'), 'y')), lit-float(0.0))))
+  slice-loop-statements.push(make-float-variable('swirl_x', mul-e(call-1('sin', add-e(mul-e(id('rise_y'), lit-raw-float('1.7')), mul-e(mem(mem(id('u_fog'), 'campfire_color_time'), 'w'), lit-raw-float('2.1')))), lit-raw-float('0.18'))))
+  slice-loop-statements.push(make-float-variable('swirl_z', mul-e(call-1('cos', add-e(mul-e(id('rise_y'), lit-raw-float('1.3')), mul-e(mem(mem(id('u_fog'), 'campfire_color_time'), 'w'), lit-raw-float('1.7')))), lit-raw-float('0.18'))))
+  slice-loop-statements.push(make-float-variable('dx_f', sub-e(sub-e(mem(id('wp'), 'x'), mem(id('fire_pos'), 'x')), id('swirl_x'))))
+  slice-loop-statements.push(make-float-variable('dz_f', sub-e(sub-e(mem(id('wp'), 'z'), mem(id('fire_pos'), 'z')), id('swirl_z'))))
+  slice-loop-statements.push(make-float-variable('plume_r', add-e(id('fire_rad'), mul-e(id('rise_y'), lit-raw-float('0.28')))))
+  slice-loop-statements.push(make-float-variable('radial_sq', div-e(grp(add-e(mul-e(id('dx_f'), id('dx_f')), mul-e(id('dz_f'), id('dz_f')))), maximum-of(mul-e(id('plume_r'), id('plume_r')), lit-raw-float('0.04')))))
+  slice-loop-statements.push(make-float-variable('smoke_density', mul-e(mul-e(call-1('exp', un('-', id('radial_sq'))), call-1('exp', un('-', mul-e(id('rise_y'), lit-raw-float('0.18'))))), mem(mem(id('u_fog'), 'atmosphere_scales'), 'z'))))
+  slice-loop-statements.push(make-float-variable('fire_dist2', add-e(add-e(mul-e(id('dx_f'), id('dx_f')), mul-e(id('dz_f'), id('dz_f'))), add-e(mul-e(id('rise_y'), id('rise_y')), lit-raw-float('0.25')))))
+  slice-loop-statements.push(make-vector3-variable('fire_emit', mul-e(mem(mem(id('u_fog'), 'campfire_color_time'), 'xyz'), grp(mul-e(div-e(lit-float(1.0), id('fire_dist2')), mul-e(id('smoke_density'), lit-raw-float('0.85')))))))
+  slice-loop-statements.push(make-float-variable('sigma_s', add-e(add-e(id('base_mie'), id('base_ray')), id('smoke_density'))))
+  slice-loop-statements.push(make-float-variable('sigma_t', mul-e(id('sigma_s'), lit-raw-float('1.12'))))
+  slice-loop-statements.push
+    make-vector3-variable
+      bind name, 'ray_tint'
+      bind expression
+        make-vector3
+          bind first, lit-raw-float('0.45')
+          bind second, lit-raw-float('0.68')
+          bind third, lit-float(1.0)
+  slice-loop-statements.push
+    make-vector3-variable
+      bind name, 'sun_scatter'
+      bind expression
+        mul-e
+          mem(mem(id('u_fog'), 'sun_color_density'), 'xyz')
+          grp
+            add-e
+              mul-e(add-e(id('base_mie'), id('smoke_density')), id('phase_mie'))
+              mul-e(id('ray_tint'), mul-e(id('base_ray'), id('phase_ray')))
+  slice-loop-statements.push(make-vector3-variable('slice_radiance', add-e(id('sun_scatter'), id('fire_emit'))))
+  slice-loop-statements.push(make-float-variable('slice_trans', call-1('exp', un('-', mul-e(id('sigma_t'), id('step_len'))))))
+  slice-loop-statements.push(make-vector3-variable('slice_integ', mul-e(div-e(id('slice_radiance'), maximum-of(id('sigma_t'), lit-raw-float('1e-5'))), grp(sub-e(lit-float(1.0), id('slice_trans'))))))
+  slice-loop-statements.push(stmt-add-assign(id('accum_rad'), mul-e(id('slice_integ'), id('transmittance'))))
+  slice-loop-statements.push(stmt-mul-assign(id('transmittance'), id('slice_trans')))
+  slice-loop-statements.push(make-unsigned-variable('voxel_index', add-e(add-e(mul-e(mul-e(id('z'), id('grid_h')), id('grid_w')), mul-e(mem(id('gid'), 'y'), id('grid_w'))), mem(id('gid'), 'x'))))
+  slice-loop-statements.push
+    stmt-set
+      bind target, idx(id('froxel_volume'), id('voxel_index'))
+      bind value
+        make-vector4
+          bind first, mem(id('accum_rad'), 'x')
+          bind second, mem(id('accum_rad'), 'y')
+          bind third, mem(id('accum_rad'), 'z')
+          bind fourth, id('transmittance')
+
+  flex statements, make list
+
+  statements.push(make-unsigned-variable('grid_w', mem(mem(id('u_fog'), 'froxel_dims_frame'), 'x')))
+  statements.push(make-unsigned-variable('grid_h', mem(mem(id('u_fog'), 'froxel_dims_frame'), 'y')))
+  statements.push(make-unsigned-variable('depth_slices', mem(mem(id('u_fog'), 'froxel_dims_frame'), 'z')))
+  statements.push(stmt-if(logical-or-of(greater-equal-of(mem(id('gid'), 'x'), id('grid_w')), greater-equal-of(mem(id('gid'), 'y'), id('grid_h'))), bounds-return-statements))
+  statements.push(make-float-variable('ndc_x', sub-e(mul-e(div-e(grp(add-e(call-1('float', mem(id('gid'), 'x')), lit-float(0.5))), call-1('float', id('grid_w'))), lit-float(2.0)), lit-float(1.0))))
+  statements.push(make-float-variable('ndc_y', sub-e(lit-float(1.0), mul-e(div-e(grp(add-e(call-1('float', mem(id('gid'), 'y')), lit-float(0.5))), call-1('float', id('grid_h'))), lit-float(2.0)))))
+  statements.push(make-vector3-variable('ro', mem(mem(id('u_fog'), 'cam_origin_near'), 'xyz')))
+  statements.push(make-float-variable('z_near', mem(mem(id('u_fog'), 'cam_origin_near'), 'w')))
+  statements.push(make-float-variable('z_far', mem(mem(id('u_fog'), 'cam_forward_far'), 'w')))
+  statements.push(make-float-variable('tan_fov', mem(mem(id('u_fog'), 'cam_right_fov'), 'w')))
+  statements.push(make-float-variable('aspect', mem(mem(id('u_fog'), 'cam_up_aspect'), 'w')))
+  statements.push
+    make-vector3-variable
+      bind name, 'rd'
+      bind expression
+        call-1
+          'normalize'
+          add-e
+            add-e
+              mem(mem(id('u_fog'), 'cam_forward_far'), 'xyz')
+              mul-e(mem(mem(id('u_fog'), 'cam_right_fov'), 'xyz'), grp(mul-e(mul-e(id('ndc_x'), id('aspect')), id('tan_fov'))))
+            mul-e(mem(mem(id('u_fog'), 'cam_up_aspect'), 'xyz'), grp(mul-e(id('ndc_y'), id('tan_fov'))))
+  statements.push(make-float-variable('cos_theta', dot-of(id('rd'), call-1('normalize', mem(mem(id('u_fog'), 'sun_dir_g'), 'xyz')))))
+  statements.push
+    make-float-variable
+      bind name, 'phase_mie'
+      bind expression
+        call-2
+          bind callee, 'henyey_greenstein'
+          bind a, id('cos_theta')
+          bind b, mem(mem(id('u_fog'), 'sun_dir_g'), 'w')
+  statements.push(make-float-variable('phase_ray', call-1('rayleigh_phase', id('cos_theta'))))
+  statements.push
+    make-vector3-variable
+      bind name, 'accum_rad'
+      bind expression
+        make-vector3
+          bind first, lit-float(0.0)
+          bind second, lit-float(0.0)
+          bind third, lit-float(0.0)
+  statements.push(make-float-variable('transmittance', lit-float(1.0)))
+  statements.push
+    stmt-for-uint
+      bind counter, 'z'
+      bind limit-expr, id('depth_slices')
+      bind body-stmts, slice-loop-statements
+  declarations.push
+    decl-fn
+      bind attributes, attributes
+      bind is-public, false
+      bind return-type, ty('void')
+      bind name, 'cs_froxel_scatter'
+      bind parameters, parameters
+      bind return-semantic, make none
+      bind body, statements
+
+task build-volumetric-fog-shader
+  like slang-unit
+
+  flex declarations, make list
+
+  append-froxel-structs-and-bindings(declarations)
+  append-froxel-helpers(declarations)
+  append-froxel-kernel(declarations)
+  back make-unit(declarations)

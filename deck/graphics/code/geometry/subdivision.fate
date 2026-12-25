@@ -1,0 +1,384 @@
+# Pure-Fate Catmull-Clark quad subdivision surface step computing face points,
+# edge points, and valence-weighted vertex updates for smooth organic shapes,
+# wildlife, anatomy, and curved architectural surfaces.
+mark stable
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find make-vector-3
+  find vector-3
+
+form quad-face
+  link corner-0, like number
+  link corner-1, like number
+  link corner-2, like number
+  link corner-3, like number
+
+form subdivision-mesh
+  link vertices, like list, like vector-3
+  link faces, like list, like quad-face
+
+form subdivision-edge-record, mark private
+  link vertex-a, like number
+  link vertex-b, like number
+  link face-first, like number
+  link face-second, like number
+  link adjacent-count, like number
+
+task make-zero-vector, mark private
+  like vector-3
+
+  back
+    make-vector-3
+      bind x, 0.0
+      bind y, 0.0
+      bind z, 0.0
+
+task face-corner-at, mark private
+  take face, like quad-face
+  take corner-slot, like number
+  like number
+
+  case is-same(corner-slot, 0)
+    back face.corner-0
+
+  case is-same(corner-slot, 1)
+    back face.corner-1
+
+  case is-same(corner-slot, 2)
+    back face.corner-2
+
+  back face.corner-3
+
+task find-edge-record-index, mark private
+  take edges, like list, like subdivision-edge-record
+  take first-vertex, like number
+  take second-vertex, like number
+  like number
+
+  flex low-vertex, first-vertex
+  flex high-vertex, second-vertex
+
+  case is-above(first-vertex, second-vertex)
+    save low-vertex, second-vertex
+    save high-vertex, first-vertex
+
+  flex edge-index, 0
+
+  walk case, is-below(edge-index, edges.length)
+    firm edge, edges.get(edge-index)
+
+    case
+      and
+        is-same(edge.vertex-a, low-vertex)
+        is-same(edge.vertex-b, high-vertex)
+      back edge-index
+
+    save edge-index, add(edge-index, 1)
+
+  back -1
+
+task register-face-edge, mark private
+  take edges, like list, like subdivision-edge-record
+  take first-vertex, like number
+  take second-vertex, like number
+  take face-index, like number
+  like number
+
+  flex low-vertex, first-vertex
+  flex high-vertex, second-vertex
+
+  case is-above(first-vertex, second-vertex)
+    save low-vertex, second-vertex
+    save high-vertex, first-vertex
+
+  firm existing-index
+    find-edge-record-index
+      bind edges, edges
+      bind first-vertex, low-vertex
+      bind second-vertex, high-vertex
+
+  case is-minimum(existing-index, 0)
+    firm current, edges.get(existing-index)
+    firm updated
+      make subdivision-edge-record
+        bind vertex-a, current.vertex-a
+        bind vertex-b, current.vertex-b
+        bind face-first, current.face-first
+        bind face-second, face-index
+        bind adjacent-count, add(current.adjacent-count, 1)
+
+    edges.set(existing-index, updated)
+    back existing-index
+
+  firm new-index, edges.length
+
+  edges.push
+    make subdivision-edge-record
+      bind vertex-a, low-vertex
+      bind vertex-b, high-vertex
+      bind face-first, face-index
+      bind face-second, -1
+      bind adjacent-count, 1
+  back new-index
+
+# Apply one Catmull-Clark subdivision step to a quad mesh, emitting
+# `4 * faces.length` smooth child quads.
+task subdivide-catmull-clark
+  take mesh, like subdivision-mesh
+  like subdivision-mesh
+
+  firm original-vertex-count, mesh.vertices.length
+  firm face-count, mesh.faces.length
+
+  case
+    or
+      is-same(original-vertex-count, 0)
+      is-same(face-count, 0)
+    back mesh
+
+  # Step 1: Compute face points (average of each quad's 4 vertices).
+  flex face-points, like list, like vector-3
+    make list
+  flex edges, like list, like subdivision-edge-record
+    make list
+  flex face-edge-indices, like list, like number
+    make list
+  flex face-index, 0
+
+  walk case, is-below(face-index, face-count)
+    firm face, mesh.faces.get(face-index)
+    firm v0, mesh.vertices.get(face.corner-0)
+    firm v1, mesh.vertices.get(face.corner-1)
+    firm v2, mesh.vertices.get(face.corner-2)
+    firm v3, mesh.vertices.get(face.corner-3)
+    firm face-point, v0.add-vector(v1).add-vector(v2).add-vector(v3).scale(0.25)
+
+    face-points.push(face-point)
+
+    firm edge-01
+      register-face-edge
+        bind edges, edges
+        bind first-vertex, face.corner-0
+        bind second-vertex, face.corner-1
+        bind face-index, face-index
+    firm edge-12
+      register-face-edge
+        bind edges, edges
+        bind first-vertex, face.corner-1
+        bind second-vertex, face.corner-2
+        bind face-index, face-index
+    firm edge-23
+      register-face-edge
+        bind edges, edges
+        bind first-vertex, face.corner-2
+        bind second-vertex, face.corner-3
+        bind face-index, face-index
+    firm edge-30
+      register-face-edge
+        bind edges, edges
+        bind first-vertex, face.corner-3
+        bind second-vertex, face.corner-0
+        bind face-index, face-index
+
+    face-edge-indices.push(edge-01)
+    face-edge-indices.push(edge-12)
+    face-edge-indices.push(edge-23)
+    face-edge-indices.push(edge-30)
+    save face-index, add(face-index, 1)
+
+  # Step 2: Compute edge points (interior average of endpoints + 2 face points,
+  # boundary midpoint of endpoints).
+  flex edge-points, like list, like vector-3
+    make list
+  flex edge-index, 0
+
+  walk case, is-below(edge-index, edges.length)
+    firm edge, edges.get(edge-index)
+    firm point-a, mesh.vertices.get(edge.vertex-a)
+    firm point-b, mesh.vertices.get(edge.vertex-b)
+
+    fork
+      case is-minimum(edge.adjacent-count, 2)
+        firm fp-a, face-points.get(edge.face-first)
+        firm fp-b, face-points.get(edge.face-second)
+
+        edge-points.push(point-a.add-vector(point-b).add-vector(fp-a).add-vector(fp-b).scale(0.25))
+      miss
+        edge-points.push(point-a.add-vector(point-b).scale(0.5))
+
+    save edge-index, add(edge-index, 1)
+
+  # Step 3: Accumulate face-point averages and edge-midpoint averages per vertex.
+  flex face-sum, like list, like vector-3
+    make list
+  flex face-valence, like list, like number
+    make list
+  flex edge-mid-sum, like list, like vector-3
+    make list
+  flex edge-valence, like list, like number
+    make list
+  flex boundary-sum, like list, like vector-3
+    make list
+  flex boundary-count, like list, like number
+    make list
+  flex init-index, 0
+
+  walk case, is-below(init-index, original-vertex-count)
+    face-sum.push(make-zero-vector())
+    face-valence.push(0)
+    edge-mid-sum.push(make-zero-vector())
+    edge-valence.push(0)
+    boundary-sum.push(make-zero-vector())
+    boundary-count.push(0)
+    save init-index, add(init-index, 1)
+
+  flex accum-face-index, 0
+
+  walk case, is-below(accum-face-index, face-count)
+    firm face, mesh.faces.get(accum-face-index)
+    firm face-point, face-points.get(accum-face-index)
+    flex corner-slot, 0
+
+    walk case, is-below(corner-slot, 4)
+      firm vertex-index, face-corner-at(face, corner-slot)
+
+      face-sum.set(vertex-index, face-sum.get(vertex-index).add-vector(face-point))
+      face-valence.set(vertex-index, add(face-valence.get(vertex-index), 1))
+      save corner-slot, add(corner-slot, 1)
+
+    save accum-face-index, add(accum-face-index, 1)
+
+  flex accum-edge-index, 0
+
+  walk case, is-below(accum-edge-index, edges.length)
+    firm edge, edges.get(accum-edge-index)
+    firm point-a, mesh.vertices.get(edge.vertex-a)
+    firm point-b, mesh.vertices.get(edge.vertex-b)
+    firm midpoint, point-a.add-vector(point-b).scale(0.5)
+
+    edge-mid-sum.set(edge.vertex-a, edge-mid-sum.get(edge.vertex-a).add-vector(midpoint))
+    edge-valence.set(edge.vertex-a, add(edge-valence.get(edge.vertex-a), 1))
+    edge-mid-sum.set(edge.vertex-b, edge-mid-sum.get(edge.vertex-b).add-vector(midpoint))
+    edge-valence.set(edge.vertex-b, add(edge-valence.get(edge.vertex-b), 1))
+
+    case is-same(edge.adjacent-count, 1)
+      boundary-sum.set(edge.vertex-a, boundary-sum.get(edge.vertex-a).add-vector(midpoint))
+      boundary-count.set(edge.vertex-a, add(boundary-count.get(edge.vertex-a), 1))
+      boundary-sum.set(edge.vertex-b, boundary-sum.get(edge.vertex-b).add-vector(midpoint))
+      boundary-count.set(edge.vertex-b, add(boundary-count.get(edge.vertex-b), 1))
+
+    save accum-edge-index, add(accum-edge-index, 1)
+
+  # Step 4: Assemble updated original vertices, then face points, then edge points.
+  flex next-vertices, like list, like vector-3
+    make list
+  flex vertex-index, 0
+
+  walk case, is-below(vertex-index, original-vertex-count)
+    firm original-point, mesh.vertices.get(vertex-index)
+    firm b-count, boundary-count.get(vertex-index)
+    firm f-count, face-valence.get(vertex-index)
+    firm e-count, edge-valence.get(vertex-index)
+
+    fork
+      case is-above(b-count, 0)
+        firm average-boundary, boundary-sum.get(vertex-index).scale(divide(1.0, to-decimal(b-count)))
+
+        next-vertices.push(original-point.scale(0.5).add-vector(average-boundary.scale(0.5)))
+      case
+        and
+          is-above(f-count, 0)
+          is-above(e-count, 0)
+        firm valence, to-decimal(f-count)
+        firm average-face, face-sum.get(vertex-index).scale(divide(1.0, valence))
+        firm average-edge, edge-mid-sum.get(vertex-index).scale(divide(1.0, to-decimal(e-count)))
+        firm weighted-edge, average-edge.scale(2.0)
+        firm weighted-original, original-point.scale(subtract(valence, 3.0))
+        firm combined-point, average-face.add-vector(weighted-edge).add-vector(weighted-original)
+        firm updated-point, combined-point.scale(divide(1.0, valence))
+
+        next-vertices.push(updated-point)
+      miss
+        next-vertices.push(original-point)
+
+    save vertex-index, add(vertex-index, 1)
+
+  firm face-point-offset, next-vertices.length
+  flex append-face-index, 0
+
+  walk case, is-below(append-face-index, face-points.length)
+    next-vertices.push(face-points.get(append-face-index))
+    save append-face-index, add(append-face-index, 1)
+
+  firm edge-point-offset, next-vertices.length
+  flex append-edge-index, 0
+
+  walk case, is-below(append-edge-index, edge-points.length)
+    next-vertices.push(edge-points.get(append-edge-index))
+    save append-edge-index, add(append-edge-index, 1)
+
+  # Step 5: Emit 4 child quads per original face.
+  flex next-faces, like list, like quad-face
+    make list
+  flex emit-face-index, 0
+
+  walk case, is-below(emit-face-index, face-count)
+    firm face, mesh.faces.get(emit-face-index)
+    firm fp-index, add(face-point-offset, emit-face-index)
+    firm base-edge-slot, multiply(emit-face-index, 4)
+    firm ep-01, add(edge-point-offset, face-edge-indices.get(base-edge-slot))
+    firm ep-12, add(edge-point-offset, face-edge-indices.get(add(base-edge-slot, 1)))
+    firm ep-23, add(edge-point-offset, face-edge-indices.get(add(base-edge-slot, 2)))
+    firm ep-30, add(edge-point-offset, face-edge-indices.get(add(base-edge-slot, 3)))
+
+    next-faces.push
+      make quad-face
+        bind corner-0, face.corner-0
+        bind corner-1, ep-01
+        bind corner-2, fp-index
+        bind corner-3, ep-30
+    next-faces.push
+      make quad-face
+        bind corner-0, face.corner-1
+        bind corner-1, ep-12
+        bind corner-2, fp-index
+        bind corner-3, ep-01
+    next-faces.push
+      make quad-face
+        bind corner-0, face.corner-2
+        bind corner-1, ep-23
+        bind corner-2, fp-index
+        bind corner-3, ep-12
+    next-faces.push
+      make quad-face
+        bind corner-0, face.corner-3
+        bind corner-1, ep-30
+        bind corner-2, fp-index
+        bind corner-3, ep-23
+    save emit-face-index, add(emit-face-index, 1)
+
+  back
+    make subdivision-mesh
+      bind vertices, next-vertices
+      bind faces, next-faces
+
+# Apply `level-count` iterative Catmull-Clark subdivision passes.
+task subdivide-catmull-clark-levels
+  take mesh, like subdivision-mesh
+  take level-count, like number
+  like subdivision-mesh
+
+  flex current, mesh
+  flex step-index, 0
+
+  walk case, is-below(step-index, level-count)
+    save current, subdivide-catmull-clark(current)
+    save step-index, add(step-index, 1)
+
+  back current

@@ -1,0 +1,156 @@
+# Shared Physical Humidity and Fog Field (`@tool/physics/fields/humidity-field`).
+#
+# Models atmospheric water vapor and radiation fog condensation from first
+# principles:
+#   1. Magnus-Tetens saturation vapor pressure `e_s(T)` in Pascals
+#   2. Relative humidity and exact inverse dewpoint temperature and depression
+#   3. Riparian creek and open-water evaporation humidity boost
+#   4. Valley radiation fog condensation density in calm cool depressions
+mark stable
+
+load @fate/base/float
+  find exponent
+  find natural-logarithm
+
+load @tool/graphics/math
+  find clamp-float
+
+firm magnus-reference-pascals, 610.94
+firm magnus-coefficient-a, 17.625
+firm magnus-coefficient-b-celsius, 243.04
+
+# Regional atmospheric humidity and valley-fog forcing configuration.
+form humidity-field-configuration
+  link ambient-relative-humidity, like float
+  link creek-evaporation-boost, like float
+  link creek-influence-distance-meters, like float
+  link valley-fog-liquid-water-scale, like float
+  link calm-wind-threshold-meters-per-second, like float
+
+# Evaluated atmospheric vapor, dewpoint, and radiation fog density at one location.
+form humidity-field-sample
+  link saturation-vapor-pressure-pascals, like float
+  link actual-vapor-pressure-pascals, like float
+  link relative-humidity, like float
+  link dewpoint-celsius, like float
+  link dewpoint-depression-celsius, like float
+  link vapor-pressure-deficit-pascals, like float
+  link fog-condensation-density, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+# Construct a calibrated mountain-valley humidity and fog configuration.
+task make-default-humidity-field
+  like humidity-field-configuration
+
+  back
+    make humidity-field-configuration
+      bind ambient-relative-humidity, 0.58
+      bind creek-evaporation-boost, 0.28
+      bind creek-influence-distance-meters, 24.0
+      bind valley-fog-liquid-water-scale, 0.045
+      bind calm-wind-threshold-meters-per-second, 2.2
+
+# Magnus-Tetens saturation vapor pressure in Pascals from air temperature in Celsius.
+task compute-saturation-vapor-pressure-pascals
+  take temperature-celsius, like float
+  like float
+
+  firm numerator, multiply(magnus-coefficient-a, temperature-celsius)
+  firm denominator, positive-floor(add(temperature-celsius, magnus-coefficient-b-celsius), 1.0)
+
+  back multiply(magnus-reference-pascals, exponent(divide(numerator, denominator)))
+
+# Exact inverse Magnus-Tetens dewpoint temperature in Celsius.
+task compute-dewpoint-celsius
+  take temperature-celsius, like float
+  take relative-humidity, like float
+  like float
+
+  firm bounded-humidity
+    clamp-float
+      bind value, relative-humidity
+      bind minimum-value, 0.01
+      bind maximum-value, 1.0
+
+  firm gamma-term
+    add
+      natural-logarithm(bounded-humidity)
+      divide(multiply(magnus-coefficient-a, temperature-celsius), positive-floor(add(temperature-celsius, magnus-coefficient-b-celsius), 1.0))
+
+  firm denominator, positive-floor(subtract(magnus-coefficient-a, gamma-term), 0.1)
+
+  back divide(multiply(magnus-coefficient-b-celsius, gamma-term), denominator)
+
+# Evaluate humidity, vapor pressure deficit, dewpoint depression, and valley fog density.
+task evaluate-humidity-field
+  take configuration, like humidity-field-configuration
+  take temperature-celsius, like float
+  take distance-to-creek-meters, like float
+  take valley-basin-factor, like float
+  take wind-speed-meters-per-second, like float
+  like humidity-field-sample
+
+  firm creek-scale, positive-floor(configuration.creek-influence-distance-meters, 0.5)
+  firm creek-distance, positive-floor(distance-to-creek-meters, 0.0)
+  firm creek-boost, multiply(configuration.creek-evaporation-boost, exponent(subtract(0.0, divide(creek-distance, creek-scale))))
+
+  firm relative-humidity
+    clamp-float
+      bind value, add(configuration.ambient-relative-humidity, creek-boost)
+      bind minimum-value, 0.02
+      bind maximum-value, 1.0
+
+  firm saturation-pressure, compute-saturation-vapor-pressure-pascals(temperature-celsius)
+  firm actual-pressure, multiply(saturation-pressure, relative-humidity)
+  firm deficit-pascals, positive-floor(subtract(saturation-pressure, actual-pressure), 0.0)
+
+  firm dewpoint
+    compute-dewpoint-celsius
+      bind temperature-celsius
+      bind relative-humidity
+
+  firm depression, positive-floor(subtract(temperature-celsius, dewpoint), 0.0)
+
+  # Radiation fog forms when dewpoint depression collapses in calm valley basins.
+  firm saturation-trigger
+    clamp-float
+      bind value, subtract(1.0, divide(depression, 3.5))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm calm-threshold, positive-floor(configuration.calm-wind-threshold-meters-per-second, 0.25)
+  firm calm-factor
+    clamp-float
+      bind value, subtract(1.0, divide(positive-floor(wind-speed-meters-per-second, 0.0), calm-threshold))
+      bind minimum-value, 0.1
+      bind maximum-value, 1.0
+
+  firm basin-weight
+    clamp-float
+      bind value, valley-basin-factor
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm fog-density
+    multiply
+      configuration.valley-fog-liquid-water-scale
+      multiply(multiply(saturation-trigger, saturation-trigger), multiply(calm-factor, add(0.25, multiply(0.75, basin-weight))))
+
+  back
+    make humidity-field-sample
+      bind saturation-vapor-pressure-pascals, saturation-pressure
+      bind actual-vapor-pressure-pascals, actual-pressure
+      bind relative-humidity
+      bind dewpoint-celsius, dewpoint
+      bind dewpoint-depression-celsius, depression
+      bind vapor-pressure-deficit-pascals, deficit-pascals
+      bind fog-condensation-density, fog-density

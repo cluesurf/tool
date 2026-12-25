@@ -13,9 +13,7 @@ use crate::ibl::load_hdr_equirect;
 use crate::land_resolver::resolve_asset_path;
 use crate::world::WorldManifest;
 pub use crate::reference_lab::{
-    build_campfire_volume, build_campfire_wet_granite_scene, build_cornell_box_scene,
-    build_pine_needles_leaf_scene, build_preset_scene, build_white_furnace_scene,
-    ALL_REFERENCE_LAB_SCENES,
+    build_campfire_volume, build_cornell_box_scene, build_preset_scene, ALL_REFERENCE_LAB_SCENES,
 };
 
 #[repr(C)]
@@ -1804,7 +1802,7 @@ fn wpt_push_grid_tris(
 pub fn run_world_pathtrace_suite(
     device: &wgpu::Device, queue: &wgpu::Queue, manifest: &WorldManifest,
     presets: &[CameraPreset], keyframes: &[CameraKeyframe], output_dir: &Path,
-    width: u32, height: u32, samples: u32,
+    width: u32, height: u32, samples: u32, video_spec: Option<(u32, f32)>,
 ) -> Result<()> {
     std::fs::create_dir_all(output_dir)?;
     let t_start = Instant::now();
@@ -1812,9 +1810,9 @@ pub fn run_world_pathtrace_suite(
     let mut albedo_layers = vec![vec![255u8; (WPT_TILE_SIZE * WPT_TILE_SIZE * 4) as usize]];
     let mut normal_mr_layers = vec![wpt_pack_nmr(None, None, false)];
 
-    let mut asset_mesh_blases: Vec<Vec<(u32, Aabb, f32)>> = Vec::with_capacity(manifest.assets.len());
+    let mut asset_mesh_blases: Vec<Vec<(u32, Aabb, f32, bool)>> = Vec::with_capacity(manifest.assets.len());
     let mut gltf_cache: HashMap<String, usize> = HashMap::new();
-    let mut cached_records: Vec<Vec<(u32, Aabb, f32)>> = Vec::new();
+    let mut cached_records: Vec<Vec<(u32, Aabb, f32, bool)>> = Vec::new();
     for spec in &manifest.assets {
         let resolved = resolve_asset_path(&spec.model_path)?;
         let key = format!("{}::{:?}", resolved.display(), spec.mesh_indices);
@@ -1859,7 +1857,7 @@ pub fn run_world_pathtrace_suite(
         let mut recs = Vec::new();
         for (mi, mesh) in doc.meshes().enumerate() {
             if !spec.mesh_indices.is_empty() && !spec.mesh_indices.contains(&mi) { continue; }
-            let mut items = Vec::new(); let mut min_y = f32::INFINITY;
+            let mut items = Vec::new(); let mut min_y = f32::INFINITY; let mut has_foliage = false;
             for prim in mesh.primitives() {
                 let rd = prim.reader(|b| Some(&bufs[b.index()]));
                 let Some(pos_it) = rd.read_positions() else { continue; };
@@ -1869,6 +1867,7 @@ pub fn run_world_pathtrace_suite(
                 let inds: Vec<u32> = rd.read_indices().map(|i| i.into_u32().collect()).unwrap_or_else(|| (0..pos.len() as u32).collect());
                 let gmat = mat_base + prim.material().index().unwrap_or(0) as u32;
                 let sflags = materials[gmat as usize].tex_layers[2] as u32;
+                if (sflags & 2) != 0 { has_foliage = true; }
                 for p in &pos { min_y = min_y.min(p[1]); }
                 for tri in inds.chunks_exact(3) {
                     let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
@@ -1887,7 +1886,7 @@ pub fn run_world_pathtrace_suite(
                 }
             }
             let (root, bounds) = wpt_build_bvh_fate(&items, &mut bvh_nodes, &mut prim_indices);
-            recs.push((root, bounds, if min_y.is_finite() { min_y } else { 0.0 }));
+            recs.push((root, bounds, if min_y.is_finite() { min_y } else { 0.0 }, has_foliage));
         }
         gltf_cache.insert(key, cached_records.len()); cached_records.push(recs.clone()); asset_mesh_blases.push(recs);
     }
@@ -1992,12 +1991,12 @@ pub fn run_world_pathtrace_suite(
     if let Some((r, b)) = massif_blas { push_inst(Mat4::IDENTITY, r, WPT_SURF_MASSIF, 3, Vec3::ONE, b); }
     for (pi, p) in manifest.placements.iter().enumerate() {
         let Some(ml) = asset_mesh_blases.get(p.asset_index).filter(|l| !l.is_empty()) else { continue; };
-        let (root, lbounds, min_y) = ml[p.mesh_index % ml.len()];
+        let (root, lbounds, min_y, has_foliage) = ml[p.mesh_index % ml.len()];
         if lbounds.surface_area() <= 0.0 { continue; }
         let sc = Vec3::from(p.scale); let y = manifest.terrain_height(p.x, p.z) - min_y * sc.y - p.sink_offset;
         let rot = Quat::from_rotation_y(p.yaw) * Quat::from_rotation_x(p.tilt_x) * Quat::from_rotation_z(p.tilt_z);
         let model = Mat4::from_scale_rotation_translation(sc, rot, Vec3::new(p.x, y, p.z));
-        let mode = if manifest.assets[p.asset_index].identifier.contains("campfire") { WPT_SURF_CAMPFIRE_LOGS } else { WPT_SURF_MESH };
+        let mode = if manifest.assets[p.asset_index].identifier.contains("campfire") { WPT_SURF_CAMPFIRE_LOGS } else if has_foliage { 5 } else { WPT_SURF_MESH };
         push_inst(model, root, mode, 100 + pi as u32, Vec3::from(p.tint), wpt_transform_aabb(&lbounds, model));
     }
     let (tlas_root, _) = wpt_build_bvh_fate(&tlas_items, &mut bvh_nodes, &mut prim_indices);
@@ -2031,8 +2030,7 @@ pub fn run_world_pathtrace_suite(
             wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ro_b(1), ro_b(2), ro_b(3), ro_b(4), ro_b(5), ro_b(6),
             wgpu::BindGroupLayoutEntry { binding: 7, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
-            tx_e(8, wgpu::TextureViewDimension::D2Array), tx_e(9, wgpu::TextureViewDimension::D2Array),
-            tx_e(10, wgpu::TextureViewDimension::D2), tx_e(11, wgpu::TextureViewDimension::D2), tx_e(12, wgpu::TextureViewDimension::D2),
+            tx_e(8, wgpu::TextureViewDimension::D2Array), tx_e(9, wgpu::TextureViewDimension::D2Array), tx_e(10, wgpu::TextureViewDimension::D2), tx_e(11, wgpu::TextureViewDimension::D2), tx_e(12, wgpu::TextureViewDimension::D2),
             wgpu::BindGroupLayoutEntry { binding: 13, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
             wgpu::BindGroupLayoutEntry { binding: 14, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
         ],
@@ -2042,45 +2040,45 @@ pub fn run_world_pathtrace_suite(
     let u_buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("wpt.u"), size: std::mem::size_of::<GpuWorldUniforms>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
     let s_rep = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("wpt.sr"), address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
     let s_clm = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("wpt.sc"), address_mode_u: wgpu::AddressMode::ClampToEdge, address_mode_v: wgpu::AddressMode::ClampToEdge, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-
     let li = &manifest.lighting;
-    for spec in crate::build_pathtrace_shots(presets.len() as i64) {
-        let cam = if spec.uses_preset { InteractiveCamera::from_preset(&presets[spec.preset_index as usize]) } else { InteractiveCamera::evaluate_keyframes(keyframes, spec.timeline_fraction as f32) };
-        let accum = device.create_buffer(&wgpu::BufferDescriptor { label: Some("wpt.acc"), size: (width as u64) * (height as u64) * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("wpt.bg"), layout: &bgl, entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: bvh_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: pidx_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: inst_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: tri_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: mat_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: lgt_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: accum.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&alb_v) },
-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&nmr_v) },
-                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&sky_v) },
-                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&mo_view) },
-                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&mn_view) },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&s_rep) },
-                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::Sampler(&s_clm) },
-            ],
-        });
-        let (fwd, right) = (cam.forward(), cam.right());
-        let up = right.cross(fwd).normalize();
-        let tan_hf = (cam.fov_degrees.to_radians() * 0.5).tan();
+    let jobs: Vec<(String, Vec3, Vec3, Vec3, Vec3, f32, f32, f32, f32)> = if let Some((fps, secs)) = video_spec {
+        let count = ((fps as f32) * secs).round().max(1.0) as i64;
+        crate::build_cinema_video_frames(count, fps as f64).into_iter().map(|f| {
+            let pos = Vec3::new(f.position_x as f32, f.position_y as f32, f.position_z as f32);
+            let fwd = (Vec3::new(f.target_x as f32, f.target_y as f32, f.target_z as f32) - pos).normalize();
+            let right = fwd.cross(Vec3::Y).normalize();
+            (format!("frame_{:04}.png", f.frame_index), pos, fwd, right, right.cross(fwd).normalize(), f.fov_degrees as f32, f.aperture_radius as f32, f.focus_distance as f32, f.elapsed_seconds as f32)
+        }).collect()
+    } else {
+        crate::build_pathtrace_shots(presets.len() as i64).into_iter().map(|spec| {
+            let cam = if spec.uses_preset { InteractiveCamera::from_preset(&presets[spec.preset_index as usize]) } else { InteractiveCamera::evaluate_keyframes(keyframes, spec.timeline_fraction as f32) };
+            let (fwd, right) = (cam.forward(), cam.right());
+            (spec.file_name, cam.position, fwd, right, right.cross(fwd).normalize(), cam.fov_degrees, 0.0, 4.0, spec.elapsed_seconds as f32)
+        }).collect()
+    };
+    let accum = device.create_buffer(&wgpu::BufferDescriptor { label: Some("wpt.acc"), size: (width as u64) * (height as u64) * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wpt.bg"), layout: &bgl, entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: u_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: bvh_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: pidx_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 3, resource: inst_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 4, resource: tri_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 5, resource: mat_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 6, resource: lgt_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 7, resource: accum.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&alb_v) }, wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&nmr_v) }, wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&sky_v) }, wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&mo_view) },
+            wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&mn_view) }, wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&s_rep) }, wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::Sampler(&s_clm) },
+        ],
+    });
+    for (file_name, pos, fwd, right, up, fov_deg, aperture, focus, elapsed_s) in jobs {
+        let tan_hf = (fov_deg.to_radians() * 0.5).tan();
         let aspect = (width as f32) / (height.max(1) as f32);
         let t0 = Instant::now(); let mut done = 0u32;
         while done < samples {
             let spp_now = (samples - done).min(2);
             let uni = GpuWorldUniforms {
-                cam_origin_fov: [cam.position.x, cam.position.y, cam.position.z, tan_hf],
-                cam_forward_aspect: [fwd.x, fwd.y, fwd.z, aspect], cam_right_aperture: [right.x, right.y, right.z, 0.0], cam_up_focus: [up.x, up.y, up.z, 4.0],
+                cam_origin_fov: [pos.x, pos.y, pos.z, tan_hf], cam_forward_aspect: [fwd.x, fwd.y, fwd.z, aspect],
+                cam_right_aperture: [right.x, right.y, right.z, aperture], cam_up_focus: [up.x, up.y, up.z, focus],
                 viewport_samples: [width, height, done, spp_now], counts_flags: [num_lights, 5, tlas_root, if done == 0 { 1 } else { 0 }],
                 sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, li.sun_intensity], sun_color_ibl: [sun_col.x, sun_col.y, sun_col.z, li.ibl_intensity],
                 fog_color_density: [li.fog_color[0], li.fog_color[1], li.fog_color[2], li.fog_density],
                 campfire_pos_rad: [cf_pos.x, cf_pos.y, cf_pos.z, cf.radius], campfire_col_h: [cf.color[0], cf.color[1], cf.color[2], cf.flame_height],
-                time_exposure_fire: [spec.elapsed_seconds as f32, li.exposure, if cf.enabled { cf.intensity } else { 0.0 }, if li.sun_intensity > 2.0 { 1.0 } else { 0.0 }],
+                time_exposure_fire: [elapsed_s, li.exposure, if cf.enabled { cf.intensity } else { 0.0 }, if li.sun_intensity > 2.0 { 1.0 } else { 0.0 }],
             };
             queue.write_buffer(&u_buf, 0, bytemuck::bytes_of(&uni));
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("wpt.enc") });
@@ -2095,9 +2093,9 @@ pub fn run_world_pathtrace_suite(
         let denoised = crate::denoise_hdr_buffer(&rgb_in, width as i64, height as i64);
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for c in denoised.chunks_exact(3) { rgba.extend_from_slice(&acescg_tonemap_srgb(Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32), li.exposure)); }
-        let out_path = output_dir.join(&spec.file_name);
+        let out_path = output_dir.join(&file_name);
         ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba).ok_or_else(|| anyhow::anyhow!("Invalid RGBA"))?.save(&out_path)?;
-        println!("world-pathtrace {:32} {}x{} {:3} spp  {:8.1} ms -> {}", spec.file_name, width, height, samples, gpu_ms, out_path.display());
+        println!("world-pathtrace {:32} {}x{} {:3} spp  {:8.1} ms -> {}", file_name, width, height, samples, gpu_ms, out_path.display());
     }
     Ok(())
 }

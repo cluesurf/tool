@@ -1,0 +1,123 @@
+# Pure-Fate real-time frame-time governor with EMA smoothing, frame budget
+# pressure telemetry, hysteresis-stabilized dynamic resolution scaling in
+# `[0.5, 1.0]`, and continuous LOD bias regulation for `@tool/graphics`.
+mark stable
+
+load @tool/graphics/math
+  find clamp-float
+
+# Running frame pacing and dynamic quality state maintained across frames.
+form frame-governor-state
+  link target-frame-milliseconds, like float
+  link smoothed-frame-milliseconds, like float
+  link frames-per-second, like float
+  link budget-pressure-ratio, like float
+  link resolution-scale, like float
+  link lod-bias, like float
+  link sample-count, like number
+
+task maximum-governor-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Construct a fresh frame-time governor targeting `target-frame-milliseconds`
+# (for example `16.6667` for 60 FPS or `8.3333` for 120 FPS).
+task make-frame-governor
+  take target-frame-milliseconds, like float
+  like frame-governor-state
+
+  firm safe-target, maximum-governor-float(target-frame-milliseconds, 1.0)
+
+  back
+    make frame-governor-state
+      bind target-frame-milliseconds, safe-target
+      bind smoothed-frame-milliseconds, safe-target
+      bind frames-per-second, divide(1000.0, safe-target)
+      bind budget-pressure-ratio, 1.0
+      bind resolution-scale, 1.0
+      bind lod-bias, 0.0
+      bind sample-count, 0
+
+# Record one measured GPU/CPU frame duration in milliseconds and return the
+# updated governor state with smoothed FPS, budget pressure ratio, recommended
+# internal resolution scale in `[0.5, 1.0]`, and recommended LOD bias.
+task record-frame-sample
+  take state, like frame-governor-state
+  take frame-milliseconds, like float
+  like frame-governor-state
+
+  firm clamped-sample, maximum-governor-float(frame-milliseconds, 0.25)
+  firm next-sample-count, add(state.sample-count, 1)
+
+  flex next-smoothed, clamped-sample
+
+  case is-above(state.sample-count, 0)
+    save next-smoothed
+      add
+        multiply(state.smoothed-frame-milliseconds, 0.85)
+        multiply(clamped-sample, 0.15)
+
+  firm next-fps, divide(1000.0, next-smoothed)
+  firm pressure, divide(next-smoothed, state.target-frame-milliseconds)
+
+  flex next-resolution-scale, state.resolution-scale
+  flex next-lod-bias, state.lod-bias
+
+  fork
+    case is-above(pressure, 1.05)
+      firm excess, subtract(pressure, 1.0)
+      firm step-down
+        clamp-float
+          bind value, multiply(excess, 0.25)
+          bind minimum-value, 0.015
+          bind maximum-value, 0.08
+      firm candidate-scale, subtract(state.resolution-scale, step-down)
+
+      save next-resolution-scale
+        clamp-float
+          bind value, candidate-scale
+          bind minimum-value, 0.5
+          bind maximum-value, 1.0
+
+      firm target-bias
+        clamp-float
+          bind value, multiply(excess, 1.5)
+          bind minimum-value, 0.0
+          bind maximum-value, 2.0
+
+      save next-lod-bias, add(multiply(state.lod-bias, 0.7), multiply(target-bias, 0.3))
+
+    case is-below(pressure, 0.85)
+      firm candidate-scale, add(state.resolution-scale, 0.04)
+
+      save next-resolution-scale
+        clamp-float
+          bind value, candidate-scale
+          bind minimum-value, 0.5
+          bind maximum-value, 1.0
+
+      save next-lod-bias
+        clamp-float
+          bind value, subtract(state.lod-bias, 0.1)
+          bind minimum-value, 0.0
+          bind maximum-value, 2.0
+
+    miss
+      save next-resolution-scale, state.resolution-scale
+      save next-lod-bias, state.lod-bias
+
+  back
+    make frame-governor-state
+      bind target-frame-milliseconds, state.target-frame-milliseconds
+      bind smoothed-frame-milliseconds, next-smoothed
+      bind frames-per-second, next-fps
+      bind budget-pressure-ratio, pressure
+      bind resolution-scale, next-resolution-scale
+      bind lod-bias, next-lod-bias
+      bind sample-count, next-sample-count
