@@ -1,0 +1,234 @@
+# Scene-Agnostic Sparse Brick & `Tree64` Traversal + Unified Sway-Field
+# Interface for `@tool/graphics/3d/voxel`.
+#
+# Zero geography, landmark, species, or site-specific hardcoding: every
+# traversal pass (primary visibility, shadow transmittance, and reflection)
+# evaluates the exact same parameterized wind sway field so primary geometry
+# and cast shadows stay strictly locked in world space.
+mark stable
+
+load @fate/base/float
+  find cosine
+  find power
+  find sine
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-2
+  find vector-2
+
+# Scene-agnostic sparse-brick / Tree64 volume traversal configuration.
+form generic-voxel-field-descriptor
+  link field-identifier, like number
+  link field-name, like text
+  link minimum-scale-exponent, like number
+  link maximum-traversal-steps, like number
+  link extinction-scale, like float
+  link sway-amplitude-meters, like float
+  link sway-primary-frequency, like float
+  link sway-secondary-frequency, like float
+  link sway-height-exponent, like float
+
+# Parameters driving the unified procedural wind sway displacement shared
+# identically across primary, shadow, and reflection passes.
+form voxel-sway-field-parameters
+  link amplitude-meters, like float
+  link primary-frequency, like float
+  link secondary-frequency, like float
+  link height-exponent, like float
+  link ramp-start-fraction, like float
+  link ramp-end-fraction, like float
+
+# Horizontal `(x, z)` displacement returned by the unified sway field.
+form voxel-sway-displacement
+  link offset-x-meters, like float
+  link offset-z-meters, like float
+  link sway-fraction, like float
+
+# Construct the default unified voxel sway parameters (`amplitude = 0.08 m`,
+# matching primary and shadow traversal identically).
+task make-default-voxel-sway-parameters
+  like voxel-sway-field-parameters
+
+  back
+    make voxel-sway-field-parameters
+      bind amplitude-meters, 0.08
+      bind primary-frequency, 0.85
+      bind secondary-frequency, 0.72
+      bind height-exponent, 1.75
+      bind ramp-start-fraction, 0.10
+      bind ramp-end-fraction, 0.30
+
+# Construct a scene-agnostic sparse voxel field descriptor.
+task make-generic-voxel-field-descriptor
+  take field-identifier, like number
+  take field-name, like text
+  like generic-voxel-field-descriptor
+
+  back
+    make generic-voxel-field-descriptor
+      bind field-identifier
+      bind field-name
+      bind minimum-scale-exponent, 13
+      bind maximum-traversal-steps, 64
+      bind extinction-scale, 1.65
+      bind sway-amplitude-meters, 0.08
+      bind sway-primary-frequency, 0.85
+      bind sway-secondary-frequency, 0.72
+      bind sway-height-exponent, 1.75
+
+task smoothstep-scalar, mark private
+  take edge-0, like float
+  take edge-1, like float
+  take value, like float
+  like float
+
+  firm span, subtract(edge-1, edge-0)
+
+  case is-maximum(span, 0.000001)
+    back 0.0
+
+  firm normalized
+    clamp-float
+      bind value, divide(subtract(value, edge-0), span)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back multiply(multiply(normalized, normalized), subtract(3.0, multiply(2.0, normalized)))
+
+# Evaluate the unified wind sway displacement in meters for any sparse voxel
+# instance at normalized height `height-fraction in [0, 1]`, `time-seconds`,
+# and deterministic `instance-seed`. Primary, shadow, and reflection passes
+# all call this identical function so cast shadows never detach from silhouettes.
+task evaluate-unified-sway-displacement
+  take parameters, like voxel-sway-field-parameters
+  take height-fraction, like float
+  take time-seconds, like float
+  take instance-seed, like float
+  like voxel-sway-displacement
+
+  firm clamped-height
+    clamp-float
+      bind value, height-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm ramp
+    smoothstep-scalar
+      bind edge-0, parameters.ramp-start-fraction
+      bind edge-1, parameters.ramp-end-fraction
+      bind value, clamped-height
+
+  firm sway-fraction, multiply(power(clamped-height, parameters.height-exponent), ramp)
+  firm scaled-amplitude, multiply(parameters.amplitude-meters, sway-fraction)
+  firm offset-x, multiply(sine(add(multiply(time-seconds, parameters.primary-frequency), multiply(instance-seed, 11.0))), scaled-amplitude)
+  firm offset-z, multiply(cosine(add(multiply(time-seconds, parameters.secondary-frequency), multiply(instance-seed, 7.0))), scaled-amplitude)
+
+  back
+    make voxel-sway-displacement
+      bind offset-x-meters, offset-x
+      bind offset-z-meters, offset-z
+      bind sway-fraction
+
+# Return horizontal sway offset as a `vector-2`.
+task evaluate-unified-sway-vector-2
+  take parameters, like voxel-sway-field-parameters
+  take height-fraction, like float
+  take time-seconds, like float
+  take instance-seed, like float
+  like vector-2
+
+  firm result
+    evaluate-unified-sway-displacement
+      bind parameters
+      bind height-fraction
+      bind time-seconds
+      bind instance-seed
+
+  back make-vector-2(result.offset-x-meters, result.offset-z-meters)
+
+# ---- Declarative `lace` Scene-Agnostic WGSL Voxel Sway & Traversal Emitter ----
+
+lace generic-voxel-sway-wgsl-template
+  mark braces, 2
+  take parameters, like voxel-sway-field-parameters
+
+  '// Generated by @tool/graphics/3d/voxel/generic-voxel-field (WGSL)'
+  line
+  'const UNIFIED_SWAY_AMPLITUDE_METERS: f32 = {{parameters.amplitude-meters}};'
+  line
+  'const UNIFIED_SWAY_PRIMARY_FREQ: f32 = {{parameters.primary-frequency}};'
+  line
+  'const UNIFIED_SWAY_SECONDARY_FREQ: f32 = {{parameters.secondary-frequency}};'
+  line
+  'const UNIFIED_SWAY_HEIGHT_EXP: f32 = {{parameters.height-exponent}};'
+  line
+  'fn evalUnifiedVoxelSwayXZ(heightFrac: f32, timeSeconds: f32, instanceSeed: f32) -> vec2<f32> {'
+  line
+  indent
+    'let clampedH = clamp(heightFrac, 0.0, 1.0);'
+    line
+    'let swayFrac = pow(clampedH, UNIFIED_SWAY_HEIGHT_EXP) * smoothstep({{parameters.ramp-start-fraction}}, {{parameters.ramp-end-fraction}}, clampedH);'
+    line
+    'return vec2<f32>(sin(timeSeconds * UNIFIED_SWAY_PRIMARY_FREQ + instanceSeed * 11.0), cos(timeSeconds * UNIFIED_SWAY_SECONDARY_FREQ + instanceSeed * 7.0)) * (UNIFIED_SWAY_AMPLITUDE_METERS * swayFrac);'
+    line
+  '}'
+  line
+
+lace generic-voxel-traversal-wgsl-template
+  mark braces, 2
+  take descriptor, like generic-voxel-field-descriptor
+
+  'struct GenericVoxelInstance {'
+  line
+  indent
+    'originScale: vec4<f32>,'
+    line
+    'boundsHeightSeed: vec4<f32>,'
+    line
+    'archetypeIndex: u32,'
+    line
+    'objectIdentity: u32,'
+    line
+  '};'
+  line
+  'fn computeUnifiedEntryPoint(localOrigin: vec3<f32>, localDirection: vec3<f32>, entryT: f32, heightFrac: f32, timeSeconds: f32, instanceSeed: f32) -> vec3<f32> {'
+  line
+  indent
+    'let sway = evalUnifiedVoxelSwayXZ(heightFrac, timeSeconds, instanceSeed);'
+    line
+    'return localOrigin + localDirection * entryT - vec3<f32>(sway.x, 0.0, sway.y);'
+    line
+  '}'
+  line
+  'const GENERIC_VOXEL_MIN_SCALE_EXP: u32 = {{descriptor.minimum-scale-exponent}}u;'
+  line
+  'const GENERIC_VOXEL_MAX_STEPS: u32 = {{descriptor.maximum-traversal-steps}}u;'
+  line
+  'const GENERIC_VOXEL_EXTINCTION: f32 = {{descriptor.extinction-scale}};'
+  line
+
+lace generic-voxel-field-bundle-template
+  mark braces, 2
+  take descriptor, like generic-voxel-field-descriptor
+  take parameters, like voxel-sway-field-parameters
+
+  lace generic-voxel-sway-wgsl-template(parameters)
+  line
+  lace generic-voxel-traversal-wgsl-template(descriptor)
+
+# Emit the scene-agnostic unified WGSL sway-field helper shared identically by
+# primary visibility, shadow transmittance, and reflection passes.
+task emit-generic-voxel-sway-wgsl
+  take parameters, like voxel-sway-field-parameters
+  like text
+
+  back lace generic-voxel-sway-wgsl-template(parameters)
+
+# Emit the complete scene-agnostic WGSL sparse-brick traversal + sway module.
+task emit-generic-voxel-field-wgsl
+  take descriptor, like generic-voxel-field-descriptor
+  take parameters, like voxel-sway-field-parameters
+  like text
+
+  back lace generic-voxel-field-bundle-template(descriptor, parameters)

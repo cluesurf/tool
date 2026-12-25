@@ -7,8 +7,34 @@
 # quantitative temporal flicker feedback.
 mark stable
 
+load @fate/base/float
+  find to-number
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find format, name format-json-value
+  find from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find json-kind
+  find parse, name parse-json-strict
+
 load @fate/base/list
   find list
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find trim
 
 load @tool/call/mcp
   find mcp-tool-definition
@@ -215,3 +241,393 @@ task list-visual-session-mcp-tools
       bind read-only, false
 
   back tools
+
+# ---- Live GPU Daemon Newline-JSON Protocol (`open`, `list`, `look`, `set`, `undo`, `render`, `strip`, `close`) ----
+
+# One numeric field mutation inside a daemon `set` request.
+form visual-daemon-mutation
+  link field-name, like text
+  link numeric-value, like float
+
+# Strictly typed live GPU daemon newline-JSON command envelope.
+form visual-daemon-command
+  case daemon-command-open
+    link scene-identifier, like text
+    link vram-budget-megabytes, like number
+  case daemon-command-list
+  case daemon-command-look
+    link session-identifier, like text
+  case daemon-command-set
+    link session-identifier, like text
+    link mutations, like list visual-daemon-mutation
+  case daemon-command-undo
+    link session-identifier, like text
+  case daemon-command-render
+    link session-identifier, like text
+    link frame-index, like number
+    link object-identifier, like text
+  case daemon-command-strip
+    link session-identifier, like text
+    link start-frame, like number
+    link frame-count, like number
+  case daemon-command-close
+    link session-identifier, like text
+
+# Strictly typed live GPU daemon newline-JSON response line.
+form visual-daemon-response
+  link okay, like boolean
+  link command-name, like text
+  link session-identifier, like text
+  link revision, like number
+  link approximate, like boolean
+  link payload-json, like text
+  link error-message, like text
+
+task quote-daemon-json, mark private
+  take value, like text
+  like text
+
+  back format-json-value(from-text(value))
+
+lace visual-daemon-mutation-json
+  mark braces, 2
+  take mutation, like visual-daemon-mutation
+
+  '{"field_name":{{quote-daemon-json(mutation.field-name)}},"numeric_value":{{mutation.numeric-value}} }'
+
+lace visual-daemon-command-line-template
+  mark braces, 2
+  take command, like visual-daemon-command
+
+  sift command
+    case daemon-command-open
+      take scene-identifier
+      take vram-budget-megabytes
+      '{"command":"open","scene_identifier":{{quote-daemon-json(scene-identifier)}},"vram_budget_megabytes":{{vram-budget-megabytes}} }'
+    case daemon-command-list
+      '{"command":"list"}'
+    case daemon-command-look
+      take session-identifier
+      '{"command":"look","session_identifier":{{quote-daemon-json(session-identifier)}} }'
+    case daemon-command-set
+      take session-identifier
+      take mutations
+      '{"command":"set","session_identifier":{{quote-daemon-json(session-identifier)}},"mutations":['
+      walk mutations
+        take mutation
+        join ','
+        lace visual-daemon-mutation-json(mutation)
+      ']}'
+    case daemon-command-undo
+      take session-identifier
+      '{"command":"undo","session_identifier":{{quote-daemon-json(session-identifier)}} }'
+    case daemon-command-render
+      take session-identifier
+      take frame-index
+      take object-identifier
+      '{"command":"render","session_identifier":{{quote-daemon-json(session-identifier)}},"frame":{{frame-index}},"object":{{quote-daemon-json(object-identifier)}} }'
+    case daemon-command-strip
+      take session-identifier
+      take start-frame
+      take frame-count
+      '{"command":"strip","session_identifier":{{quote-daemon-json(session-identifier)}},"start_frame":{{start-frame}},"frame_count":{{frame-count}} }'
+    case daemon-command-close
+      take session-identifier
+      '{"command":"close","session_identifier":{{quote-daemon-json(session-identifier)}} }'
+
+lace visual-daemon-response-line-template
+  mark braces, 2
+  take response, like visual-daemon-response
+
+  '{"ok":{{response.okay}},"command":{{quote-daemon-json(response.command-name)}},"session_identifier":{{quote-daemon-json(response.session-identifier)}},"revision":{{response.revision}},"approximate":{{response.approximate}},"payload":{{response.payload-json}},"error":{{quote-daemon-json(response.error-message)}} }'
+
+# Emit one single-line newline-JSON command for the live GPU visual daemon.
+task encode-visual-daemon-command-line
+  take command, like visual-daemon-command
+  like text
+
+  back lace visual-daemon-command-line-template(command)
+
+# Emit one single-line newline-JSON response from the live GPU visual daemon.
+task encode-visual-daemon-response-line
+  take response, like visual-daemon-response
+  like text
+
+  back lace visual-daemon-response-line-template(response)
+
+# Parse one newline-JSON live GPU daemon command line strictly.
+task parse-visual-daemon-command-line
+  take raw-line, like text
+  like result visual-daemon-command text
+
+  firm trimmed, trim(raw-line)
+
+  case is-absent(trimmed)
+    back
+      make error
+        bind value, 'empty daemon command line'
+
+  risk
+    firm parsed, parse-json-strict(trimmed)
+
+    case not(is-object(parsed))
+      back
+        make error
+          bind value, 'daemon command must be a JSON object'
+
+    firm command-field, get-field(parsed, 'command')
+
+    case not(is-text(command-field))
+      back
+        make error
+          bind value, 'missing string command field'
+
+    firm command-name, as-text(command-field)
+
+    sift command-name
+      case 'open'
+        firm scene-field, get-field(parsed, 'scene_identifier')
+
+        case not(is-text(scene-field))
+          back
+            make error
+              bind value, 'open requires scene_identifier'
+
+        firm budget-field, get-field(parsed, 'vram_budget_megabytes')
+        flex budget, 4096
+
+        case is-same(json-kind(budget-field), 'number')
+          save budget, to-number(as-number(budget-field))
+
+        back
+          make okay
+            bind value
+              make daemon-command-open
+                bind scene-identifier, as-text(scene-field)
+                bind vram-budget-megabytes, budget
+
+      case 'list'
+        back
+          make okay
+            bind value, make daemon-command-list
+
+      case 'look'
+        firm session-field, get-field(parsed, 'session_identifier')
+
+        case not(is-text(session-field))
+          back
+            make error
+              bind value, 'look requires session_identifier'
+
+        back
+          make okay
+            bind value
+              make daemon-command-look
+                bind session-identifier, as-text(session-field)
+
+      case 'set'
+        firm session-field, get-field(parsed, 'session_identifier')
+
+        case not(is-text(session-field))
+          back
+            make error
+              bind value, 'set requires session_identifier'
+
+        firm mutations-field, get-field(parsed, 'mutations')
+
+        case not(is-array(mutations-field))
+          back
+            make error
+              bind value, 'set requires mutations array'
+
+        flex mutations, like list visual-daemon-mutation
+          make list
+
+        firm mutation-count, array-size(mutations-field)
+        flex mutation-index, 0
+
+        walk case, is-below(mutation-index, mutation-count)
+          firm item, array-item(mutations-field, mutation-index)
+
+          case not(is-object(item))
+            back
+              make error
+                bind value, 'mutation entry must be an object'
+
+          firm field-entry, get-field(item, 'field_name')
+          firm value-entry, get-field(item, 'numeric_value')
+
+          case or(not(is-text(field-entry)), is-different(json-kind(value-entry), 'number'))
+            back
+              make error
+                bind value, 'mutation entry requires string field_name and numeric numeric_value'
+
+          mutations.push
+            make visual-daemon-mutation
+              bind field-name, as-text(field-entry)
+              bind numeric-value, as-number(value-entry)
+
+          save mutation-index, add(mutation-index, 1)
+
+        back
+          make okay
+            bind value
+              make daemon-command-set
+                bind session-identifier, as-text(session-field)
+                bind mutations
+
+      case 'undo'
+        firm session-field, get-field(parsed, 'session_identifier')
+
+        case not(is-text(session-field))
+          back
+            make error
+              bind value, 'undo requires session_identifier'
+
+        back
+          make okay
+            bind value
+              make daemon-command-undo
+                bind session-identifier, as-text(session-field)
+
+      case 'render'
+        firm session-field, get-field(parsed, 'session_identifier')
+        firm frame-field, get-field(parsed, 'frame')
+
+        case or(not(is-text(session-field)), is-different(json-kind(frame-field), 'number'))
+          back
+            make error
+              bind value, 'render requires session_identifier and numeric frame'
+
+        firm object-field, get-field(parsed, 'object')
+        flex object-identifier, ''
+
+        case is-text(object-field)
+          save object-identifier, as-text(object-field)
+
+        back
+          make okay
+            bind value
+              make daemon-command-render
+                bind session-identifier, as-text(session-field)
+                bind frame-index, to-number(as-number(frame-field))
+                bind object-identifier
+
+      case 'strip'
+        firm session-field, get-field(parsed, 'session_identifier')
+        firm start-field, get-field(parsed, 'start_frame')
+        firm count-field, get-field(parsed, 'frame_count')
+
+        case or(not(is-text(session-field)), is-different(json-kind(start-field), 'number'), is-different(json-kind(count-field), 'number'))
+          back
+            make error
+              bind value, 'strip requires session_identifier, start_frame, and frame_count'
+
+        back
+          make okay
+            bind value
+              make daemon-command-strip
+                bind session-identifier, as-text(session-field)
+                bind start-frame, to-number(as-number(start-field))
+                bind frame-count, to-number(as-number(count-field))
+
+      case 'close'
+        firm session-field, get-field(parsed, 'session_identifier')
+
+        case not(is-text(session-field))
+          back
+            make error
+              bind value, 'close requires session_identifier'
+
+        back
+          make okay
+            bind value
+              make daemon-command-close
+                bind session-identifier, as-text(session-field)
+
+      miss
+        back
+          make error
+            bind value, 'unknown daemon command: {command-name}'
+
+    hook halt
+      take problem
+      back
+        make error
+          bind value, problem.note
+
+# Parse one newline-JSON live GPU daemon response line strictly.
+task parse-visual-daemon-response-line
+  take raw-line, like text
+  like result visual-daemon-response text
+
+  firm trimmed, trim(raw-line)
+
+  case is-absent(trimmed)
+    back
+      make error
+        bind value, 'empty daemon response line'
+
+  risk
+    firm parsed, parse-json-strict(trimmed)
+
+    case not(is-object(parsed))
+      back
+        make error
+          bind value, 'daemon response must be a JSON object'
+
+    firm ok-field, get-field(parsed, 'ok')
+    firm command-field, get-field(parsed, 'command')
+
+    case or(not(is-boolean(ok-field)), not(is-text(command-field)))
+      back
+        make error
+          bind value, 'daemon response requires boolean ok and string command'
+
+    firm session-field, get-field(parsed, 'session_identifier')
+    flex session-identifier, ''
+
+    case is-text(session-field)
+      save session-identifier, as-text(session-field)
+
+    firm revision-field, get-field(parsed, 'revision')
+    flex revision, 0
+
+    case is-same(json-kind(revision-field), 'number')
+      save revision, to-number(as-number(revision-field))
+
+    firm approx-field, get-field(parsed, 'approximate')
+    flex approximate, false
+
+    case is-boolean(approx-field)
+      save approximate, as-boolean(approx-field)
+
+    firm payload-field, get-field(parsed, 'payload')
+    flex payload-json, '{}'
+
+    case not(is-null(payload-field))
+      save payload-json, format-json-value(payload-field)
+
+    firm error-field, get-field(parsed, 'error')
+    flex error-message, ''
+
+    case is-text(error-field)
+      save error-message, as-text(error-field)
+
+    back
+      make okay
+        bind value
+          make visual-daemon-response
+            bind okay, as-boolean(ok-field)
+            bind command-name, as-text(command-field)
+            bind session-identifier
+            bind revision
+            bind approximate
+            bind payload-json
+            bind error-message
+
+    hook halt
+      take problem
+      back
+        make error
+          bind value, problem.note

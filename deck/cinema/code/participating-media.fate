@@ -1,0 +1,453 @@
+# Stage 3 Heterogeneous Participating Media for `@tool/cinema`:
+#   - `volume-sample` density/temperature/emission/albedo/anisotropy queries
+#   - Majorant extinction lookup over heterogeneous `scene-volume-grid`
+#   - Exact Beer-Lambert transmittance `exp(-optical-depth)`
+#   - Henyey-Greenstein phase function PDF & analytic importance sampling
+#   - Unbiased null-scattering Woodcock delta tracking step (real scatter,
+#     real absorption, null collision, or boundary escape)
+#   - Unbiased ratio tracking transmittance estimator driven by deterministic
+#     Halton QMC variates
+#   - Planckian blackbody fire/ember emission spectrum mapped to linear RGB
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find natural-logarithm
+  find power
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+  find to-number
+
+load @tool/cinema/spectral-path-tracer
+  find halton-sample
+  find make-rgb-color
+  find rgb-color
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+load @tool/graphics/scene/world-scene
+  find scene-volume-grid
+
+firm pi-constant, 3.141592653589793
+firm four-pi-constant, 12.566370614359172
+
+# Local participating-media physical properties sampled at one 3D point.
+form volume-sample
+  link density, like float
+  link temperature-kelvin, like float
+  link emission-red, like float
+  link emission-green, like float
+  link emission-blue, like float
+  link albedo-red, like float
+  link albedo-green, like float
+  link albedo-blue, like float
+  link anisotropy-g, like float
+  link extinction, like float
+  link scattering, like float
+  link absorption, like float
+
+# Importance-sampled Henyey-Greenstein scattering angle and PDF.
+form phase-function-sample
+  link cosine-theta, like float
+  link azimuth-radians, like float
+  link probability-density, like float
+
+# Discrete outcome of one heterogeneous null-scattering tracking event.
+form volume-tracking-outcome
+  case tracking-real-scatter
+  case tracking-real-absorption
+  case tracking-null-collision
+  case tracking-escaped-boundary
+
+# Full result of one heterogeneous null-scattering delta-tracking step.
+form volume-tracking-step
+  link distance-meters, like float
+  link outcome, like volume-tracking-outcome
+  link transmittance-weight, like float
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-grid-index, mark private
+  take index, like number
+  take resolution, like number
+  like number
+
+  case is-below(index, 0)
+    back 0
+
+  firm last, subtract(resolution, 1)
+
+  case is-above(index, last)
+    back last
+
+  back index
+
+# Evaluate Planckian blackbody spectral radiance at `wavelength-nanometers`
+# and `temperature-kelvin`, normalized relative to a 2800 K reference candle/fire
+# peak so HDR fire emitters sit cleanly in physical scene-linear radiance units.
+task planck-channel-radiance, mark private
+  take wavelength-nanometers, like float
+  take temperature-kelvin, like float
+  like float
+
+  case is-maximum(temperature-kelvin, 200.0)
+    back 0.0
+
+  # Second radiation constant `h * c / k_B = 1.438776877e7 nm * K`.
+  firm exponent-arg, divide(14387768.77, multiply(wavelength-nanometers, temperature-kelvin))
+
+  case is-above(exponent-arg, 80.0)
+    back 0.0
+
+  firm wavelength-microns, divide(wavelength-nanometers, 1000.0)
+  firm denom, multiply(power(wavelength-microns, 5.0), subtract(exponent(exponent-arg), 1.0))
+
+  case is-maximum(denom, 0.00000001)
+    back 0.0
+
+  # Scale so 2000 K red sits around ~1.0 scene-linear radiance and scales as T^4.
+  back divide(1200.0, denom)
+
+# Compute physical blackbody emission RGB from `temperature-kelvin`
+# (campfire flames 1400-2200 K shift warm amber-red; 6500 K shifts white-blue).
+task evaluate-blackbody-emission-rgb
+  take temperature-kelvin, like float
+  take emission-scale, like float
+  like rgb-color
+
+  firm safe-scale, maximum-float(emission-scale, 0.0)
+
+  case or(is-maximum(temperature-kelvin, 200.0), is-maximum(safe-scale, 0.0))
+    back
+      make-rgb-color
+        bind red, 0.0
+        bind green, 0.0
+        bind blue, 0.0
+
+  firm red-val, multiply(planck-channel-radiance(650.0, temperature-kelvin), safe-scale)
+  firm green-val, multiply(planck-channel-radiance(550.0, temperature-kelvin), safe-scale)
+  firm blue-val, multiply(planck-channel-radiance(450.0, temperature-kelvin), safe-scale)
+
+  back
+    make-rgb-color
+      bind red, red-val
+      bind green, green-val
+      bind blue, blue-val
+
+# Lookup the conservative majorant extinction bound of `grid`.
+task lookup-volume-majorant-extinction
+  take grid, like scene-volume-grid
+  like float
+
+  back maximum-float(grid.majorant-extinction, 0.0)
+
+# Sample physical density, temperature, blackbody emission, scattering, and
+# absorption at world-space `point` inside heterogeneous `grid`.
+task sample-volume-grid-point
+  take grid, like scene-volume-grid
+  take point, like vector-3
+  like volume-sample
+
+  firm outside
+    or
+      is-below(point.x, grid.bounds.minimum.x)
+      is-above(point.x, grid.bounds.maximum.x)
+      is-below(point.y, grid.bounds.minimum.y)
+      is-above(point.y, grid.bounds.maximum.y)
+      is-below(point.z, grid.bounds.minimum.z)
+      is-above(point.z, grid.bounds.maximum.z)
+      is-maximum(grid.resolution-x, 0)
+      is-maximum(grid.resolution-y, 0)
+      is-maximum(grid.resolution-z, 0)
+
+  case outside
+    back
+      make volume-sample
+        bind density, 0.0
+        bind temperature-kelvin, 0.0
+        bind emission-red, 0.0
+        bind emission-green, 0.0
+        bind emission-blue, 0.0
+        bind albedo-red, grid.albedo-red
+        bind albedo-green, grid.albedo-green
+        bind albedo-blue, grid.albedo-blue
+        bind anisotropy-g, grid.anisotropy-g
+        bind extinction, 0.0
+        bind scattering, 0.0
+        bind absorption, 0.0
+
+  firm span-x, maximum-float(subtract(grid.bounds.maximum.x, grid.bounds.minimum.x), 0.0001)
+  firm span-y, maximum-float(subtract(grid.bounds.maximum.y, grid.bounds.minimum.y), 0.0001)
+  firm span-z, maximum-float(subtract(grid.bounds.maximum.z, grid.bounds.minimum.z), 0.0001)
+
+  firm u, divide(subtract(point.x, grid.bounds.minimum.x), span-x)
+  firm v, divide(subtract(point.y, grid.bounds.minimum.y), span-y)
+  firm w, divide(subtract(point.z, grid.bounds.minimum.z), span-z)
+
+  firm ix, clamp-grid-index(to-number(round-down(multiply(u, to-decimal(grid.resolution-x)))), grid.resolution-x)
+  firm iy, clamp-grid-index(to-number(round-down(multiply(v, to-decimal(grid.resolution-y)))), grid.resolution-y)
+  firm iz, clamp-grid-index(to-number(round-down(multiply(w, to-decimal(grid.resolution-z)))), grid.resolution-z)
+
+  firm flat-index, add(add(ix, multiply(iy, grid.resolution-x)), multiply(iz, multiply(grid.resolution-x, grid.resolution-y)))
+
+  firm density-value
+    fork
+      case is-below(flat-index, grid.densities.length)
+        maximum-float(grid.densities.get(flat-index), 0.0)
+      miss
+        0.0
+
+  firm temperature-value
+    fork
+      case is-below(flat-index, grid.temperatures-kelvin.length)
+        maximum-float(grid.temperatures-kelvin.get(flat-index), 0.0)
+      miss
+        0.0
+
+  firm emission-value
+    fork
+      case is-below(flat-index, grid.emissions.length)
+        maximum-float(grid.emissions.get(flat-index), 0.0)
+      miss
+        0.0
+
+  firm emission-rgb, evaluate-blackbody-emission-rgb(temperature-value, emission-value)
+  firm average-albedo
+    clamp-float
+      bind value, divide(add(add(grid.albedo-red, grid.albedo-green), grid.albedo-blue), 3.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm scattering-coeff, multiply(density-value, average-albedo)
+  firm absorption-coeff, maximum-float(subtract(density-value, scattering-coeff), 0.0)
+
+  back
+    make volume-sample
+      bind density, density-value
+      bind temperature-kelvin, temperature-value
+      bind emission-red, emission-rgb.red
+      bind emission-green, emission-rgb.green
+      bind emission-blue, emission-rgb.blue
+      bind albedo-red, grid.albedo-red
+      bind albedo-green, grid.albedo-green
+      bind albedo-blue, grid.albedo-blue
+      bind anisotropy-g, grid.anisotropy-g
+      bind extinction, density-value
+      bind scattering, scattering-coeff
+      bind absorption, absorption-coeff
+
+# Evaluate exact Beer-Lambert transmittance `exp(-extinction * distance)`.
+task evaluate-beer-lambert-transmittance
+  take extinction, like float
+  take distance-meters, like float
+  like float
+
+  firm optical-depth, maximum-float(multiply(extinction, distance-meters), 0.0)
+
+  back exponent(subtract(0.0, optical-depth))
+
+# Evaluate the normalized Henyey-Greenstein phase function PDF `p(cos_theta, g)`.
+task evaluate-henyey-greenstein-phase
+  take cosine-theta, like float
+  take anisotropy-g, like float
+  like float
+
+  firm g
+    clamp-float
+      bind value, anisotropy-g
+      bind minimum-value, -0.99
+      bind maximum-value, 0.99
+
+  firm clamped-cos
+    clamp-float
+      bind value, cosine-theta
+      bind minimum-value, -1.0
+      bind maximum-value, 1.0
+
+  firm g2, multiply(g, g)
+  firm denom-base, maximum-float(subtract(add(1.0, g2), multiply(multiply(2.0, g), clamped-cos)), 0.000001)
+  firm denom, multiply(four-pi-constant, power(denom-base, 1.5))
+
+  back divide(subtract(1.0, g2), denom)
+
+# Importance-sample a Henyey-Greenstein scattering angle and exact PDF from
+# two uniform variates `(unit-u, unit-v)` in `[0, 1)`.
+task sample-henyey-greenstein-direction
+  take anisotropy-g, like float
+  take unit-u, like float
+  take unit-v, like float
+  like phase-function-sample
+
+  firm g
+    clamp-float
+      bind value, anisotropy-g
+      bind minimum-value, -0.99
+      bind maximum-value, 0.99
+
+  firm clamped-u
+    clamp-float
+      bind value, unit-u
+      bind minimum-value, 0.0
+      bind maximum-value, 0.999999
+
+  firm clamped-v
+    clamp-float
+      bind value, unit-v
+      bind minimum-value, 0.0
+      bind maximum-value, 0.999999
+
+  flex cosine-theta, subtract(1.0, multiply(2.0, clamped-u))
+  case is-above(absolute(g), 0.001)
+    firm g2, multiply(g, g)
+    firm sqr-term, divide(subtract(1.0, g2), add(subtract(1.0, g), multiply(multiply(2.0, g), clamped-u)))
+
+    save cosine-theta
+      clamp-float
+        bind value, divide(subtract(add(1.0, g2), multiply(sqr-term, sqr-term)), multiply(2.0, g))
+        bind minimum-value, -1.0
+        bind maximum-value, 1.0
+
+  firm azimuth, multiply(multiply(2.0, pi-constant), clamped-v)
+  firm pdf, evaluate-henyey-greenstein-phase(cosine-theta, g)
+
+  back
+    make phase-function-sample
+      bind cosine-theta
+      bind azimuth-radians, azimuth
+      bind probability-density, pdf
+
+# Execute one heterogeneous null-scattering delta-tracking step bounded by
+# `majorant-extinction` over remaining segment `maximum-distance-meters`.
+task step-null-scattering-delta-tracking
+  take majorant-extinction, like float
+  take local-scattering, like float
+  take local-absorption, like float
+  take maximum-distance-meters, like float
+  take unit-step-sample, like float
+  take unit-event-sample, like float
+  like volume-tracking-step
+
+  case or(is-maximum(majorant-extinction, 0.0000001), is-maximum(maximum-distance-meters, 0.0))
+    back
+      make volume-tracking-step
+        bind distance-meters, maximum-float(maximum-distance-meters, 0.0)
+        bind outcome, make tracking-escaped-boundary
+        bind transmittance-weight, 1.0
+
+  firm clamped-step
+    clamp-float
+      bind value, unit-step-sample
+      bind minimum-value, 0.0
+      bind maximum-value, 0.999999
+
+  firm free-flight, divide(subtract(0.0, natural-logarithm(subtract(1.0, clamped-step))), majorant-extinction)
+
+  case is-minimum(free-flight, maximum-distance-meters)
+    back
+      make volume-tracking-step
+        bind distance-meters, maximum-distance-meters
+        bind outcome, make tracking-escaped-boundary
+        bind transmittance-weight, 1.0
+
+  firm clamped-event
+    clamp-float
+      bind value, unit-event-sample
+      bind minimum-value, 0.0
+      bind maximum-value, 0.999999
+
+  firm scatter-probability
+    clamp-float
+      bind value, divide(maximum-float(local-scattering, 0.0), majorant-extinction)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm absorption-probability
+    clamp-float
+      bind value, divide(maximum-float(local-absorption, 0.0), majorant-extinction)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  case is-below(clamped-event, scatter-probability)
+    back
+      make volume-tracking-step
+        bind distance-meters, free-flight
+        bind outcome, make tracking-real-scatter
+        bind transmittance-weight, 1.0
+
+  case is-below(clamped-event, add(scatter-probability, absorption-probability))
+    back
+      make volume-tracking-step
+        bind distance-meters, free-flight
+        bind outcome, make tracking-real-absorption
+        bind transmittance-weight, 1.0
+
+  back
+    make volume-tracking-step
+      bind distance-meters, free-flight
+      bind outcome, make tracking-null-collision
+      bind transmittance-weight, 1.0
+
+# Estimate unbiased transmittance along a segment of `distance-meters` through
+# a medium with extinction `local-extinction <= majorant-extinction` via
+# deterministic Halton QMC ratio tracking (`prod(1 - sigma_t / sigma_maj)`).
+task estimate-ratio-tracking-transmittance
+  take local-extinction, like float
+  take majorant-extinction, like float
+  take distance-meters, like float
+  take trial-count, like number
+  like float
+
+  case or(is-maximum(majorant-extinction, 0.0000001), is-maximum(distance-meters, 0.0), is-maximum(trial-count, 0))
+    back 1.0
+
+  firm clamped-ratio
+    clamp-float
+      bind value, divide(maximum-float(local-extinction, 0.0), majorant-extinction)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm null-factor, subtract(1.0, clamped-ratio)
+  flex transmittance-sum, 0.0
+  flex trial, 0
+
+  walk case, is-below(trial, trial-count)
+    flex position-t, 0.0
+    flex weight, 1.0
+    flex step-index, 0
+
+    walk case, and(is-below(position-t, distance-meters), is-below(step-index, 64))
+      firm qmc-seed, add(multiply(add(trial, 1), 67), add(step-index, 1))
+      firm u-step, halton-sample(qmc-seed, 2)
+      firm safe-u
+        clamp-float
+          bind value, u-step
+          bind minimum-value, 0.0
+          bind maximum-value, 0.999999
+
+      firm dt, divide(subtract(0.0, natural-logarithm(subtract(1.0, safe-u))), majorant-extinction)
+
+      save position-t, add(position-t, dt)
+
+      case is-below(position-t, distance-meters)
+        save weight, multiply(weight, null-factor)
+
+      save step-index, add(step-index, 1)
+
+    save transmittance-sum, add(transmittance-sum, weight)
+    save trial, add(trial, 1)
+
+  back divide(transmittance-sum, to-decimal(trial-count))
