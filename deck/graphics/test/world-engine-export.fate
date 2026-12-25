@@ -1,0 +1,417 @@
+# Pure-Fate unit tests for `@tool/graphics/render/world-engine-export`:
+# portable asset path resolution, audit and path-trace shot planning,
+# volumetric campfire area emitters, sRGB/linear transfer and alpha-preserving
+# tile resampling, star-preserving 5x5 HDR bilateral denoising, and 12-bin SAH
+# flat BVH construction.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/texture-pack
+  find linear-to-srgb-channel
+  find srgb-to-linear-channel
+
+load @tool/graphics/render/world-engine-export
+  find build-world-sah-bvh
+  find campfire-area-emitter
+  find denoise-world-hdr-frame
+  find generate-campfire-area-lights
+  find pack-world-normal-mr-tile
+  find pack-world-normal-rough-tile
+  find plan-audit-timeline-shots
+  find plan-pathtrace-world-shots
+  find resample-world-texture-tile
+  find resolve-world-asset-candidates
+  find world-bvh-node
+  find world-shot-spec
+
+test 'resolves portable manifest asset candidates across all known prefix markers and basename fallback'
+  firm land-candidates
+    resolve-world-asset-candidates
+      bind raw-path, '/workstation/project/base/land/asset/trees/ponderosa.gltf'
+      bind asset-root, '/assets/shasta/'
+
+  want is-same(land-candidates.length, 2)
+  want is-same(land-candidates.get(0), '/assets/shasta/trees/ponderosa.gltf')
+  want is-same(land-candidates.get(1), '/assets/shasta/ponderosa.gltf')
+
+  firm dataset-candidates
+    resolve-world-asset-candidates
+      bind raw-path, '/Volumes/Data/datasets/hdri/gaia-8k.hdr'
+      bind asset-root, '/assets/shasta'
+
+  want is-same(dataset-candidates.length, 2)
+  want is-same(dataset-candidates.get(0), '/assets/shasta/hdri/gaia-8k.hdr')
+  want is-same(dataset-candidates.get(1), '/assets/shasta/gaia-8k.hdr')
+
+  firm public-candidates
+    resolve-world-asset-candidates
+      bind raw-path, '/srv/mesh/base/site/public/textures/lupine.png'
+      bind asset-root, '/assets/shasta'
+
+  want is-same(public-candidates.length, 2)
+  want is-same(public-candidates.get(0), '/assets/shasta/textures/lupine.png')
+  want is-same(public-candidates.get(1), '/assets/shasta/lupine.png')
+
+  firm fallback-only
+    resolve-world-asset-candidates
+      bind raw-path, '/other/path/boulder.gltf'
+      bind asset-root, '/assets/shasta'
+
+  want is-same(fallback-only.length, 1)
+  want is-same(fallback-only.get(0), '/assets/shasta/boulder.gltf')
+
+test 'plans canonical HUD-free audit timeline shots and path-trace preset shots'
+  firm audit-shots, plan-audit-timeline-shots()
+
+  want is-same(audit-shots.length, 5)
+  want is-same(audit-shots.get(0).file-name, '07-cinema-clean-no-hud.png')
+  want is-same(audit-shots.get(0).show-hud, false)
+  want is-same(audit-shots.get(0).uses-preset, false)
+  want is-below(absolute(subtract(audit-shots.get(0).timeline-fraction, 0.06)), 0.0001)
+  want is-same(audit-shots.get(1).file-name, '08-f05s-campfire.png')
+  want is-same(audit-shots.get(4).file-name, '11-f65s-milkyway-shasta.png')
+  want is-below(absolute(subtract(audit-shots.get(4).elapsed-seconds, 65.0)), 0.0001)
+
+  firm four-shots, plan-pathtrace-world-shots(2)
+
+  want is-same(four-shots.length, 4)
+  want is-same(four-shots.get(0).file-name, 'pt-f05s-campfire.png')
+  want is-same(four-shots.get(1).file-name, 'pt-f25s-wildflowers-lupines.png')
+  want is-same(four-shots.get(2).file-name, 'pt-f45s-creek-boulders.png')
+  want is-same(four-shots.get(3).file-name, 'pt-f65s-milkyway-shasta.png')
+
+  firm six-shots, plan-pathtrace-world-shots(3)
+
+  want is-same(six-shots.length, 6)
+  want is-same(six-shots.get(4).file-name, 'pt-preset-02-campfire-creek.png')
+  want is-same(six-shots.get(4).uses-preset, true)
+  want is-same(six-shots.get(4).preset-index, 1)
+  want is-below(absolute(subtract(six-shots.get(4).elapsed-seconds, 3.2)), 0.0001)
+  want is-same(six-shots.get(5).file-name, 'pt-preset-03-lupine-macro.png')
+  want is-same(six-shots.get(5).uses-preset, true)
+  want is-same(six-shots.get(5).preset-index, 2)
+  want is-below(absolute(subtract(six-shots.get(5).elapsed-seconds, 6.5)), 0.0001)
+
+test 'synthesizes 10 stratified campfire emitters with conserved total weight and warm spectral tail'
+  firm disabled-lights
+    generate-campfire-area-lights
+      bind center-x, 1.0
+      bind center-y, 2.0
+      bind center-z, -3.0
+      bind intensity, 10.0
+      bind enabled, false
+
+  want is-same(disabled-lights.length, 0)
+
+  firm lights
+    generate-campfire-area-lights
+      bind center-x, 1.5
+      bind center-y, 0.2
+      bind center-z, -2.5
+      bind intensity, 12.0
+      bind enabled, true
+
+  want is-same(lights.length, 10)
+
+  firm first-light, lights.get(0)
+
+  want is-below(absolute(subtract(first-light.position-x, 1.5)), 0.0001)
+  want is-below(absolute(subtract(first-light.position-y, 0.44)), 0.0001)
+  want is-below(absolute(subtract(first-light.position-z, -2.5)), 0.0001)
+  want is-above(first-light.emission-r, first-light.emission-g)
+  want is-above(first-light.emission-g, first-light.emission-b)
+  want is-above(first-light.emission-b, 0.0)
+
+  flex total-weight, 0.0
+  flex total-red, 0.0
+
+  walk lights
+    take emitter
+
+    save total-weight, add(total-weight, emitter.weight)
+    save total-red, add(total-red, emitter.emission-r)
+
+  want is-below(absolute(subtract(total-weight, 8.35)), 0.0001)
+  # Every emitter tint-red is 1.0 except emitter #6 (0.98, weight 0.55), so
+  # total red sits just below intensity * 2.15 = 25.8.
+  want is-above(total-red, 25.7)
+  want is-below(total-red, 25.81)
+
+test 'roundtrips sRGB and linear channels, preserves foliage alpha coverage, and packs normal-roughness tiles'
+  want is-same(linear-to-srgb-channel(srgb-to-linear-channel(0)), 0)
+  want is-same(linear-to-srgb-channel(srgb-to-linear-channel(128)), 128)
+  want is-same(linear-to-srgb-channel(srgb-to-linear-channel(255)), 255)
+  want is-below(absolute(subtract(srgb-to-linear-channel(128), 0.21586)), 0.001)
+
+  # Build a 2x2 sRGB foliage cutout tile where 2 pixels are opaque green and 2
+  # pixels are transparent, giving average alpha 0.5 -> boosted 0.55 (~140).
+  flex source-tile, like list, like number
+    make list
+
+  source-tile.push(40)
+  source-tile.push(160)
+  source-tile.push(50)
+  source-tile.push(255)
+  source-tile.push(40)
+  source-tile.push(160)
+  source-tile.push(50)
+  source-tile.push(255)
+  source-tile.push(40)
+  source-tile.push(160)
+  source-tile.push(50)
+  source-tile.push(0)
+  source-tile.push(40)
+  source-tile.push(160)
+  source-tile.push(50)
+  source-tile.push(0)
+
+  firm downsampled
+    resample-world-texture-tile
+      bind source-width, 2
+      bind source-height, 2
+      bind source-bytes, source-tile
+      bind destination-size, 1
+      bind is-srgb, true
+      bind is-normal, false
+
+  want is-same(downsampled.length, 4)
+  want is-above(downsampled.get(3), 135)
+  want is-below(downsampled.get(3), 145)
+  want is-above(downsampled.get(1), 150)
+
+  # Pack 1x1 normal + metallic-roughness tile and normal + roughness tile.
+  flex normal-tile, like list, like number
+    make list
+
+  normal-tile.push(132)
+  normal-tile.push(120)
+  normal-tile.push(254)
+  normal-tile.push(255)
+
+  flex metallic-roughness-tile, like list, like number
+    make list
+
+  metallic-roughness-tile.push(0)
+  metallic-roughness-tile.push(190)
+  metallic-roughness-tile.push(32)
+  metallic-roughness-tile.push(255)
+
+  firm packed-metallic-roughness
+    pack-world-normal-mr-tile
+      bind has-normal, true
+      bind normal-tile, normal-tile
+      bind has-metallic-roughness, true
+      bind metallic-roughness-tile, metallic-roughness-tile
+      bind tile-size, 1
+
+  want is-same(packed-metallic-roughness.length, 4)
+  want is-same(packed-metallic-roughness.get(0), 132)
+  want is-same(packed-metallic-roughness.get(1), 120)
+  want is-same(packed-metallic-roughness.get(2), 190)
+  want is-same(packed-metallic-roughness.get(3), 32)
+
+  firm packed-default-rough
+    pack-world-normal-rough-tile
+      bind has-normal, false
+      bind normal-tile, normal-tile
+      bind has-roughness, false
+      bind roughness-tile, metallic-roughness-tile
+      bind tile-size, 1
+
+  want is-same(packed-default-rough.get(0), 128)
+  want is-same(packed-default-rough.get(1), 128)
+  want is-same(packed-default-rough.get(2), 255)
+  want is-same(packed-default-rough.get(3), 0)
+
+test 'star-preserving HDR denoiser keeps isolated pinpoint star intact while smoothing noisy flat pixels'
+  # 5x5 dark night sky with one isolated pinpoint star at (2, 2).
+  flex star-frame, like list, like float
+    make list
+  flex fill-index, 0
+
+  walk case, is-below(fill-index, 25)
+    fork
+      case is-same(fill-index, 12)
+        star-frame.push(0.85)
+        star-frame.push(0.9)
+        star-frame.push(1.0)
+      miss
+        star-frame.push(0.01)
+        star-frame.push(0.012)
+        star-frame.push(0.02)
+
+    save fill-index, add(fill-index, 1)
+
+  firm denoised-star
+    denoise-world-hdr-frame
+      bind source-rgb, star-frame
+      bind width, 5
+      bind height, 5
+
+  firm star-offset, multiply(12, 3)
+
+  want is-below(absolute(subtract(denoised-star.get(star-offset), 0.85)), 0.0001)
+  want is-below(absolute(subtract(denoised-star.get(add(star-offset, 1)), 0.9)), 0.0001)
+  want is-below(absolute(subtract(denoised-star.get(add(star-offset, 2)), 1.0)), 0.0001)
+
+  # 5x5 noisy mid-tone forest dirt patch: center pixel slightly higher than
+  # neighbors should smooth strictly toward the neighborhood mean.
+  flex noisy-frame, like list, like float
+    make list
+  flex noisy-index, 0
+
+  walk case, is-below(noisy-index, 25)
+    fork
+      case is-same(noisy-index, 12)
+        noisy-frame.push(0.46)
+        noisy-frame.push(0.46)
+        noisy-frame.push(0.46)
+      miss
+        noisy-frame.push(0.4)
+        noisy-frame.push(0.4)
+        noisy-frame.push(0.4)
+
+    save noisy-index, add(noisy-index, 1)
+
+  firm denoised-dirt
+    denoise-world-hdr-frame
+      bind source-rgb, noisy-frame
+      bind width, 5
+      bind height, 5
+
+  firm center-after, denoised-dirt.get(star-offset)
+
+  want is-below(center-after, 0.45)
+  want is-above(center-after, 0.4)
+
+test 'builds a valid 12-bin SAH flat BVH over 16 boxes covering every primitive exactly once'
+  flex item-indices, like list, like number
+    make list
+  flex min-x, like list, like float
+    make list
+  flex min-y, like list, like float
+    make list
+  flex min-z, like list, like float
+    make list
+  flex max-x, like list, like float
+    make list
+  flex max-y, like list, like float
+    make list
+  flex max-z, like list, like float
+    make list
+  flex box-index, 0
+
+  walk case, is-below(box-index, 16)
+    firm offset-x, multiply(to-decimal(box-index), 2.5)
+    firm offset-y, multiply(to-decimal(modulo(box-index, 4)), 1.5)
+
+    item-indices.push(add(100, box-index))
+    min-x.push(offset-x)
+    min-y.push(offset-y)
+    min-z.push(-1.0)
+    max-x.push(add(offset-x, 1.0))
+    max-y.push(add(offset-y, 1.0))
+    max-z.push(1.0)
+    save box-index, add(box-index, 1)
+
+  firm bvh
+    build-world-sah-bvh
+      bind item-indices, item-indices
+      bind min-x, min-x
+      bind min-y, min-y
+      bind min-z, min-z
+      bind max-x, max-x
+      bind max-y, max-y
+      bind max-z, max-z
+
+  want is-same(bvh.root-node, 0)
+  want is-same(bvh.primitive-indices.length, 16)
+  want is-above(bvh.nodes.length, 1)
+
+  firm root, bvh.nodes.get(0)
+
+  want is-same(root.primitive-count, 0)
+  want is-below(absolute(root.min-x), 0.0001)
+  want is-below(absolute(subtract(root.max-x, 38.5)), 0.0001)
+  want is-below(absolute(subtract(root.max-y, 5.5)), 0.0001)
+
+  # Sum all leaf primitive counts and check every original index is preserved.
+  flex leaf-primitive-sum, 0
+  flex node-index, 0
+
+  walk case, is-below(node-index, bvh.nodes.length)
+    firm node, bvh.nodes.get(node-index)
+
+    case is-above(node.primitive-count, 0)
+      save leaf-primitive-sum, add(leaf-primitive-sum, node.primitive-count)
+      want is-maximum(node.primitive-count, 4)
+
+    save node-index, add(node-index, 1)
+
+  want is-same(leaf-primitive-sum, 16)
+
+  flex index-sum, 0
+
+  walk bvh.primitive-indices
+    take primitive-identifier
+
+    save index-sum, add(index-sum, primitive-identifier)
+
+  # Sum of 100..115 is 16 * 107.5 = 1720.
+  want is-same(index-sum, 1720)
+
+test 'handles coincident-centroid boxes cleanly via 3-way quickselect median fallback'
+  flex item-indices, like list, like number
+    make list
+  flex min-x, like list, like float
+    make list
+  flex min-y, like list, like float
+    make list
+  flex min-z, like list, like float
+    make list
+  flex max-x, like list, like float
+    make list
+  flex max-y, like list, like float
+    make list
+  flex max-z, like list, like float
+    make list
+  flex box-index, 0
+
+  walk case, is-below(box-index, 12)
+    item-indices.push(add(1, box-index))
+    min-x.push(-1.0)
+    min-y.push(-1.0)
+    min-z.push(-1.0)
+    max-x.push(1.0)
+    max-y.push(1.0)
+    max-z.push(1.0)
+    save box-index, add(box-index, 1)
+
+  firm bvh
+    build-world-sah-bvh
+      bind item-indices, item-indices
+      bind min-x, min-x
+      bind min-y, min-y
+      bind min-z, min-z
+      bind max-x, max-x
+      bind max-y, max-y
+      bind max-z, max-z
+
+  want is-same(bvh.root-node, 0)
+  want is-same(bvh.primitive-indices.length, 12)
+  want is-above(bvh.nodes.length, 1)
+
+  flex index-sum, 0
+
+  walk bvh.primitive-indices
+    take primitive-identifier
+
+    save index-sum, add(index-sum, primitive-identifier)
+
+  want is-same(index-sum, 78)

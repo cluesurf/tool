@@ -59,36 +59,14 @@ pub fn run_visual_audit(
             true,
         ));
     }
-    shots.push((
-        "07-cinema-clean-no-hud.png".to_string(),
-        InteractiveCamera::evaluate_keyframes(keyframes, 0.06),
-        2.5,
-        false,
-    ));
-    shots.push((
-        "08-f05s-campfire.png".to_string(),
-        InteractiveCamera::evaluate_keyframes(keyframes, 5.0 / 72.0),
-        5.0,
-        false,
-    ));
-    shots.push((
-        "09-f25s-wildflowers.png".to_string(),
-        InteractiveCamera::evaluate_keyframes(keyframes, 25.0 / 72.0),
-        25.0,
-        false,
-    ));
-    shots.push((
-        "10-f45s-creek-boulders.png".to_string(),
-        InteractiveCamera::evaluate_keyframes(keyframes, 45.0 / 72.0),
-        45.0,
-        false,
-    ));
-    shots.push((
-        "11-f65s-milkyway-shasta.png".to_string(),
-        InteractiveCamera::evaluate_keyframes(keyframes, 65.0 / 72.0),
-        65.0,
-        false,
-    ));
+    for spec in crate::build_audit_timeline_shots() {
+        shots.push((
+            spec.file_name,
+            InteractiveCamera::evaluate_keyframes(keyframes, spec.timeline_fraction as f32),
+            spec.elapsed_seconds as f32,
+            spec.show_hud,
+        ));
+    }
 
     // Warm up Metal shader compilation (frame 0) then measure steady-state GPU time (frame 1)
     let mut last_gpu_ms = 16.6f32;
@@ -151,17 +129,11 @@ pub fn run_visual_audit(
         last_gpu_ms = gpu_ms;
 
         let pixels = readback_rgba_texture(device, queue, &output_texture, width, height)?;
-        let image_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-            ImageBuffer::from_raw(width, height, pixels)
-                .ok_or_else(|| anyhow::anyhow!("Invalid RGBA buffer dimensions"))?;
+        let image_buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, pixels)
+            .ok_or_else(|| anyhow::anyhow!("Invalid RGBA buffer dimensions"))?;
         let out_path = output_directory.join(filename);
         image_buf.save(&out_path)?;
-        println!(
-            "audit shot {:28} {:6.2} ms -> {}",
-            filename,
-            gpu_ms,
-            out_path.display()
-        );
+        println!("audit shot {:28} {:6.2} ms -> {}", filename, gpu_ms, out_path.display());
     }
 
     Ok(())

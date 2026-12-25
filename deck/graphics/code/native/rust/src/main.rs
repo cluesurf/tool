@@ -1,3 +1,6 @@
+#![allow(dead_code, unused_variables, unused_mut, unused_parens, non_snake_case)]
+include!(concat!(env!("OUT_DIR"), "/fate_world_engine.rs"));
+
 mod assets;
 mod audit;
 mod bvh;
@@ -13,7 +16,6 @@ mod renderer_2d;
 mod renderer_3d;
 mod video;
 mod world;
-mod world_path_tracer;
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -525,74 +527,24 @@ fn main() -> Result<()> {
 
     if let Some(ref lab_dir) = options.reference_lab_directory {
         let (device, queue) = create_headless_device()?;
-        let width = if options.width_explicit {
-            options.width
-        } else {
-            640
-        };
-        let height = if options.height_explicit {
-            options.height
-        } else {
-            480
-        };
-        let filter = if options.scene_filter.is_empty() {
-            None
-        } else {
-            Some(options.scene_filter.as_slice())
-        };
-        return path_tracer::run_reference_lab(
-            &device,
-            &queue,
-            lab_dir,
-            width,
-            height,
-            options.samples,
-            filter,
-            options.spectral,
-        );
+        let width = if options.width_explicit { options.width } else { 640 };
+        let height = if options.height_explicit { options.height } else { 480 };
+        let filter = (!options.scene_filter.is_empty()).then_some(options.scene_filter.as_slice());
+        return path_tracer::run_reference_lab(&device, &queue, lab_dir, width, height, options.samples, filter, options.spectral);
     }
 
     if let Some(ref scene_path) = options.render_scene_path {
         let (device, queue) = create_headless_device()?;
-        let width = if options.width_explicit {
-            options.width
-        } else {
-            800
-        };
-        let height = if options.height_explicit {
-            options.height
-        } else {
-            600
-        };
-        let out_png = options
-            .output_path
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("render-output.png"));
-        return path_tracer::render_scene_file(
-            &device,
-            &queue,
-            scene_path,
-            &out_png,
-            width,
-            height,
-            options.samples,
-            &options.render_mode,
-            options.spectral,
-        );
+        let width = if options.width_explicit { options.width } else { 800 };
+        let height = if options.height_explicit { options.height } else { 600 };
+        let out_png = options.output_path.clone().unwrap_or_else(|| PathBuf::from("render-output.png"));
+        return path_tracer::render_scene_file(&device, &queue, scene_path, &out_png, width, height, options.samples, &options.render_mode, options.spectral);
     }
 
     if let Some(ref bench_dir) = options.benchmark_realtime_directory {
         let (device, queue) = create_headless_device()?;
-        let width = if options.width_explicit {
-            options.width
-        } else {
-            640
-        };
-        let height = if options.height_explicit {
-            options.height
-        } else {
-            360
-        };
+        let width = if options.width_explicit { options.width } else { 640 };
+        let height = if options.height_explicit { options.height } else { 360 };
         return hybrid_realtime::run_realtime_benchmark(&device, &queue, bench_dir, width, height);
     }
 
@@ -602,27 +554,9 @@ fn main() -> Result<()> {
 
     if let Some(ref pt_dir) = options.pathtrace_world_directory {
         let (device, queue) = create_headless_device()?;
-        let width = if options.width_explicit {
-            options.width
-        } else {
-            960
-        };
-        let height = if options.height_explicit {
-            options.height
-        } else {
-            540
-        };
-        return world_path_tracer::run_world_pathtrace_suite(
-            &device,
-            &queue,
-            &manifest,
-            &presets,
-            &keyframes,
-            pt_dir,
-            width,
-            height,
-            options.samples,
-        );
+        let width = if options.width_explicit { options.width } else { 960 };
+        let height = if options.height_explicit { options.height } else { 540 };
+        return path_tracer::run_world_pathtrace_suite(&device, &queue, &manifest, &presets, &keyframes, pt_dir, width, height, options.samples);
     }
 
     if options.audit_directory.is_some() || options.record_video_path.is_some() {
