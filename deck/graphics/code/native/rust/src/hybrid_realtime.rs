@@ -32,7 +32,7 @@ struct AtrousUniforms {
     width: u32,
     height: u32,
     step_size: u32,
-    pad0: u32,
+    remodulate_flag: u32,
     phi_color: f32,
     phi_normal: f32,
     phi_depth: f32,
@@ -103,9 +103,10 @@ struct GpuEmissiveLight {
 }
 
 struct GBufferPixel {
-    pos_t: vec4<f32>,      // xyz = world_pos, w = hit_t (0 = miss)
-    norm_mat: vec4<f32>,   // xyz = shading_normal, w = f32(material_index)
-    motion_obj: vec4<f32>, // xy = motion_uv, z = f32(object_id), w = roughness
+    pos_t: vec4<f32>,       // xyz = world_pos, w = hit_t (0 = miss)
+    norm_mat: vec4<f32>,    // xyz = shading_normal, w = f32(material_index)
+    motion_obj: vec4<f32>,  // xy = motion_uv, z = f32(object_id), w = roughness
+    albedo_flag: vec4<f32>, // xyz = demod_albedo, w = bypass_demod (1.0 = glass/mirror/emissive/sky)
 }
 
 struct RestirPixel {
@@ -166,6 +167,18 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     let m = clamp(1.0 - cos_theta, 0.0, 1.0);
     let m2 = m * m;
     return f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m);
+}
+
+fn fresnel_dielectric(cos_theta_i_in: f32, eta_i_over_t: f32) -> f32 {
+    let cos_i = clamp(cos_theta_i_in, 0.0, 1.0);
+    let sin2_t = eta_i_over_t * eta_i_over_t * max(0.0, 1.0 - cos_i * cos_i);
+    if (sin2_t >= 1.0) {
+        return 1.0;
+    }
+    let cos_t = sqrt(max(0.0, 1.0 - sin2_t));
+    let rs = (eta_i_over_t * cos_i - cos_t) / max(eta_i_over_t * cos_i + cos_t, 1e-6);
+    let rp = (cos_i - eta_i_over_t * cos_t) / max(cos_i + eta_i_over_t * cos_t, 1e-6);
+    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
 }
 
 fn ggx_d(noh: f32, alpha: f32) -> f32 {
@@ -423,6 +436,7 @@ fn cs_gbuffer_visibility(@builtin(global_invocation_id) gid: vec3<u32>) {
         px.pos_t = vec4<f32>(rd, 0.0);
         px.norm_mat = vec4<f32>(0.0, 1.0, 0.0, 0.0);
         px.motion_obj = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        px.albedo_flag = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     } else {
         let wp = ro + rd * hit.t;
         let prev_clip = u_rt.prev_view_proj * vec4<f32>(wp, 1.0);
@@ -433,9 +447,23 @@ fn cs_gbuffer_visibility(@builtin(global_invocation_id) gid: vec3<u32>) {
             motion = prev_uv - uv;
         }
         let mat = materials[hit.material_index];
+        let wetness = clamp(mat.environment_state.x, 0.0, 1.0);
+        let porosity = clamp(mat.environment_state.y, 0.0, 1.0);
+        let albedo = mat.base_color_roughness.xyz * (1.0 - 0.55 * wetness * porosity);
+        let roughness = clamp(mat.base_color_roughness.w * (1.0 - 0.65 * wetness), 0.02, 1.0);
+        let metallic = clamp(mat.emission_metallic.w, 0.0, 1.0);
+        let transmission = clamp(mat.optics.y, 0.0, 1.0);
+        let em_sum = (mat.emission_metallic.x + mat.emission_metallic.y + mat.emission_metallic.z) * max(mat.flags_and_extra.y, 0.0);
+        let is_diffuse_demod = (transmission < 0.05) && (metallic < 0.5) && (em_sum < 1e-4) && (roughness > 0.12);
+
         px.pos_t = vec4<f32>(wp, hit.t);
         px.norm_mat = vec4<f32>(hit.normal, f32(hit.material_index));
-        px.motion_obj = vec4<f32>(motion.x, motion.y, f32(hit.object_id), mat.base_color_roughness.w);
+        px.motion_obj = vec4<f32>(motion.x, motion.y, f32(hit.object_id), roughness);
+        if (is_diffuse_demod) {
+            px.albedo_flag = vec4<f32>(max(albedo, vec3<f32>(0.03)), 0.0);
+        } else {
+            px.albedo_flag = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+        }
     }
     gbuf_out[idx] = px;
 }
@@ -505,6 +533,7 @@ struct GBufferPixel {
     pos_t: vec4<f32>,
     norm_mat: vec4<f32>,
     motion_obj: vec4<f32>,
+    albedo_flag: vec4<f32>,
 }
 
 struct RestirPixel {
@@ -575,6 +604,18 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     let m = clamp(1.0 - cos_theta, 0.0, 1.0);
     let m2 = m * m;
     return f0 + (vec3<f32>(1.0) - f0) * (m2 * m2 * m);
+}
+
+fn fresnel_dielectric(cos_theta_i_in: f32, eta_i_over_t: f32) -> f32 {
+    let cos_i = clamp(cos_theta_i_in, 0.0, 1.0);
+    let sin2_t = eta_i_over_t * eta_i_over_t * max(0.0, 1.0 - cos_i * cos_i);
+    if (sin2_t >= 1.0) {
+        return 1.0;
+    }
+    let cos_t = sqrt(max(0.0, 1.0 - sin2_t));
+    let rs = (eta_i_over_t * cos_i - cos_t) / max(eta_i_over_t * cos_i + cos_t, 1e-6);
+    let rp = (cos_i - eta_i_over_t * cos_t) / max(cos_i + eta_i_over_t * cos_t, 1e-6);
+    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
 }
 
 fn ggx_d(noh: f32, alpha: f32) -> f32 {
@@ -775,6 +816,84 @@ fn sample_light_point(l_idx: u32, u1: f32, u2: f32) -> mat3x3<f32> {
     return mat3x3<f32>(lp, ln, vec3<f32>(light.area, 0.0, 0.0));
 }
 
+fn shade_secondary_hit(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    hit: HitInfo,
+    seed: ptr<function, u32>,
+    allow_indirect: bool,
+) -> vec3<f32> {
+    let bm = materials[hit.material_index];
+    let bp = ro + rd * hit.t;
+    let bn = hit.normal;
+    let b_wet = clamp(bm.environment_state.x, 0.0, 1.0);
+    let b_por = clamp(bm.environment_state.y, 0.0, 1.0);
+    let b_alb = bm.base_color_roughness.xyz * (1.0 - 0.55 * b_wet * b_por);
+    var b_rad = bm.emission_metallic.xyz * max(bm.flags_and_extra.y, 0.0);
+
+    let num_lights = u.counts_flags.x;
+    if (num_lights > 0u) {
+        let bl = min(u32(rand_f32(seed) * f32(num_lights)), num_lights - 1u);
+        let lp_info = sample_light_point(bl, rand_f32(seed), rand_f32(seed));
+        let to_l = lp_info[0] - bp;
+        let d2 = max(dot(to_l, to_l), 1e-5);
+        let dist = sqrt(d2);
+        let l_dir = to_l / dist;
+        let nol = max(dot(bn, l_dir), 0.0);
+        let cos_l = abs(dot(lp_info[1], -l_dir));
+        if (nol > 1e-4 && cos_l > 1e-4) {
+            let sh = trace_bvh(bp + bn * 4e-4, l_dir, 1e-4, dist - 8e-4);
+            if (sh.hit == 0u) {
+                b_rad = b_rad + b_alb * INV_PI * nol * emissive_lights[bl].emission * (lp_info[2].x * cos_l * f32(num_lights) / d2);
+            }
+        }
+    }
+
+    if (u.sun_dir_enabled.w > 0.5) {
+        let sun_d = normalize(u.sun_dir_enabled.xyz);
+        let nol = max(dot(bn, sun_d), 0.0);
+        if (nol > 1e-4) {
+            let sh = trace_bvh(bp + bn * 4e-4, sun_d, 1e-4, 1e5);
+            if (sh.hit == 0u) {
+                b_rad = b_rad + b_alb * INV_PI * nol * u.sun_color_exposure.xyz;
+            }
+        }
+    }
+
+    if (allow_indirect) {
+        let onb = make_onb(bn);
+        let gi_rd = normalize(onb * sample_cosine_hemisphere(rand_f32(seed), rand_f32(seed)));
+        let gi_h = trace_bvh(bp + bn * 4e-4, gi_rd, 1e-4, 1e5);
+        if (gi_h.hit == 0u) {
+            b_rad = b_rad + b_alb * eval_env(gi_rd);
+        } else {
+            let gm = materials[gi_h.material_index];
+            let gp = (bp + bn * 4e-4) + gi_rd * gi_h.t;
+            let gn = gi_h.normal;
+            var g_rad = gm.emission_metallic.xyz * max(gm.flags_and_extra.y, 0.0);
+            if (num_lights > 0u) {
+                let gl = min(u32(rand_f32(seed) * f32(num_lights)), num_lights - 1u);
+                let lp2 = sample_light_point(gl, rand_f32(seed), rand_f32(seed));
+                let to_l2 = lp2[0] - gp;
+                let d2_2 = max(dot(to_l2, to_l2), 1e-5);
+                let dist2 = sqrt(d2_2);
+                let l_dir2 = to_l2 / dist2;
+                let nol2 = max(dot(gn, l_dir2), 0.0);
+                let cos_l2 = abs(dot(lp2[1], -l_dir2));
+                if (nol2 > 1e-4 && cos_l2 > 1e-4) {
+                    let sh2 = trace_bvh(gp + gn * 4e-4, l_dir2, 1e-4, dist2 - 8e-4);
+                    if (sh2.hit == 0u) {
+                        g_rad = g_rad + gm.base_color_roughness.xyz * INV_PI * nol2 * emissive_lights[gl].emission * (lp2[2].x * cos_l2 * f32(num_lights) / d2_2);
+                    }
+                }
+            }
+            b_rad = b_rad + b_alb * min(g_rad, vec3<f32>(10.0));
+        }
+    }
+
+    return min(b_rad, vec3<f32>(16.0));
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn cs_restir_di_gi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let width = u.viewport_frame.x;
@@ -809,9 +928,87 @@ fn cs_restir_di_gi(@builtin(global_invocation_id) gid: vec3<u32>) {
     let transmission = clamp(mat.optics.y, 0.0, 1.0);
 
     var radiance = mat.emission_metallic.xyz * max(mat.flags_and_extra.y, 0.0);
+    let num_lights = u.counts_flags.x;
+
+    // Genuine Snell dielectric glass refraction + Fresnel reflection blend for transmissive surfaces
+    if (transmission > 0.05) {
+        let cos_i = max(dot(n, wo), 0.0);
+        let eta_in = 1.0 / ior;
+        let f_r = fresnel_dielectric(cos_i, eta_in);
+
+        // Specular Fresnel reflection ray
+        let refl_rd = normalize(reflect(-wo, n));
+        let refl_ro = wp + n * 5e-4;
+        let refl_h = trace_bvh(refl_ro, refl_rd, 1e-4, 1e5);
+        var refl_rad = eval_env(refl_rd);
+        if (refl_h.hit != 0u) {
+            refl_rad = shade_secondary_hit(refl_ro, refl_rd, refl_h, &seed, true);
+        }
+
+        // Refracted Snell transmission ray (entry + exit for solids, direct for thin sheets, TIR bounce)
+        var refr_rad = refl_rad;
+        let in_rd_raw = refract(-wo, n, eta_in);
+        if (dot(in_rd_raw, in_rd_raw) > 1e-5) {
+            let in_rd = normalize(in_rd_raw);
+            let in_ro = wp - n * 5e-4;
+            let exit_h = trace_bvh(in_ro, in_rd, 2e-3, 1e5);
+            if (exit_h.hit == 0u) {
+                refr_rad = eval_env(in_rd);
+            } else if (exit_h.material_index == mat_idx) {
+                let exit_p = in_ro + in_rd * exit_h.t;
+                let out_n = exit_h.normal;
+                let out_rd_raw = refract(in_rd, out_n, ior);
+                if (dot(out_rd_raw, out_rd_raw) > 1e-5) {
+                    let bg_rd = normalize(out_rd_raw);
+                    let bg_ro = exit_p - out_n * 5e-4;
+                    let bg_h = trace_bvh(bg_ro, bg_rd, 1e-4, 1e5);
+                    if (bg_h.hit == 0u) {
+                        refr_rad = eval_env(bg_rd);
+                    } else {
+                        refr_rad = shade_secondary_hit(bg_ro, bg_rd, bg_h, &seed, true);
+                    }
+                } else {
+                    // Total internal reflection inside solid -> second bounce exit
+                    let tir_rd = normalize(reflect(in_rd, out_n));
+                    let tir_ro = exit_p + out_n * 5e-4;
+                    let exit2 = trace_bvh(tir_ro, tir_rd, 2e-3, 1e5);
+                    if (exit2.hit != 0u) {
+                        let p2 = tir_ro + tir_rd * exit2.t;
+                        let out2 = refract(tir_rd, exit2.normal, ior);
+                        if (dot(out2, out2) > 1e-5) {
+                            let bg_rd = normalize(out2);
+                            let bg_ro = p2 - exit2.normal * 5e-4;
+                            let bg_h = trace_bvh(bg_ro, bg_rd, 1e-4, 1e5);
+                            if (bg_h.hit == 0u) {
+                                refr_rad = eval_env(bg_rd);
+                            } else {
+                                refr_rad = shade_secondary_hit(bg_ro, bg_rd, bg_h, &seed, false);
+                            }
+                        } else {
+                            refr_rad = refl_rad;
+                        }
+                    } else {
+                        refr_rad = eval_env(tir_rd);
+                    }
+                }
+            } else {
+                refr_rad = shade_secondary_hit(in_ro, in_rd, exit_h, &seed, true);
+            }
+            refr_rad = refr_rad * mix(vec3<f32>(1.0), albedo, 0.15);
+        }
+
+        let glass_rad = mix(refr_rad, refl_rad, f_r);
+        if (transmission >= 0.95) {
+            restir_pixels[idx].curr_reservoir = vec4<f32>(0.0);
+            restir_pixels[idx].noisy_radiance = vec4<f32>(max(radiance + glass_rad, vec3<f32>(0.0)), 1.0);
+            return;
+        }
+        radiance = radiance + glass_rad * transmission;
+    }
+
+    let opaque_weight = clamp(1.0 - transmission, 0.0, 1.0);
 
     // ReSTIR DI: M=4 candidate RIS + temporal reservoir reuse
-    let num_lights = u.counts_flags.x;
     var res_light = 0u;
     var res_w_sum = 0.0;
     var res_m = 0.0;
@@ -819,7 +1016,7 @@ fn cs_restir_di_gi(@builtin(global_invocation_id) gid: vec3<u32>) {
     var res_u2 = 0.5;
     var res_phat = 0.0;
 
-    if (num_lights > 0u && transmission < 0.5) {
+    if (num_lights > 0u && opaque_weight > 0.01) {
         let p_src = 1.0 / f32(num_lights);
         for (var c = 0u; c < 4u; c = c + 1u) {
             let cand_l = min(u32(rand_f32(&seed) * f32(num_lights)), num_lights - 1u);
@@ -879,7 +1076,6 @@ fn cs_restir_di_gi(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let big_w = select(0.0, res_w_sum / max(res_m * res_phat, 1e-6), res_phat > 1e-6);
-        // Evaluate visibility ray against BVH for winning reservoir sample
         if (big_w > 0.0) {
             let lp_info = sample_light_point(res_light, res_u1, res_u2);
             let to_l = lp_info[0] - wp;
@@ -891,7 +1087,7 @@ fn cs_restir_di_gi(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let cos_l = abs(dot(lp_info[1], -l_dir));
                 let brdf = eval_brdf(n, wo, l_dir, albedo, roughness, metallic, ior);
                 let direct_c = brdf * emissive_lights[res_light].emission * (lp_info[2].x * cos_l / d2) * big_w;
-                radiance = radiance + min(direct_c, vec3<f32>(16.0));
+                radiance = radiance + min(direct_c, vec3<f32>(16.0)) * opaque_weight;
             }
         }
         restir_pixels[idx].curr_reservoir = vec4<f32>(f32(res_light), res_w_sum, min(res_m, 20.0), big_w);
@@ -899,72 +1095,47 @@ fn cs_restir_di_gi(@builtin(global_invocation_id) gid: vec3<u32>) {
         restir_pixels[idx].curr_reservoir = vec4<f32>(0.0);
     }
 
-    // 1-Bounce Indirect GI + Metallic Reflection + Glass Refraction ray
-    var sec_ro = wp + n * 4e-4;
-    var sec_rd = n;
-    var sec_weight = albedo;
-    if (transmission > 0.5) {
-        let eta = 1.0 / ior;
-        let refr = refract(-wo, n, eta);
-        if (dot(refr, refr) > 1e-5) {
-            sec_rd = normalize(refr);
-            sec_ro = wp - n * 4e-4;
-            // Trace through glass sphere to exit point for convincing real-time refraction
-            let exit_h = trace_bvh(sec_ro, sec_rd, 2e-3, 1e5);
-            if (exit_h.hit != 0u) {
-                let exit_p = sec_ro + sec_rd * exit_h.t;
-                let out_n = exit_h.normal;
-                let refr2 = refract(sec_rd, out_n, ior);
-                if (dot(refr2, refr2) > 1e-5) {
-                    sec_ro = exit_p + sec_rd * 4e-4;
-                    sec_rd = normalize(refr2);
-                }
+    // Direct sunlight NEE for outdoor real-time scenes
+    if (u.sun_dir_enabled.w > 0.5 && opaque_weight > 0.01) {
+        let sun_d = normalize(u.sun_dir_enabled.xyz);
+        if (dot(n, sun_d) > 1e-4) {
+            let vis = trace_bvh(wp + n * 4e-4, sun_d, 1e-4, 1e5);
+            if (vis.hit == 0u) {
+                let brdf = eval_brdf(n, wo, sun_d, albedo, roughness, metallic, ior);
+                radiance = radiance + brdf * u.sun_color_exposure.xyz * opaque_weight;
             }
-            sec_weight = vec3<f32>(0.96);
+        }
+    }
+
+    // 1-Bounce Indirect GI + Metallic Reflection ray
+    if (opaque_weight > 0.01) {
+        let sec_ro = wp + n * 4e-4;
+        var sec_rd = n;
+        var sec_weight = albedo;
+        if (metallic > 0.5 || roughness < 0.2) {
+            let refl = reflect(-wo, n);
+            let onb_r = make_onb(refl);
+            let jitter = sample_cosine_hemisphere(rand_f32(&seed), rand_f32(&seed));
+            sec_rd = normalize(mix(refl, onb_r * jitter, roughness * roughness));
+            sec_weight = mix(vec3<f32>(0.04), albedo, metallic);
         } else {
-            sec_rd = reflect(-wo, n);
-            sec_weight = vec3<f32>(0.96);
+            let onb = make_onb(n);
+            sec_rd = normalize(onb * sample_cosine_hemisphere(rand_f32(&seed), rand_f32(&seed)));
+            sec_weight = albedo;
         }
-    } else if (metallic > 0.5 || roughness < 0.2) {
-        let refl = reflect(-wo, n);
-        let onb_r = make_onb(refl);
-        let jitter = sample_cosine_hemisphere(rand_f32(&seed), rand_f32(&seed));
-        sec_rd = normalize(mix(refl, onb_r * jitter, roughness * roughness));
-        sec_weight = mix(vec3<f32>(0.04), albedo, metallic);
-    } else {
-        let onb = make_onb(n);
-        sec_rd = normalize(onb * sample_cosine_hemisphere(rand_f32(&seed), rand_f32(&seed)));
-        sec_weight = albedo;
+
+        let bounce_hit = trace_bvh(sec_ro, sec_rd, 1e-4, 1e5);
+        if (bounce_hit.hit == 0u) {
+            radiance = radiance + sec_weight * eval_env(sec_rd) * opaque_weight;
+        } else {
+            let b_rad = shade_secondary_hit(sec_ro, sec_rd, bounce_hit, &seed, false);
+            radiance = radiance + sec_weight * b_rad * opaque_weight;
+        }
     }
 
-    let bounce_hit = trace_bvh(sec_ro, sec_rd, 1e-4, 1e5);
-    if (bounce_hit.hit == 0u) {
-        radiance = radiance + sec_weight * eval_env(sec_rd);
-    } else {
-        let bm = materials[bounce_hit.material_index];
-        let bp = sec_ro + sec_rd * bounce_hit.t;
-        let bn = bounce_hit.normal;
-        var b_rad = bm.emission_metallic.xyz * max(bm.flags_and_extra.y, 0.0);
-        if (num_lights > 0u) {
-            let bl = min(u32(rand_f32(&seed) * f32(num_lights)), num_lights - 1u);
-            let lp_info = sample_light_point(bl, rand_f32(&seed), rand_f32(&seed));
-            let to_l = lp_info[0] - bp;
-            let d2 = max(dot(to_l, to_l), 1e-5);
-            let dist = sqrt(d2);
-            let l_dir = to_l / dist;
-            let nol = max(dot(bn, l_dir), 0.0);
-            let cos_l = abs(dot(lp_info[1], -l_dir));
-            if (nol > 1e-4 && cos_l > 1e-4) {
-                let sh = trace_bvh(bp + bn * 4e-4, l_dir, 1e-4, dist - 8e-4);
-                if (sh.hit == 0u) {
-                    b_rad = b_rad + bm.base_color_roughness.xyz * INV_PI * nol * emissive_lights[bl].emission * (lp_info[2].x * cos_l * f32(num_lights) / d2);
-                }
-            }
-        }
-        radiance = radiance + sec_weight * min(b_rad, vec3<f32>(12.0));
-    }
-
-    restir_pixels[idx].noisy_radiance = vec4<f32>(max(radiance, vec3<f32>(0.0)), 1.0);
+    // Albedo-demodulate diffuse lighting before temporal accumulation + A-Trous denoising
+    let demod_rad = max(radiance, vec3<f32>(0.0)) / max(g.albedo_flag.xyz, vec3<f32>(0.03));
+    restir_pixels[idx].noisy_radiance = vec4<f32>(demod_rad, 1.0);
 }
 "#;
 
@@ -973,6 +1144,7 @@ struct GBufferPixel {
     pos_t: vec4<f32>,
     norm_mat: vec4<f32>,
     motion_obj: vec4<f32>,
+    albedo_flag: vec4<f32>,
 }
 
 struct RestirPixel {
@@ -1028,6 +1200,38 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
     var m2 = curr_luma * curr_luma;
 
     if (u.viewport_frame.w == 0u && g.pos_t.w > 0.0) {
+        // Compute 3x3 neighborhood mean & stddev over matching object_id & demod class
+        var n_sum = curr_rgb;
+        var n_sq = curr_rgb * curr_rgb;
+        var n_cnt = 1.0;
+        let obj_c = g.motion_obj.z;
+        let cls_c = g.albedo_flag.w;
+        for (var dy = -1; dy <= 1; dy = dy + 1) {
+            for (var dx = -1; dx <= 1; dx = dx + 1) {
+                if (dx == 0 && dy == 0) {
+                    continue;
+                }
+                let nx = i32(gid.x) + dx;
+                let ny = i32(gid.y) + dy;
+                if (nx < 0 || ny < 0 || nx >= i32(width) || ny >= i32(height)) {
+                    continue;
+                }
+                let nidx = u32(ny) * width + u32(nx);
+                let gn = gbuf_curr[nidx];
+                if (gn.pos_t.w > 0.0 && abs(gn.motion_obj.z - obj_c) < 0.5 && abs(gn.albedo_flag.w - cls_c) < 0.5) {
+                    let c_n = restir_pixels[nidx].noisy_radiance.xyz;
+                    n_sum = n_sum + c_n;
+                    n_sq = n_sq + c_n * c_n;
+                    n_cnt = n_cnt + 1.0;
+                }
+            }
+        }
+        let n_mean = n_sum / n_cnt;
+        let n_var = max(n_sq / n_cnt - n_mean * n_mean, vec3<f32>(0.0));
+        let n_sigma = sqrt(n_var);
+        let clamp_min = max(n_mean - n_sigma * 1.5, vec3<f32>(0.0));
+        let clamp_max = n_mean + n_sigma * 1.5;
+
         let uv = vec2<f32>((f32(gid.x) + 0.5) / f32(width), (f32(gid.y) + 0.5) / f32(height));
         let prev_uv = uv + g.motion_obj.xy;
         if (prev_uv.x >= 0.0 && prev_uv.x < 1.0 && prev_uv.y >= 0.0 && prev_uv.y < 1.0) {
@@ -1035,15 +1239,17 @@ fn cs_svgf_temporal(@builtin(global_invocation_id) gid: vec3<u32>) {
             let py_p = min(u32(prev_uv.y * f32(height)), height - 1u);
             let pidx = py_p * width + px_p;
             let gp = gbuf_prev[pidx];
-            let depth_ok = gp.pos_t.w > 0.0 && abs(gp.pos_t.w - g.pos_t.w) / max(g.pos_t.w, 0.05) < 0.08;
-            let norm_ok = dot(normalize(g.norm_mat.xyz), normalize(gp.norm_mat.xyz)) > 0.88;
+            let depth_ok = gp.pos_t.w > 0.0 && abs(gp.pos_t.w - g.pos_t.w) / max(g.pos_t.w, 0.05) < 0.06;
+            let norm_ok = dot(normalize(g.norm_mat.xyz), normalize(gp.norm_mat.xyz)) > 0.90;
             let obj_ok = abs(g.motion_obj.z - gp.motion_obj.z) < 0.5;
             if (depth_ok && norm_ok && obj_ok) {
                 let prev_h = history_in[pidx];
                 let prev_m = moments_in[pidx];
                 history_len = min(prev_h.w + 1.0, 32.0);
-                let alpha = max(0.08, 1.0 / history_len);
-                accum_rgb = mix(prev_h.xyz, curr_rgb, alpha);
+                let min_alpha = select(0.06, 0.10, g.albedo_flag.w > 0.5);
+                let alpha = max(min_alpha, 1.0 / history_len);
+                let clamped_prev = clamp(prev_h.xyz, clamp_min, clamp_max);
+                accum_rgb = mix(clamped_prev, curr_rgb, alpha);
                 m1 = mix(prev_m.x, curr_luma, alpha);
                 m2 = mix(prev_m.y, curr_luma * curr_luma, alpha);
             }
@@ -1061,13 +1267,14 @@ struct GBufferPixel {
     pos_t: vec4<f32>,
     norm_mat: vec4<f32>,
     motion_obj: vec4<f32>,
+    albedo_flag: vec4<f32>,
 }
 
 struct AtrousUniforms {
     width: u32,
     height: u32,
     step_size: u32,
-    pad0: u32,
+    remodulate_flag: u32,
     phi_color: f32,
     phi_normal: f32,
     phi_depth: f32,
@@ -1097,19 +1304,44 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    // Preserve razor-sharp refractions, mirror reflections, and emitters without spatial smearing
+    if (g_c.albedo_flag.w > 0.5) {
+        color_out[idx] = vec4<f32>(center_c.xyz, 1.0);
+        return;
+    }
+
     let n_c = normalize(g_c.norm_mat.xyz);
     let z_c = g_c.pos_t.w;
     let obj_c = g_c.motion_obj.z;
     let l_c = luma_of(center_c.xyz);
-    let sigma_l = sqrt(max(moments[idx].z, 1e-4)) * u.phi_color;
+
+    // 3x3 Gaussian-filtered spatial variance estimate for stable edge-stopping guidance
+    var var_sum = moments[idx].z * 4.0;
+    var var_w = 4.0;
+    for (var vy = -1; vy <= 1; vy = vy + 1) {
+        for (var vx = -1; vx <= 1; vx = vx + 1) {
+            if (vx == 0 && vy == 0) {
+                continue;
+            }
+            let mx = i32(gid.x) + vx;
+            let my = i32(gid.y) + vy;
+            if (mx >= 0 && my >= 0 && mx < i32(u.width) && my < i32(u.height)) {
+                let gw = select(1.0, 2.0, vx == 0 || vy == 0);
+                var_sum = var_sum + moments[u32(my) * u.width + u32(mx)].z * gw;
+                var_w = var_w + gw;
+            }
+        }
+    }
+    let filtered_var = max(var_sum / max(var_w, 1.0), 1e-4);
+    let sigma_l = sqrt(filtered_var) * u.phi_color;
 
     let step = i32(u.step_size);
     var w_kernel = array<f32, 3>(1.0, 2.0 / 3.0, 1.0 / 6.0);
     var sum_rgb = center_c.xyz;
     var sum_w = 1.0;
 
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
+    for (var dy = -2; dy <= 2; dy = dy + 1) {
+        for (var dx = -2; dx <= 2; dx = dx + 1) {
             if (dx == 0 && dy == 0) {
                 continue;
             }
@@ -1120,14 +1352,14 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let nidx = u32(ny) * u.width + u32(nx);
             let g_q = gbuf[nidx];
-            if (g_q.pos_t.w <= 0.0 || abs(g_q.motion_obj.z - obj_c) > 0.5) {
+            if (g_q.pos_t.w <= 0.0 || abs(g_q.motion_obj.z - obj_c) > 0.5 || g_q.albedo_flag.w > 0.5) {
                 continue;
             }
             let n_q = normalize(g_q.norm_mat.xyz);
             let w_n = pow(max(dot(n_c, n_q), 0.0), u.phi_normal);
             let w_z = exp(-abs(z_c - g_q.pos_t.w) / max(u.phi_depth * z_c, 1e-3));
             let c_q = color_in[nidx].xyz;
-            let w_l = exp(-abs(l_c - luma_of(c_q)) / max(sigma_l, 0.05));
+            let w_l = exp(-abs(l_c - luma_of(c_q)) / max(sigma_l, 0.06));
             let kw = w_kernel[u32(abs(dx))] * w_kernel[u32(abs(dy))];
             let w = kw * w_n * w_z * w_l;
             sum_rgb = sum_rgb + c_q * w;
@@ -1135,7 +1367,11 @@ fn cs_svgf_atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    color_out[idx] = vec4<f32>(sum_rgb / max(sum_w, 1e-5), 1.0);
+    var filtered = sum_rgb / max(sum_w, 1e-5);
+    if (u.remodulate_flag != 0u) {
+        filtered = filtered * g_c.albedo_flag.xyz;
+    }
+    color_out[idx] = vec4<f32>(filtered, 1.0);
 }
 "#;
 
@@ -1151,7 +1387,7 @@ pub struct HybridRealtimeRenderer {
     atrous_bgl: wgpu::BindGroupLayout,
     atrous_pipeline: wgpu::ComputePipeline,
     uniform_buf: wgpu::Buffer,
-    atrous_uniform_buf: wgpu::Buffer,
+    atrous_uniform_bufs: [wgpu::Buffer; 3],
     gbuf_a: wgpu::Buffer,
     gbuf_b: wgpu::Buffer,
     restir_buf: wgpu::Buffer,
@@ -1336,12 +1572,19 @@ impl HybridRealtimeRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let atrous_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rt.atrous_uniforms"),
-            size: std::mem::size_of::<AtrousUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let make_atrous_u = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<AtrousUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let atrous_uniform_bufs = [
+            make_atrous_u("rt.atrous_u0"),
+            make_atrous_u("rt.atrous_u1"),
+            make_atrous_u("rt.atrous_u2"),
+        ];
 
         Self {
             width,
@@ -1355,9 +1598,9 @@ impl HybridRealtimeRenderer {
             atrous_bgl,
             atrous_pipeline,
             uniform_buf,
-            atrous_uniform_buf,
-            gbuf_a: make_storage("rt.gbuf_a", pixel_count * 48),
-            gbuf_b: make_storage("rt.gbuf_b", pixel_count * 48),
+            atrous_uniform_bufs,
+            gbuf_a: make_storage("rt.gbuf_a", pixel_count * 64),
+            gbuf_b: make_storage("rt.gbuf_b", pixel_count * 64),
             restir_buf: make_storage("rt.restir", pixel_count * 48),
             history_a: make_storage("rt.history_a", pixel_count * 16),
             history_b: make_storage("rt.history_b", pixel_count * 16),
@@ -1575,14 +1818,61 @@ impl HybridRealtimeRenderer {
             ],
         });
 
+        // Pre-upload 3 A-Trous pass uniforms (step 1, step 2, step 4 with final albedo remodulation)
+        let steps = [
+            (0usize, 1u32, 0u32, hist_out, &self.atrous_ping),
+            (1usize, 2u32, 0u32, &self.atrous_ping, &self.atrous_pong),
+            (2usize, 4u32, 1u32, &self.atrous_pong, &self.atrous_ping),
+        ];
+        let mut atrous_bgs = Vec::with_capacity(3);
+        for (pass_idx, step_size, remodulate_flag, src_buf, dst_buf) in steps {
+            let au = AtrousUniforms {
+                width: self.width,
+                height: self.height,
+                step_size,
+                remodulate_flag,
+                phi_color: 3.5,
+                phi_normal: 64.0,
+                phi_depth: 0.06,
+                pad1: 0.0,
+            };
+            queue.write_buffer(&self.atrous_uniform_bufs[pass_idx], 0, bytemuck::bytes_of(&au));
+            atrous_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rt.atrous_bg"),
+                layout: &self.atrous_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.atrous_uniform_bufs[pass_idx].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: gbuf_curr.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: mom_out.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: src_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: dst_buf.as_entire_binding(),
+                    },
+                ],
+            }));
+        }
+
         let wg_x = self.width.div_ceil(8);
         let wg_y = self.height.div_ceil(8);
         let start = Instant::now();
 
-        // Encode Pass 1 (G-Buffer) + Pass 2 (ReSTIR DI + 1-Bounce GI) + Pass 3 (SVGF Temporal)
+        // Encode all 6 passes (G-Buffer + ReSTIR DI/GI + SVGF Temporal + 3 A-Trous) in one submission
         {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rt.main_passes"),
+                label: Some("rt.frame_passes"),
             });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1611,63 +1901,13 @@ impl HybridRealtimeRenderer {
                 pass.set_bind_group(0, &temporal_bg, &[]);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
             }
-            queue.submit(Some(encoder.finish()));
-        }
-
-        // Pass 4: 3-iteration edge-stopping SVGF A-Trous wavelet spatial denoiser (steps 1, 2, 4)
-        let steps = [
-            (1u32, hist_out, &self.atrous_ping),
-            (2u32, &self.atrous_ping, &self.atrous_pong),
-            (4u32, &self.atrous_pong, &self.atrous_ping),
-        ];
-        for (step_size, src_buf, dst_buf) in steps {
-            let au = AtrousUniforms {
-                width: self.width,
-                height: self.height,
-                step_size,
-                pad0: 0,
-                phi_color: 4.0,
-                phi_normal: 64.0,
-                phi_depth: 0.08,
-                pad1: 0.0,
-            };
-            queue.write_buffer(&self.atrous_uniform_buf, 0, bytemuck::bytes_of(&au));
-            let atrous_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rt.atrous_bg"),
-                layout: &self.atrous_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.atrous_uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: gbuf_curr.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: mom_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: src_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: dst_buf.as_entire_binding(),
-                    },
-                ],
-            });
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rt.atrous_encoder"),
-            });
-            {
+            for bg in &atrous_bgs {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("rt.atrous_pass"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.atrous_pipeline);
-                pass.set_bind_group(0, &atrous_bg, &[]);
+                pass.set_bind_group(0, bg, &[]);
                 pass.dispatch_workgroups(wg_x, wg_y, 1);
             }
             queue.submit(Some(encoder.finish()));

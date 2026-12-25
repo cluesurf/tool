@@ -7,6 +7,7 @@ mod ibl;
 mod land_resolver;
 mod live_daemon;
 mod path_tracer;
+mod reference_lab;
 mod render_graph;
 mod renderer_2d;
 mod renderer_3d;
@@ -40,6 +41,8 @@ struct CliOptions {
     render_scene_path: Option<PathBuf>,
     output_path: Option<PathBuf>,
     benchmark_realtime_directory: Option<PathBuf>,
+    scene_filter: Vec<String>,
+    spectral: bool,
     live_daemon: bool,
     render_mode: String,
     samples: u32,
@@ -61,6 +64,8 @@ fn parse_cli_options() -> CliOptions {
         render_scene_path: None,
         output_path: None,
         benchmark_realtime_directory: None,
+        scene_filter: Vec::new(),
+        spectral: false,
         live_daemon: false,
         render_mode: "reference".to_string(),
         samples: 64,
@@ -104,6 +109,23 @@ fn parse_cli_options() -> CliOptions {
             "--benchmark-realtime" if i + 1 < args.len() => {
                 options.benchmark_realtime_directory = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
+            }
+            "--scene" if i + 1 < args.len() => {
+                options.scene_filter.push(args[i + 1].trim().to_string());
+                i += 2;
+            }
+            "--scenes" if i + 1 < args.len() => {
+                for part in args[i + 1].split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        options.scene_filter.push(trimmed.to_string());
+                    }
+                }
+                i += 2;
+            }
+            "--spectral" => {
+                options.spectral = true;
+                i += 1;
             }
             "--live-daemon" => {
                 options.live_daemon = true;
@@ -157,10 +179,17 @@ fn create_headless_device() -> Result<(wgpu::Device, wgpu::Queue)> {
     }))
     .context("Requesting high-performance Metal/Vulkan GPU adapter")?;
 
+    let adapter_limits = adapter.limits();
+    let required_limits = wgpu::Limits {
+        max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+        max_buffer_size: adapter_limits.max_buffer_size,
+        ..wgpu::Limits::default()
+    };
+
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("cluesurf.engine.device"),
         required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        required_limits,
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::Performance,
         trace: wgpu::Trace::Off,
@@ -500,6 +529,11 @@ fn main() -> Result<()> {
         } else {
             480
         };
+        let filter = if options.scene_filter.is_empty() {
+            None
+        } else {
+            Some(options.scene_filter.as_slice())
+        };
         return path_tracer::run_reference_lab(
             &device,
             &queue,
@@ -507,6 +541,8 @@ fn main() -> Result<()> {
             width,
             height,
             options.samples,
+            filter,
+            options.spectral,
         );
     }
 
@@ -535,6 +571,7 @@ fn main() -> Result<()> {
             height,
             options.samples,
             &options.render_mode,
+            options.spectral,
         );
     }
 
@@ -543,12 +580,12 @@ fn main() -> Result<()> {
         let width = if options.width_explicit {
             options.width
         } else {
-            960
+            640
         };
         let height = if options.height_explicit {
             options.height
         } else {
-            540
+            360
         };
         return hybrid_realtime::run_realtime_benchmark(&device, &queue, bench_dir, width, height);
     }
