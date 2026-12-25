@@ -1,0 +1,736 @@
+# Pure-Fate generic world-manifest terrain elevation, meandering hydrology
+# channel centerline and bank wetness falloff, and campfire coal-bed plus
+# volumetric raymarch bounding-box mesh builders for `@tool/graphics`.
+# Matches the `WorldManifest` geometry and hydrology equations bit-for-bit.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find sine
+  find tau
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# Generic procedural terrain parameters mirroring `TerrainManifest`.
+form manifest-terrain
+  link undulation-primary, like float
+  link undulation-secondary, like float
+  link flank-start, like float
+  link flank-slope, like float
+  link flank-maximum, like float
+
+# Generic meandering hydrology channel parameters mirroring `HydrologyManifest`.
+form manifest-hydrology
+  link active, like boolean
+  link base-x, like float
+  link meander-amplitude-primary, like float
+  link meander-frequency-primary, like float
+  link meander-phase-primary, like float
+  link meander-amplitude-secondary, like float
+  link meander-frequency-secondary, like float
+  link meander-phase-secondary, like float
+  link bend-start-z, like float
+  link bend-curvature, like float
+  link half-width, like float
+  link carve-depth, like float
+  link water-surface-drop, like float
+  link minimum-z, like float
+  link maximum-z, like float
+
+# Flat GPU-ready vertex and index buffers for the campfire coal bed mound
+# (`tangent.w = -1.0`) and 6-face volumetric combustion raymarch box
+# (`tangent.w = 1.0`).
+form hearth-mesh
+  link positions, like list, like float
+  link normals, like list, like float
+  link tangents, like list, like float
+  link uvs, like list, like float
+  link indices, like list, like number
+  link minimum-bound-x, like float
+  link minimum-bound-y, like float
+  link minimum-bound-z, like float
+  link maximum-bound-x, like float
+  link maximum-bound-y, like float
+  link maximum-bound-z, like float
+  link box-half-radius, like float
+  link box-height, like float
+
+task maximum-manifest-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-manifest-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task append-hearth-vertex, mark private
+  take positions, like list, like float
+  take normals, like list, like float
+  take tangents, like list, like float
+  take uvs, like list, like float
+  take position-x, like float
+  take position-y, like float
+  take position-z, like float
+  take normal-x, like float
+  take normal-y, like float
+  take normal-z, like float
+  take tangent-sign, like float
+  take texture-u, like float
+  take texture-v, like float
+
+  positions.push(position-x)
+  positions.push(position-y)
+  positions.push(position-z)
+  normals.push(normal-x)
+  normals.push(normal-y)
+  normals.push(normal-z)
+  tangents.push(1.0)
+  tangents.push(0.0)
+  tangents.push(0.0)
+  tangents.push(tangent-sign)
+  uvs.push(texture-u)
+  uvs.push(texture-v)
+
+task append-hearth-box-quad, mark private
+  take positions, like list, like float
+  take normals, like list, like float
+  take tangents, like list, like float
+  take uvs, like list, like float
+  take indices, like list, like number
+  take p0-x, like float
+  take p0-y, like float
+  take p0-z, like float
+  take p1-x, like float
+  take p1-y, like float
+  take p1-z, like float
+  take p2-x, like float
+  take p2-y, like float
+  take p2-z, like float
+  take p3-x, like float
+  take p3-y, like float
+  take p3-z, like float
+  take normal-x, like float
+  take normal-y, like float
+  take normal-z, like float
+
+  firm base-index, divide(positions.length, 3)
+
+  append-hearth-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, p0-x
+    bind position-y, p0-y
+    bind position-z, p0-z
+    bind normal-x
+    bind normal-y
+    bind normal-z
+    bind tangent-sign, 1.0
+    bind texture-u, 0.0
+    bind texture-v, 0.0
+
+  append-hearth-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, p1-x
+    bind position-y, p1-y
+    bind position-z, p1-z
+    bind normal-x
+    bind normal-y
+    bind normal-z
+    bind tangent-sign, 1.0
+    bind texture-u, 1.0
+    bind texture-v, 0.0
+
+  append-hearth-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, p2-x
+    bind position-y, p2-y
+    bind position-z, p2-z
+    bind normal-x
+    bind normal-y
+    bind normal-z
+    bind tangent-sign, 1.0
+    bind texture-u, 1.0
+    bind texture-v, 1.0
+
+  append-hearth-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, p3-x
+    bind position-y, p3-y
+    bind position-z, p3-z
+    bind normal-x
+    bind normal-y
+    bind normal-z
+    bind tangent-sign, 1.0
+    bind texture-u, 0.0
+    bind texture-v, 1.0
+
+  indices.push(base-index)
+  indices.push(add(base-index, 1))
+  indices.push(add(base-index, 2))
+  indices.push(base-index)
+  indices.push(add(base-index, 2))
+  indices.push(add(base-index, 3))
+
+# Evaluate the meandering hydrology channel centerline X coordinate at `coordinate-z`.
+# Matches `WorldManifest::creek_center_x` bit-for-bit.
+task evaluate-manifest-creek-center
+  take coordinate-z, like float
+  take base-x, like float
+  take amplitude-primary, like float
+  take frequency-primary, like float
+  take phase-primary, like float
+  take amplitude-secondary, like float
+  take frequency-secondary, like float
+  take phase-secondary, like float
+  take bend-start-z, like float
+  take bend-curvature, like float
+  like float
+
+  firm bend, maximum-manifest-float(subtract(bend-start-z, coordinate-z), 0.0)
+  firm primary-angle, add(multiply(coordinate-z, frequency-primary), phase-primary)
+  firm secondary-angle
+    add(multiply(coordinate-z, frequency-secondary), phase-secondary)
+  firm primary-wave, multiply(amplitude-primary, sine(primary-angle))
+  firm secondary-wave, multiply(amplitude-secondary, sine(secondary-angle))
+  firm bend-offset, multiply(multiply(bend, bend), bend-curvature)
+
+  back add(add(base-x, primary-wave), add(secondary-wave, bend-offset))
+
+# Evaluate the generic manifest terrain elevation at `(coordinate-x, coordinate-z)`.
+# Combines gentle harmonic undulation, quadratic valley flanks, and smooth-banked
+# hydrology carving matching `WorldManifest::terrain_height` bit-for-bit.
+task evaluate-manifest-terrain-height
+  take coordinate-x, like float
+  take coordinate-z, like float
+  take terrain, like manifest-terrain
+  take hydrology, like manifest-hydrology
+  like float
+
+  firm wave-primary
+    multiply
+      multiply(sine(multiply(coordinate-x, 0.09)), cosine(multiply(coordinate-z, 0.08)))
+      terrain.undulation-primary
+  firm wave-secondary
+    multiply
+      sine(add(multiply(coordinate-x, 0.21), multiply(coordinate-z, 0.17)))
+      terrain.undulation-secondary
+  firm gentle-undulation, add(wave-primary, wave-secondary)
+
+  firm lateral
+    maximum-manifest-float(subtract(absolute(coordinate-x), terrain.flank-start), 0.0)
+  firm valley-flanks
+    minimum-manifest-float
+      multiply(multiply(lateral, lateral), terrain.flank-slope)
+      terrain.flank-maximum
+
+  flex creek-carve, 0.0
+
+  case
+    and
+      hydrology.active
+      is-above(coordinate-z, subtract(hydrology.minimum-z, 4.0))
+      is-below(coordinate-z, add(hydrology.maximum-z, 8.0))
+    firm creek-center
+      evaluate-manifest-creek-center
+        bind coordinate-z
+        bind base-x, hydrology.base-x
+        bind amplitude-primary, hydrology.meander-amplitude-primary
+        bind frequency-primary, hydrology.meander-frequency-primary
+        bind phase-primary, hydrology.meander-phase-primary
+        bind amplitude-secondary, hydrology.meander-amplitude-secondary
+        bind frequency-secondary, hydrology.meander-frequency-secondary
+        bind phase-secondary, hydrology.meander-phase-secondary
+        bind bend-start-z, hydrology.bend-start-z
+        bind bend-curvature, hydrology.bend-curvature
+    firm distance-to-center, absolute(subtract(coordinate-x, creek-center))
+    firm safe-half-width, maximum-manifest-float(hydrology.half-width, 0.1)
+    firm bank-t
+      clamp-float
+        bind value, divide(distance-to-center, safe-half-width)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+    firm smooth-bank
+      multiply(multiply(bank-t, bank-t), subtract(3.0, multiply(2.0, bank-t)))
+
+    save creek-carve, multiply(subtract(1.0, smooth-bank), hydrology.carve-depth)
+
+  back subtract(add(gentle-undulation, valley-flanks), creek-carve)
+
+# Evaluate the analytical shoreline moisture factor in `[0.0, 1.0]` around a
+# manifest hydrology channel. Matches `WorldManifest::creek_wetness` bit-for-bit.
+task evaluate-manifest-creek-wetness
+  take coordinate-x, like float
+  take coordinate-z, like float
+  take hydrology, like manifest-hydrology
+  like float
+
+  case
+    or
+      not(hydrology.active)
+      is-below(coordinate-z, subtract(hydrology.minimum-z, 2.0))
+      is-above(coordinate-z, add(hydrology.maximum-z, 2.0))
+    back 0.0
+
+  firm creek-center
+    evaluate-manifest-creek-center
+      bind coordinate-z
+      bind base-x, hydrology.base-x
+      bind amplitude-primary, hydrology.meander-amplitude-primary
+      bind frequency-primary, hydrology.meander-frequency-primary
+      bind phase-primary, hydrology.meander-phase-primary
+      bind amplitude-secondary, hydrology.meander-amplitude-secondary
+      bind frequency-secondary, hydrology.meander-frequency-secondary
+      bind phase-secondary, hydrology.meander-phase-secondary
+      bind bend-start-z, hydrology.bend-start-z
+      bind bend-curvature, hydrology.bend-curvature
+  firm distance-to-center, absolute(subtract(coordinate-x, creek-center))
+  firm inner-edge, multiply(hydrology.half-width, 0.68)
+  firm outer-edge, multiply(hydrology.half-width, 0.94)
+  firm transition-width
+    maximum-manifest-float(subtract(outer-edge, inner-edge), 0.05)
+  firm normalized
+    clamp-float
+      bind value, divide(subtract(distance-to-center, inner-edge), transition-width)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+  firm smooth-falloff
+    multiply(multiply(normalized, normalized), subtract(3.0, multiply(2.0, normalized)))
+
+  back subtract(1.0, smooth-falloff)
+
+task append-volumetric-raymarch-box, mark private
+  take positions, like list, like float
+  take normals, like list, like float
+  take tangents, like list, like float
+  take uvs, like list, like float
+  take indices, like list, like number
+  take x-0, like float
+  take x-1, like float
+  take y-0, like float
+  take y-1, like float
+  take z-0, like float
+  take z-1, like float
+
+  # +Z front face.
+  append-hearth-box-quad
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind indices
+    bind p0-x, x-0
+    bind p0-y, y-0
+    bind p0-z, z-1
+    bind p1-x, x-1
+    bind p1-y, y-0
+    bind p1-z, z-1
+    bind p2-x, x-1
+    bind p2-y, y-1
+    bind p2-z, z-1
+    bind p3-x, x-0
+    bind p3-y, y-1
+    bind p3-z, z-1
+    bind normal-x, 0.0
+    bind normal-y, 0.0
+    bind normal-z, 1.0
+
+  # -Z back face.
+  append-hearth-box-quad
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind indices
+    bind p0-x, x-1
+    bind p0-y, y-0
+    bind p0-z, z-0
+    bind p1-x, x-0
+    bind p1-y, y-0
+    bind p1-z, z-0
+    bind p2-x, x-0
+    bind p2-y, y-1
+    bind p2-z, z-0
+    bind p3-x, x-1
+    bind p3-y, y-1
+    bind p3-z, z-0
+    bind normal-x, 0.0
+    bind normal-y, 0.0
+    bind normal-z, -1.0
+
+  # +X right face.
+  append-hearth-box-quad
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind indices
+    bind p0-x, x-1
+    bind p0-y, y-0
+    bind p0-z, z-1
+    bind p1-x, x-1
+    bind p1-y, y-0
+    bind p1-z, z-0
+    bind p2-x, x-1
+    bind p2-y, y-1
+    bind p2-z, z-0
+    bind p3-x, x-1
+    bind p3-y, y-1
+    bind p3-z, z-1
+    bind normal-x, 1.0
+    bind normal-y, 0.0
+    bind normal-z, 0.0
+
+  # -X left face.
+  append-hearth-box-quad
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind indices
+    bind p0-x, x-0
+    bind p0-y, y-0
+    bind p0-z, z-0
+    bind p1-x, x-0
+    bind p1-y, y-0
+    bind p1-z, z-1
+    bind p2-x, x-0
+    bind p2-y, y-1
+    bind p2-z, z-1
+    bind p3-x, x-0
+    bind p3-y, y-1
+    bind p3-z, z-0
+    bind normal-x, -1.0
+    bind normal-y, 0.0
+    bind normal-z, 0.0
+
+  # +Y top face.
+  append-hearth-box-quad
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind indices
+    bind p0-x, x-0
+    bind p0-y, y-1
+    bind p0-z, z-1
+    bind p1-x, x-1
+    bind p1-y, y-1
+    bind p1-z, z-1
+    bind p2-x, x-1
+    bind p2-y, y-1
+    bind p2-z, z-0
+    bind p3-x, x-0
+    bind p3-y, y-1
+    bind p3-z, z-0
+    bind normal-x, 0.0
+    bind normal-y, 1.0
+    bind normal-z, 0.0
+
+  # -Y bottom face.
+  append-hearth-box-quad
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind indices
+    bind p0-x, x-0
+    bind p0-y, y-0
+    bind p0-z, z-0
+    bind p1-x, x-1
+    bind p1-y, y-0
+    bind p1-z, z-0
+    bind p2-x, x-1
+    bind p2-y, y-0
+    bind p2-z, z-1
+    bind p3-x, x-0
+    bind p3-y, y-0
+    bind p3-z, z-1
+    bind normal-x, 0.0
+    bind normal-y, -1.0
+    bind normal-z, 0.0
+
+# Build the combined campfire incandescent coal-bed mound (`segments` radial fan,
+# `tangent.w = -1.0`) and 6-face outward CCW volumetric combustion raymarch
+# bounding box (`tangent.w = 1.0`) matching `build_manifest_campfire`.
+task build-campfire-hearth-mesh
+  take center-x, like float
+  take base-y, like float
+  take center-z, like float
+  take radius, like float
+  take flame-height, like float
+  take segments, like number
+  like hearth-mesh
+
+  flex positions, like list, like float
+    make list
+  flex normals, like list, like float
+    make list
+  flex tangents, like list, like float
+    make list
+  flex uvs, like list, like float
+    make list
+  flex indices, like list, like number
+    make list
+
+  flex safe-segments, segments
+
+  case is-below(safe-segments, 3)
+    save safe-segments, 3
+
+  firm coal-radius, multiply(radius, 0.94)
+  firm segments-float, to-decimal(safe-segments)
+
+  # Coal-bed mound center vertex (index 0).
+  append-hearth-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, center-x
+    bind position-y, add(base-y, 0.08)
+    bind position-z, center-z
+    bind normal-x, 0.0
+    bind normal-y, 1.0
+    bind normal-z, 0.0
+    bind tangent-sign, -1.0
+    bind texture-u, 0.5
+    bind texture-v, 0.5
+
+  # Perimeter ring vertices (0..=safe-segments).
+  flex ring-index, 0
+
+  walk case, is-maximum(ring-index, safe-segments)
+    firm angle, divide(multiply(to-decimal(ring-index), tau()), segments-float)
+    firm cos-a, cosine(angle)
+    firm sin-a, sine(angle)
+    firm rim-x, add(center-x, multiply(cos-a, coal-radius))
+    firm rim-z, add(center-z, multiply(sin-a, coal-radius))
+    firm rim-y, add(base-y, 0.025)
+
+    append-hearth-vertex
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind position-x, rim-x
+      bind position-y, rim-y
+      bind position-z, rim-z
+      bind normal-x, 0.0
+      bind normal-y, 1.0
+      bind normal-z, 0.0
+      bind tangent-sign, -1.0
+      bind texture-u, add(0.5, multiply(0.5, cos-a))
+      bind texture-v, add(0.5, multiply(0.5, sin-a))
+
+    save ring-index, add(ring-index, 1)
+
+  flex fan-index, 0
+
+  walk case, is-below(fan-index, safe-segments)
+    indices.push(0)
+    indices.push(add(1, fan-index))
+    indices.push(add(2, fan-index))
+    save fan-index, add(fan-index, 1)
+
+  # Outward CCW 6-face volumetric raymarch bounding box.
+  firm box-half-radius, multiply(radius, 1.48)
+  firm box-height, multiply(flame-height, 2.2)
+  firm x-0, subtract(center-x, box-half-radius)
+  firm x-1, add(center-x, box-half-radius)
+  firm y-0, subtract(base-y, 0.02)
+  firm y-1, add(base-y, box-height)
+  firm z-0, subtract(center-z, box-half-radius)
+  firm z-1, add(center-z, box-half-radius)
+
+  append-volumetric-raymarch-box
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind indices
+    bind x-0
+    bind x-1
+    bind y-0
+    bind y-1
+    bind z-0
+    bind z-1
+
+  back
+    make hearth-mesh
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind indices
+      bind minimum-bound-x, x-0
+      bind minimum-bound-y, y-0
+      bind minimum-bound-z, z-0
+      bind maximum-bound-x, x-1
+      bind maximum-bound-y, y-1
+      bind maximum-bound-z, z-1
+      bind box-half-radius
+      bind box-height
+
+# Build the terrain-conforming campfire coal-bed mound and volumetric raymarch
+# bounding box where each rim vertex samples `evaluate-manifest-terrain-height`.
+task build-campfire-hearth-mesh-on-terrain
+  take center-x, like float
+  take vertical-offset, like float
+  take center-z, like float
+  take radius, like float
+  take flame-height, like float
+  take segments, like number
+  take terrain, like manifest-terrain
+  take hydrology, like manifest-hydrology
+  like hearth-mesh
+
+  firm base-y
+    add
+      evaluate-manifest-terrain-height
+        bind coordinate-x, center-x
+        bind coordinate-z, center-z
+        bind terrain
+        bind hydrology
+      vertical-offset
+
+  flex positions, like list, like float
+    make list
+  flex normals, like list, like float
+    make list
+  flex tangents, like list, like float
+    make list
+  flex uvs, like list, like float
+    make list
+  flex indices, like list, like number
+    make list
+
+  flex safe-segments, segments
+
+  case is-below(safe-segments, 3)
+    save safe-segments, 3
+
+  firm coal-radius, multiply(radius, 0.94)
+  firm segments-float, to-decimal(safe-segments)
+
+  append-hearth-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, center-x
+    bind position-y, add(base-y, 0.08)
+    bind position-z, center-z
+    bind normal-x, 0.0
+    bind normal-y, 1.0
+    bind normal-z, 0.0
+    bind tangent-sign, -1.0
+    bind texture-u, 0.5
+    bind texture-v, 0.5
+
+  flex ring-index, 0
+
+  walk case, is-maximum(ring-index, safe-segments)
+    firm angle, divide(multiply(to-decimal(ring-index), tau()), segments-float)
+    firm cos-a, cosine(angle)
+    firm sin-a, sine(angle)
+    firm rim-x, add(center-x, multiply(cos-a, coal-radius))
+    firm rim-z, add(center-z, multiply(sin-a, coal-radius))
+    firm rim-ground
+      evaluate-manifest-terrain-height
+        bind coordinate-x, rim-x
+        bind coordinate-z, rim-z
+        bind terrain
+        bind hydrology
+    firm rim-y, add(rim-ground, 0.025)
+
+    append-hearth-vertex
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind position-x, rim-x
+      bind position-y, rim-y
+      bind position-z, rim-z
+      bind normal-x, 0.0
+      bind normal-y, 1.0
+      bind normal-z, 0.0
+      bind tangent-sign, -1.0
+      bind texture-u, add(0.5, multiply(0.5, cos-a))
+      bind texture-v, add(0.5, multiply(0.5, sin-a))
+
+    save ring-index, add(ring-index, 1)
+
+  flex fan-index, 0
+
+  walk case, is-below(fan-index, safe-segments)
+    indices.push(0)
+    indices.push(add(1, fan-index))
+    indices.push(add(2, fan-index))
+    save fan-index, add(fan-index, 1)
+
+  firm box-half-radius, multiply(radius, 1.48)
+  firm box-height, multiply(flame-height, 2.2)
+  firm x-0, subtract(center-x, box-half-radius)
+  firm x-1, add(center-x, box-half-radius)
+  firm y-0, subtract(base-y, 0.02)
+  firm y-1, add(base-y, box-height)
+  firm z-0, subtract(center-z, box-half-radius)
+  firm z-1, add(center-z, box-half-radius)
+
+  append-volumetric-raymarch-box
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind indices
+    bind x-0
+    bind x-1
+    bind y-0
+    bind y-1
+    bind z-0
+    bind z-1
+
+  back
+    make hearth-mesh
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind indices
+      bind minimum-bound-x, x-0
+      bind minimum-bound-y, y-0
+      bind minimum-bound-z, z-0
+      bind maximum-bound-x, x-1
+      bind maximum-bound-y, y-1
+      bind maximum-bound-z, z-1
+      bind box-half-radius
+      bind box-height

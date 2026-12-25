@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 
-pub const MSAA_SAMPLE_COUNT: u32 = 4;
-pub const SHADOW_MAP_SIZE: u32 = 1024;
+pub const MSAA_SAMPLE_COUNT: u32 = 1;
+pub const SHADOW_MAP_SIZE: u32 = 768;
 pub const SHADOW_CASCADE_COUNT: u32 = 2;
 
 #[repr(C)]
@@ -50,12 +50,12 @@ pub struct CompositeUniform {
 pub struct RenderGraphTargets {
     pub width: u32,
     pub height: u32,
-    pub hdr_msaa_texture: wgpu::Texture,
-    pub hdr_msaa_view: wgpu::TextureView,
+    pub render_width: u32,
+    pub render_height: u32,
     pub hdr_resolve_texture: wgpu::Texture,
     pub hdr_resolve_view: wgpu::TextureView,
-    pub depth_msaa_texture: wgpu::Texture,
-    pub depth_msaa_view: wgpu::TextureView,
+    pub depth_texture: wgpu::Texture,
+    pub depth_view: wgpu::TextureView,
     pub shadow_texture: wgpu::Texture,
     pub shadow_array_view: wgpu::TextureView,
     pub shadow_cascade_views: [wgpu::TextureView; 2],
@@ -67,122 +67,58 @@ impl RenderGraphTargets {
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let width = width.max(1);
         let height = height.max(1);
-
-        let hdr_msaa_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rdg.hdr_msaa_color"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLE_COUNT,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let hdr_msaa_view = hdr_msaa_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let dims = crate::select_render_dimensions(width as i64, height as i64, 0.67);
+        let (render_width, render_height) = ((dims.internal_width as u32).max(1), (dims.internal_height as u32).max(1));
 
         let hdr_resolve_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rdg.hdr_resolved_color"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            size: wgpu::Extent3d { width: render_width, height: render_height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: MSAA_SAMPLE_COUNT, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
         });
-        let hdr_resolve_view =
-            hdr_resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let hdr_resolve_view = hdr_resolve_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let depth_msaa_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("rdg.depth_msaa"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: MSAA_SAMPLE_COUNT,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rdg.depth_main"),
+            size: wgpu::Extent3d { width: render_width, height: render_height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: MSAA_SAMPLE_COUNT, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[],
         });
-        let depth_msaa_view =
-            depth_msaa_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rdg.shadow_cascades"),
-            size: wgpu::Extent3d {
-                width: SHADOW_MAP_SIZE,
-                height: SHADOW_MAP_SIZE,
-                depth_or_array_layers: SHADOW_CASCADE_COUNT,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            size: wgpu::Extent3d { width: SHADOW_MAP_SIZE, height: SHADOW_MAP_SIZE, depth_or_array_layers: SHADOW_CASCADE_COUNT },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
         });
         let shadow_array_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("rdg.shadow_array_view"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
+            label: Some("rdg.shadow_array_view"), dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
         });
         let shadow_cascade_0 = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("rdg.shadow_cascade_0"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-            ..Default::default()
+            label: Some("rdg.shadow_cascade_0"), dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: 0, array_layer_count: Some(1), ..Default::default()
         });
         let shadow_cascade_1 = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("rdg.shadow_cascade_1"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_array_layer: 1,
-            array_layer_count: Some(1),
-            ..Default::default()
+            label: Some("rdg.shadow_cascade_1"), dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: 1, array_layer_count: Some(1), ..Default::default()
         });
 
         let overlay_2d_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("rdg.vello_2d_overlay"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
         });
-        let overlay_2d_view =
-            overlay_2d_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let overlay_2d_view = overlay_2d_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         Self {
-            width,
-            height,
-            hdr_msaa_texture,
-            hdr_msaa_view,
-            hdr_resolve_texture,
-            hdr_resolve_view,
-            depth_msaa_texture,
-            depth_msaa_view,
-            shadow_texture,
-            shadow_array_view,
-            shadow_cascade_views: [shadow_cascade_0, shadow_cascade_1],
-            overlay_2d_texture,
-            overlay_2d_view,
+            width, height, render_width, render_height, hdr_resolve_texture, hdr_resolve_view,
+            depth_texture, depth_view, shadow_texture, shadow_array_view,
+            shadow_cascade_views: [shadow_cascade_0, shadow_cascade_1], overlay_2d_texture, overlay_2d_view,
         }
     }
 }

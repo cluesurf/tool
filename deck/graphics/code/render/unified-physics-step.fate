@@ -1,0 +1,162 @@
+# Pure-Fate unified world physics stepper for `@tool/graphics`.
+# Evaluates identical deterministic wind gust vectors, wood
+# combustion flicker, flame height, radiative emission scale,
+# rising ember phase, and creek ripple phase at physical time
+# `t` so both the real-time hybrid renderer and the volumetric
+# world path tracer stay locked in exact lockstep.
+mark stable
+
+load @fate/base/float
+  find cosine
+  find sine
+  find tau
+
+load @tool/graphics/math
+  find clamp-float
+
+# Synchronized world wind, campfire combustion, ember, and creek
+# state at `t`.
+form unified-physics-frame
+  link wind-x, like float
+  link wind-z, like float
+  link gust-strength, like float
+  link campfire-flicker, like float
+  link campfire-flame-height, like float
+  link campfire-emission-scale, like float
+  link ember-rise-phase, like float
+  link creek-ripple-phase, like float
+
+task floor-float, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+# Evaluate synchronized physical wind, combustion flicker, flame
+# height, emission scale, rising ember phase, and creek ripple
+# phase at `time-seconds`.
+task step-unified-world-physics
+  take time-seconds, like float
+  take base-wind-speed, like float
+  take base-campfire-intensity, like float
+  like unified-physics-frame
+
+  firm full-turn, tau()
+  firm safe-wind-speed, floor-float(base-wind-speed, 0.0)
+  firm safe-intensity, floor-float(base-campfire-intensity, 0.0)
+
+  # Multi-harmonic synoptic gust wave matching
+  # `@tool/physics/fields/wind-field` (0.21 Hz primary +
+  # golden-ratio 0.33978 Hz secondary + 0.067 Hz valley swell).
+  firm primary-gust-omega, multiply(full-turn, 0.21)
+  firm secondary-gust-omega, multiply(full-turn, 0.33978)
+  firm swell-omega, multiply(full-turn, 0.067)
+
+  firm gust-wave
+    add multiply(0.62, sine(multiply(primary-gust-omega, time-seconds)))
+      multiply(0.38, cosine(multiply(secondary-gust-omega, time-seconds)))
+
+  firm pressure-swell
+    multiply(0.14, sine(add(multiply(swell-omega, time-seconds), 0.4)))
+
+  firm gust-strength
+    clamp-float
+      bind value, add(add(0.5, multiply(0.45, gust-wave)), pressure-swell)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  # Westerly mountain heading (`atan2(1.3, 4.2) = 0.3002 rad`)
+  # with smooth veer.
+  firm heading-angle
+    add 0.3002
+      multiply(0.21, sine(multiply(multiply(full-turn, 0.083), time-seconds)))
+
+  firm effective-wind-speed
+    multiply(safe-wind-speed, add(0.65, multiply(0.7, gust-strength)))
+
+  firm wind-x, multiply(effective-wind-speed, cosine(heading-angle))
+  firm wind-z, multiply(effective-wind-speed, sine(heading-angle))
+
+  # Buoyant wood combustion puffing (0.37 Hz coal bed + 1.43 /
+  # 2.71 Hz tongues) coupled to oxygen entrainment from local
+  # wind gusts.
+  firm puff-slow
+    sine(add(multiply(multiply(full-turn, 0.37), time-seconds), 0.5))
+
+  firm puff-mid
+    sine(add(multiply(multiply(full-turn, 1.43), time-seconds), 1.2))
+
+  firm puff-fast
+    cosine(add(multiply(multiply(full-turn, 2.71), time-seconds), 2.1))
+
+  firm raw-flicker
+    add add(1.0, multiply(0.08, puff-slow))
+      add(multiply(0.11, puff-mid), multiply(0.06, puff-fast))
+
+  firm campfire-flicker
+    clamp-float
+      bind value
+        multiply(raw-flicker, add(0.94, multiply(0.12, gust-strength)))
+      bind minimum-value, 0.7
+      bind maximum-value, 1.35
+
+  firm oxygen-boost, add(1.0, multiply(0.14, gust-strength))
+
+  firm bounded-intensity
+    clamp-float
+      bind value, safe-intensity
+      bind minimum-value, 0.0
+      bind maximum-value, 2.0
+
+  flex campfire-flame-height, 0.0
+  flex campfire-emission-scale, 0.0
+
+  case is-above(safe-intensity, 0.0001)
+    firm height-intensity-factor
+      add(0.72, multiply(0.28, bounded-intensity))
+
+    firm height-flicker-factor, add(0.84, multiply(0.22, campfire-flicker))
+
+    save campfire-flame-height
+      clamp-float
+        bind value
+          multiply(multiply(0.85, height-intensity-factor), height-flicker-factor)
+        bind minimum-value, 0.45
+        bind maximum-value, 1.65
+
+    save campfire-emission-scale
+      multiply(multiply(safe-intensity, campfire-flicker), oxygen-boost)
+
+  # Exact closed-form integrals of strictly positive advection
+  # velocities so both ember rise and creek ripple phases are
+  # smooth and strictly monotonic.
+  firm ember-modulation
+    divide multiply(0.22, sine(multiply(primary-gust-omega, time-seconds)))
+      primary-gust-omega
+
+  firm ember-rise-phase
+    add(multiply(2.15, time-seconds), ember-modulation)
+
+  firm creek-omega, multiply(full-turn, 0.13)
+
+  firm creek-modulation
+    divide multiply(0.08, sine(multiply(creek-omega, time-seconds)))
+      creek-omega
+
+  firm creek-ripple-phase
+    add(multiply(1.2, time-seconds), creek-modulation)
+
+  back
+    make unified-physics-frame
+      bind wind-x
+      bind wind-z
+      bind gust-strength
+      bind campfire-flicker
+      bind campfire-flame-height
+      bind campfire-emission-scale
+      bind ember-rise-phase
+      bind creek-ripple-phase

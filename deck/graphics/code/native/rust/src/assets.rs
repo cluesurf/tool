@@ -69,7 +69,7 @@ pub struct GpuMeshPrimitive {
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
     pub index_count: u32,
-    pub lod_ranges: [(u32, u32); 3],
+    pub lod_ranges: [(u32, u32); 4],
     pub material_index: usize,
     pub min_bounds: Vec3,
     pub max_bounds: Vec3,
@@ -711,20 +711,18 @@ pub fn load_gltf_asset(
             let lod0_count = indices.len() as u32;
             let mut all_indices = indices;
             let lod_ranges = if lod0_count > 6_000 {
-                let (d1, d2) = if is_masked { (2, 4) } else { (3, 8) };
+                let ratios = crate::compute_world_lod_ratios(is_masked, (lod0_count / 3) as i64);
                 let src_i64: Vec<i64> = all_indices.iter().map(|&v| v as i64).collect();
-                let lod1: Vec<u32> = crate::build_lod_triangle_indices(&src_i64, 1, d1).into_iter().map(|v| v as u32).collect();
-                let lod2: Vec<u32> = crate::build_lod_triangle_indices(&src_i64, 1, d2).into_iter().map(|v| v as u32).collect();
-                let lod1_off = all_indices.len() as u32;
-                let lod1_cnt = lod1.len() as u32;
-                all_indices.extend_from_slice(&lod1);
-                let lod2_off = all_indices.len() as u32;
-                let lod2_cnt = lod2.len() as u32;
-                all_indices.extend_from_slice(&lod2);
-                [(0, lod0_count), (lod1_off, lod1_cnt), (lod2_off, lod2_cnt)]
-            } else {
-                [(0, lod0_count), (0, lod0_count), (0, lod0_count)]
-            };
+                let mut ranges = [(0u32, lod0_count); 4];
+                for (slot, denom) in [(1, ratios.lod1_denominator), (2, ratios.lod2_denominator), (3, ratios.lod3_denominator)] {
+                    let dec: Vec<u32> = crate::build_lod_triangle_indices(&src_i64, 1, denom).into_iter().map(|v| v as u32).collect();
+                    let off = all_indices.len() as u32;
+                    let cnt = dec.len() as u32;
+                    all_indices.extend_from_slice(&dec);
+                    ranges[slot] = (off, cnt);
+                }
+                ranges
+            } else { [(0, lod0_count); 4] };
             let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh.indices"),
                 size: (all_indices.len() * std::mem::size_of::<u32>()) as u64,
@@ -935,7 +933,7 @@ pub fn build_woodland_terrain(
 
     let ic = indices.len() as u32;
     let primitive = GpuMeshPrimitive {
-        vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3],
+        vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 4],
         material_index: 0, min_bounds: Vec3::new(-half_extent, -2.0, -half_extent), max_bounds: Vec3::new(half_extent, 2.0, half_extent),
     };
 
@@ -1078,7 +1076,7 @@ pub fn build_shasta_creek_water(
 
     let ic = indices.len() as u32;
     let primitive = GpuMeshPrimitive {
-        vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3],
+        vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 4],
         material_index: 0, min_bounds: Vec3::new(-4.0, -2.0, z_min), max_bounds: Vec3::new(12.0, 4.0, z_max),
     };
     let material = GpuMaterial {

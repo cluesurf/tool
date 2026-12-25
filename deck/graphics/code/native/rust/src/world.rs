@@ -168,49 +168,41 @@ impl WorldManifest {
         Ok(parsed)
     }
 
+    fn fate_terrain(&self) -> crate::ManifestTerrain {
+        let tr = &self.terrain;
+        crate::ManifestTerrain {
+            undulation_primary: tr.undulation_primary as f64, undulation_secondary: tr.undulation_secondary as f64,
+            flank_start: tr.flank_start as f64, flank_slope: tr.flank_slope as f64, flank_maximum: tr.flank_maximum as f64,
+        }
+    }
+
+    fn fate_hydrology(&self) -> crate::ManifestHydrology {
+        let h = &self.hydrology;
+        crate::ManifestHydrology {
+            active: h.active, base_x: h.base_x as f64,
+            meander_amplitude_primary: h.meander_amplitude_primary as f64, meander_frequency_primary: h.meander_frequency_primary as f64, meander_phase_primary: h.meander_phase_primary as f64,
+            meander_amplitude_secondary: h.meander_amplitude_secondary as f64, meander_frequency_secondary: h.meander_frequency_secondary as f64, meander_phase_secondary: h.meander_phase_secondary as f64,
+            bend_start_z: h.bend_start_z as f64, bend_curvature: h.bend_curvature as f64,
+            half_width: h.half_width as f64, carve_depth: h.carve_depth as f64, water_surface_drop: h.water_surface_drop as f64,
+            minimum_z: h.z_minimum as f64, maximum_z: h.z_maximum as f64,
+        }
+    }
+
     pub fn creek_center_x(&self, z: f32) -> f32 {
         let h = &self.hydrology;
-        let bend = (h.bend_start_z - z).max(0.0);
-        h.base_x
-            + h.meander_amplitude_primary
-                * (z * h.meander_frequency_primary + h.meander_phase_primary).sin()
-            + h.meander_amplitude_secondary
-                * (z * h.meander_frequency_secondary + h.meander_phase_secondary).sin()
-            + bend * bend * h.bend_curvature
+        crate::eval_manifest_creek_center(
+            z as f64, h.base_x as f64, h.meander_amplitude_primary as f64, h.meander_frequency_primary as f64,
+            h.meander_phase_primary as f64, h.meander_amplitude_secondary as f64, h.meander_frequency_secondary as f64,
+            h.meander_phase_secondary as f64, h.bend_start_z as f64, h.bend_curvature as f64,
+        ) as f32
     }
 
     pub fn terrain_height(&self, x: f32, z: f32) -> f32 {
-        let tr = &self.terrain;
-        let hy = &self.hydrology;
-        let gentle_undulation =
-            (x * 0.09).sin() * (z * 0.08).cos() * tr.undulation_primary
-                + (x * 0.21 + z * 0.17).sin() * tr.undulation_secondary;
-
-        let lateral = (x.abs() - tr.flank_start).max(0.0);
-        let valley_flanks = (lateral * lateral * tr.flank_slope).min(tr.flank_maximum);
-
-        let mut creek_carve = 0.0f32;
-        if hy.active && z > hy.z_minimum - 4.0 && z < hy.z_maximum + 8.0 {
-            let cx = self.creek_center_x(z);
-            let dist = (x - cx).abs();
-            let t = (dist / hy.half_width.max(0.1)).clamp(0.0, 1.0);
-            let smooth_bank = t * t * (3.0 - 2.0 * t);
-            creek_carve = (1.0 - smooth_bank) * hy.carve_depth;
-        }
-        gentle_undulation + valley_flanks - creek_carve
+        crate::eval_manifest_terrain_height(x as f64, z as f64, &self.fate_terrain(), &self.fate_hydrology()) as f32
     }
 
     pub fn creek_wetness(&self, x: f32, z: f32) -> f32 {
-        let hy = &self.hydrology;
-        if !hy.active || z < hy.z_minimum - 2.0 || z > hy.z_maximum + 2.0 {
-            return 0.0;
-        }
-        let cx = self.creek_center_x(z);
-        let dist = (x - cx).abs();
-        let inner = hy.half_width * 0.68;
-        let outer = hy.half_width * 0.94;
-        let t = ((dist - inner) / (outer - inner).max(0.05)).clamp(0.0, 1.0);
-        1.0 - t * t * (3.0 - 2.0 * t)
+        crate::eval_manifest_creek_wetness(x as f64, z as f64, &self.fate_hydrology()) as f32
     }
 
     pub fn camera_presets(&self) -> Vec<CameraPreset> {
@@ -421,7 +413,7 @@ fn build_manifest_terrain(
     });
 
     let ic = indices.len() as u32;
-    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3], material_index: 0, min_bounds: Vec3::new(-half_extent, -4.0, -half_extent), max_bounds: Vec3::new(half_extent, 8.0, half_extent) };
+    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 4], material_index: 0, min_bounds: Vec3::new(-half_extent, -4.0, -half_extent), max_bounds: Vec3::new(half_extent, 8.0, half_extent) };
     let material = GpuMaterial { name: "world_terrain".to_string(), bind_group, is_alpha_masked: false, double_sided: false, _textures: owned_textures, _uniform_buffer: uniform_buffer };
     Ok((primitive, material))
 }
@@ -518,7 +510,7 @@ fn build_manifest_water(
     });
 
     let ic = indices.len() as u32;
-    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3], material_index: 0, min_bounds: Vec3::new(-4.0, -2.0, hy.z_minimum), max_bounds: Vec3::new(16.0, 4.0, hy.z_maximum) };
+    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 4], material_index: 0, min_bounds: Vec3::new(-4.0, -2.0, hy.z_minimum), max_bounds: Vec3::new(16.0, 4.0, hy.z_maximum) };
     let material = GpuMaterial { name: "world_flowing_water".to_string(), bind_group, is_alpha_masked: false, double_sided: true, _textures: Vec::new(), _uniform_buffer: uniform_buffer };
     (primitive, material)
 }
@@ -681,79 +673,38 @@ fn build_manifest_massif(
     });
 
     let ic = indices.len() as u32;
-    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3], material_index: 0, min_bounds: Vec3::new(massif.center_x - massif.span_x * 0.5, massif.base_y, massif.center_z - massif.span_z * 0.5), max_bounds: Vec3::new(massif.center_x + massif.span_x * 0.5, massif.base_y + massif.peak_relief, massif.center_z + massif.span_z * 0.5) };
+    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 4], material_index: 0, min_bounds: Vec3::new(massif.center_x - massif.span_x * 0.5, massif.base_y, massif.center_z - massif.span_z * 0.5), max_bounds: Vec3::new(massif.center_x + massif.span_x * 0.5, massif.base_y + massif.peak_relief, massif.center_z + massif.span_z * 0.5) };
     let material = GpuMaterial { name: "world_dem_ortho_massif".to_string(), bind_group, is_alpha_masked: false, double_sided: false, _textures: owned_textures, _uniform_buffer: uniform_buffer };
     Ok((primitive, material))
 }
 
 fn build_manifest_campfire(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    material_bgl: &wgpu::BindGroupLayout,
-    defaults: &DefaultTextures,
-    manifest: &WorldManifest,
+    device: &wgpu::Device, queue: &wgpu::Queue, material_bgl: &wgpu::BindGroupLayout,
+    defaults: &DefaultTextures, manifest: &WorldManifest,
 ) -> (Vec3, GpuMeshPrimitive, GpuMaterial) {
     let cf = &manifest.campfire;
-    let cx = cf.position[0];
-    let cz = cf.position[2];
+    let (cx, cz) = (cf.position[0], cf.position[2]);
     let base_y = manifest.terrain_height(cx, cz) + cf.position[1];
     let world_center = Vec3::new(cx, base_y, cz);
-
-    let mut vertices: Vec<Vertex> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-
-    // 1. Glowing incandescent ember & coal bed mound (tangent.w = -1.0 signals coal bed to pure-Term shader)
-    let segs = 24u32;
-    let coal_r = cf.radius * 0.94;
-    let center_idx = vertices.len() as u32;
-    vertices.push(Vertex {
-        position: [cx, base_y + 0.08, cz],
-        normal: [0.0, 1.0, 0.0],
-        tangent: [1.0, 0.0, 0.0, -1.0],
-        uv: [0.5, 0.5],
-    });
-    for i in 0..=segs {
-        let a = (i as f32) * std::f32::consts::TAU / (segs as f32);
-        let vx = cx + a.cos() * coal_r;
-        let vz = cz + a.sin() * coal_r;
-        let vy = manifest.terrain_height(vx, vz) + 0.025;
+    let hearth = crate::build_world_campfire_hearth(
+        cx as f64, cf.position[1] as f64, cz as f64, cf.radius as f64, cf.flame_height as f64, 24,
+        &manifest.fate_terrain(), &manifest.fate_hydrology(),
+    );
+    let (pos, nrm, tan, uv) = (hearth.positions.borrow(), hearth.normals.borrow(), hearth.tangents.borrow(), hearth.uvs.borrow());
+    let vcount = pos.len() / 3;
+    let mut vertices = Vec::with_capacity(vcount);
+    for i in 0..vcount {
         vertices.push(Vertex {
-            position: [vx, vy, vz],
-            normal: [0.0, 1.0, 0.0],
-            tangent: [1.0, 0.0, 0.0, -1.0],
-            uv: [0.5 + 0.5 * a.cos(), 0.5 + 0.5 * a.sin()],
+            position: [pos[i * 3] as f32, pos[i * 3 + 1] as f32, pos[i * 3 + 2] as f32],
+            normal: [nrm[i * 3] as f32, nrm[i * 3 + 1] as f32, nrm[i * 3 + 2] as f32],
+            tangent: [tan[i * 4] as f32, tan[i * 4 + 1] as f32, tan[i * 4 + 2] as f32, tan[i * 4 + 3] as f32],
+            uv: [uv[i * 2] as f32, uv[i * 2 + 1] as f32],
         });
     }
-    for i in 0..segs {
-        indices.extend_from_slice(&[center_idx, center_idx + 1 + i, center_idx + 2 + i]);
-    }
-
-    // 2. Closed 3D volumetric raymarch bounding box (front faces culled=Back; shader raymarches true 3D combustion + smoke!)
-    let box_r = cf.radius * 1.48;
-    let box_h = cf.flame_height * 2.20;
-    let x0 = cx - box_r;
-    let x1 = cx + box_r;
-    let y0 = base_y - 0.02;
-    let y1 = base_y + box_h;
-    let z0 = cz - box_r;
-    let z1 = cz + box_r;
-
-    let mut push_quad = |p0: [f32; 3], p1: [f32; 3], p2: [f32; 3], p3: [f32; 3], n: [f32; 3]| {
-        let b = vertices.len() as u32;
-        vertices.push(Vertex { position: p0, normal: n, tangent: [1.0, 0.0, 0.0, 1.0], uv: [0.0, 0.0] });
-        vertices.push(Vertex { position: p1, normal: n, tangent: [1.0, 0.0, 0.0, 1.0], uv: [1.0, 0.0] });
-        vertices.push(Vertex { position: p2, normal: n, tangent: [1.0, 0.0, 0.0, 1.0], uv: [1.0, 1.0] });
-        vertices.push(Vertex { position: p3, normal: n, tangent: [1.0, 0.0, 0.0, 1.0], uv: [0.0, 1.0] });
-        indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-    };
-
-    // Outward CCW faces of the 3D volumetric combustion + smoke bounding box
-    push_quad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0.0, 0.0, 1.0]);   // +Z front
-    push_quad([x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0.0, 0.0, -1.0]);  // -Z back
-    push_quad([x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1.0, 0.0, 0.0]);   // +X right
-    push_quad([x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1.0, 0.0, 0.0]);  // -X left
-    push_quad([x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0.0, 1.0, 0.0]);   // +Y top
-    push_quad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], [0.0, -1.0, 0.0]);  // -Y bottom
+    let indices: Vec<u32> = hearth.indices.borrow().iter().map(|&idx| idx as u32).collect();
+    let (box_r, box_h) = (hearth.box_half_radius as f32, hearth.box_height as f32);
+    let (x0, y0, z0) = (hearth.minimum_bound_x as f32, hearth.minimum_bound_y as f32, hearth.minimum_bound_z as f32);
+    let (x1, y1, z1) = (hearth.maximum_bound_x as f32, hearth.maximum_bound_y as f32, hearth.maximum_bound_z as f32);
 
     let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("world.campfire.vertices"),
@@ -801,7 +752,7 @@ fn build_manifest_campfire(
     });
 
     let ic = indices.len() as u32;
-    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 3], material_index: 0, min_bounds: Vec3::new(x0, y0, z0), max_bounds: Vec3::new(x1, y1, z1) };
+    let primitive = GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 4], material_index: 0, min_bounds: Vec3::new(x0, y0, z0), max_bounds: Vec3::new(x1, y1, z1) };
     let material = GpuMaterial { name: "world_campfire_flames".to_string(), bind_group, is_alpha_masked: false, double_sided: true, _textures: Vec::new(), _uniform_buffer: uniform_buffer };
     (world_center, primitive, material)
 }

@@ -1,0 +1,318 @@
+# Pure-Fate unit tests for cinema delivery modules: temporal HDR
+# sequence denoising, standalone OpenEXR 2.0 binary16 scanline
+# encoding, and unified physical wind/combustion/creek stepping.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/exr-writer
+  find encode-openexr-rgba16f
+  find float-to-half-bits
+
+load @tool/graphics/render/temporal-denoise
+  find denoise-cinema-sequence-frame
+
+load @tool/graphics/render/unified-physics-step
+  find step-unified-world-physics
+
+task compute-interior-variance, mark private
+  take buffer, like list float
+  take width, like number
+  take height, like number
+  like float
+
+  firm end-y, subtract(height, 1)
+  firm end-x, subtract(width, 1)
+
+  flex sum, 0.0
+  flex count, 0
+  flex row-y, 1
+
+  walk case, is-below(row-y, end-y)
+    flex column-x, 1
+
+    walk case, is-below(column-x, end-x)
+      firm offset, multiply(add(multiply(row-y, width), column-x), 3)
+      save sum, add(sum, buffer.get(offset))
+      save count, add(count, 1)
+      save column-x, add(column-x, 1)
+
+    save row-y, add(row-y, 1)
+
+  firm mean, divide(sum, to-decimal(count))
+
+  flex squared-sum, 0.0
+  flex check-y, 1
+
+  walk case, is-below(check-y, end-y)
+    flex check-x, 1
+
+    walk case, is-below(check-x, end-x)
+      firm offset, multiply(add(multiply(check-y, width), check-x), 3)
+      firm delta, subtract(buffer.get(offset), mean)
+      save squared-sum, add(squared-sum, multiply(delta, delta))
+      save check-x, add(check-x, 1)
+
+    save check-y, add(check-y, 1)
+
+  back divide(squared-sum, to-decimal(count))
+
+test 'denoise-cinema-sequence-frame lowers variance and preserves stars and sparks'
+  # 5x5 noisy mid-tone forest surface across two frames with
+  # opposite noise phase.
+  flex previous-noisy, like list float
+    make list
+
+  flex current-noisy, like list float
+    make list
+
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, 25)
+    firm sign, subtract(multiply(modulo(pixel-index, 2), 2), 1)
+    firm previous-value, add(0.4, multiply(to-decimal(sign), 0.045))
+    firm current-value, subtract(0.4, multiply(to-decimal(sign), 0.045))
+
+    previous-noisy.push(previous-value)
+    previous-noisy.push(previous-value)
+    previous-noisy.push(previous-value)
+    current-noisy.push(current-value)
+    current-noisy.push(current-value)
+    current-noisy.push(current-value)
+
+    save pixel-index, add(pixel-index, 1)
+
+  firm input-variance
+    compute-interior-variance
+      bind buffer, current-noisy
+      bind width, 5
+      bind height, 5
+
+  firm denoised-flat
+    denoise-cinema-sequence-frame
+      bind previous-rgb, previous-noisy
+      bind current-rgb, current-noisy
+      bind width, 5
+      bind height, 5
+      bind blend-alpha, 0.28
+      bind variance-clamp, 1.5
+
+  want is-same(denoised-flat.length, 75)
+
+  firm output-variance
+    compute-interior-variance
+      bind buffer, denoised-flat
+      bind width, 5
+      bind height, 5
+
+  want is-below(output-variance, multiply(input-variance, 0.35))
+
+  # 5x5 night scene with a moving bright campfire spark (luma >
+  # 3.5) at (2, 2) in current frame that was at (1, 2) in
+  # previous frame, plus a pinpoint star at (3, 3): both must
+  # retain > 90% peak energy and previous spark must not ghost.
+  flex previous-sparks, like list float
+    make list
+
+  flex current-sparks, like list float
+    make list
+
+  flex spark-pixel, 0
+
+  walk case, is-below(spark-pixel, 25)
+    fork
+      case is-same(spark-pixel, 11)
+        previous-sparks.push(9.0)
+        previous-sparks.push(4.5)
+        previous-sparks.push(0.8)
+      case is-same(spark-pixel, 18)
+        previous-sparks.push(0.9)
+        previous-sparks.push(0.95)
+        previous-sparks.push(1.1)
+      miss
+        previous-sparks.push(0.02)
+        previous-sparks.push(0.025)
+        previous-sparks.push(0.035)
+
+    fork
+      case is-same(spark-pixel, 12)
+        current-sparks.push(9.5)
+        current-sparks.push(4.8)
+        current-sparks.push(0.9)
+      case is-same(spark-pixel, 18)
+        current-sparks.push(0.9)
+        current-sparks.push(0.95)
+        current-sparks.push(1.1)
+      miss
+        current-sparks.push(0.02)
+        current-sparks.push(0.025)
+        current-sparks.push(0.035)
+
+    save spark-pixel, add(spark-pixel, 1)
+
+  firm denoised-sparks
+    denoise-cinema-sequence-frame
+      bind previous-rgb, previous-sparks
+      bind current-rgb, current-sparks
+      bind width, 5
+      bind height, 5
+      bind blend-alpha, 0.25
+      bind variance-clamp, 1.25
+
+  firm spark-offset, multiply(12, 3)
+  firm old-spark-offset, multiply(11, 3)
+  firm star-offset, multiply(18, 3)
+
+  want is-above(denoised-sparks.get(spark-offset), multiply(9.5, 0.9))
+  want
+    is-above(denoised-sparks.get(add(spark-offset, 1)), multiply(4.8, 0.9))
+  want is-above(denoised-sparks.get(star-offset), multiply(0.9, 0.9))
+  want
+    is-above(denoised-sparks.get(add(star-offset, 2)), multiply(1.1, 0.9))
+
+  # Old spark position at (1, 2) must not ghost into the dark
+  # night background.
+  want is-below(denoised-sparks.get(old-spark-offset), 0.1)
+
+test 'encode-openexr-rgba16f writes OpenEXR 2.0 header, 4x4 size, and half pixels'
+  want is-same(float-to-half-bits(0.0), 0)
+  want is-same(float-to-half-bits(0.5), 14336)
+  want is-same(float-to-half-bits(1.0), 15360)
+  want is-same(float-to-half-bits(-2.0), 49152)
+
+  # Build a 4x4 linear HDR image where pixel (0, 0) has R = 1.0,
+  # G = 0.5, B = 0.0 and remaining pixels have R = 0.5, G = 1.0,
+  # B = 0.5.
+  flex linear-rgb, like list float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 16)
+    fork
+      case is-same(index, 0)
+        linear-rgb.push(1.0)
+        linear-rgb.push(0.5)
+        linear-rgb.push(0.0)
+      miss
+        linear-rgb.push(0.5)
+        linear-rgb.push(1.0)
+        linear-rgb.push(0.5)
+
+    save index, add(index, 1)
+
+  firm exr-bytes
+    encode-openexr-rgba16f
+      bind linear-rgb
+      bind width, 4
+      bind height, 4
+
+  # OpenEXR 2.0 magic: 0x76, 0x2f, 0x31, 0x01 + version 2
+  # (u32-le).
+  want is-same(exr-bytes.get(0), 118)
+  want is-same(exr-bytes.get(1), 47)
+  want is-same(exr-bytes.get(2), 49)
+  want is-same(exr-bytes.get(3), 1)
+  want is-same(exr-bytes.get(4), 2)
+  want is-same(exr-bytes.get(5), 0)
+  want is-same(exr-bytes.get(6), 0)
+  want is-same(exr-bytes.get(7), 0)
+
+  # Header (313 bytes) + 4 u64-le line offsets (32 bytes) + 4
+  # scanlines * (8 + 24) bytes = 473 bytes.
+  want is-same(exr-bytes.length, 473)
+
+  # First line offset table entry at byte 313 must equal 345
+  # (313 + 32 = 0x0159).
+  want is-same(exr-bytes.get(313), 89)
+  want is-same(exr-bytes.get(314), 1)
+  want is-same(exr-bytes.get(315), 0)
+
+  # Scanline 0 starts at byte 345: y = 0 (4 bytes), data_size =
+  # 24 (4 bytes), then planar B (8 bytes), planar G (8 bytes),
+  # planar R (8 bytes).
+  want is-same(exr-bytes.get(345), 0)
+  want is-same(exr-bytes.get(349), 24)
+
+  # Pixel (0, 0) B = 0.0 -> 0x0000 at bytes 353..354; pixel (1,
+  # 0) B = 0.5 -> 0x3800 at 355..356.
+  want is-same(exr-bytes.get(353), 0)
+  want is-same(exr-bytes.get(354), 0)
+  want is-same(exr-bytes.get(355), 0)
+  want is-same(exr-bytes.get(356), 56)
+
+  # Pixel (0, 0) G = 0.5 -> 0x3800 at bytes 361..362; pixel (1,
+  # 0) G = 1.0 -> 0x3c00 at 363..364.
+  want is-same(exr-bytes.get(361), 0)
+  want is-same(exr-bytes.get(362), 56)
+  want is-same(exr-bytes.get(363), 0)
+  want is-same(exr-bytes.get(364), 60)
+
+  # Pixel (0, 0) R = 1.0 -> 0x3c00 at bytes 369..370; pixel (1,
+  # 0) R = 0.5 -> 0x3800 at 371..372.
+  want is-same(exr-bytes.get(369), 0)
+  want is-same(exr-bytes.get(370), 60)
+  want is-same(exr-bytes.get(371), 0)
+  want is-same(exr-bytes.get(372), 56)
+
+test 'step-unified-world-physics evolves wind, fire, and phases over 0 to 10s'
+  flex previous-ember, -1.0
+  flex previous-creek, -1.0
+  flex previous-wind-x, 0.0
+  flex previous-flicker, 1.0
+  flex step-index, 0
+
+  walk case, is-maximum(step-index, 40)
+    firm time-seconds, multiply(to-decimal(step-index), 0.25)
+
+    firm frame
+      step-unified-world-physics
+        bind time-seconds
+        bind base-wind-speed, 4.2
+        bind base-campfire-intensity, 1.0
+
+    firm horizontal-speed
+      square-root
+        add(multiply(frame.wind-x, frame.wind-x), multiply(frame.wind-z, frame.wind-z))
+
+    want is-minimum(frame.gust-strength, 0.0)
+    want is-maximum(frame.gust-strength, 1.0)
+    want is-minimum(horizontal-speed, 2.5)
+    want is-maximum(horizontal-speed, 6.0)
+    want is-minimum(frame.campfire-flicker, 0.7)
+    want is-maximum(frame.campfire-flicker, 1.35)
+    want is-minimum(frame.campfire-flame-height, 0.45)
+    want is-maximum(frame.campfire-flame-height, 1.65)
+    want is-above(frame.campfire-emission-scale, 0.65)
+    want is-below(frame.campfire-emission-scale, 1.6)
+
+    case is-above(step-index, 0)
+      want is-above(frame.ember-rise-phase, previous-ember)
+      want is-above(frame.creek-ripple-phase, previous-creek)
+      want is-below(absolute(subtract(frame.wind-x, previous-wind-x)), 1.5)
+      want
+        is-below absolute(subtract(frame.campfire-flicker, previous-flicker))
+          0.5
+
+    save previous-ember, frame.ember-rise-phase
+    save previous-creek, frame.creek-ripple-phase
+    save previous-wind-x, frame.wind-x
+    save previous-flicker, frame.campfire-flicker
+    save step-index, add(step-index, 1)
+
+  # Zero campfire intensity cleanly zeroes flame height and
+  # emission scale.
+  firm extinguished
+    step-unified-world-physics
+      bind time-seconds, 3.5
+      bind base-wind-speed, 4.2
+      bind base-campfire-intensity, 0.0
+
+  want is-below(absolute(extinguished.campfire-flame-height), 0.0001)
+  want is-below(absolute(extinguished.campfire-emission-scale), 0.0001)

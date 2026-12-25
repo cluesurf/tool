@@ -1,4 +1,5 @@
 use glam::{Mat4, Vec3};
+use std::sync::Mutex;
 
 use crate::assets::{InstanceRaw, Vertex};
 use crate::camera::InteractiveCamera;
@@ -33,6 +34,7 @@ pub struct Renderer3d {
     scene_water_pipeline: wgpu::RenderPipeline,
     scene_emissive_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
+    static_cascade_sun: Mutex<Option<[f32; 3]>>,
 }
 
 fn build_directional_light_matrix(center: Vec3, sun_dir: Vec3, half_extent: f32) -> Mat4 {
@@ -588,7 +590,7 @@ impl Renderer3d {
                 multisample: wgpu::MultisampleState {
                     count: MSAA_SAMPLE_COUNT,
                     mask: !0,
-                    alpha_to_coverage_enabled: true,
+                    alpha_to_coverage_enabled: MSAA_SAMPLE_COUNT > 1,
                 },
                 multiview_mask: None,
                 cache: None,
@@ -735,6 +737,7 @@ impl Renderer3d {
             scene_water_pipeline,
             scene_emissive_pipeline,
             composite_pipeline,
+            static_cascade_sun: Mutex::new(None),
         }
     }
 
@@ -768,6 +771,7 @@ impl Renderer3d {
 
         let cf = &scene.campfire;
         let cf_pos = scene.campfire_world_pos;
+        let phys = crate::step_world_physics(time_seconds as f64, 1.4, cf.intensity as f64);
         let alpine_fog = Vec3::from(l.fog_color).lerp(ibl.fog_color, 0.18);
         let frame_uniform = FrameUniform {
             view_projection: view_proj.to_cols_array_2d(),
@@ -779,48 +783,15 @@ impl Renderer3d {
             sun_color: [ibl.sun_color.x, ibl.sun_color.y, ibl.sun_color.z, l.ibl_intensity],
             fog_color: [alpine_fog.x, alpine_fog.y, alpine_fog.z, l.fog_density],
             render_params: [l.exposure, 13.0, l.shadow_bias, (PREFILTER_MIP_COUNT - 1) as f32],
-            viewport_size: [
-                targets.width as f32,
-                targets.height as f32,
-                1.0 / (targets.width.max(1) as f32),
-                1.0 / (targets.height.max(1) as f32),
-            ],
+            viewport_size: [targets.render_width as f32, targets.render_height as f32, 1.0 / (targets.render_width.max(1) as f32), 1.0 / (targets.render_height.max(1) as f32)],
             campfire_position: [cf_pos.x, cf_pos.y + 0.34, cf_pos.z, cf.radius],
-            campfire_color: [
-                cf.color[0],
-                cf.color[1],
-                cf.color[2],
-                if cf.enabled { cf.intensity } else { 0.0 },
-            ],
+            campfire_color: [cf.color[0], cf.color[1], cf.color[2], if cf.enabled { phys.campfire_emission_scale as f32 } else { 0.0 }],
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame_uniform));
-
-        queue.write_buffer(
-            &self.cascade_buffers[0],
-            0,
-            bytemuck::bytes_of(&ShadowCascadeUniform {
-                light_view_projection: light_vp_0.to_cols_array_2d(),
-            }),
-        );
-        queue.write_buffer(
-            &self.cascade_buffers[1],
-            0,
-            bytemuck::bytes_of(&ShadowCascadeUniform {
-                light_view_projection: light_vp_1.to_cols_array_2d(),
-            }),
-        );
-
-        let composite_uniform = CompositeUniform {
-            exposure: l.exposure,
-            hud_enabled: if hud_enabled { 1.0 } else { 0.0 },
-            vignette_strength: l.vignette_strength,
-            padding: 0.0,
-        };
-        queue.write_buffer(
-            &self.composite_buffer,
-            0,
-            bytemuck::bytes_of(&composite_uniform),
-        );
+        queue.write_buffer(&self.cascade_buffers[0], 0, bytemuck::bytes_of(&ShadowCascadeUniform { light_view_projection: light_vp_0.to_cols_array_2d() }));
+        queue.write_buffer(&self.cascade_buffers[1], 0, bytemuck::bytes_of(&ShadowCascadeUniform { light_view_projection: light_vp_1.to_cols_array_2d() }));
+        let composite_uniform = CompositeUniform { exposure: l.exposure, hud_enabled: if hud_enabled { 1.0 } else { 0.0 }, vignette_strength: l.vignette_strength, padding: 0.0 };
+        queue.write_buffer(&self.composite_buffer, 0, bytemuck::bytes_of(&composite_uniform));
 
         let frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("r3d.frame_bg"), layout: &self.frame_bgl, entries: &[
@@ -850,37 +821,48 @@ impl Renderer3d {
             ],
         });
 
-        // Pure-Fate frustum, screen-footprint LOD0/1/2, and shadow-cascade culling per batch
+        // Pure-Fate 4-tier frustum + pixel-footprint + horizon culling and static far-cascade caching
         let vp_cols: Vec<f64> = view_proj.to_cols_array().iter().map(|&v| v as f64).collect();
         let c0_cols: Vec<f64> = light_vp_0.to_cols_array().iter().map(|&v| v as f64).collect();
         let c1_cols: Vec<f64> = light_vp_1.to_cols_array().iter().map(|&v| v as f64).collect();
         let tan_hf = (camera.fov_degrees.to_radians() * 0.5).tan() as f64;
-        let vh = targets.height.max(1) as f64;
+        let vh = targets.render_height.max(1) as f64;
         let (cx, cy, cz) = (camera.position.x as f64, camera.position.y as f64, camera.position.z as f64);
-        let mut main_lod_ranges: Vec<[(u32, u32); 3]> = Vec::with_capacity(scene.batches.len());
+        let refresh_c1 = {
+            let mut guard = self.static_cascade_sun.lock().unwrap();
+            let prev = guard.unwrap_or([0.0, 0.0, 0.0]);
+            let need = crate::check_static_cascade_refresh(
+                prev[0] as f64, prev[1] as f64, prev[2] as f64,
+                ibl.sun_direction.x as f64, ibl.sun_direction.y as f64, ibl.sun_direction.z as f64,
+                guard.is_some(),
+            );
+            if need { *guard = Some([ibl.sun_direction.x, ibl.sun_direction.y, ibl.sun_direction.z]); }
+            need
+        };
+        let mut main_lod_ranges: Vec<[(u32, u32); 4]> = Vec::with_capacity(scene.batches.len());
         let mut c0_counts: Vec<u32> = Vec::with_capacity(scene.batches.len());
         let mut c1_counts: Vec<u32> = Vec::with_capacity(scene.batches.len());
         let mut tmp_inst: Vec<InstanceRaw> = Vec::new();
         for batch in &scene.batches {
-            let codes = crate::cull_world_instances(&vp_cols, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, 12.0, 26.0, 2.0);
+            let codes = crate::cull_world_scene_4tier(&vp_cols, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, 8.0, 18.0, 34.0, 125.0, 4.5);
             tmp_inst.clear();
-            let mut ranges = [(0u32, 0u32); 3];
-            for lod in 0..3usize {
+            let mut ranges = [(0u32, 0u32); 4];
+            for lod in 0..4usize {
                 let start = tmp_inst.len() as u32;
-                for (idx, &code) in codes.iter().enumerate() { if code == lod as i64 { tmp_inst.push(batch.instances[idx]); } }
+                for (idx, &code) in codes.borrow().iter().enumerate() { if code == lod as i64 { tmp_inst.push(batch.instances[idx]); } }
                 ranges[lod] = (start, tmp_inst.len() as u32);
             }
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.instance_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
             main_lod_ranges.push(ranges);
 
-            let vis0 = crate::cull_shadow_cascade_instances(&c0_cols, cx, cy, cz, 16.0, 0.30, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
+            let vis0 = crate::cull_shadow_cascade_instances(&c0_cols, cx, cy, cz, 9.0, 0.55, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
             tmp_inst.clear();
             for (idx, &v) in vis0.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c0_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
             c0_counts.push(tmp_inst.len() as u32);
 
-            if scene.asset_cast_far_shadow.get(batch.asset_index).copied().unwrap_or(false) {
-                let vis1 = crate::cull_shadow_cascade_instances(&c1_cols, cx, cy, cz, 48.0, 1.20, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
+            if refresh_c1 && scene.asset_cast_far_shadow.get(batch.asset_index).copied().unwrap_or(false) {
+                let vis1 = crate::cull_shadow_cascade_instances(&c1_cols, 0.0, 2.0, -8.0, 56.0, 1.20, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
                 tmp_inst.clear();
                 for (idx, &v) in vis1.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
                 if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c1_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
@@ -888,8 +870,9 @@ impl Renderer3d {
             } else { c1_counts.push(0); }
         }
 
-        // Pass 1 & 2: Two cascaded shadow map passes (pure-Fate culled + LOD1/LOD2)
+        // Pass 1 & 2: Near dynamic shadow cascade + cached static far shadow cascade (LOD3)
         for cascade_index in 0..2 {
+            if cascade_index == 1 && !refresh_c1 { continue; }
             let mut shadow_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(if cascade_index == 0 { "rdg.shadow_cascade_0" } else { "rdg.shadow_cascade_1" }),
                 color_attachments: &[],
@@ -908,7 +891,7 @@ impl Renderer3d {
                 let asset = &scene.assets[batch.asset_index];
                 let primitive = &asset.primitives[batch.primitive_index];
                 let material = &asset.materials[primitive.material_index];
-                let (idx_off, idx_cnt) = primitive.lod_ranges[2];
+                let (idx_off, idx_cnt) = primitive.lod_ranges[3];
                 if idx_cnt == 0 { continue; }
                 shadow_pass.set_pipeline(if material.is_alpha_masked { &self.shadow_alpha_pipeline } else { &self.shadow_opaque_pipeline });
                 shadow_pass.set_bind_group(1, &material.bind_group, &[]);
@@ -919,84 +902,58 @@ impl Renderer3d {
             }
         }
 
-        // Pass 3: Main 4x MSAA HDR OpenPBR Scene + Sky pass
+        // Pass 3: Main 1x HDR OpenPBR Scene + Sky pass (upscaled + RCAS-sharpened in Pass 4)
         {
             let mut main_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("rdg.hdr_scene_4x_msaa"),
+                label: Some("rdg.hdr_scene_main"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &targets.hdr_msaa_view,
-                    depth_slice: None,
-                    resolve_target: Some(&targets.hdr_resolve_view),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.05,
-                            g: 0.07,
-                            b: 0.09,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Discard,
-                    },
+                    view: &targets.hdr_resolve_view, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.07, b: 0.09, a: 1.0 }), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &targets.depth_msaa_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+                timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
 
             main_pass.set_bind_group(0, &frame_bg, &[]);
-
-            // Ground terrain (opaque displaced pine-needle floor)
             main_pass.set_pipeline(&self.scene_opaque_pipeline);
             main_pass.set_bind_group(1, &scene.terrain_material.bind_group, &[]);
             main_pass.set_vertex_buffer(0, scene.terrain_primitive.vertex_buffer.slice(..));
             main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
-            main_pass.set_index_buffer(
-                scene.terrain_primitive.index_buffer.slice(..),
-                wgpu::IndexFormat::Uint32,
-            );
+            main_pass.set_index_buffer(scene.terrain_primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             main_pass.draw_indexed(0..scene.terrain_primitive.index_count, 0, 0..1);
 
-            // Distant real USGS DEM + aerial ortho mountain massif
-            if let (Some(massif_prim), Some(massif_mat)) =
-                (&scene.massif_primitive, &scene.massif_material)
-            {
+            if let (Some(massif_prim), Some(massif_mat)) = (&scene.massif_primitive, &scene.massif_material) {
                 main_pass.set_bind_group(1, &massif_mat.bind_group, &[]);
                 main_pass.set_vertex_buffer(0, massif_prim.vertex_buffer.slice(..));
                 main_pass.set_vertex_buffer(1, scene.terrain_instance_buffer.slice(..));
-                main_pass.set_index_buffer(
-                    massif_prim.index_buffer.slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
+                main_pass.set_index_buffer(massif_prim.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 main_pass.draw_indexed(0..massif_prim.index_count, 0, 0..1);
             }
 
-            // Opaque scanned assets first (pure-Fate frustum culled + distance LOD0/1/2)
+            // Opaque scanned assets first (pure-Fate 4-tier LOD0/1/2/3)
             for (bi, batch) in scene.batches.iter().enumerate() {
                 let asset = &scene.assets[batch.asset_index];
                 let primitive = &asset.primitives[batch.primitive_index];
                 let material = &asset.materials[primitive.material_index];
                 if material.is_alpha_masked { continue; }
                 let lods = main_lod_ranges[bi];
-                if lods[0].0 == lods[0].1 && lods[1].0 == lods[1].1 && lods[2].0 == lods[2].1 { continue; }
+                if lods.iter().all(|&(s, e)| s == e) { continue; }
                 main_pass.set_bind_group(1, &material.bind_group, &[]);
                 main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
                 main_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
                 main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                for lod in 0..3usize {
+                for lod in 0..4usize {
                     let (s, e) = lods[lod];
                     let (io, ic) = primitive.lod_ranges[lod];
                     if s < e && ic > 0 { main_pass.draw_indexed(io..io + ic, 0, s..e); }
                 }
             }
 
-            // Alpha-to-Coverage foliage (pure-Fate frustum culled + distance LOD0/1/2)
+            // Distance-boosted foliage pass (pure-Fate 4-tier LOD0/1/2/3)
             main_pass.set_pipeline(&self.scene_foliage_pipeline);
             for (bi, batch) in scene.batches.iter().enumerate() {
                 let asset = &scene.assets[batch.asset_index];
@@ -1004,12 +961,12 @@ impl Renderer3d {
                 let material = &asset.materials[primitive.material_index];
                 if !material.is_alpha_masked { continue; }
                 let lods = main_lod_ranges[bi];
-                if lods[0].0 == lods[0].1 && lods[1].0 == lods[1].1 && lods[2].0 == lods[2].1 { continue; }
+                if lods.iter().all(|&(s, e)| s == e) { continue; }
                 main_pass.set_bind_group(1, &material.bind_group, &[]);
                 main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
                 main_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
                 main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                for lod in 0..3usize {
+                for lod in 0..4usize {
                     let (s, e) = lods[lod];
                     let (io, ic) = primitive.lod_ranges[lod];
                     if s < e && ic > 0 { main_pass.draw_indexed(io..io + ic, 0, s..e); }

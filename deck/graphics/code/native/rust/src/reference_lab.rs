@@ -103,13 +103,12 @@ fn convert_fate_lab_scene(src: crate::LabScene) -> PhysicalSceneData {
         ],
     }).collect();
 
+    let sn_rc = crate::smooth_lab_scene_normals(src.clone(), 0.58);
+    let sn = sn_rc.borrow();
     let triangles: Vec<GpuTriangle> = src.triangles.borrow().iter().enumerate().map(|(i, t)| {
-        GpuTriangle::from_vertices(
-            Vec3::new(t.v0_x as f32, t.v0_y as f32, t.v0_z as f32),
-            Vec3::new(t.v1_x as f32, t.v1_y as f32, t.v1_z as f32),
-            Vec3::new(t.v2_x as f32, t.v2_y as f32, t.v2_z as f32),
-            t.material_index as u32, (i + 1) as u32,
-        )
+        let tri = GpuTriangle::from_vertices(Vec3::new(t.v0_x as f32, t.v0_y as f32, t.v0_z as f32), Vec3::new(t.v1_x as f32, t.v1_y as f32, t.v1_z as f32), Vec3::new(t.v2_x as f32, t.v2_y as f32, t.v2_z as f32), t.material_index as u32, (i + 1) as u32);
+        let o = i * 9;
+        if o + 8 < sn.len() { tri.with_normals(Vec3::new(sn[o] as f32, sn[o+1] as f32, sn[o+2] as f32), Vec3::new(sn[o+3] as f32, sn[o+4] as f32, sn[o+5] as f32), Vec3::new(sn[o+6] as f32, sn[o+7] as f32, sn[o+8] as f32)) } else { tri }
     }).collect();
 
     let mut objects = Vec::new();
@@ -165,29 +164,28 @@ fn convert_fate_lab_scene(src: crate::LabScene) -> PhysicalSceneData {
     scene
 }
 
-pub fn build_cornell_box_scene() -> PhysicalSceneData {
-    convert_fate_lab_scene(crate::build_lab_scene_by_name("cornell-box"))
-}
+pub fn build_cornell_box_scene() -> PhysicalSceneData { convert_fate_lab_scene(crate::build_lab_scene_by_name("cornell-box")) }
+
+pub const EXTENDED_LAB_SCENES: [&str; 8] = [
+    "biome-savanna", "biome-cathedral", "biome-coastal", "biome-canyon",
+    "hero-forest-floor-1m", "hero-forest-floor-macro", "hero-ponderosa-tree", "hero-volcanic-boulder",
+];
 
 pub fn build_preset_scene(name: &str) -> Result<PhysicalSceneData> {
     let canonical = match name {
-        "furnace" => "white-furnace",
-        "cornell" => "cornell-box",
-        "leaf" => "backlit-leaf",
-        "pine" | "pine-needles-leaf" => "pine-needles",
-        "campfire-wet-granite" => "campfire",
-        other => other,
+        "furnace" => "white-furnace", "cornell" => "cornell-box", "leaf" => "backlit-leaf",
+        "pine" | "pine-needles-leaf" => "pine-needles", "campfire-wet-granite" => "campfire", other => other,
     };
-    if !ALL_REFERENCE_LAB_SCENES.contains(&canonical) {
-        anyhow::bail!("Unknown preset scene '{name}'. Expected one of: {}", ALL_REFERENCE_LAB_SCENES.join(", "));
+    if !ALL_REFERENCE_LAB_SCENES.contains(&canonical) && !EXTENDED_LAB_SCENES.contains(&canonical) {
+        anyhow::bail!("Unknown preset scene '{name}'");
     }
     Ok(convert_fate_lab_scene(crate::build_lab_scene_by_name(canonical)))
 }
 
 pub fn recommended_max_bounces(name: &str) -> u32 {
     match name {
-        "white-furnace" | "cornell-box" | "glass-caustics" | "creek" | "microscopic-zoom" => 12,
-        "candle" | "snow-field" | "human-skin" => 10,
+        "white-furnace" | "cornell-box" | "glass-caustics" | "creek" | "microscopic-zoom" | "biome-cathedral" | "biome-canyon" => 12,
+        "candle" | "snow-field" | "human-skin" | "biome-coastal" => 10,
         _ => 8,
     }
 }

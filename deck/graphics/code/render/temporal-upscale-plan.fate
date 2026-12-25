@@ -1,0 +1,263 @@
+# Pure-Fate temporal super-resolution projection jitter,
+# internal render dimension selection, and static far shadow
+# cascade refresh gating for 60 FPS real-time rendering in
+# `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Sub-pixel 2D projection jitter offset in `[-0.5, 0.5]` pixels.
+form jitter-offset-2d
+  link offset-x, like float
+  link offset-y, like float
+
+# Internal render target dimensions rounded to multiples of 8
+# pixels.
+form render-dimensions
+  link internal-width, like number
+  link internal-height, like number
+
+task maximum-plan-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-plan-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task clamp-plan-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task halton-radical-inverse, mark private
+  take sample-index, like number
+  take radix, like number
+  like float
+
+  firm safe-radix, maximum-plan-number(radix, 2)
+  firm inverse-radix, divide(1.0, to-decimal(safe-radix))
+
+  flex remaining, maximum-plan-number(sample-index, 0)
+  flex weight, inverse-radix
+  flex accumulator, 0.0
+  flex step, 0
+
+  walk case, and(is-above(remaining, 0), is-below(step, 32))
+    firm digit, modulo(remaining, safe-radix)
+    save accumulator, add(accumulator, multiply(to-decimal(digit), weight))
+    save remaining, divide(remaining, safe-radix)
+    save weight, multiply(weight, inverse-radix)
+    save step, add(step, 1)
+
+  back accumulator
+
+# Compute a 16-phase Halton base-2 / base-3 sub-pixel jitter
+# offset in `[-0.5, 0.5]` pixels for temporal super-resolution
+# projection jittering.
+task halton-jitter-2d
+  take frame-index, like number
+  take jitter-scale, like float
+  like jitter-offset-2d
+
+  flex wrapped-phase, modulo(frame-index, 16)
+
+  case is-below(wrapped-phase, 0)
+    save wrapped-phase, add(wrapped-phase, 16)
+
+  firm sample-index, add(wrapped-phase, 1)
+
+  firm safe-scale
+    clamp-plan-float
+      bind value, jitter-scale
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm halton-x, halton-radical-inverse(sample-index, 2)
+  firm halton-y, halton-radical-inverse(sample-index, 3)
+
+  back
+    make jitter-offset-2d
+      bind offset-x, multiply(subtract(halton-x, 0.5), safe-scale)
+      bind offset-y, multiply(subtract(halton-y, 0.5), safe-scale)
+
+# Apply a sub-pixel jitter offset to a 16-float column-major
+# projection matrix by shifting column 2 entries `[8]` and `[9]`
+# by `(2 * jitter-x / width)` and `(-2 * jitter-y / height)`.
+task apply-projection-jitter
+  take projection-columns, like list float
+  take jitter-x, like float
+  take jitter-y, like float
+  take render-width, like number
+  take render-height, like number
+  like list float
+
+  flex jittered, like list float
+    make list
+
+  firm total-entries, projection-columns.length
+  firm safe-width, to-decimal(maximum-plan-number(render-width, 1))
+  firm safe-height, to-decimal(maximum-plan-number(render-height, 1))
+  firm shift-x, divide(multiply(2.0, jitter-x), safe-width)
+
+  firm shift-y
+    subtract(0.0, divide(multiply(2.0, jitter-y), safe-height))
+
+  flex entry-index, 0
+
+  walk case, is-below(entry-index, total-entries)
+    firm base-value, projection-columns.get(entry-index)
+
+    fork
+      case
+        and
+          is-minimum(total-entries, 16)
+          is-same(entry-index, 8)
+
+        jittered.push(add(base-value, shift-x))
+      case
+        and
+          is-minimum(total-entries, 16)
+          is-same(entry-index, 9)
+
+        jittered.push(add(base-value, shift-y))
+      miss
+        jittered.push(base-value)
+
+    save entry-index, add(entry-index, 1)
+
+  back jittered
+
+task snap-dimension-multiple-8, mark private
+  take target-pixels, like float
+  take minimum-pixels, like number
+  take maximum-pixels, like number
+  like number
+
+  firm rounded-blocks
+    to-number(round-down(divide(add(target-pixels, 4.0), 8.0)))
+
+  flex snapped, multiply(rounded-blocks, 8)
+  firm ceiling-blocks, multiply(divide(maximum-pixels, 8), 8)
+  firm effective-maximum, maximum-plan-number(ceiling-blocks, 1)
+  flex lower-bound, minimum-pixels
+  firm lower-remainder, modulo(lower-bound, 8)
+
+  case
+    and
+      is-above(lower-remainder, 0)
+      is-minimum(maximum-pixels, add(lower-bound, subtract(8, lower-remainder)))
+
+    save lower-bound, add(lower-bound, subtract(8, lower-remainder))
+
+  case is-above(lower-bound, maximum-pixels)
+    save lower-bound, maximum-pixels
+
+  case is-below(snapped, lower-bound)
+    save snapped, lower-bound
+
+  case is-above(snapped, effective-maximum)
+    save snapped, effective-maximum
+
+  case is-above(snapped, maximum-pixels)
+    save snapped, maximum-pixels
+
+  back maximum-plan-number(snapped, 1)
+
+# Select internal render target dimensions scaled by
+# `resolution-scale`, rounded to multiples of 8 pixels and
+# clamped into `[320x180, display]`.
+task select-internal-render-dimensions
+  take display-width, like number
+  take display-height, like number
+  take resolution-scale, like float
+  like render-dimensions
+
+  firm safe-display-width, maximum-plan-number(display-width, 1)
+  firm safe-display-height, maximum-plan-number(display-height, 1)
+
+  firm safe-scale
+    clamp-plan-float
+      bind value, resolution-scale
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm scaled-width, multiply(to-decimal(safe-display-width), safe-scale)
+
+  firm scaled-height
+    multiply(to-decimal(safe-display-height), safe-scale)
+
+  firm internal-width
+    snap-dimension-multiple-8
+      bind target-pixels, scaled-width
+      bind minimum-pixels, 320
+      bind maximum-pixels, safe-display-width
+
+  firm internal-height
+    snap-dimension-multiple-8
+      bind target-pixels, scaled-height
+      bind minimum-pixels, 180
+      bind maximum-pixels, safe-display-height
+
+  back
+    make render-dimensions
+      bind internal-width
+      bind internal-height
+
+# Decide whether the static far shadow cascade must be
+# re-rendered. Returns `false` once baked when sun direction
+# drifted by less than `0.0005`.
+task should-refresh-static-cascade
+  take previous-sun-x, like float
+  take previous-sun-y, like float
+  take previous-sun-z, like float
+  take current-sun-x, like float
+  take current-sun-y, like float
+  take current-sun-z, like float
+  take initialized, like boolean
+  like boolean
+
+  case not(initialized)
+    back true
+
+  firm delta-x, subtract(current-sun-x, previous-sun-x)
+  firm delta-y, subtract(current-sun-y, previous-sun-y)
+  firm delta-z, subtract(current-sun-z, previous-sun-z)
+
+  firm drift-squared
+    add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+      multiply(delta-z, delta-z)
+
+  firm drift, square-root(drift-squared)
+
+  case is-below(drift, 0.0005)
+    back false
+
+  back true

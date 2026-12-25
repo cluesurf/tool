@@ -1,0 +1,526 @@
+# Pure-Fate temporal-spatial HDR cinema sequence denoiser for
+# `@tool/graphics`. Applies 3x3 YCoCg neighborhood variance
+# clamping against previous-frame history, rejects disoccluded
+# pixels, bright campfire sparks (`luma > 3.5`), and pinpoint
+# stars so highlights never ghost or smear, blends smoothly with
+# `blend-alpha`, and finishes with a gentle 3x3 edge-preserving
+# bilateral pass.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find exponent
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task clamp-index, mark private
+  take value, like number
+  take upper-inclusive, like number
+  like number
+
+  case is-below(value, 0)
+    back 0
+  case is-above(value, upper-inclusive)
+    back upper-inclusive
+
+  back value
+
+task luminance-rec709, mark private
+  take red, like float
+  take green, like float
+  take blue, like float
+  like float
+
+  back
+    add add(multiply(0.2126, red), multiply(0.7152, green))
+      multiply(0.0722, blue)
+
+task bilateral-spatial-weight, mark private
+  take tap-index, like number
+  like float
+
+  case is-same(tap-index, 1)
+    back 0.5
+
+  back 0.25
+
+task channel-sigma, mark private
+  take squared-sum, like float
+  take mean-value, like float
+  like float
+
+  firm variance
+    subtract(divide(squared-sum, 9.0), multiply(mean-value, mean-value))
+
+  back square-root(maximum-float(variance, 0.0))
+
+task blend-channel, mark private
+  take history-weight, like float
+  take history-value, like float
+  take current-weight, like float
+  take current-value, like float
+  like float
+
+  back
+    add multiply(history-weight, history-value)
+      multiply(current-weight, current-value)
+
+# Denoise one frame in a linear HDR cinema sequence
+# (`[r0, g0, b0, ...]`). Uses 3x3 YCoCg variance clamping on
+# `previous-rgb` against `current-rgb`, rejects bright
+# fire/spark/star outliers and disocclusions, blends with
+# `blend-alpha` (typically `0.22` to `0.35`), and applies a
+# gentle 3x3 edge-preserving spatial bilateral polish.
+task denoise-cinema-sequence-frame
+  take previous-rgb, like list float
+  take current-rgb, like list float
+  take width, like number
+  take height, like number
+  take blend-alpha, like float
+  take variance-clamp, like float
+  like list float
+
+  flex temporal-rgb, like list float
+    make list
+
+  firm total-floats, multiply(multiply(width, height), 3)
+
+  case
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-below(current-rgb.length, total-floats)
+
+    flex copy-index, 0
+
+    walk case, is-below(copy-index, current-rgb.length)
+      temporal-rgb.push(current-rgb.get(copy-index))
+
+      save copy-index, add(copy-index, 1)
+
+    back temporal-rgb
+
+  firm safe-alpha
+    clamp-float
+      bind value, blend-alpha
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  flex raw-gamma, variance-clamp
+
+  case is-maximum(raw-gamma, 0.0)
+    save raw-gamma, 1.25
+
+  firm safe-gamma
+    clamp-float
+      bind value, raw-gamma
+      bind minimum-value, 0.25
+      bind maximum-value, 4.0
+
+  firm has-previous, is-minimum(previous-rgb.length, total-floats)
+  firm maximum-x, subtract(width, 1)
+  firm maximum-y, subtract(height, 1)
+
+  # Pass 1: 3x3 YCoCg variance clamping +
+  # spark/star/disocclusion rejection.
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm center-offset, multiply(add(multiply(pixel-y, width), pixel-x), 3)
+      firm current-red, current-rgb.get(center-offset)
+      firm current-green, current-rgb.get(add(center-offset, 1))
+      firm current-blue, current-rgb.get(add(center-offset, 2))
+
+      fork
+        case has-previous
+          firm current-luminance
+            luminance-rec709
+              bind red, current-red
+              bind green, current-green
+              bind blue, current-blue
+
+          firm previous-red, previous-rgb.get(center-offset)
+          firm previous-green, previous-rgb.get(add(center-offset, 1))
+          firm previous-blue, previous-rgb.get(add(center-offset, 2))
+
+          firm previous-luminance
+            luminance-rec709
+              bind red, previous-red
+              bind green, previous-green
+              bind blue, previous-blue
+
+          flex sum-y, 0.0
+          flex sum-co, 0.0
+          flex sum-cg, 0.0
+          flex sum-squared-y, 0.0
+          flex sum-squared-co, 0.0
+          flex sum-squared-cg, 0.0
+          flex ring-luminance-sum, 0.0
+          flex neighbor-minimum-luminance, current-luminance
+          flex neighbor-maximum-luminance, current-luminance
+          flex kernel-y, 0
+
+          walk case, is-below(kernel-y, 3)
+            firm sample-y
+              clamp-index(subtract(add(pixel-y, kernel-y), 1), maximum-y)
+
+            firm sample-row, multiply(sample-y, width)
+            flex kernel-x, 0
+
+            walk case, is-below(kernel-x, 3)
+              firm sample-x
+                clamp-index(subtract(add(pixel-x, kernel-x), 1), maximum-x)
+
+              firm sample-offset, multiply(add(sample-row, sample-x), 3)
+              firm sample-red, current-rgb.get(sample-offset)
+              firm sample-green, current-rgb.get(add(sample-offset, 1))
+              firm sample-blue, current-rgb.get(add(sample-offset, 2))
+
+              # Reversible linear HDR YCoCg transform.
+              firm sample-y-channel
+                add add(multiply(0.25, sample-red), multiply(0.5, sample-green))
+                  multiply(0.25, sample-blue)
+
+              firm sample-co-channel
+                subtract(multiply(0.5, sample-red), multiply(0.5, sample-blue))
+
+              firm sample-cg-channel
+                subtract multiply(0.5, sample-green)
+                  add(multiply(0.25, sample-red), multiply(0.25, sample-blue))
+
+              save sum-y, add(sum-y, sample-y-channel)
+              save sum-co, add(sum-co, sample-co-channel)
+              save sum-cg, add(sum-cg, sample-cg-channel)
+
+              save sum-squared-y
+                add(sum-squared-y, multiply(sample-y-channel, sample-y-channel))
+
+              save sum-squared-co
+                add(sum-squared-co, multiply(sample-co-channel, sample-co-channel))
+
+              save sum-squared-cg
+                add(sum-squared-cg, multiply(sample-cg-channel, sample-cg-channel))
+
+              firm sample-luminance
+                luminance-rec709
+                  bind red, sample-red
+                  bind green, sample-green
+                  bind blue, sample-blue
+
+              save neighbor-minimum-luminance
+                minimum-float(neighbor-minimum-luminance, sample-luminance)
+
+              save neighbor-maximum-luminance
+                maximum-float(neighbor-maximum-luminance, sample-luminance)
+
+              case not(and(is-same(kernel-x, 1), is-same(kernel-y, 1)))
+                save ring-luminance-sum, add(ring-luminance-sum, sample-luminance)
+
+              save kernel-x, add(kernel-x, 1)
+
+            save kernel-y, add(kernel-y, 1)
+
+          firm ring-average-luminance, divide(ring-luminance-sum, 8.0)
+
+          firm neighborhood-contrast
+            subtract(neighbor-maximum-luminance, neighbor-minimum-luminance)
+
+          firm luminance-difference
+            absolute(subtract(previous-luminance, current-luminance))
+
+          firm disocclusion-limit
+            add(multiply(maximum-float(current-luminance, 0.08), 0.55), 0.09)
+
+          firm star-threshold, add(multiply(ring-average-luminance, 2.5), 0.04)
+
+          firm contrast-threshold
+            add(multiply(ring-average-luminance, 3.0), 1.25)
+
+          firm is-bright-spark, is-above(current-luminance, 3.5)
+          firm is-previous-spark, is-above(previous-luminance, 3.5)
+
+          firm is-pinpoint-star
+            or
+              and
+                is-above(current-luminance, 0.12)
+                is-above(current-luminance, star-threshold)
+              and
+                is-above(previous-luminance, 0.12)
+                is-above(previous-luminance, star-threshold)
+
+          firm is-steep-outlier
+            and
+              is-above(neighborhood-contrast, contrast-threshold)
+              is-above(luminance-difference, 0.18)
+
+          firm is-disoccluded, is-above(luminance-difference, disocclusion-limit)
+
+          fork
+            case
+              or
+                is-bright-spark
+                is-previous-spark
+                is-pinpoint-star
+                is-steep-outlier
+                is-disoccluded
+
+              temporal-rgb.push(current-red)
+              temporal-rgb.push(current-green)
+              temporal-rgb.push(current-blue)
+            miss
+              firm mean-y, divide(sum-y, 9.0)
+              firm mean-co, divide(sum-co, 9.0)
+              firm mean-cg, divide(sum-cg, 9.0)
+              firm sigma-y, channel-sigma(sum-squared-y, mean-y)
+              firm sigma-co, channel-sigma(sum-squared-co, mean-co)
+              firm sigma-cg, channel-sigma(sum-squared-cg, mean-cg)
+
+              firm previous-y-channel
+                add add(multiply(0.25, previous-red), multiply(0.5, previous-green))
+                  multiply(0.25, previous-blue)
+
+              firm previous-co-channel
+                subtract(multiply(0.5, previous-red), multiply(0.5, previous-blue))
+
+              firm previous-cg-channel
+                subtract multiply(0.5, previous-green)
+                  add(multiply(0.25, previous-red), multiply(0.25, previous-blue))
+
+              firm clamped-y
+                clamp-float
+                  bind value, previous-y-channel
+                  bind minimum-value, subtract(mean-y, multiply(safe-gamma, sigma-y))
+                  bind maximum-value, add(mean-y, multiply(safe-gamma, sigma-y))
+
+              firm clamped-co
+                clamp-float
+                  bind value, previous-co-channel
+                  bind minimum-value, subtract(mean-co, multiply(safe-gamma, sigma-co))
+                  bind maximum-value, add(mean-co, multiply(safe-gamma, sigma-co))
+
+              firm clamped-cg
+                clamp-float
+                  bind value, previous-cg-channel
+                  bind minimum-value, subtract(mean-cg, multiply(safe-gamma, sigma-cg))
+                  bind maximum-value, add(mean-cg, multiply(safe-gamma, sigma-cg))
+
+              # Exact inverse YCoCg back to linear HDR RGB.
+              firm base-rb, subtract(clamped-y, clamped-cg)
+              firm history-red, maximum-float(add(base-rb, clamped-co), 0.0)
+              firm history-green, maximum-float(add(clamped-y, clamped-cg), 0.0)
+              firm history-blue, maximum-float(subtract(base-rb, clamped-co), 0.0)
+
+              # Raise current weight smoothly on steep
+              # fire/silhouette boundaries.
+              flex effective-alpha, safe-alpha
+              firm steep-threshold, add(multiply(mean-y, 0.35), 0.08)
+
+              case is-above(sigma-y, steep-threshold)
+                save effective-alpha, minimum-float(add(safe-alpha, 0.3), 1.0)
+
+              firm history-weight, subtract(1.0, effective-alpha)
+
+              temporal-rgb.push
+                blend-channel
+                  bind history-weight
+                  bind history-value, history-red
+                  bind current-weight, effective-alpha
+                  bind current-value, current-red
+
+              temporal-rgb.push
+                blend-channel
+                  bind history-weight
+                  bind history-value, history-green
+                  bind current-weight, effective-alpha
+                  bind current-value, current-green
+
+              temporal-rgb.push
+                blend-channel
+                  bind history-weight
+                  bind history-value, history-blue
+                  bind current-weight, effective-alpha
+                  bind current-value, current-blue
+        miss
+          temporal-rgb.push(current-red)
+          temporal-rgb.push(current-green)
+          temporal-rgb.push(current-blue)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  # Pass 2: Gentle 3x3 edge-preserving spatial bilateral polish.
+  case or(is-below(width, 3), is-below(height, 3))
+    back temporal-rgb
+
+  flex output, like list float
+    make list
+
+  firm row-stride, multiply(width, 3)
+  firm inner-end-x, subtract(width, 1)
+  firm inner-end-y, subtract(height, 1)
+  flex polish-y, 0
+
+  walk case, is-below(polish-y, height)
+    flex polish-x, 0
+
+    walk case, is-below(polish-x, width)
+      firm center-offset
+        multiply(add(multiply(polish-y, width), polish-x), 3)
+
+      firm center-red, temporal-rgb.get(center-offset)
+      firm center-green, temporal-rgb.get(add(center-offset, 1))
+      firm center-blue, temporal-rgb.get(add(center-offset, 2))
+
+      firm is-border
+        or
+          is-same(polish-y, 0)
+          is-minimum(polish-y, inner-end-y)
+          is-same(polish-x, 0)
+          is-minimum(polish-x, inner-end-x)
+
+      fork
+        case is-border
+          output.push(center-red)
+          output.push(center-green)
+          output.push(center-blue)
+        miss
+          firm center-luminance
+            luminance-rec709
+              bind red, center-red
+              bind green, center-green
+              bind blue, center-blue
+
+          firm left-offset, subtract(center-offset, 3)
+          firm right-offset, add(center-offset, 3)
+          firm up-offset, subtract(center-offset, row-stride)
+          firm down-offset, add(center-offset, row-stride)
+
+          firm neighbor-average
+            multiply
+              add
+                add
+                  luminance-rec709
+                    bind red, temporal-rgb.get(left-offset)
+                    bind green, temporal-rgb.get(add(left-offset, 1))
+                    bind blue, temporal-rgb.get(add(left-offset, 2))
+                  luminance-rec709
+                    bind red, temporal-rgb.get(right-offset)
+                    bind green, temporal-rgb.get(add(right-offset, 1))
+                    bind blue, temporal-rgb.get(add(right-offset, 2))
+                add
+                  luminance-rec709
+                    bind red, temporal-rgb.get(up-offset)
+                    bind green, temporal-rgb.get(add(up-offset, 1))
+                    bind blue, temporal-rgb.get(add(up-offset, 2))
+                  luminance-rec709
+                    bind red, temporal-rgb.get(down-offset)
+                    bind green, temporal-rgb.get(add(down-offset, 1))
+                    bind blue, temporal-rgb.get(add(down-offset, 2))
+              0.25
+
+          firm is-protected-highlight
+            or
+              is-above(center-luminance, 1.85)
+              is-below(center-luminance, 0.0005)
+              is-above(center-luminance, add(multiply(neighbor-average, 2.5), 0.04))
+
+          fork
+            case is-protected-highlight
+              output.push(center-red)
+              output.push(center-green)
+              output.push(center-blue)
+            miss
+              firm range-sigma
+                maximum-float(add(multiply(0.18, center-luminance), 0.016), 0.01)
+
+              firm inverse-two-sigma-squared
+                divide(0.5, multiply(range-sigma, range-sigma))
+
+              flex sum-red, 0.0
+              flex sum-green, 0.0
+              flex sum-blue, 0.0
+              flex weight-sum, 0.0
+              flex tap-y, 0
+
+              walk case, is-below(tap-y, 3)
+                firm sample-y, subtract(add(polish-y, tap-y), 1)
+                firm sample-row, multiply(sample-y, width)
+                firm weight-y, bilateral-spatial-weight(tap-y)
+                flex tap-x, 0
+
+                walk case, is-below(tap-x, 3)
+                  firm sample-x, subtract(add(polish-x, tap-x), 1)
+                  firm sample-offset, multiply(add(sample-row, sample-x), 3)
+                  firm sample-red, temporal-rgb.get(sample-offset)
+                  firm sample-green, temporal-rgb.get(add(sample-offset, 1))
+                  firm sample-blue, temporal-rgb.get(add(sample-offset, 2))
+                  firm delta-red, subtract(sample-red, center-red)
+                  firm delta-green, subtract(sample-green, center-green)
+                  firm delta-blue, subtract(sample-blue, center-blue)
+                  firm delta-red-squared, multiply(delta-red, delta-red)
+                  firm delta-green-squared, multiply(delta-green, delta-green)
+                  firm delta-blue-squared, multiply(delta-blue, delta-blue)
+
+                  firm distance-squared
+                    add(add(delta-red-squared, delta-green-squared), delta-blue-squared)
+
+                  firm spatial-weight
+                    multiply(weight-y, bilateral-spatial-weight(tap-x))
+
+                  firm range-exponent
+                    multiply(subtract(0.0, distance-squared), inverse-two-sigma-squared)
+
+                  firm range-weight, exponent(range-exponent)
+                  firm total-weight, multiply(spatial-weight, range-weight)
+                  save sum-red, add(sum-red, multiply(sample-red, total-weight))
+                  save sum-green, add(sum-green, multiply(sample-green, total-weight))
+                  save sum-blue, add(sum-blue, multiply(sample-blue, total-weight))
+                  save weight-sum, add(weight-sum, total-weight)
+                  save tap-x, add(tap-x, 1)
+
+                save tap-y, add(tap-y, 1)
+
+              fork
+                case is-above(weight-sum, 0.00001)
+                  output.push(divide(sum-red, weight-sum))
+                  output.push(divide(sum-green, weight-sum))
+                  output.push(divide(sum-blue, weight-sum))
+                miss
+                  output.push(center-red)
+                  output.push(center-green)
+                  output.push(center-blue)
+
+      save polish-x, add(polish-x, 1)
+
+    save polish-y, add(polish-y, 1)
+
+  back output

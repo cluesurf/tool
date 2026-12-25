@@ -70,64 +70,22 @@ const _: () = assert!(std::mem::size_of::<PathTracerUniforms>() == 240);
 
 impl GpuMaterial {
     pub fn matte(r: f32, g: f32, b: f32) -> Self {
-        Self {
-            base_color_roughness: [r, g, b, 1.0],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.5, 0.0, 0.0, 0.0],
-            environment_state: [0.0, 0.35, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        }
+        Self { base_color_roughness: [r, g, b, 1.0], emission_metallic: [0.0; 4], optics: [1.5, 0.0, 0.0, 0.0], environment_state: [0.0, 0.35, 0.0, 0.0], flags_and_extra: [0.0, 1.0, 0.0, 0.0] }
     }
-
     pub fn ideal_lambertian(r: f32, g: f32, b: f32) -> Self {
-        Self {
-            base_color_roughness: [r, g, b, 1.0],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.0, 0.0, 0.0, 0.0],
-            environment_state: [0.0, 0.0, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        }
+        Self { base_color_roughness: [r, g, b, 1.0], emission_metallic: [0.0; 4], optics: [1.0, 0.0, 0.0, 0.0], environment_state: [0.0; 4], flags_and_extra: [0.0, 1.0, 0.0, 0.0] }
     }
-
     pub fn metal(r: f32, g: f32, b: f32, roughness: f32) -> Self {
-        Self {
-            base_color_roughness: [r, g, b, roughness.clamp(0.02, 1.0)],
-            emission_metallic: [0.0, 0.0, 0.0, 1.0],
-            optics: [1.5, 0.0, 0.0, 0.0],
-            environment_state: [0.0, 0.0, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        }
+        Self { base_color_roughness: [r, g, b, roughness.clamp(0.02, 1.0)], emission_metallic: [0.0, 0.0, 0.0, 1.0], optics: [1.5, 0.0, 0.0, 0.0], environment_state: [0.0; 4], flags_and_extra: [0.0, 1.0, 0.0, 0.0] }
     }
-
     pub fn glass(r: f32, g: f32, b: f32, ior: f32, roughness: f32) -> Self {
         Self::glass_dispersive(r, g, b, ior, roughness, 0.0)
     }
-
-    pub fn glass_dispersive(
-        r: f32,
-        g: f32,
-        b: f32,
-        ior: f32,
-        roughness: f32,
-        dispersion_abbe: f32,
-    ) -> Self {
-        Self {
-            base_color_roughness: [r, g, b, roughness.clamp(0.01, 1.0)],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [ior.max(1.01), 1.0, 0.0, 0.0],
-            environment_state: [0.0, 0.0, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, dispersion_abbe.max(0.0)],
-        }
+    pub fn glass_dispersive(r: f32, g: f32, b: f32, ior: f32, roughness: f32, dispersion_abbe: f32) -> Self {
+        Self { base_color_roughness: [r, g, b, roughness.clamp(0.01, 1.0)], emission_metallic: [0.0; 4], optics: [ior.max(1.01), 1.0, 0.0, 0.0], environment_state: [0.0; 4], flags_and_extra: [0.0, 1.0, 0.0, dispersion_abbe.max(0.0)] }
     }
-
     pub fn emissive(r: f32, g: f32, b: f32) -> Self {
-        Self {
-            base_color_roughness: [0.0, 0.0, 0.0, 1.0],
-            emission_metallic: [r, g, b, 0.0],
-            optics: [1.5, 0.0, 0.0, 0.0],
-            environment_state: [0.0, 0.0, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        }
+        Self { base_color_roughness: [0.0, 0.0, 0.0, 1.0], emission_metallic: [r, g, b, 0.0], optics: [1.5, 0.0, 0.0, 0.0], environment_state: [0.0; 4], flags_and_extra: [0.0, 1.0, 0.0, 0.0] }
     }
 }
 
@@ -1946,31 +1904,25 @@ pub fn run_world_pathtrace_suite(
     let (massif_blas, _mo_tex, mo_view, _mn_tex, mn_view) = if manifest.massif.enabled {
         let mf = &manifest.massif; let bytes = std::fs::read(resolve_asset_path(&mf.dem_path)?)?;
         let w = u32::from_le_bytes(bytes[0..4].try_into()?) as usize; let h = u32::from_le_bytes(bytes[4..8].try_into()?) as usize;
-        let grid: Vec<f32> = (0..w * h).map(|i| f32::from_le_bytes(bytes[16 + i * 4..20 + i * 4].try_into().unwrap())).collect();
-        let step = if w >= 512 { 2usize } else { 1usize }; let (mw, mh) = ((w - 1) / step + 1, (h - 1) / step + 1);
-        let h_at = |gx: usize, gz: usize| -> f32 {
-            let edge = ((gx as f32 / (w - 1) as f32 - 0.5) * 2.0).abs().max(((gz as f32 / (h - 1) as f32 - 0.5) * 2.0).abs());
-            let t = ((edge - 0.84) / 0.16).clamp(0.0, 1.0);
-            mf.base_y + grid[gz * w + gx] * mf.peak_relief * (1.0 - t * t * (3.0 - 2.0 * t))
-        };
-        let (cx_s, cz_s) = (mf.span_x / (w - 1) as f32, mf.span_z / (h - 1) as f32);
-        let (mut pg, mut ng, mut ug) = (Vec::with_capacity(mw * mh), Vec::with_capacity(mw * mh), Vec::with_capacity(mw * mh));
-        for mz in 0..mh {
-            let gz = (mz * step).min(h - 1);
-            for mx in 0..mw {
-                let gx = (mx * step).min(w - 1);
-                let (u, v) = (gx as f32 / (w - 1) as f32, gz as f32 / (h - 1) as f32);
-                let (xm, xp, zm, zp) = (gx.saturating_sub(1), (gx + 1).min(w - 1), gz.saturating_sub(1), (gz + 1).min(h - 1));
-                let dhdx = (h_at(xp, gz) - h_at(xm, gz)) / ((xp - xm).max(1) as f32 * cx_s);
-                let dhdz = (h_at(gx, zp) - h_at(gx, zm)) / ((zp - zm).max(1) as f32 * cz_s);
-                pg.push(Vec3::new(mf.center_x + (u - 0.5) * mf.span_x, h_at(gx, gz), mf.center_z + (v - 0.5) * mf.span_z));
-                ng.push(Vec3::new(-dhdx, 1.0, -dhdz).normalize()); ug.push(Vec2::new(u, v));
-            }
-        }
+        let grid: Vec<f64> = (0..w * h).map(|i| f32::from_le_bytes(bytes[16 + i * 4..20 + i * 4].try_into().unwrap()) as f64).collect();
+        let step = if w >= 512 { 2i64 } else { 1i64 };
+        let massif = crate::build_shasta_massif_mesh(&grid, w as i64, h as i64, step, mf.center_x as f64, mf.center_z as f64, mf.span_x as f64, mf.span_z as f64, mf.base_y as f64, mf.peak_relief as f64);
+        let (pr, nr, ur, ir) = (&massif.positions, &massif.normals, &massif.uvs, &massif.indices);
         let mmat = materials.len() as u32;
         materials.push(GpuWorldMaterial { base_color_alpha: [1.0, 1.0, 1.0, 0.0], pbr_params: [0.0, 0.90, 0.95, 0.0], emissive_uv: [0.0, 0.0, 0.0, 1.0], tex_layers: [0, 0, 0, WPT_SURF_MASSIF as i32] });
-        let mut items = Vec::with_capacity((mw - 1) * (mh - 1) * 2);
-        wpt_push_grid_tris(mw - 1, mh - 1, &pg, &ng, &ug, mmat, 1e-2, &mut triangles, &mut items);
+        let mut items = Vec::with_capacity(ir.len() / 3);
+        for tri in ir.chunks_exact(3) {
+            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let (v0, v1, v2) = (Vec3::new(pr[a*3] as f32, pr[a*3+1] as f32, pr[a*3+2] as f32), Vec3::new(pr[b*3] as f32, pr[b*3+1] as f32, pr[b*3+2] as f32), Vec3::new(pr[c*3] as f32, pr[c*3+1] as f32, pr[c*3+2] as f32));
+            let tid = triangles.len() as u32;
+            triangles.push(GpuWorldTriangle {
+                v0_u0: [v0.x, v0.y, v0.z, ur[a*2] as f32], v1_v0: [v1.x, v1.y, v1.z, ur[a*2+1] as f32], v2_u1: [v2.x, v2.y, v2.z, ur[b*2] as f32],
+                n0_v1: [nr[a*3] as f32, nr[a*3+1] as f32, nr[a*3+2] as f32, ur[b*2+1] as f32], n1_u2: [nr[b*3] as f32, nr[b*3+1] as f32, nr[b*3+2] as f32, ur[c*2] as f32], n2_v2: [nr[c*3] as f32, nr[c*3+1] as f32, nr[c*3+2] as f32, ur[c*2+1] as f32],
+                tri_info: [mmat, 0, 0, 0],
+            });
+            let mut bb = Aabb::empty(); bb.grow_point(v0); bb.grow_point(v1); bb.grow_point(v2); bb.pad_epsilon(1e-2);
+            items.push((tid, bb));
+        }
         let blas = wpt_build_bvh_fate(&items, &mut bvh_nodes, &mut prim_indices);
         let (ot, ov) = if !mf.ortho_path.is_empty() { let i = image::open(resolve_asset_path(&mf.ortho_path)?)?.to_rgba8(); wpt_upload_tex_2d(device, queue, "wpt.mo", wgpu::TextureFormat::Rgba8UnormSrgb, i.width(), i.height(), i.as_raw(), 4) } else { wpt_upload_tex_2d(device, queue, "wpt.mo", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1, &[255; 4], 4) };
         let (nt, nv) = if !mf.normal_path.is_empty() { let i = image::open(resolve_asset_path(&mf.normal_path)?)?.to_rgba8(); wpt_upload_tex_2d(device, queue, "wpt.mn", wgpu::TextureFormat::Rgba8Unorm, i.width(), i.height(), i.as_raw(), 4) } else { wpt_upload_tex_2d(device, queue, "wpt.mn", wgpu::TextureFormat::Rgba8Unorm, 1, 1, &[128, 128, 255, 255], 4) };
@@ -2065,9 +2017,11 @@ pub fn run_world_pathtrace_suite(
             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(&mn_view) }, wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::Sampler(&s_rep) }, wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::Sampler(&s_clm) },
         ],
     });
-    for (file_name, pos, fwd, right, up, fov_deg, aperture, focus, elapsed_s) in jobs {
+    let mut prev_denoised: Option<Vec<f64>> = None;
+    for (frame_ord, (file_name, pos, fwd, right, up, fov_deg, aperture, focus, elapsed_s)) in jobs.into_iter().enumerate() {
         let tan_hf = (fov_deg.to_radians() * 0.5).tan();
         let aspect = (width as f32) / (height.max(1) as f32);
+        let phys = crate::step_world_physics(elapsed_s as f64, 1.4, cf.intensity as f64);
         let t0 = Instant::now(); let mut done = 0u32;
         while done < samples {
             let spp_now = (samples - done).min(2);
@@ -2077,8 +2031,8 @@ pub fn run_world_pathtrace_suite(
                 viewport_samples: [width, height, done, spp_now], counts_flags: [num_lights, 5, tlas_root, if done == 0 { 1 } else { 0 }],
                 sun_dir_intensity: [sun_dir.x, sun_dir.y, sun_dir.z, li.sun_intensity], sun_color_ibl: [sun_col.x, sun_col.y, sun_col.z, li.ibl_intensity],
                 fog_color_density: [li.fog_color[0], li.fog_color[1], li.fog_color[2], li.fog_density],
-                campfire_pos_rad: [cf_pos.x, cf_pos.y, cf_pos.z, cf.radius], campfire_col_h: [cf.color[0], cf.color[1], cf.color[2], cf.flame_height],
-                time_exposure_fire: [elapsed_s, li.exposure, if cf.enabled { cf.intensity } else { 0.0 }, if li.sun_intensity > 2.0 { 1.0 } else { 0.0 }],
+                campfire_pos_rad: [cf_pos.x, cf_pos.y, cf_pos.z, cf.radius], campfire_col_h: [cf.color[0], cf.color[1], cf.color[2], phys.campfire_flame_height as f32],
+                time_exposure_fire: [elapsed_s, li.exposure, if cf.enabled { phys.campfire_emission_scale as f32 } else { 0.0 }, if li.sun_intensity > 2.0 { 1.0 } else { 0.0 }],
             };
             queue.write_buffer(&u_buf, 0, bytemuck::bytes_of(&uni));
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("wpt.enc") });
@@ -2090,11 +2044,19 @@ pub fn run_world_pathtrace_suite(
         let linear = readback_vec4_buffer(device, queue, &accum, (width * height) as usize)?;
         let mut rgb_in = Vec::with_capacity(linear.len() * 3);
         for px in &linear { rgb_in.push(px[0] as f64); rgb_in.push(px[1] as f64); rgb_in.push(px[2] as f64); }
-        let denoised = crate::denoise_hdr_buffer(&rgb_in, width as i64, height as i64);
+        let denoised: Vec<f64> = if video_spec.is_some() {
+            if let Some(ref prev) = prev_denoised { crate::denoise_cinema_frame(prev, &rgb_in, width as i64, height as i64, 0.28, 1.6).borrow().clone() }
+            else { crate::denoise_hdr_buffer(&rgb_in, width as i64, height as i64) }
+        } else { crate::denoise_hdr_buffer(&rgb_in, width as i64, height as i64) };
+        if video_spec.is_some() { prev_denoised = Some(denoised.clone()); }
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for c in denoised.chunks_exact(3) { rgba.extend_from_slice(&acescg_tonemap_srgb(Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32), li.exposure)); }
         let out_path = output_dir.join(&file_name);
         ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba).ok_or_else(|| anyhow::anyhow!("Invalid RGBA"))?.save(&out_path)?;
+        if video_spec.is_none() || frame_ord == 0 {
+            let exr_bytes: Vec<u8> = crate::encode_world_openexr(std::rc::Rc::new(std::cell::RefCell::new(denoised.clone())), width as i64, height as i64).borrow().iter().map(|&b| b as u8).collect();
+            let _ = std::fs::write(out_path.with_extension("exr"), &exr_bytes);
+        }
         println!("world-pathtrace {:32} {}x{} {:3} spp  {:8.1} ms -> {}", file_name, width, height, samples, gpu_ms, out_path.display());
     }
     Ok(())
