@@ -413,7 +413,7 @@ mod postgres_client {
         state: Rc<dyn Any>,
         sql: String,
         params: Rc<RefCell<Vec<Rc<dyn Any>>>>,
-    ) -> Vec<Rc<dyn Any>> {
+    ) -> Rc<RefCell<Vec<Rc<dyn Any>>>> {
         let st = state
             .downcast_ref::<PgClientState>()
             .expect("invalid postgres state");
@@ -515,7 +515,7 @@ mod postgres_client {
         } else {
             *st.4.borrow_mut() = "postgres: no connection. Call connect first".to_string();
         }
-        out_rows
+        Rc::new(RefCell::new(out_rows))
     }
 
     pub async fn run(state: Rc<dyn Any>, sql: String, params: Rc<RefCell<Vec<Rc<dyn Any>>>>) {

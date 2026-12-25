@@ -155,22 +155,21 @@ mod database_value {
         }
     }
 
-    pub fn sql_as_text_list(value: Rc<dyn Any>) -> Rc<RefCell<Vec<String>>> {
+    pub fn sql_as_text_list(value: Rc<dyn Any>) -> Vec<String> {
         if let Some((_, items)) = value.downcast_ref::<(&'static str, Vec<String>)>() {
-            Rc::new(RefCell::new(items.clone()))
+            items.clone()
         } else if let Some(items) = value.downcast_ref::<Vec<String>>() {
-            Rc::new(RefCell::new(items.clone()))
+            items.clone()
         } else {
-            Rc::new(RefCell::new(Vec::new()))
+            Vec::new()
         }
     }
 
-    pub fn row_keys(raw: Rc<dyn Any>) -> Rc<RefCell<Vec<String>>> {
-        let keys: Vec<String> = match raw.downcast_ref::<Vec<(String, Rc<dyn Any>)>>() {
+    pub fn row_keys(raw: Rc<dyn Any>) -> Vec<String> {
+        match raw.downcast_ref::<Vec<(String, Rc<dyn Any>)>>() {
             Some(entries) => entries.iter().map(|(k, _)| k.clone()).collect(),
             None => Vec::new(),
-        };
-        Rc::new(RefCell::new(keys))
+        }
     }
 
     pub fn row_get(raw: Rc<dyn Any>, key: String) -> Rc<dyn Any> {

@@ -141,18 +141,18 @@ mod security_crypto {
     }
 
     pub fn random_bytes_hex(byte_length: i64) -> String {
-        use ring::rand::SecureRandom;
+        use rand::RngCore;
         let count = byte_length.max(1) as usize;
-        let rng = ring::rand::SystemRandom::new();
         let mut buf = vec![0u8; count];
-        rng.fill(&mut buf).expect("system CSPRNG failure");
+        rand::rngs::OsRng.fill_bytes(&mut buf);
         encode_hex(&buf)
     }
 
     pub fn hmac_sha256_hex(secret: impl AsRef<str>, payload: impl AsRef<str>) -> String {
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_ref().as_bytes());
-        let tag = ring::hmac::sign(&key, payload.as_ref().as_bytes());
-        encode_hex(tag.as_ref())
+        use hmac::Mac;
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_ref().as_bytes()).expect("HMAC accepts any key size");
+        mac.update(payload.as_ref().as_bytes());
+        encode_hex(&mac.finalize().into_bytes())
     }
 
     pub async fn hmac_sha256_hex_async(secret: String, payload: String) -> String {
@@ -285,6 +285,6 @@ mod security_crypto {
     }
 
     pub fn sanitize_html(html: impl AsRef<str>) -> String {
-        ammonia::clean(html.as_ref())
+        ammonia::Builder::default().url_relative(ammonia::UrlRelative::Deny).add_clean_content_tags(&["svg", "math", "template"]).clean(html.as_ref()).to_string()
     }
 }

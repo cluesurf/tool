@@ -697,7 +697,7 @@ mod postgres {
         dock: Rc<dyn Any>,
         sql: impl AsRef<str>,
         params: Rc<RefCell<Vec<Rc<dyn Any>>>>,
-    ) -> Rc<RefCell<Vec<Rc<dyn Any>>>> {
+    ) -> Vec<Rc<dyn Any>> {
         let mut out: Vec<Rc<dyn Any>> = Vec::new();
         if let Some(state) = dock.downcast_ref::<PgPoolState>() {
             state.8.borrow_mut().clear();
@@ -792,7 +792,7 @@ mod postgres {
                 }
             }
         }
-        Rc::new(RefCell::new(out))
+        out
     }
 
     pub async fn query_first(
