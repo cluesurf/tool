@@ -6,7 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::bvh::{Aabb, BvhTree, GpuAnalyticPrim, GpuTriangle, PRIM_TYPE_SPHERE};
+use crate::bvh::{BvhTree, GpuAnalyticPrim, GpuTriangle, PRIM_TYPE_SPHERE};
+pub use crate::reference_lab::{
+    build_campfire_volume, build_campfire_wet_granite_scene, build_cornell_box_scene,
+    build_pine_needles_leaf_scene, build_preset_scene, build_white_furnace_scene,
+    ALL_REFERENCE_LAB_SCENES,
+};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -19,7 +24,7 @@ pub struct GpuMaterial {
     pub optics: [f32; 4],
     /// x = moisture, y = porosity, z = thin_translucency, w = anisotropy
     pub environment_state: [f32; 4],
-    /// x = double_sided, y = emission_strength, z = specular_tint, w = pad
+    /// x = double_sided, y = emission_strength, z = specular_tint, w = dispersion_abbe (0 = achromatic, >0 = Abbe V_d)
     pub flags_and_extra: [f32; 4],
 }
 
@@ -92,12 +97,23 @@ impl GpuMaterial {
     }
 
     pub fn glass(r: f32, g: f32, b: f32, ior: f32, roughness: f32) -> Self {
+        Self::glass_dispersive(r, g, b, ior, roughness, 0.0)
+    }
+
+    pub fn glass_dispersive(
+        r: f32,
+        g: f32,
+        b: f32,
+        ior: f32,
+        roughness: f32,
+        dispersion_abbe: f32,
+    ) -> Self {
         Self {
             base_color_roughness: [r, g, b, roughness.clamp(0.01, 1.0)],
             emission_metallic: [0.0, 0.0, 0.0, 0.0],
             optics: [ior.max(1.01), 1.0, 0.0, 0.0],
             environment_state: [0.0, 0.0, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
+            flags_and_extra: [0.0, 1.0, 0.0, dispersion_abbe.max(0.0)],
         }
     }
 
@@ -555,15 +571,101 @@ fn ggx_g2(nol: f32, nov: f32, alpha: f32) -> f32 {
     return 1.0 / (1.0 + ggx_lambda(nol, alpha) + ggx_lambda(nov, alpha));
 }
 
-// Accurate Karis/Fdez-Aguera polynomial fit for GGX single-scattering directional albedo E(NoV, roughness)
+// Exact 8x8 Height-Correlated Smith GGX single-scattering directional albedo LUT
+// pre-integrated directly against Heitz VNDF + G2/G1 with wi.z > 1e-4 horizon cutoff.
+var<private> GGX_ESS_LUT: array<f32, 64> = array<f32, 64>(
+    0.9942, 1.0000, 1.0000, 1.0000, 1.0000, 1.0000, 1.0000, 1.0000,
+    0.8919, 0.9875, 0.9969, 0.9985, 0.9991, 0.9993, 0.9995, 0.9996,
+    0.9499, 0.8990, 0.9506, 0.9738, 0.9836, 0.9883, 0.9909, 0.9924,
+    0.9672, 0.8715, 0.8687, 0.8950, 0.9193, 0.9366, 0.9484, 0.9564,
+    0.9654, 0.8591, 0.8106, 0.8011, 0.8093, 0.8241, 0.8400, 0.8548,
+    0.9551, 0.8235, 0.7469, 0.7052, 0.6836, 0.6747, 0.6738, 0.6778,
+    0.9399, 0.7686, 0.6640, 0.5973, 0.5512, 0.5180, 0.4937, 0.4758,
+    0.9214, 0.7029, 0.5703, 0.4840, 0.4219, 0.3747, 0.3373, 0.3069
+);
+
 fn ggx_directional_albedo(nov: f32, roughness: f32) -> f32 {
-    let r = clamp(roughness, 0.02, 1.0);
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let rr = r * c0 + c1;
-    let a004 = min(rr.x * rr.x, exp2(-9.28 * nov)) * rr.x + rr.y;
-    let ab = vec2<f32>(-1.04, 1.04) * a004 + rr.zw;
-    return clamp(ab.x + ab.y, 0.15, 1.0);
+    let u_f = clamp(nov, 0.0, 1.0) * 7.0;
+    let v_f = clamp(roughness, 0.02, 1.0) * 7.0;
+    let i0 = min(u32(floor(u_f)), 6u);
+    let j0 = min(u32(floor(v_f)), 6u);
+    let tx = u_f - f32(i0);
+    let ty = v_f - f32(j0);
+    let c00 = GGX_ESS_LUT[j0 * 8u + i0];
+    let c10 = GGX_ESS_LUT[j0 * 8u + i0 + 1u];
+    let c01 = GGX_ESS_LUT[(j0 + 1u) * 8u + i0];
+    let c11 = GGX_ESS_LUT[(j0 + 1u) * 8u + i0 + 1u];
+    let c0 = mix(c00, c10, tx);
+    let c1 = mix(c01, c11, tx);
+    return clamp(mix(c0, c1, ty), 0.25, 1.0);
+}
+
+// Cauchy chromatic dispersion from Fraunhofer d-line (587.6 nm) and Abbe number V_d
+fn evaluate_cauchy_ior(ior_d: f32, abbe: f32, lambda_nm: f32) -> f32 {
+    if (abbe <= 0.0 || lambda_nm <= 1.0) {
+        return ior_d;
+    }
+    let b_coeff = (ior_d - 1.0) * 523467.0 / abbe;
+    let inv_l2 = 1.0 / (lambda_nm * lambda_nm);
+    let inv_d2 = 1.0 / (587.6 * 587.6);
+    return max(1.01, ior_d + b_coeff * (inv_l2 - inv_d2));
+}
+
+// Smooth partition-of-unity RGB -> spectral reflectance/radiance basis (exact 1.0 for white)
+fn rgb_to_spectrum(rgb: vec3<f32>, lambda_nm: f32) -> f32 {
+    let dr = (lambda_nm - 620.0) / 55.0;
+    let dg = (lambda_nm - 542.0) / 46.0;
+    let db = (lambda_nm - 448.0) / 42.0;
+    let wr = exp(-0.5 * dr * dr);
+    let wg = exp(-0.5 * dg * dg);
+    let wb = exp(-0.5 * db * db);
+    let inv_s = 1.0 / max(wr + wg + wb, 1e-6);
+    return max(dot(rgb, vec3<f32>(wr, wg, wb) * inv_s), 0.0);
+}
+
+fn rgb_to_spectrum4(rgb: vec3<f32>, lambdas: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        rgb_to_spectrum(rgb, lambdas.x),
+        rgb_to_spectrum(rgb, lambdas.y),
+        rgb_to_spectrum(rgb, lambdas.z),
+        rgb_to_spectrum(rgb, lambdas.w)
+    );
+}
+
+fn asymmetric_gaussian_lobe(wl: f32, center: f32, left_rate: f32, right_rate: f32) -> f32 {
+    let delta = wl - center;
+    let rate = select(right_rate, left_rate, delta < 0.0);
+    let s = delta * rate;
+    return exp(-0.5 * s * s);
+}
+
+// Wyman-Sloan-Shirley (JCGT 2013) analytic piecewise Gaussian CIE 1931 2-degree CMFs
+fn cie_xyz_from_wavelength(wl: f32) -> vec3<f32> {
+    let x1 = asymmetric_gaussian_lobe(wl, 599.8, 0.0264, 0.0323);
+    let x2 = asymmetric_gaussian_lobe(wl, 442.0, 0.0624, 0.0374);
+    let x3 = asymmetric_gaussian_lobe(wl, 501.1, 0.0490, 0.0382);
+    let y1 = asymmetric_gaussian_lobe(wl, 568.8, 0.0213, 0.0247);
+    let y2 = asymmetric_gaussian_lobe(wl, 530.9, 0.0613, 0.0322);
+    let z1 = asymmetric_gaussian_lobe(wl, 437.0, 0.0845, 0.0278);
+    let z2 = asymmetric_gaussian_lobe(wl, 459.0, 0.0385, 0.0725);
+    let cx = clamp(1.056 * x1 + 0.362 * x2 - 0.065 * x3, 0.0, 4.0);
+    let cy = clamp(0.821 * y1 + 0.286 * y2, 0.0, 4.0);
+    let cz = clamp(1.217 * z1 + 0.681 * z2, 0.0, 4.0);
+    return vec3<f32>(cx, cy, cz);
+}
+
+fn spectrum4_to_linear_srgb(spec: vec4<f32>, lambdas: vec4<f32>) -> vec3<f32> {
+    let xyz0 = cie_xyz_from_wavelength(lambdas.x) * spec.x;
+    let xyz1 = cie_xyz_from_wavelength(lambdas.y) * spec.y;
+    let xyz2 = cie_xyz_from_wavelength(lambdas.z) * spec.z;
+    let xyz3 = cie_xyz_from_wavelength(lambdas.w) * spec.w;
+    // Uniform [380, 780] nm 4-wavelength MC weight (100 / 106.857) + Equal-Energy -> D65 white adaptation
+    let xyz_e = (xyz0 + xyz1 + xyz2 + xyz3) * (100.0 / 106.857);
+    let xyz = xyz_e * vec3<f32>(0.95047, 1.0, 1.08883);
+    let r = 3.2409699419 * xyz.x - 1.5373831776 * xyz.y - 0.4986107603 * xyz.z;
+    let g = -0.9692436363 * xyz.x + 1.8759675015 * xyz.y + 0.0415550574 * xyz.z;
+    let b = 0.0556300797 * xyz.x - 0.2039769589 * xyz.y + 1.0569715142 * xyz.z;
+    return max(vec3<f32>(r, g, b), vec3<f32>(0.0));
 }
 
 // Heitz 2018 exact GGX VNDF half-vector sampling in tangent space
@@ -862,7 +964,7 @@ fn sample_henyey_greenstein(wo: vec3<f32>, g: f32, u1: f32, u2: f32) -> vec3<f32
 }
 
 fn eval_environment(rd: vec3<f32>) -> vec3<f32> {
-    if (u.counts_flags.z == 1u) {
+    if ((u.counts_flags.z & 1u) != 0u) {
         return u.sky_color_sun_rad.xyz;
     }
     let t = clamp(0.5 * (rd.y + 1.0), 0.0, 1.0);
@@ -959,7 +1061,8 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sample_offset = u.viewport_samples.z;
     let spp_batch = u.viewport_samples.w;
     let max_bounces = u.counts_flags.y;
-    let is_furnace = u.counts_flags.z == 1u;
+    let is_furnace = (u.counts_flags.z & 1u) != 0u;
+    let is_spectral = (u.counts_flags.z & 2u) != 0u;
     let firefly_clamp = u.ground_color_clamp.w;
 
     var accum = accum_buffer[pixel_idx];
@@ -997,8 +1100,20 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             rd = normalize(focus_pt - ro);
         }
 
+        // Hero-wavelength spectral pack (4 stratified wavelengths across [380, 780] nm)
+        let u_wl = fract(halton_radical_inverse(sample_id + 1u, 5u) + rand_f32(&seed));
+        let lambdas = vec4<f32>(
+            380.0 + u_wl * 400.0,
+            380.0 + fract(u_wl + 0.25) * 400.0,
+            380.0 + fract(u_wl + 0.50) * 400.0,
+            380.0 + fract(u_wl + 0.75) * 400.0
+        );
+
         var radiance = vec3<f32>(0.0);
         var throughput = vec3<f32>(1.0);
+        var spec_radiance = vec4<f32>(0.0);
+        var spec_throughput = vec4<f32>(1.0);
+        var dispersed = false;
         var prev_bsdf_pdf = 0.0;
         var prev_was_delta = true;
 
@@ -1034,11 +1149,20 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let v_emit = vox.yzw * emit_scale;
                         // Unbiased volumetric combustion emission along null-tracking walk
                         if (v_emit.x + v_emit.y + v_emit.z > 1e-5) {
-                            radiance = radiance + throughput * (v_emit / majorant);
+                            let contrib = v_emit / majorant;
+                            if (is_spectral) {
+                                spec_radiance = spec_radiance + spec_throughput * rgb_to_spectrum4(contrib, lambdas);
+                            } else {
+                                radiance = radiance + throughput * contrib;
+                            }
                         }
                         if (rand_f32(&seed) * majorant < sigma_t) {
                             // Real volumetric scattering collision
-                            throughput = throughput * u.vol_albedo_emit.xyz;
+                            if (is_spectral) {
+                                spec_throughput = spec_throughput * rgb_to_spectrum4(u.vol_albedo_emit.xyz, lambdas);
+                            } else {
+                                throughput = throughput * u.vol_albedo_emit.xyz;
+                            }
                             // Direct NEE to sun inside smoke plume
                             if (u.sun_dir_enabled.w > 0.5 && !is_furnace) {
                                 let sun_d = normalize(u.sun_dir_enabled.xyz);
@@ -1047,7 +1171,12 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                                     let cos_g = dot(rd, sun_d);
                                     let g = u.vol_max_phase_g.w;
                                     let phase = (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * cos_g, 0.05), 1.5));
-                                    radiance = radiance + throughput * u.sun_color_exposure.xyz * (tr * phase * 2.5);
+                                    let vol_sun = u.sun_color_exposure.xyz * (tr * phase * 2.5);
+                                    if (is_spectral) {
+                                        spec_radiance = spec_radiance + spec_throughput * rgb_to_spectrum4(vol_sun, lambdas);
+                                    } else {
+                                        radiance = radiance + throughput * vol_sun;
+                                    }
                                 }
                             }
                             ro = vp;
@@ -1064,7 +1193,12 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
 
             if (hit.hit == 0u) {
-                radiance = radiance + throughput * eval_environment(rd);
+                let env_c = eval_environment(rd);
+                if (is_spectral) {
+                    spec_radiance = spec_radiance + spec_throughput * rgb_to_spectrum4(env_c, lambdas);
+                } else {
+                    radiance = radiance + throughput * env_c;
+                }
                 break;
             }
 
@@ -1081,7 +1215,6 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (emission.x + emission.y + emission.z > 1e-4) {
                 var mis_w = 1.0;
                 if (!prev_was_delta && u.counts_flags.x > 0u) {
-                    // Approximate solid-angle light PDF for MIS balancing
                     let cos_l = max(dot(n, wo), 1e-4);
                     var area = 1.0;
                     if (hit.prim_type == 0u) {
@@ -1090,7 +1223,12 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let pdf_light = (hit.t * hit.t) / max(cos_l * area * f32(u.counts_flags.x), 1e-5);
                     mis_w = power_heuristic(prev_bsdf_pdf, pdf_light);
                 }
-                radiance = radiance + throughput * emission * mis_w;
+                let em_contrib = emission * mis_w;
+                if (is_spectral) {
+                    spec_radiance = spec_radiance + spec_throughput * rgb_to_spectrum4(em_contrib, lambdas);
+                } else {
+                    radiance = radiance + throughput * em_contrib;
+                }
                 if (mat.base_color_roughness.x + mat.base_color_roughness.y + mat.base_color_roughness.z < 1e-3) {
                     break;
                 }
@@ -1107,10 +1245,19 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ior = max(mat.optics.x, 1.0);
             let transmission = clamp(mat.optics.y, 0.0, 1.0);
             let clearcoat = clamp(max(mat.optics.z, 0.85 * wetness), 0.0, 1.0);
+            let disp_abbe = max(mat.flags_and_extra.w, 0.0);
 
-            // Dielectric glass refraction / reflection
+            // Dielectric glass refraction / reflection (with hero-wavelength Cauchy dispersion in spectral mode)
             if (transmission > 0.5) {
-                let eta = select(ior, 1.0 / ior, front_face);
+                var eff_ior = ior;
+                if (is_spectral && disp_abbe > 0.0) {
+                    eff_ior = evaluate_cauchy_ior(ior, disp_abbe, lambdas.x);
+                    if (!dispersed) {
+                        spec_throughput = vec4<f32>(spec_throughput.x * 4.0, 0.0, 0.0, 0.0);
+                        dispersed = true;
+                    }
+                }
+                let eta = select(eff_ior, 1.0 / eff_ior, front_face);
                 let cos_i = max(dot(n, wo), 0.0);
                 let f_r = fresnel_dielectric(cos_i, eta);
                 if (rand_f32(&seed) < f_r) {
@@ -1124,7 +1271,12 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     } else {
                         rd = normalize(refr);
                         ro = hit_p - gn * 2e-4;
-                        throughput = throughput * mix(vec3<f32>(1.0), albedo, 0.15);
+                        let glass_tint = mix(vec3<f32>(1.0), albedo, 0.15);
+                        if (is_spectral) {
+                            spec_throughput = spec_throughput * rgb_to_spectrum4(glass_tint, lambdas);
+                        } else {
+                            throughput = throughput * glass_tint;
+                        }
                     }
                 }
                 prev_was_delta = true;
@@ -1165,7 +1317,12 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                         let pdf_light = dist_sq / max(light.area * cos_l * f32(num_lights), 1e-6);
                         let eval = eval_bsdf_and_pdf(n, wo, l_dir, albedo, roughness, metallic, ior, thin_trans, clearcoat);
                         let w_mis = power_heuristic(pdf_light, eval.w);
-                        radiance = radiance + throughput * eval.xyz * light.emission * (w_mis * tr / max(pdf_light, 1e-6));
+                        let nee_c = eval.xyz * light.emission * (w_mis * tr / max(pdf_light, 1e-6));
+                        if (is_spectral) {
+                            spec_radiance = spec_radiance + spec_throughput * rgb_to_spectrum4(nee_c, lambdas);
+                        } else {
+                            radiance = radiance + throughput * nee_c;
+                        }
                     }
                 }
             }
@@ -1182,104 +1339,146 @@ fn cs_path_trace(@builtin(global_invocation_id) gid: vec3<u32>) {
                     if (!is_occluded(sh_origin, wi_sun, 1e-4, 1e5)) {
                         let tr = volume_transmittance(sh_origin, wi_sun, 1e5, &seed);
                         let eval = eval_bsdf_and_pdf(n, wo, wi_sun, albedo, roughness, metallic, ior, thin_trans, clearcoat);
-                        radiance = radiance + throughput * eval.xyz * u.sun_color_exposure.xyz * tr;
+                        let sun_c = eval.xyz * u.sun_color_exposure.xyz * tr;
+                        if (is_spectral) {
+                            spec_radiance = spec_radiance + spec_throughput * rgb_to_spectrum4(sun_c, lambdas);
+                        } else {
+                            radiance = radiance + throughput * sun_c;
+                        }
                     }
                 }
             }
 
-            // BSDF importance sampling (energy-conserving GGX VNDF + multiscatter + Lambertian + thin leaf transmission)
+            // BSDF importance sampling: exact energy-conserving GGX VNDF + Turquin conductor
+            // multiscattering + microfacet-coupled zero-variance dielectric + thin leaf transmission
             let onb = make_onb(n);
             let wo_local = vec3<f32>(dot(wo, onb[0]), dot(wo, onb[1]), max(dot(wo, onb[2]), 1e-4));
             let nov = wo_local.z;
             let f0_diel = pow((ior - 1.0) / max(ior + 1.0, 1e-4), 2.0);
-            let f0 = mix(vec3<f32>(f0_diel), albedo, metallic);
-            let f_view = fresnel_schlick(nov, f0);
-            let f_luma = dot(f_view, vec3<f32>(0.2126, 0.7152, 0.0722));
             let alpha = max(roughness * roughness, 0.002);
             let e_ss = ggx_directional_albedo(nov, roughness);
+
+            var bounce_weight = vec3<f32>(1.0);
+            var absorbed = false;
 
             // Pure ideal Lambertian fast path (ior <= 1.001, metallic == 0, clearcoat == 0, thin_trans == 0)
             if (ior <= 1.001 && metallic < 0.01 && clearcoat < 0.01 && thin_trans < 0.01) {
                 let wi_local = sample_cosine_hemisphere(rand_f32(&seed), rand_f32(&seed));
                 rd = normalize(onb * wi_local);
                 ro = hit_p + gn * 2e-4;
-                throughput = throughput * albedo;
+                bounce_weight = albedo;
                 prev_bsdf_pdf = max(wi_local.z * INV_PI, 1e-5);
                 prev_was_delta = false;
             } else {
-                // Choose clearcoat, specular GGX, thin translucency, or diffuse
                 let p_coat = select(0.0, clamp(clearcoat * 0.25, 0.0, 0.35), clearcoat > 0.01);
-                let p_spec = select(clamp(f_luma, 0.04, 0.96), 1.0, metallic > 0.99);
                 let u_lobe = rand_f32(&seed);
 
                 if (u_lobe < p_coat) {
                     let h_local = sample_ggx_vndf(wo_local, 0.06, rand_f32(&seed), rand_f32(&seed));
                     let wi_local = reflect(-wo_local, h_local);
                     if (wi_local.z <= 1e-4) {
-                        break;
+                        absorbed = true;
+                    } else {
+                        let voh = max(dot(wo_local, h_local), 1e-4);
+                        let fc = fresnel_schlick(voh, vec3<f32>(0.04));
+                        let g_ratio = ggx_g2(wi_local.z, nov, 0.06) / max(ggx_g1(nov, 0.06), 1e-5);
+                        bounce_weight = fc * clearcoat * g_ratio / max(p_coat, 1e-4);
+                        rd = normalize(onb * wi_local);
+                        ro = hit_p + gn * 2e-4;
+                        prev_was_delta = true;
                     }
-                    let voh = max(dot(wo_local, h_local), 1e-4);
-                    let fc = fresnel_schlick(voh, vec3<f32>(0.04));
-                    let g_ratio = ggx_g2(wi_local.z, nov, 0.06) / max(ggx_g1(nov, 0.06), 1e-5);
-                    throughput = throughput * (fc * clearcoat * g_ratio / max(p_coat, 1e-4));
-                    rd = normalize(onb * wi_local);
-                    ro = hit_p + gn * 2e-4;
-                    prev_was_delta = true;
                 } else {
-                    let u_sub = (u_lobe - p_coat) / max(1.0 - p_coat, 1e-4);
-                    if (u_sub < p_spec) {
+                    let coat_scale = 1.0 / max(1.0 - p_coat, 1e-4);
+                    let u_mat = (u_lobe - p_coat) * coat_scale;
+                    if (u_mat < metallic) {
+                        // Conductor GGX VNDF + exact Height-Correlated Turquin multiscattering
                         let h_local = sample_ggx_vndf(wo_local, alpha, rand_f32(&seed), rand_f32(&seed));
                         let wi_local = reflect(-wo_local, h_local);
                         if (wi_local.z <= 1e-4) {
-                            break;
-                        }
-                        let voh = max(dot(wo_local, h_local), 1e-4);
-                        let f_h = fresnel_schlick(voh, f0);
-                        let g_ratio = ggx_g2(wi_local.z, nov, alpha) / max(ggx_g1(nov, alpha), 1e-5);
-                        // Exact Turquin multiscattering energy conservation: restores 1 - E_ss microfacet bounces
-                        let ms_comp = vec3<f32>(1.0) + f0 * clamp((1.0 - e_ss) / max(e_ss, 0.15), 0.0, 3.0);
-                        // For dielectrics in white furnace, restore single-scatter loss cleanly
-                        let diel_restore = select(1.0, 1.0 / max(e_ss, 0.2), metallic < 0.5);
-                        let w_spec = (f_h * g_ratio * select(ms_comp, vec3<f32>(diel_restore), metallic < 0.5)) / max(p_spec * (1.0 - p_coat), 1e-4);
-                        throughput = throughput * w_spec;
-                        rd = normalize(onb * wi_local);
-                        ro = hit_p + gn * 2e-4;
-                        let d_h = ggx_d(max(h_local.z, 1e-4), alpha);
-                        prev_bsdf_pdf = max(ggx_g1(nov, alpha) * d_h / max(4.0 * nov, 1e-5), 1e-5);
-                        prev_was_delta = roughness < 0.08;
-                    } else {
-                        // Diffuse or thin-leaf transmission
-                        let u_diff = (u_sub - p_spec) / max(1.0 - p_spec, 1e-4);
-                        let wi_local = sample_cosine_hemisphere(rand_f32(&seed), rand_f32(&seed));
-                        let f_diff = vec3<f32>(1.0) - f_view;
-                        if (thin_trans > 0.01 && u_diff < thin_trans) {
-                            let trans_tint = min(albedo * vec3<f32>(1.15, 1.22, 0.72), vec3<f32>(0.98));
-                            rd = normalize(onb * vec3<f32>(wi_local.x, wi_local.y, -wi_local.z));
-                            ro = hit_p - gn * 2e-4;
-                            throughput = throughput * (f_diff * trans_tint / max((1.0 - p_spec) * (1.0 - p_coat), 1e-4));
+                            absorbed = true;
                         } else {
+                            let voh = max(dot(wo_local, h_local), 1e-4);
+                            let f_h = fresnel_schlick(voh, albedo);
+                            let g_ratio = ggx_g2(wi_local.z, nov, alpha) / max(ggx_g1(nov, alpha), 1e-5);
+                            let ms_comp = vec3<f32>(1.0) + albedo * clamp((1.0 - e_ss) / max(e_ss, 0.25), 0.0, 3.0);
+                            bounce_weight = f_h * g_ratio * ms_comp * coat_scale;
                             rd = normalize(onb * wi_local);
                             ro = hit_p + gn * 2e-4;
-                            throughput = throughput * (f_diff * albedo / max((1.0 - p_spec) * (1.0 - p_coat), 1e-4));
+                            let d_h = ggx_d(max(h_local.z, 1e-4), alpha);
+                            prev_bsdf_pdf = max(ggx_g1(nov, alpha) * d_h / max(4.0 * nov, 1e-5), 1e-5);
+                            prev_was_delta = roughness < 0.08;
                         }
-                        prev_bsdf_pdf = max(wi_local.z * INV_PI, 1e-5);
-                        prev_was_delta = false;
+                    } else {
+                        // Microfacet-coupled dielectric: exact E[spec + diff] = 1.0 at every angle & roughness
+                        let h_local = sample_ggx_vndf(wo_local, alpha, rand_f32(&seed), rand_f32(&seed));
+                        let wi_spec = reflect(-wo_local, h_local);
+                        let voh = max(dot(wo_local, h_local), 1e-4);
+                        let f_h_s = fresnel_schlick(voh, vec3<f32>(f0_diel)).x;
+                        let g_ratio = select(
+                            0.0,
+                            ggx_g2(max(wi_spec.z, 1e-4), nov, alpha) / max(ggx_g1(nov, alpha), 1e-5),
+                            wi_spec.z > 1e-4
+                        );
+                        let r_spec = clamp(f_h_s * g_ratio, 0.0, 1.0);
+                        if (rand_f32(&seed) < r_spec && wi_spec.z > 1e-4) {
+                            bounce_weight = vec3<f32>(coat_scale);
+                            rd = normalize(onb * wi_spec);
+                            ro = hit_p + gn * 2e-4;
+                            let d_h = ggx_d(max(h_local.z, 1e-4), alpha);
+                            prev_bsdf_pdf = max(ggx_g1(nov, alpha) * d_h / max(4.0 * nov, 1e-5), 1e-5);
+                            prev_was_delta = roughness < 0.08;
+                        } else {
+                            let wi_local = sample_cosine_hemisphere(rand_f32(&seed), rand_f32(&seed));
+                            if (thin_trans > 0.01 && rand_f32(&seed) < thin_trans) {
+                                let trans_tint = min(albedo * vec3<f32>(1.15, 1.22, 0.72), vec3<f32>(0.98));
+                                rd = normalize(onb * vec3<f32>(wi_local.x, wi_local.y, -wi_local.z));
+                                ro = hit_p - gn * 2e-4;
+                                bounce_weight = trans_tint * coat_scale;
+                            } else {
+                                rd = normalize(onb * wi_local);
+                                ro = hit_p + gn * 2e-4;
+                                bounce_weight = albedo * coat_scale;
+                            }
+                            prev_bsdf_pdf = max(wi_local.z * INV_PI, 1e-5);
+                            prev_was_delta = false;
+                        }
                     }
                 }
             }
 
-            // Unbiased Russian roulette after bounce 3
-            if (bounce >= 3u) {
-                let max_t = max(throughput.x, max(throughput.y, throughput.z));
+            if (absorbed) {
+                break;
+            }
+            if (is_spectral) {
+                spec_throughput = spec_throughput * rgb_to_spectrum4(bounce_weight, lambdas);
+            } else {
+                throughput = throughput * bounce_weight;
+            }
+
+            // Unbiased Russian roulette after bounce 3 (disabled in white-furnace for zero RR variance)
+            if (!is_furnace && bounce >= 3u) {
+                let max_t = select(
+                    max(throughput.x, max(throughput.y, throughput.z)),
+                    max(max(spec_throughput.x, spec_throughput.y), max(spec_throughput.z, spec_throughput.w)),
+                    is_spectral
+                );
                 let p_survive = clamp(max_t, 0.05, 0.98);
                 if (rand_f32(&seed) > p_survive) {
                     break;
                 }
-                throughput = throughput / p_survive;
+                if (is_spectral) {
+                    spec_throughput = spec_throughput / p_survive;
+                } else {
+                    throughput = throughput / p_survive;
+                }
             }
         }
 
-        // Guard NaN/Inf and apply optional firefly clamping (disabled or high in white furnace)
+        if (is_spectral) {
+            radiance = spectrum4_to_linear_srgb(spec_radiance, lambdas);
+        }
+
+        // Guard NaN/Inf and apply optional firefly clamping (disabled in white furnace)
         let bad = any(radiance != radiance);
         if (!bad) {
             var clamped = max(radiance, vec3<f32>(0.0));
@@ -1410,6 +1609,38 @@ impl PathTracerEngine {
         region: [u32; 4],
         reset_region: bool,
     ) -> Result<f32> {
+        self.render_into_accum_spectral(
+            device,
+            queue,
+            scene,
+            gpu_scene,
+            accum_buffer,
+            width,
+            height,
+            samples,
+            max_bounces,
+            region,
+            reset_region,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into_accum_spectral(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &PhysicalSceneData,
+        gpu_scene: &GpuSceneBuffers,
+        accum_buffer: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        samples: u32,
+        max_bounces: u32,
+        region: [u32; 4],
+        reset_region: bool,
+        spectral: bool,
+    ) -> Result<f32> {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pt.bind_group"),
             layout: &self.bind_group_layout,
@@ -1512,11 +1743,8 @@ impl PathTracerEngine {
                 counts_flags: [
                     gpu_scene.num_lights,
                     max_bounces,
-                    if scene.environment.is_uniform_furnace {
-                        1
-                    } else {
-                        0
-                    },
+                    (if scene.environment.is_uniform_furnace { 1 } else { 0 })
+                        | (if spectral { 2 } else { 0 }),
                     if reset_region && done == 0 { 1 } else { 0 },
                 ],
                 sky_color_sun_rad: [
@@ -1745,852 +1973,6 @@ pub fn save_hdr_and_png(
 }
 
 // ---------------------------------------------------------------------------
-// Procedural geometry builders for the 4 Automated Physical Verification Labs
-// ---------------------------------------------------------------------------
-
-fn push_quad(
-    triangles: &mut Vec<GpuTriangle>,
-    p0: Vec3,
-    p1: Vec3,
-    p2: Vec3,
-    p3: Vec3,
-    material_index: u32,
-    object_id: u32,
-) {
-    triangles.push(GpuTriangle::from_vertices(
-        p0,
-        p1,
-        p2,
-        material_index,
-        object_id,
-    ));
-    triangles.push(GpuTriangle::from_vertices(
-        p0,
-        p2,
-        p3,
-        material_index,
-        object_id,
-    ));
-}
-
-fn push_oriented_box(
-    triangles: &mut Vec<GpuTriangle>,
-    center: Vec3,
-    half_extents: Vec3,
-    yaw_rad: f32,
-    material_index: u32,
-    object_id: u32,
-) -> Aabb {
-    let c = yaw_rad.cos();
-    let s = yaw_rad.sin();
-    let xform = |local: Vec3| -> Vec3 {
-        let rx = local.x * c - local.z * s;
-        let rz = local.x * s + local.z * c;
-        center + Vec3::new(rx, local.y, rz)
-    };
-    let hx = half_extents.x;
-    let hy = half_extents.y;
-    let hz = half_extents.z;
-    let corners = [
-        xform(Vec3::new(-hx, -hy, -hz)),
-        xform(Vec3::new(hx, -hy, -hz)),
-        xform(Vec3::new(hx, hy, -hz)),
-        xform(Vec3::new(-hx, hy, -hz)),
-        xform(Vec3::new(-hx, -hy, hz)),
-        xform(Vec3::new(hx, -hy, hz)),
-        xform(Vec3::new(hx, hy, hz)),
-        xform(Vec3::new(-hx, hy, hz)),
-    ];
-    let faces = [
-        (4, 5, 6, 7), // +Z
-        (1, 0, 3, 2), // -Z
-        (5, 1, 2, 6), // +X
-        (0, 4, 7, 3), // -X
-        (7, 6, 2, 3), // +Y
-        (0, 1, 5, 4), // -Y
-    ];
-    for (a, b, c_i, d) in faces {
-        push_quad(
-            triangles,
-            corners[a],
-            corners[b],
-            corners[c_i],
-            corners[d],
-            material_index,
-            object_id,
-        );
-    }
-    let mut aabb = Aabb::empty();
-    for pt in corners {
-        aabb.grow_point(pt);
-    }
-    aabb
-}
-
-fn hash_3d(x: i32, y: i32, z: i32, seed: u32) -> f32 {
-    let mut h = (x.wrapping_mul(374761393) as u32)
-        ^ (y.wrapping_mul(668265263) as u32)
-        ^ (z.wrapping_mul(2147483647) as u32)
-        ^ seed.wrapping_mul(1274126177);
-    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
-    ((h ^ (h >> 16)) as f32) / (u32::MAX as f32)
-}
-
-fn smooth_noise_3d(p: Vec3, seed: u32) -> f32 {
-    let i = p.floor();
-    let f = p - i;
-    let u = f * f * (Vec3::splat(3.0) - f * 2.0);
-    let ix = i.x as i32;
-    let iy = i.y as i32;
-    let iz = i.z as i32;
-    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let c000 = hash_3d(ix, iy, iz, seed);
-    let c100 = hash_3d(ix + 1, iy, iz, seed);
-    let c010 = hash_3d(ix, iy + 1, iz, seed);
-    let c110 = hash_3d(ix + 1, iy + 1, iz, seed);
-    let c001 = hash_3d(ix, iy, iz + 1, seed);
-    let c101 = hash_3d(ix + 1, iy, iz + 1, seed);
-    let c011 = hash_3d(ix, iy + 1, iz + 1, seed);
-    let c111 = hash_3d(ix + 1, iy + 1, iz + 1, seed);
-    let x00 = lerp(c000, c100, u.x);
-    let x10 = lerp(c010, c110, u.x);
-    let x01 = lerp(c001, c101, u.x);
-    let x11 = lerp(c011, c111, u.x);
-    lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z)
-}
-
-fn fbm_3d(mut p: Vec3, seed: u32) -> f32 {
-    let mut sum = 0.0;
-    let mut amp = 0.5;
-    for oct in 0..4 {
-        sum += amp * smooth_noise_3d(p, seed + oct * 31);
-        p *= 2.07;
-        amp *= 0.5;
-    }
-    sum
-}
-
-fn push_displaced_boulder(
-    triangles: &mut Vec<GpuTriangle>,
-    center: Vec3,
-    radii: Vec3,
-    seed: u32,
-    material_index: u32,
-    object_id: u32,
-) -> Aabb {
-    let stacks = 14usize;
-    let slices = 22usize;
-    let mut grid = vec![Vec3::ZERO; (stacks + 1) * (slices + 1)];
-    let mut aabb = Aabb::empty();
-
-    for st in 0..=stacks {
-        let v = (st as f32) / (stacks as f32);
-        let theta = v * std::f32::consts::PI;
-        let sin_t = theta.sin();
-        let cos_t = theta.cos();
-        for sl in 0..=slices {
-            let u = (sl as f32) / (slices as f32);
-            let phi = u * std::f32::consts::TAU;
-            let dir = Vec3::new(sin_t * phi.cos(), cos_t, sin_t * phi.sin());
-            let disp = 0.78 + 0.42 * fbm_3d(dir * 2.4 + Vec3::splat((seed as f32) * 0.7), seed);
-            let mut p = center + dir * radii * disp;
-            // Flatten bottom slightly so rocks sit solidly on ground
-            if p.y < 0.02 {
-                p.y = p.y * 0.35;
-            }
-            aabb.grow_point(p);
-            grid[st * (slices + 1) + sl] = p;
-        }
-    }
-
-    for st in 0..stacks {
-        for sl in 0..slices {
-            let i00 = st * (slices + 1) + sl;
-            let i10 = i00 + 1;
-            let i01 = (st + 1) * (slices + 1) + sl;
-            let i11 = i01 + 1;
-            let p00 = grid[i00];
-            let p10 = grid[i10];
-            let p01 = grid[i01];
-            let p11 = grid[i11];
-            let n00 = (p00 - center).normalize_or_zero();
-            let n10 = (p10 - center).normalize_or_zero();
-            let n01 = (p01 - center).normalize_or_zero();
-            let n11 = (p11 - center).normalize_or_zero();
-            if st > 0 {
-                triangles.push(
-                    GpuTriangle::from_vertices(p00, p01, p10, material_index, object_id)
-                        .with_normals(n00, n01, n10),
-                );
-            }
-            if st + 1 < stacks {
-                triangles.push(
-                    GpuTriangle::from_vertices(p10, p01, p11, material_index, object_id)
-                        .with_normals(n10, n01, n11),
-                );
-            }
-        }
-    }
-    aabb
-}
-
-fn push_cylinder_mesh(
-    triangles: &mut Vec<GpuTriangle>,
-    a: Vec3,
-    b: Vec3,
-    radius: f32,
-    segments: usize,
-    material_index: u32,
-    object_id: u32,
-) {
-    let axis = (b - a).normalize_or_zero();
-    let ref_v = if axis.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
-    let t1 = axis.cross(ref_v).normalize();
-    let t2 = axis.cross(t1).normalize();
-    for i in 0..segments {
-        let a0 = (i as f32) * std::f32::consts::TAU / (segments as f32);
-        let a1 = ((i + 1) as f32) * std::f32::consts::TAU / (segments as f32);
-        let n0 = (t1 * a0.cos() + t2 * a0.sin()).normalize();
-        let n1 = (t1 * a1.cos() + t2 * a1.sin()).normalize();
-        let p00 = a + n0 * radius;
-        let p01 = a + n1 * radius;
-        let p10 = b + n0 * radius;
-        let p11 = b + n1 * radius;
-        triangles.push(
-            GpuTriangle::from_vertices(p00, p10, p11, material_index, object_id)
-                .with_normals(n0, n0, n1),
-        );
-        triangles.push(
-            GpuTriangle::from_vertices(p00, p11, p01, material_index, object_id)
-                .with_normals(n0, n1, n1),
-        );
-    }
-}
-
-/// Scene 1: White Furnace Energy Conservation Test (`|mean - 1.0| < 0.02`).
-pub fn build_white_furnace_scene() -> PhysicalSceneData {
-    let materials = vec![
-        GpuMaterial::ideal_lambertian(1.0, 1.0, 1.0), // 0: pure white Lambertian
-        GpuMaterial {
-            base_color_roughness: [1.0, 1.0, 1.0, 0.45],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.5, 0.0, 0.0, 0.0],
-            environment_state: [0.0, 0.0, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        }, // 1: rough GGX white dielectric
-        GpuMaterial::metal(1.0, 1.0, 1.0, 0.35),      // 2: rough GGX white conductor
-    ];
-
-    let analytic_prims = vec![
-        GpuAnalyticPrim::sphere(Vec3::new(0.0, 0.0, 0.0), 0.78, 0, 1),
-        GpuAnalyticPrim::sphere(Vec3::new(-1.85, 0.0, 0.0), 0.62, 1, 2),
-        GpuAnalyticPrim::sphere(Vec3::new(1.85, 0.0, 0.0), 0.62, 2, 3),
-    ];
-
-    let objects = vec![
-        SceneObjectRecord {
-            identity: 1,
-            name: "white-lambertian-sphere".to_string(),
-            kind: "sphere".to_string(),
-            material_index: 0,
-            position: [0.0, 0.0, 0.0],
-            bounds_min: [-0.78, -0.78, -0.78],
-            bounds_max: [0.78, 0.78, 0.78],
-        },
-        SceneObjectRecord {
-            identity: 2,
-            name: "rough-ggx-dielectric-sphere".to_string(),
-            kind: "sphere".to_string(),
-            material_index: 1,
-            position: [-1.85, 0.0, 0.0],
-            bounds_min: [-2.47, -0.62, -0.62],
-            bounds_max: [-1.23, 0.62, 0.62],
-        },
-        SceneObjectRecord {
-            identity: 3,
-            name: "rough-ggx-conductor-sphere".to_string(),
-            kind: "sphere".to_string(),
-            material_index: 2,
-            position: [1.85, 0.0, 0.0],
-            bounds_min: [1.23, -0.62, -0.62],
-            bounds_max: [2.47, 0.62, 0.62],
-        },
-    ];
-
-    let mut scene = PhysicalSceneData {
-        scene_name: "white-furnace".to_string(),
-        camera: PhysicalCamera {
-            origin: [0.0, 0.15, 5.2],
-            target: [0.0, 0.0, 0.0],
-            up: [0.0, 1.0, 0.0],
-            fov_degrees: 38.0,
-            aperture: 0.0,
-            focus_distance: 5.2,
-        },
-        objects,
-        triangles: Vec::new(),
-        analytic_prims,
-        materials,
-        lights: Vec::new(),
-        volume: None,
-        environment: EnvironmentSettings {
-            sky_color: [1.0, 1.0, 1.0],
-            ground_color: [1.0, 1.0, 1.0],
-            sun_direction: [0.0, 1.0, 0.0],
-            sun_color: [0.0, 0.0, 0.0],
-            sun_angular_radius_deg: 1.0,
-            is_uniform_furnace: true,
-            exposure: 1.0,
-        },
-    };
-    scene.rebuild_emissive_lights();
-    scene
-}
-
-/// Scene 2: Classic Cornell Box with indirect GI, rough GGX gold sphere, and refractive glass sphere.
-pub fn build_cornell_box_scene() -> PhysicalSceneData {
-    let materials = vec![
-        GpuMaterial::matte(0.73, 0.72, 0.70),            // 0: warm white walls
-        GpuMaterial::matte(0.65, 0.06, 0.05),            // 1: red left wall
-        GpuMaterial::matte(0.12, 0.45, 0.15),            // 2: green right wall
-        GpuMaterial::emissive(18.0, 15.2, 11.2),         // 3: overhead tungsten area light
-        GpuMaterial::metal(0.95, 0.75, 0.34, 0.14),      // 4: rough GGX gold sphere
-        GpuMaterial::glass(0.98, 0.99, 1.0, 1.5, 0.02),  // 5: refractive glass sphere
-        GpuMaterial::matte(0.70, 0.69, 0.66),            // 6: matte inner box
-    ];
-
-    let mut triangles = Vec::new();
-    // Floor y = 0 (normal +Y)
-    push_quad(
-        &mut triangles,
-        Vec3::new(-1.0, 0.0, 1.0),
-        Vec3::new(1.0, 0.0, 1.0),
-        Vec3::new(1.0, 0.0, -1.0),
-        Vec3::new(-1.0, 0.0, -1.0),
-        0,
-        1,
-    );
-    // Ceiling y = 2 (normal -Y)
-    push_quad(
-        &mut triangles,
-        Vec3::new(-1.0, 2.0, -1.0),
-        Vec3::new(1.0, 2.0, -1.0),
-        Vec3::new(1.0, 2.0, 1.0),
-        Vec3::new(-1.0, 2.0, 1.0),
-        0,
-        2,
-    );
-    // Back wall z = -1 (normal +Z)
-    push_quad(
-        &mut triangles,
-        Vec3::new(-1.0, 0.0, -1.0),
-        Vec3::new(1.0, 0.0, -1.0),
-        Vec3::new(1.0, 2.0, -1.0),
-        Vec3::new(-1.0, 2.0, -1.0),
-        0,
-        3,
-    );
-    // Left red wall x = -1 (normal +X)
-    push_quad(
-        &mut triangles,
-        Vec3::new(-1.0, 0.0, 1.0),
-        Vec3::new(-1.0, 0.0, -1.0),
-        Vec3::new(-1.0, 2.0, -1.0),
-        Vec3::new(-1.0, 2.0, 1.0),
-        1,
-        4,
-    );
-    // Right green wall x = +1 (normal -X)
-    push_quad(
-        &mut triangles,
-        Vec3::new(1.0, 0.0, -1.0),
-        Vec3::new(1.0, 0.0, 1.0),
-        Vec3::new(1.0, 2.0, 1.0),
-        Vec3::new(1.0, 2.0, -1.0),
-        2,
-        5,
-    );
-    // Overhead emissive area light (y = 1.994, normal -Y)
-    push_quad(
-        &mut triangles,
-        Vec3::new(-0.34, 1.994, -0.34),
-        Vec3::new(0.34, 1.994, -0.34),
-        Vec3::new(0.34, 1.994, 0.34),
-        Vec3::new(-0.34, 1.994, 0.34),
-        3,
-        6,
-    );
-
-    // Tall rotated matte box in back-left
-    let box_bounds = push_oriented_box(
-        &mut triangles,
-        Vec3::new(-0.36, 0.58, -0.36),
-        Vec3::new(0.28, 0.58, 0.28),
-        0.34,
-        6,
-        7,
-    );
-
-    let analytic_prims = vec![
-        GpuAnalyticPrim::sphere(Vec3::new(-0.38, 0.33, 0.36), 0.33, 4, 8),
-        GpuAnalyticPrim::sphere(Vec3::new(0.42, 0.36, 0.16), 0.36, 5, 9),
-    ];
-
-    let objects = vec![
-        SceneObjectRecord {
-            identity: 7,
-            name: "tall-matte-box".to_string(),
-            kind: "mesh".to_string(),
-            material_index: 6,
-            position: [-0.36, 0.58, -0.36],
-            bounds_min: box_bounds.min.to_array(),
-            bounds_max: box_bounds.max.to_array(),
-        },
-        SceneObjectRecord {
-            identity: 8,
-            name: "gold-ggx-sphere".to_string(),
-            kind: "sphere".to_string(),
-            material_index: 4,
-            position: [-0.38, 0.33, 0.36],
-            bounds_min: [-0.71, 0.0, 0.03],
-            bounds_max: [-0.05, 0.66, 0.69],
-        },
-        SceneObjectRecord {
-            identity: 9,
-            name: "glass-refraction-sphere".to_string(),
-            kind: "sphere".to_string(),
-            material_index: 5,
-            position: [0.42, 0.36, 0.16],
-            bounds_min: [0.06, 0.0, -0.20],
-            bounds_max: [0.78, 0.72, 0.52],
-        },
-    ];
-
-    let mut scene = PhysicalSceneData {
-        scene_name: "cornell-box".to_string(),
-        camera: PhysicalCamera {
-            origin: [0.0, 1.0, 3.15],
-            target: [0.0, 0.96, 0.0],
-            up: [0.0, 1.0, 0.0],
-            fov_degrees: 38.0,
-            aperture: 0.01,
-            focus_distance: 3.0,
-        },
-        objects,
-        triangles,
-        analytic_prims,
-        materials,
-        lights: Vec::new(),
-        volume: None,
-        environment: EnvironmentSettings {
-            sky_color: [0.0, 0.0, 0.0],
-            ground_color: [0.0, 0.0, 0.0],
-            sun_direction: [0.0, 1.0, 0.0],
-            sun_color: [0.0, 0.0, 0.0],
-            sun_angular_radius_deg: 1.0,
-            is_uniform_furnace: false,
-            exposure: 1.0,
-        },
-    };
-    scene.rebuild_emissive_lights();
-    scene
-}
-
-/// Scene 3: Backlit translucent leaf (`thin_translucency = 0.65`) + dense curved pine needle strands.
-pub fn build_pine_needles_leaf_scene() -> PhysicalSceneData {
-    let materials = vec![
-        // 0: Translucent botanical broadleaf (backlit chlorophyll transmission)
-        GpuMaterial {
-            base_color_roughness: [0.24, 0.52, 0.12, 0.36],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.45, 0.0, 0.22, 0.3],
-            environment_state: [0.15, 0.1, 0.65, 0.0],
-            flags_and_extra: [1.0, 1.0, 0.0, 0.0],
-        },
-        // 1: Pine needle wax-coated cuticle
-        GpuMaterial {
-            base_color_roughness: [0.11, 0.29, 0.09, 0.32],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.48, 0.0, 0.35, 0.15],
-            environment_state: [0.08, 0.05, 0.22, 0.3],
-            flags_and_extra: [1.0, 1.0, 0.0, 0.0],
-        },
-        // 2: Woody bark twig
-        GpuMaterial {
-            base_color_roughness: [0.24, 0.15, 0.09, 0.82],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.5, 0.0, 0.0, 0.0],
-            environment_state: [0.1, 0.6, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        },
-        // 3: Forest floor duff ground
-        GpuMaterial::matte(0.20, 0.16, 0.11),
-    ];
-
-    let mut triangles = Vec::new();
-    let mut analytic_prims = Vec::new();
-
-    // Ground plane at y = -0.32
-    push_quad(
-        &mut triangles,
-        Vec3::new(-4.0, -0.32, 4.0),
-        Vec3::new(4.0, -0.32, 4.0),
-        Vec3::new(4.0, -0.32, -4.0),
-        Vec3::new(-4.0, -0.32, -4.0),
-        3,
-        1,
-    );
-
-    // Curved translucent broadleaf mesh (14 length segments x 6 width segments) positioned on left/center
-    let len_seg = 14usize;
-    let wid_seg = 6usize;
-    let mut leaf_pts = vec![Vec3::ZERO; (len_seg + 1) * (wid_seg + 1)];
-    let mut leaf_aabb = Aabb::empty();
-    for i in 0..=len_seg {
-        let u = (i as f32) / (len_seg as f32);
-        // Organic pointed leaf outline width profile
-        let half_w = 0.20 * (u * std::f32::consts::PI).sin().powf(0.75) * (1.0 - 0.18 * u);
-        let x = -0.44 + u * 0.62;
-        let arch_y = 0.02 + 0.12 * (u * std::f32::consts::PI).sin() - 0.06 * u * u;
-        for j in 0..=wid_seg {
-            let v = ((j as f32) / (wid_seg as f32)) * 2.0 - 1.0; // -1..1
-            let z = v * half_w;
-            // Subtle V-fold along midrib + slight gentle wave
-            let y = arch_y + 0.028 * v.abs() + 0.008 * (u * 10.0).sin();
-            // Tilt leaf toward camera so sun from behind backlights it clearly
-            let pt = Vec3::new(x, y + 0.14 + z * 0.55, 0.04 + z * 0.82);
-            leaf_aabb.grow_point(pt);
-            leaf_pts[i * (wid_seg + 1) + j] = pt;
-        }
-    }
-    for i in 0..len_seg {
-        for j in 0..wid_seg {
-            let p00 = leaf_pts[i * (wid_seg + 1) + j];
-            let p10 = leaf_pts[(i + 1) * (wid_seg + 1) + j];
-            let p01 = leaf_pts[i * (wid_seg + 1) + (j + 1)];
-            let p11 = leaf_pts[(i + 1) * (wid_seg + 1) + (j + 1)];
-            triangles.push(GpuTriangle::from_vertices(p00, p10, p11, 0, 2));
-            triangles.push(GpuTriangle::from_vertices(p00, p11, p01, 0, 2));
-        }
-    }
-
-    // Woody twig spanning right side
-    let twig_start = Vec3::new(0.06, 0.08, -0.02);
-    let twig_end = Vec3::new(0.60, 0.24, 0.04);
-    push_cylinder_mesh(&mut triangles, twig_start, twig_end, 0.014, 10, 2, 3);
-
-    // Dense cluster of 96 curved tapered pine needle strands (3 segments each = 288 curve primitives)
-    let needle_count = 96u32;
-    let mut pine_aabb = Aabb::empty();
-    for k in 0..needle_count {
-        let t = (k as f32 + 0.5) / (needle_count as f32);
-        let base_pt = twig_start.lerp(twig_end, 0.12 + 0.84 * t);
-        let golden_angle = (k as f32) * 2.3999632;
-        let radial = Vec3::new(
-            0.35 + 0.18 * (k as f32 * 0.7).sin(),
-            golden_angle.sin(),
-            golden_angle.cos(),
-        )
-        .normalize();
-        let needle_len = 0.16 + 0.07 * hash_3d(k as i32, 7, 13, 42);
-        let droop = Vec3::new(0.0, -0.045, 0.0);
-
-        let mut prev = base_pt;
-        for seg in 0..3u32 {
-            let s0 = (seg as f32) / 3.0;
-            let s1 = ((seg + 1) as f32) / 3.0;
-            let next = base_pt + radial * (needle_len * s1) + droop * (s1 * s1);
-            let r0 = 0.0042 * (1.0 - 0.68 * s0);
-            let r1 = 0.0042 * (1.0 - 0.68 * s1);
-            let prim = GpuAnalyticPrim::curve_segment(prev, r0, next, r1, 1, 4, s0);
-            pine_aabb.grow_aabb(&prim.bounds());
-            analytic_prims.push(prim);
-            prev = next;
-        }
-    }
-
-    let objects = vec![
-        SceneObjectRecord {
-            identity: 2,
-            name: "backlit-translucent-leaf".to_string(),
-            kind: "mesh".to_string(),
-            material_index: 0,
-            position: [-0.14, 0.18, 0.04],
-            bounds_min: leaf_aabb.min.to_array(),
-            bounds_max: leaf_aabb.max.to_array(),
-        },
-        SceneObjectRecord {
-            identity: 4,
-            name: "pine-needle-strand-cluster".to_string(),
-            kind: "curve_strands".to_string(),
-            material_index: 1,
-            position: [0.33, 0.16, 0.01],
-            bounds_min: pine_aabb.min.to_array(),
-            bounds_max: pine_aabb.max.to_array(),
-        },
-    ];
-
-    let mut scene = PhysicalSceneData {
-        scene_name: "pine-needles-leaf".to_string(),
-        camera: PhysicalCamera {
-            origin: [0.06, 0.24, 1.05],
-            target: [0.05, 0.16, 0.02],
-            up: [0.0, 1.0, 0.0],
-            fov_degrees: 36.0,
-            aperture: 0.006,
-            focus_distance: 1.02,
-        },
-        objects,
-        triangles,
-        analytic_prims,
-        materials,
-        lights: Vec::new(),
-        volume: None,
-        environment: EnvironmentSettings {
-            sky_color: [0.36, 0.56, 0.88],
-            ground_color: [0.14, 0.12, 0.09],
-            // Low-angle warm sun behind the leaf & needles for strong backlighting
-            sun_direction: [-0.28, 0.34, -0.90],
-            sun_color: [5.4, 3.8, 2.2],
-            sun_angular_radius_deg: 2.5,
-            is_uniform_furnace: false,
-            exposure: 1.05,
-        },
-    };
-    scene.rebuild_emissive_lights();
-    scene
-}
-
-/// Build deterministic 3D combustion flame + buoyant smoke plume voxel grid (`32 x 48 x 32`).
-fn build_campfire_volume() -> VolumeGridData {
-    let nx = 32u32;
-    let ny = 48u32;
-    let nz = 32u32;
-    let bmin = [-0.55f32, 0.05, -0.55];
-    let bmax = [0.55f32, 1.45, 0.55];
-    let mut voxels = vec![[0.0f32; 4]; (nx * ny * nz) as usize];
-    let mut majorant = 0.1f32;
-
-    for z in 0..nz {
-        let fz = ((z as f32) + 0.5) / (nz as f32);
-        let wz = bmin[2] + (bmax[2] - bmin[2]) * fz;
-        for y in 0..ny {
-            let fy = ((y as f32) + 0.5) / (ny as f32);
-            let wy = bmin[1] + (bmax[1] - bmin[1]) * fy;
-            for x in 0..nx {
-                let fx = ((x as f32) + 0.5) / (nx as f32);
-                let wx = bmin[0] + (bmax[0] - bmin[0]) * fx;
-
-                // Slight rising wind curl
-                let sway_x = 0.09 * fy * (fy * 5.0).sin();
-                let sway_z = 0.05 * fy * (fy * 4.2 + 1.1).cos();
-                let radial = ((wx - sway_x).powi(2) + (wz - sway_z).powi(2)).sqrt();
-                let turb = fbm_3d(Vec3::new(wx * 5.5, wy * 3.8 - 1.2, wz * 5.5), 99);
-
-                // Combustion flame core in lower 48% of volume
-                let flame_radius = 0.24 * (1.0 - fy * 1.65).max(0.0) + 0.08 * turb;
-                let flame_mask = ((1.0 - radial / flame_radius.max(0.01)).clamp(0.0, 1.0))
-                    * ((1.0 - (fy / 0.52)).clamp(0.0, 1.0)).powf(0.8);
-
-                // Blackbody temperature ramp: white-yellow inner core -> rich orange -> deep red tips
-                let core = (flame_mask * 1.4 - 0.35).clamp(0.0, 1.0);
-                let emit_r = flame_mask * 26.0 + core * 36.0;
-                let emit_g = flame_mask * 9.5 + core * 28.0;
-                let emit_b = flame_mask * 1.2 + core * 11.0;
-
-                // Buoyant smoke plume rising above the flame (fy in 0.22..0.98)
-                let smoke_radius = 0.18 + 0.30 * fy;
-                let smoke_radial = (1.0 - radial / smoke_radius).clamp(0.0, 1.0);
-                let smoke_height = ((fy - 0.16) / 0.24).clamp(0.0, 1.0)
-                    * ((1.0 - fy) / 0.22).clamp(0.0, 1.0);
-                let smoke_density =
-                    (smoke_radial * smoke_height * (0.45 + 1.35 * turb) * 3.4).max(0.0);
-                let soot_density = flame_mask * 1.4;
-                let sigma_t = smoke_density + soot_density;
-
-                majorant = majorant.max(sigma_t);
-                let idx = ((z * ny + y) * nx + x) as usize;
-                voxels[idx] = [sigma_t, emit_r, emit_g, emit_b];
-            }
-        }
-    }
-
-    VolumeGridData {
-        bounds_min: bmin,
-        bounds_max: bmax,
-        dims: [nx, ny, nz],
-        majorant: (majorant * 1.05).max(0.5),
-        phase_g: 0.38,
-        albedo: [0.64, 0.60, 0.56],
-        emission_scale: 1.0,
-        voxels,
-    }
-}
-
-/// Scene 4: Wet porous granite boulders + charred logs + 3D combustion/smoke participating media volume.
-pub fn build_campfire_wet_granite_scene() -> PhysicalSceneData {
-    let materials = vec![
-        // 0: Wet porous granite (`moisture = 0.85, porosity = 0.75`) -> cavity darkening + wet glaze
-        GpuMaterial {
-            base_color_roughness: [0.42, 0.40, 0.38, 0.72],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.54, 0.0, 0.1, 0.0],
-            environment_state: [0.85, 0.75, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        },
-        // 1: Damp forest soil/gravel floor
-        GpuMaterial {
-            base_color_roughness: [0.22, 0.18, 0.14, 0.86],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.46, 0.0, 0.0, 0.0],
-            environment_state: [0.65, 0.80, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        },
-        // 2: Charred fire log
-        GpuMaterial {
-            base_color_roughness: [0.05, 0.04, 0.035, 0.90],
-            emission_metallic: [0.0, 0.0, 0.0, 0.0],
-            optics: [1.5, 0.0, 0.0, 0.0],
-            environment_state: [0.05, 0.85, 0.0, 0.0],
-            flags_and_extra: [0.0, 1.0, 0.0, 0.0],
-        },
-        // 3: Glowing coal ember bed (emissive NEE light source illuminating wet stones + smoke)
-        GpuMaterial::emissive(34.0, 11.5, 1.8),
-    ];
-
-    let mut triangles = Vec::new();
-    let mut analytic_prims = Vec::new();
-    let mut objects = Vec::new();
-
-    // Damp soil ground
-    push_quad(
-        &mut triangles,
-        Vec3::new(-6.0, 0.0, 6.0),
-        Vec3::new(6.0, 0.0, 6.0),
-        Vec3::new(6.0, 0.0, -6.0),
-        Vec3::new(-6.0, 0.0, -6.0),
-        1,
-        1,
-    );
-
-    // Ring of 7 wet porous granite boulders around the campfire
-    let boulder_specs = [
-        (Vec3::new(-0.68, 0.16, 0.34), Vec3::new(0.26, 0.19, 0.22), 11u32),
-        (Vec3::new(0.66, 0.17, 0.36), Vec3::new(0.28, 0.21, 0.23), 23u32),
-        (Vec3::new(-0.78, 0.19, -0.26), Vec3::new(0.30, 0.22, 0.25), 37u32),
-        (Vec3::new(0.76, 0.18, -0.28), Vec3::new(0.29, 0.20, 0.24), 53u32),
-        (Vec3::new(-0.32, 0.22, -0.72), Vec3::new(0.32, 0.25, 0.26), 67u32),
-        (Vec3::new(0.34, 0.20, -0.70), Vec3::new(0.30, 0.23, 0.25), 83u32),
-        (Vec3::new(0.02, 0.12, 0.72), Vec3::new(0.22, 0.14, 0.18), 97u32),
-    ];
-    for (i, (pos, rad, seed)) in boulder_specs.into_iter().enumerate() {
-        let oid = (10 + i) as u32;
-        let b = push_displaced_boulder(&mut triangles, pos, rad, seed, 0, oid);
-        objects.push(SceneObjectRecord {
-            identity: oid,
-            name: format!("wet-granite-boulder-{}", i + 1),
-            kind: "mesh".to_string(),
-            material_index: 0,
-            position: pos.to_array(),
-            bounds_min: b.min.to_array(),
-            bounds_max: b.max.to_array(),
-        });
-    }
-
-    // Crossed charred logs in center
-    push_cylinder_mesh(
-        &mut triangles,
-        Vec3::new(-0.44, 0.07, -0.18),
-        Vec3::new(0.38, 0.20, 0.22),
-        0.062,
-        12,
-        2,
-        20,
-    );
-    push_cylinder_mesh(
-        &mut triangles,
-        Vec3::new(0.42, 0.07, -0.20),
-        Vec3::new(-0.34, 0.21, 0.24),
-        0.058,
-        12,
-        2,
-        21,
-    );
-    push_cylinder_mesh(
-        &mut triangles,
-        Vec3::new(-0.10, 0.06, -0.40),
-        Vec3::new(0.08, 0.16, 0.36),
-        0.055,
-        12,
-        2,
-        22,
-    );
-
-    // Glowing coal ember spheres nestled under logs (gives crisp NEE direct firelight onto wet boulders)
-    let embers = [
-        (Vec3::new(0.0, 0.08, 0.0), 0.11),
-        (Vec3::new(-0.14, 0.06, 0.08), 0.075),
-        (Vec3::new(0.15, 0.06, -0.06), 0.08),
-        (Vec3::new(0.04, 0.14, -0.02), 0.07),
-    ];
-    for (i, (p, r)) in embers.into_iter().enumerate() {
-        analytic_prims.push(GpuAnalyticPrim::sphere(p, r, 3, (30 + i) as u32));
-    }
-
-    objects.push(SceneObjectRecord {
-        identity: 40,
-        name: "campfire-combustion-smoke-volume".to_string(),
-        kind: "volume".to_string(),
-        material_index: 3,
-        position: [0.0, 0.75, 0.0],
-        bounds_min: [-0.55, 0.05, -0.55],
-        bounds_max: [0.55, 1.45, 0.55],
-    });
-
-    let mut scene = PhysicalSceneData {
-        scene_name: "campfire-wet-granite".to_string(),
-        camera: PhysicalCamera {
-            origin: [0.0, 0.78, 2.35],
-            target: [0.0, 0.36, 0.0],
-            up: [0.0, 1.0, 0.0],
-            fov_degrees: 40.0,
-            aperture: 0.012,
-            focus_distance: 2.25,
-        },
-        objects,
-        triangles,
-        analytic_prims,
-        materials,
-        lights: Vec::new(),
-        volume: Some(build_campfire_volume()),
-        environment: EnvironmentSettings {
-            // Deep twilight cool blue ambient sky so campfire firelight dominates
-            sky_color: [0.035, 0.065, 0.135],
-            ground_color: [0.015, 0.02, 0.03],
-            sun_direction: [-0.4, 0.25, -0.88],
-            sun_color: [0.12, 0.18, 0.34],
-            sun_angular_radius_deg: 2.0,
-            is_uniform_furnace: false,
-            exposure: 1.1,
-        },
-    };
-    scene.rebuild_emissive_lights();
-    scene
-}
-
-pub fn build_preset_scene(name: &str) -> Result<PhysicalSceneData> {
-    match name {
-        "white-furnace" | "furnace" => Ok(build_white_furnace_scene()),
-        "cornell-box" | "cornell" => Ok(build_cornell_box_scene()),
-        "pine-needles-leaf" | "leaf" | "pine" => Ok(build_pine_needles_leaf_scene()),
-        "campfire-wet-granite" | "campfire" => Ok(build_campfire_wet_granite_scene()),
-        other => anyhow::bail!(
-            "Unknown preset scene '{other}'. Expected one of: white-furnace, cornell-box, pine-needles-leaf, campfire-wet-granite"
-        ),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Universal PhysicalScene JSON Loader (`@tool/graphics/scene/world-scene`)
 // ---------------------------------------------------------------------------
 
@@ -2629,14 +2011,21 @@ struct JsonCamera {
     up: Option<JsonVec3>,
     #[serde(alias = "fov", alias = "fov-degrees")]
     fov_degrees: Option<f32>,
+    #[serde(alias = "focal-length-millimeters")]
+    focal_length_millimeters: Option<f32>,
+    #[serde(alias = "aperture_radius_meters", alias = "aperture-radius-meters")]
     aperture: Option<f32>,
-    #[serde(alias = "focus-distance")]
+    #[serde(
+        alias = "focus-distance",
+        alias = "focus_distance_meters",
+        alias = "focus-distance-meters"
+    )]
     focus_distance: Option<f32>,
 }
 
 #[derive(Deserialize, Default)]
 struct JsonMaterial {
-    #[serde(alias = "base-color")]
+    #[serde(alias = "base", alias = "base-color")]
     base_color: Option<[f32; 3]>,
     #[serde(alias = "base-red")]
     base_red: Option<f32>,
@@ -2663,6 +2052,8 @@ struct JsonMaterial {
     clearcoat: Option<f32>,
     subsurface: Option<f32>,
     anisotropy: Option<f32>,
+    #[serde(alias = "dispersion-abbe", alias = "abbe")]
+    dispersion_abbe: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -2696,6 +2087,13 @@ struct JsonSphere {
 }
 
 #[derive(Deserialize)]
+struct JsonCurveControlPoint {
+    position: JsonVec3,
+    #[serde(alias = "radius_meters", alias = "radius-meters")]
+    radius: Option<f32>,
+}
+
+#[derive(Deserialize)]
 struct JsonCurveStrand {
     p0: Option<JsonVec3>,
     p1: Option<JsonVec3>,
@@ -2703,6 +2101,12 @@ struct JsonCurveStrand {
     r1: Option<f32>,
     points: Option<Vec<JsonVec3>>,
     radii: Option<Vec<f32>>,
+    #[serde(alias = "base-radius")]
+    base_radius: Option<f32>,
+    #[serde(alias = "tip-radius")]
+    tip_radius: Option<f32>,
+    #[serde(alias = "control-points")]
+    control_points: Option<Vec<JsonCurveControlPoint>>,
     #[serde(default, alias = "material-index")]
     material_index: u32,
     #[serde(default, alias = "object-identity", alias = "object_id")]
@@ -2712,23 +2116,37 @@ struct JsonCurveStrand {
 #[derive(Deserialize, Default)]
 struct JsonVolume {
     preset: Option<String>,
-    #[serde(alias = "bounds-min")]
+    #[serde(
+        alias = "bounds-min",
+        alias = "bounds_minimum",
+        alias = "bounds-minimum"
+    )]
     bounds_min: Option<[f32; 3]>,
-    #[serde(alias = "bounds-max")]
+    #[serde(
+        alias = "bounds-max",
+        alias = "bounds_maximum",
+        alias = "bounds-maximum"
+    )]
     bounds_max: Option<[f32; 3]>,
+    #[serde(alias = "resolution")]
     dims: Option<[u32; 3]>,
+    #[serde(alias = "majorant_extinction", alias = "majorant-extinction")]
     majorant: Option<f32>,
-    #[serde(alias = "phase-g")]
+    #[serde(alias = "phase-g", alias = "anisotropy_g", alias = "anisotropy-g")]
     phase_g: Option<f32>,
     albedo: Option<[f32; 3]>,
     #[serde(alias = "emission-scale")]
     emission_scale: Option<f32>,
     voxels: Option<Vec<[f32; 4]>>,
+    densities: Option<Vec<f32>>,
+    #[serde(alias = "temperatures-kelvin")]
+    temperatures_kelvin: Option<Vec<f32>>,
+    emissions: Option<Vec<f32>>,
 }
 
 #[derive(Deserialize, Default)]
 struct JsonEnvironment {
-    #[serde(alias = "sky-color")]
+    #[serde(alias = "sky", alias = "sky-color")]
     sky_color: Option<[f32; 3]>,
     #[serde(alias = "sky-red")]
     sky_red: Option<f32>,
@@ -2736,7 +2154,7 @@ struct JsonEnvironment {
     sky_green: Option<f32>,
     #[serde(alias = "sky-blue")]
     sky_blue: Option<f32>,
-    #[serde(alias = "ground-color")]
+    #[serde(alias = "ground", alias = "ground-color")]
     ground_color: Option<[f32; 3]>,
     #[serde(alias = "ground-red")]
     ground_red: Option<f32>,
@@ -2759,6 +2177,8 @@ struct JsonPhysicalScene {
     scene_name: String,
     camera: Option<JsonCamera>,
     #[serde(default)]
+    cameras: Vec<JsonCamera>,
+    #[serde(default)]
     materials: Vec<JsonMaterial>,
     #[serde(default)]
     triangles: Vec<JsonTriangle>,
@@ -2766,9 +2186,17 @@ struct JsonPhysicalScene {
     spheres: Vec<JsonSphere>,
     #[serde(default, alias = "curve-strands", alias = "curves")]
     curve_strands: Vec<JsonCurveStrand>,
-    #[serde(default)]
+    #[serde(default, alias = "volume_grids", alias = "volume-grids")]
     volumes: Vec<JsonVolume>,
     environment: Option<JsonEnvironment>,
+}
+
+fn blackbody_tint_from_kelvin(kelvin: f32) -> [f32; 3] {
+    if kelvin <= 100.0 {
+        return [1.0, 1.0, 1.0];
+    }
+    let t = (kelvin / 3200.0).clamp(0.25, 2.5);
+    [1.0, (0.35 * t).clamp(0.12, 1.0), (0.08 * t * t).clamp(0.02, 1.0)]
 }
 
 pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
@@ -2806,7 +2234,7 @@ pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
                     m.thin_translucency.unwrap_or(0.0),
                     m.anisotropy.unwrap_or(0.0),
                 ],
-                flags_and_extra: [0.0, 1.0, 0.0, 0.0],
+                flags_and_extra: [0.0, 1.0, 0.0, m.dispersion_abbe.unwrap_or(0.0).max(0.0)],
             }
         })
         .collect();
@@ -2859,12 +2287,37 @@ pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
 
     for strand in parsed.curve_strands {
         let mat_idx = strand.material_index.min((materials.len() - 1) as u32);
-        if let (Some(p0), Some(p1)) = (strand.p0, strand.p1) {
+        let base_r = strand.base_radius.unwrap_or(0.004);
+        let tip_r = strand.tip_radius.unwrap_or(base_r * 0.25);
+        if let Some(cps) = strand.control_points {
+            let seg_count = cps.len().saturating_sub(1);
+            for i in 0..seg_count {
+                let s0 = (i as f32) / (seg_count.max(1) as f32);
+                let s1 = ((i + 1) as f32) / (seg_count.max(1) as f32);
+                let r0 = cps[i]
+                    .radius
+                    .filter(|r| *r > 0.0)
+                    .unwrap_or(base_r + (tip_r - base_r) * s0);
+                let r1 = cps[i + 1]
+                    .radius
+                    .filter(|r| *r > 0.0)
+                    .unwrap_or(base_r + (tip_r - base_r) * s1);
+                analytic_prims.push(GpuAnalyticPrim::curve_segment(
+                    Vec3::from_array(cps[i].position.to_array()),
+                    r0,
+                    Vec3::from_array(cps[i + 1].position.to_array()),
+                    r1,
+                    mat_idx,
+                    strand.object_identity,
+                    s0,
+                ));
+            }
+        } else if let (Some(p0), Some(p1)) = (strand.p0, strand.p1) {
             analytic_prims.push(GpuAnalyticPrim::curve_segment(
                 Vec3::from_array(p0.to_array()),
-                strand.r0.unwrap_or(0.005),
+                strand.r0.unwrap_or(base_r),
                 Vec3::from_array(p1.to_array()),
-                strand.r1.unwrap_or(0.002),
+                strand.r1.unwrap_or(tip_r),
                 mat_idx,
                 strand.object_identity,
                 0.0,
@@ -2872,7 +2325,7 @@ pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
         } else if let Some(pts) = strand.points {
             let radii = strand.radii.unwrap_or_default();
             for i in 0..pts.len().saturating_sub(1) {
-                let r0 = radii.get(i).copied().unwrap_or(0.004);
+                let r0 = radii.get(i).copied().unwrap_or(base_r);
                 let r1 = radii.get(i + 1).copied().unwrap_or(r0 * 0.7);
                 let seg_t = (i as f32) / (pts.len().saturating_sub(1).max(1) as f32);
                 analytic_prims.push(GpuAnalyticPrim::curve_segment(
@@ -2892,17 +2345,50 @@ pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
         if v.preset.as_deref() == Some("campfire") {
             return Some(build_campfire_volume());
         }
-        let voxels = v.voxels?;
         let dims = v.dims.unwrap_or([16, 16, 16]);
         let expected = (dims[0] * dims[1] * dims[2]) as usize;
-        if voxels.len() < expected || expected == 0 {
+        if expected == 0 {
             return None;
         }
+        let voxels = if let Some(vox) = v.voxels {
+            if vox.len() < expected {
+                return None;
+            }
+            vox
+        } else if let Some(dens) = v.densities {
+            if dens.is_empty() {
+                return None;
+            }
+            let temps = v.temperatures_kelvin.unwrap_or_default();
+            let emits = v.emissions.unwrap_or_default();
+            let mut vox = Vec::with_capacity(expected);
+            for i in 0..expected {
+                let sigma_t = dens.get(i).copied().unwrap_or(0.0).max(0.0);
+                let (er, eg, eb) = if emits.len() >= expected * 3 {
+                    (
+                        emits[i * 3].max(0.0),
+                        emits[i * 3 + 1].max(0.0),
+                        emits[i * 3 + 2].max(0.0),
+                    )
+                } else {
+                    let e = emits.get(i).copied().unwrap_or(0.0).max(0.0);
+                    let tint = blackbody_tint_from_kelvin(temps.get(i).copied().unwrap_or(0.0));
+                    (e * tint[0], e * tint[1], e * tint[2])
+                };
+                vox.push([sigma_t, er, eg, eb]);
+            }
+            vox
+        } else {
+            return None;
+        };
+        let max_sigma = voxels
+            .iter()
+            .fold(0.1f32, |acc, v_item| acc.max(v_item[0]));
         Some(VolumeGridData {
             bounds_min: v.bounds_min.unwrap_or([-1.0, 0.0, -1.0]),
             bounds_max: v.bounds_max.unwrap_or([1.0, 2.0, 1.0]),
             dims,
-            majorant: v.majorant.unwrap_or(2.0).max(0.1),
+            majorant: v.majorant.unwrap_or(max_sigma * 1.05).max(0.1),
             phase_g: v.phase_g.unwrap_or(0.2),
             albedo: v.albedo.unwrap_or([0.65, 0.65, 0.65]),
             emission_scale: v.emission_scale.unwrap_or(1.0),
@@ -2912,25 +2398,42 @@ pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
 
     let env_json = parsed.environment.unwrap_or_default();
     let default_env = EnvironmentSettings::default();
+    let sky_color = env_json.sky_color.unwrap_or([
+        env_json.sky_red.unwrap_or(default_env.sky_color[0]),
+        env_json.sky_green.unwrap_or(default_env.sky_color[1]),
+        env_json.sky_blue.unwrap_or(default_env.sky_color[2]),
+    ]);
+    let sky_is_dark = (sky_color[0] + sky_color[1] + sky_color[2]) < 1e-3;
     let environment = EnvironmentSettings {
-        sky_color: env_json.sky_color.unwrap_or([
-            env_json.sky_red.unwrap_or(default_env.sky_color[0]),
-            env_json.sky_green.unwrap_or(default_env.sky_color[1]),
-            env_json.sky_blue.unwrap_or(default_env.sky_color[2]),
-        ]),
+        sky_color,
         ground_color: env_json.ground_color.unwrap_or([
             env_json.ground_red.unwrap_or(default_env.ground_color[0]),
             env_json.ground_green.unwrap_or(default_env.ground_color[1]),
             env_json.ground_blue.unwrap_or(default_env.ground_color[2]),
         ]),
         sun_direction: env_json.sun_direction.unwrap_or(default_env.sun_direction),
-        sun_color: env_json.sun_color.unwrap_or(default_env.sun_color),
+        sun_color: env_json.sun_color.unwrap_or(if sky_is_dark {
+            [0.0, 0.0, 0.0]
+        } else {
+            default_env.sun_color
+        }),
         sun_angular_radius_deg: 2.0,
         is_uniform_furnace: env_json.is_uniform_furnace.unwrap_or(false),
         exposure: env_json.exposure.unwrap_or(1.0),
     };
 
-    let cam_json = parsed.camera.unwrap_or_default();
+    let cam_json = parsed
+        .camera
+        .or_else(|| parsed.cameras.into_iter().next())
+        .unwrap_or_default();
+    let fov_degrees = cam_json.fov_degrees.unwrap_or_else(|| {
+        if let Some(focal_mm) = cam_json.focal_length_millimeters {
+            if focal_mm > 0.1 {
+                return (2.0 * (12.0f32 / focal_mm).atan().to_degrees()).clamp(5.0, 140.0);
+            }
+        }
+        40.0
+    });
     let camera = PhysicalCamera {
         origin: cam_json
             .origin
@@ -2941,7 +2444,7 @@ pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
             .map(|v| v.to_array())
             .unwrap_or([0.0, 0.8, 0.0]),
         up: cam_json.up.map(|v| v.to_array()).unwrap_or([0.0, 1.0, 0.0]),
-        fov_degrees: cam_json.fov_degrees.unwrap_or(40.0),
+        fov_degrees,
         aperture: cam_json.aperture.unwrap_or(0.0),
         focus_distance: cam_json.focus_distance.unwrap_or(3.6),
     };
@@ -2971,7 +2474,7 @@ pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
 }
 
 // ---------------------------------------------------------------------------
-// Built-in Automated Visual Lab (`--reference-lab`) & `--render-scene`
+// Built-in Automated 20-Scene Visual Lab (`--reference-lab`) & `--render-scene`
 // ---------------------------------------------------------------------------
 
 #[derive(Serialize)]
@@ -2979,12 +2482,14 @@ struct LabSummaryReport {
     width: u32,
     height: u32,
     samples: u32,
+    spectral: bool,
     bvh_cpu_verification_matched: usize,
     bvh_cpu_verification_mismatched: usize,
     white_furnace_energy_passed: bool,
     scenes: Vec<RenderMetrics>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_reference_lab(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2992,20 +2497,24 @@ pub fn run_reference_lab(
     width: u32,
     height: u32,
     samples: u32,
+    scene_filter: Option<&[String]>,
+    spectral: bool,
 ) -> Result<()> {
     std::fs::create_dir_all(output_dir)?;
     let engine = PathTracerEngine::new(device);
     let accum_buf = engine.create_accum_buffer(device, width, height);
 
-    let lab_scenes = [
-        ("white-furnace", build_white_furnace_scene(), 10u32),
-        ("cornell-box", build_cornell_box_scene(), 10u32),
-        ("pine-needles-leaf", build_pine_needles_leaf_scene(), 8u32),
-        ("campfire-wet-granite", build_campfire_wet_granite_scene(), 8u32),
-    ];
+    let selected_names: Vec<String> = match scene_filter {
+        Some(list) if !list.is_empty() => list.to_vec(),
+        _ => ALL_REFERENCE_LAB_SCENES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
 
-    // Quick deterministic CPU BVH oracle sanity check on Cornell Box before GPU lab
-    let cornell_bvh = lab_scenes[1].1.build_bvh();
+    // Deterministic CPU BVH oracle sanity check on Cornell Box before GPU lab
+    let cornell_check = build_cornell_box_scene();
+    let cornell_bvh = cornell_check.build_bvh();
     let test_rays: Vec<(Vec3, Vec3)> = (0..64)
         .map(|i| {
             let fx = ((i % 8) as f32 / 7.0) * 1.4 - 0.7;
@@ -3015,33 +2524,41 @@ pub fn run_reference_lab(
         .collect();
     let (bvh_matched, bvh_mismatched) = crate::bvh::verify_bvh_against_bruteforce(
         &cornell_bvh,
-        &lab_scenes[1].1.triangles,
-        &lab_scenes[1].1.analytic_prims,
+        &cornell_check.triangles,
+        &cornell_check.analytic_prims,
         &test_rays,
     );
 
     let mut results = Vec::new();
     let mut white_furnace_passed = false;
+    let mode_label = if spectral {
+        "reference-spectral"
+    } else {
+        "reference"
+    };
 
-    for (slug, scene, max_bounces) in &lab_scenes {
-        let gpu_scene = GpuSceneBuffers::upload(device, queue, scene);
-        let gpu_ms = engine.render_into_accum(
+    for slug in &selected_names {
+        let scene = build_preset_scene(slug)?;
+        let max_bounces = crate::reference_lab::recommended_max_bounces(&scene.scene_name);
+        let gpu_scene = GpuSceneBuffers::upload(device, queue, &scene);
+        let gpu_ms = engine.render_into_accum_spectral(
             device,
             queue,
-            scene,
+            &scene,
             &gpu_scene,
             &accum_buf,
             width,
             height,
             samples,
-            *max_bounces,
+            max_bounces,
             [0, 0, width, height],
             true,
+            spectral,
         )?;
         let hdr_linear = engine.readback_accum_linear(device, queue, &accum_buf, width, height)?;
 
-        let png_path = output_dir.join(format!("{slug}.png"));
-        let hdr_path = output_dir.join(format!("{slug}.hdr"));
+        let png_path = output_dir.join(format!("{}.png", scene.scene_name));
+        let hdr_path = output_dir.join(format!("{}.hdr", scene.scene_name));
         let metrics = save_hdr_and_png(
             &hdr_linear,
             width,
@@ -3049,8 +2566,8 @@ pub fn run_reference_lab(
             scene.environment.exposure,
             &png_path,
             &hdr_path,
-            slug,
-            "reference",
+            &scene.scene_name,
+            mode_label,
             samples,
             gpu_ms,
             gpu_scene.bvh_node_count,
@@ -3058,12 +2575,12 @@ pub fn run_reference_lab(
             scene.analytic_prims.len(),
         )?;
 
-        if *slug == "white-furnace" {
+        if scene.scene_name == "white-furnace" {
             white_furnace_passed = metrics.energy_conservation_passed;
         }
         println!(
             "reference-lab {:22} | {:7.1} ms | mean_luma={:.4} | max_err_1={:.4} | nan={} | -> {}",
-            slug,
+            scene.scene_name,
             metrics.gpu_time_ms,
             metrics.mean_luminance,
             metrics.max_abs_error_from_one,
@@ -3077,6 +2594,7 @@ pub fn run_reference_lab(
         width,
         height,
         samples,
+        spectral,
         bvh_cpu_verification_matched: bvh_matched,
         bvh_cpu_verification_mismatched: bvh_mismatched,
         white_furnace_energy_passed: white_furnace_passed,
@@ -3085,8 +2603,10 @@ pub fn run_reference_lab(
     let report_path = output_dir.join("lab-metrics.json");
     std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)?;
     println!(
-        "reference-lab summary written to {} (white_furnace_passed={}, bvh_oracle={}/{})",
+        "reference-lab summary written to {} (scenes={}, spectral={}, white_furnace_passed={}, bvh_oracle={}/{})",
         report_path.display(),
+        selected_names.len(),
+        spectral,
         white_furnace_passed,
         bvh_matched,
         bvh_matched + bvh_mismatched
@@ -3104,6 +2624,7 @@ pub fn render_scene_file(
     height: u32,
     samples: u32,
     mode: &str,
+    spectral: bool,
 ) -> Result<()> {
     let scene = if let Some(preset) = scene_path.to_str().and_then(|s| s.strip_prefix("preset:")) {
         build_preset_scene(preset)?
@@ -3154,11 +2675,12 @@ pub fn render_scene_file(
         samples
     };
     let max_bounces = if mode == "cinema" { 12 } else { 10 };
+    let effective_spectral = spectral || mode == "spectral";
 
     let engine = PathTracerEngine::new(device);
     let gpu_scene = GpuSceneBuffers::upload(device, queue, &scene);
     let accum_buf = engine.create_accum_buffer(device, width, height);
-    let gpu_ms = engine.render_into_accum(
+    let gpu_ms = engine.render_into_accum_spectral(
         device,
         queue,
         &scene,
@@ -3170,6 +2692,7 @@ pub fn render_scene_file(
         max_bounces,
         [0, 0, width, height],
         true,
+        effective_spectral,
     )?;
     let hdr_linear = engine.readback_accum_linear(device, queue, &accum_buf, width, height)?;
     let metrics = save_hdr_and_png(
@@ -3180,7 +2703,11 @@ pub fn render_scene_file(
         output_png,
         &hdr_path,
         &scene.scene_name,
-        mode,
+        if effective_spectral {
+            "reference-spectral"
+        } else {
+            mode
+        },
         effective_samples,
         gpu_ms,
         gpu_scene.bvh_node_count,
@@ -3189,10 +2716,11 @@ pub fn render_scene_file(
     )?;
     std::fs::write(&metrics_path, serde_json::to_string_pretty(&metrics)?)?;
     println!(
-        "render-scene [{}] {} ({} spp) | {:7.1} ms -> {}",
+        "render-scene [{}] {} ({} spp, spectral={}) | {:7.1} ms -> {}",
         mode,
         scene.scene_name,
         effective_samples,
+        effective_spectral,
         gpu_ms,
         output_png.display()
     );
