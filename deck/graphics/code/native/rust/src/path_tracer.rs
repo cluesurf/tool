@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use std::collections::HashMap;
 use image::{DynamicImage, ImageBuffer, ImageFormat, Rgb32FImage, Rgba};
 use serde::{Deserialize, Serialize};
@@ -8,10 +8,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::bvh::{Aabb, BvhTree, GpuAnalyticPrim, GpuTriangle, PRIM_TYPE_SPHERE};
-use crate::camera::{CameraKeyframe, CameraPreset, InteractiveCamera};
 use crate::ibl::load_hdr_equirect;
-use crate::land_resolver::resolve_asset_path;
 use crate::world::WorldManifest;
+use crate::{resolve_asset_path, CameraKeyframe, CameraPreset};
 pub use crate::reference_lab::{
     build_campfire_volume, build_cornell_box_scene, build_preset_scene, ALL_REFERENCE_LAB_SCENES,
 };
@@ -101,36 +100,25 @@ pub struct PhysicalCamera {
 
 impl PhysicalCamera {
     pub fn basis(&self) -> (Vec3, Vec3, Vec3, Vec3) {
-        let origin = Vec3::from_array(self.origin);
-        let target = Vec3::from_array(self.target);
-        let up_hint = Vec3::from_array(self.up).normalize_or_zero();
-        let up_ref = if up_hint.length_squared() > 0.5 {
-            up_hint
-        } else {
-            Vec3::Y
-        };
-        let forward = (target - origin).normalize_or_zero();
-        let forward = if forward.length_squared() > 0.5 {
-            forward
-        } else {
-            Vec3::NEG_Z
-        };
-        let right = forward.cross(up_ref).normalize_or_zero();
-        let right = if right.length_squared() > 0.5 {
-            right
-        } else {
-            Vec3::X
-        };
-        let up = right.cross(forward).normalize();
-        (origin, forward, right, up)
+        let b = crate::compute_physical_camera_basis(
+            self.origin[0] as f64, self.origin[1] as f64, self.origin[2] as f64,
+            self.target[0] as f64, self.target[1] as f64, self.target[2] as f64,
+            self.up[0] as f64, self.up[1] as f64, self.up[2] as f64,
+            self.fov_degrees as f64, 1, 1,
+        );
+        (
+            Vec3::new(b.origin_x as f32, b.origin_y as f32, b.origin_z as f32),
+            Vec3::new(b.forward_x as f32, b.forward_y as f32, b.forward_z as f32),
+            Vec3::new(b.right_x as f32, b.right_y as f32, b.right_z as f32),
+            Vec3::new(b.up_x as f32, b.up_y as f32, b.up_z as f32),
+        )
     }
 
     pub fn view_projection(&self, width: u32, height: u32) -> Mat4 {
         let (origin, forward, _right, up) = self.basis();
         let aspect = (width.max(1) as f32) / (height.max(1) as f32);
-        let view = Mat4::look_at_rh(origin, origin + forward, up);
-        let proj = Mat4::perspective_rh(self.fov_degrees.to_radians(), aspect, 0.02, 500.0);
-        proj * view
+        Mat4::perspective_rh(self.fov_degrees.to_radians(), aspect, 0.02, 500.0)
+            * Mat4::look_at_rh(origin, origin + forward, up)
     }
 }
 
@@ -198,58 +186,43 @@ pub struct PhysicalSceneData {
 
 impl PhysicalSceneData {
     pub fn rebuild_emissive_lights(&mut self) {
-        self.lights.clear();
-        for tri in &self.triangles {
-            let mat_idx = tri.material_index as usize;
-            if mat_idx >= self.materials.len() {
-                continue;
-            }
-            let em = self.materials[mat_idx].emission_metallic;
-            let strength = self.materials[mat_idx].flags_and_extra[1].max(0.0);
-            let e = [em[0] * strength, em[1] * strength, em[2] * strength];
-            if e[0] + e[1] + e[2] > 1e-4 && tri.area > 1e-7 {
-                self.lights.push(GpuEmissiveLight {
-                    p0: tri.v0,
-                    light_type: 0,
-                    p1: tri.v1,
-                    area: tri.area,
-                    p2: tri.v2,
-                    material_index: tri.material_index,
-                    emission: e,
-                    radius: 0.0,
-                });
-            }
+        let (nt, nm) = (self.triangles.len(), self.materials.len());
+        let (mut v0x, mut v0y, mut v0z) = (Vec::with_capacity(nt), Vec::with_capacity(nt), Vec::with_capacity(nt));
+        let (mut v1x, mut v1y, mut v1z) = (Vec::with_capacity(nt), Vec::with_capacity(nt), Vec::with_capacity(nt));
+        let (mut v2x, mut v2y, mut v2z) = (Vec::with_capacity(nt), Vec::with_capacity(nt), Vec::with_capacity(nt));
+        let (mut ta, mut tm) = (Vec::with_capacity(nt), Vec::with_capacity(nt));
+        for t in &self.triangles {
+            v0x.push(t.v0[0] as f64); v0y.push(t.v0[1] as f64); v0z.push(t.v0[2] as f64);
+            v1x.push(t.v1[0] as f64); v1y.push(t.v1[1] as f64); v1z.push(t.v1[2] as f64);
+            v2x.push(t.v2[0] as f64); v2y.push(t.v2[1] as f64); v2z.push(t.v2[2] as f64);
+            ta.push(t.area as f64); tm.push(t.material_index as i64);
         }
-        for prim in &self.analytic_prims {
-            if prim.prim_type != PRIM_TYPE_SPHERE {
-                continue;
-            }
-            let mat_idx = prim.material_index as usize;
-            if mat_idx >= self.materials.len() {
-                continue;
-            }
-            let em = self.materials[mat_idx].emission_metallic;
-            let strength = self.materials[mat_idx].flags_and_extra[1].max(0.0);
-            let e = [em[0] * strength, em[1] * strength, em[2] * strength];
-            if e[0] + e[1] + e[2] > 1e-4 && prim.r0 > 1e-5 {
-                let area = 4.0 * std::f32::consts::PI * prim.r0 * prim.r0;
-                self.lights.push(GpuEmissiveLight {
-                    p0: prim.p0,
-                    light_type: 1,
-                    p1: [0.0; 3],
-                    area,
-                    p2: [0.0; 3],
-                    material_index: prim.material_index,
-                    emission: e,
-                    radius: prim.r0,
-                });
-            }
+        let (mut sx, mut sy, mut sz, mut sr, mut sm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for p in self.analytic_prims.iter().filter(|p| p.prim_type == PRIM_TYPE_SPHERE) {
+            sx.push(p.p0[0] as f64); sy.push(p.p0[1] as f64); sz.push(p.p0[2] as f64);
+            sr.push(p.r0 as f64); sm.push(p.material_index as i64);
         }
+        let (mut er, mut eg, mut eb, mut es) = (Vec::with_capacity(nm), Vec::with_capacity(nm), Vec::with_capacity(nm), Vec::with_capacity(nm));
+        for m in &self.materials {
+            er.push(m.emission_metallic[0] as f64); eg.push(m.emission_metallic[1] as f64);
+            eb.push(m.emission_metallic[2] as f64); es.push(m.flags_and_extra[1] as f64);
+        }
+        let packed = crate::extract_emissive_lights(
+            &v0x, &v0y, &v0z, &v1x, &v1y, &v1z, &v2x, &v2y, &v2z, &ta, &tm,
+            &sx, &sy, &sz, &sr, &sm, &er, &eg, &eb, &es,
+        );
+        self.lights = (0..packed.count.max(0) as usize).map(|i| {
+            let f = &packed.floats[i * 14..i * 14 + 14];
+            GpuEmissiveLight {
+                p0: [f[0] as f32, f[1] as f32, f[2] as f32], light_type: packed.types[i] as u32,
+                p1: [f[3] as f32, f[4] as f32, f[5] as f32], area: f[6] as f32,
+                p2: [f[7] as f32, f[8] as f32, f[9] as f32], material_index: packed.material_indices[i] as u32,
+                emission: [f[10] as f32, f[11] as f32, f[12] as f32], radius: f[13] as f32,
+            }
+        }).collect();
     }
 
-    pub fn build_bvh(&self) -> BvhTree {
-        BvhTree::build(&self.triangles, &self.analytic_prims)
-    }
+    pub fn build_bvh(&self) -> BvhTree { BvhTree::build(&self.triangles, &self.analytic_prims) }
 }
 
 pub struct GpuSceneBuffers {
@@ -265,19 +238,13 @@ pub struct GpuSceneBuffers {
 }
 
 fn create_storage_buffer_nonempty<T: Pod + Zeroable>(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    data: &[T],
+    device: &wgpu::Device, queue: &wgpu::Queue, label: &str, data: &[T],
 ) -> wgpu::Buffer {
     let fallback = [T::zeroed()];
     let slice = if data.is_empty() { &fallback[..] } else { data };
-    let size = (slice.len() * std::mem::size_of::<T>()) as u64;
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        label: Some(label), size: (slice.len() * std::mem::size_of::<T>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
     });
     queue.write_buffer(&buf, 0, bytemuck::cast_slice(slice));
     buf
@@ -286,47 +253,22 @@ fn create_storage_buffer_nonempty<T: Pod + Zeroable>(
 impl GpuSceneBuffers {
     pub fn upload(device: &wgpu::Device, queue: &wgpu::Queue, scene: &PhysicalSceneData) -> Self {
         let bvh = scene.build_bvh();
-        let bvh_nodes_buf =
-            create_storage_buffer_nonempty(device, queue, "pt.bvh_nodes", &bvh.nodes);
-        let prim_refs_buf =
-            create_storage_buffer_nonempty(device, queue, "pt.prim_refs", &bvh.prim_refs);
-        let triangles_buf =
-            create_storage_buffer_nonempty(device, queue, "pt.triangles", &scene.triangles);
-        let analytic_prims_buf = create_storage_buffer_nonempty(
-            device,
-            queue,
-            "pt.analytic_prims",
-            &scene.analytic_prims,
-        );
-        let materials_buf =
-            create_storage_buffer_nonempty(device, queue, "pt.materials", &scene.materials);
-        let lights_buf =
-            create_storage_buffer_nonempty(device, queue, "pt.emissive_lights", &scene.lights);
-        let vol_slice: &[[f32; 4]] = scene
-            .volume
-            .as_ref()
-            .map(|v| v.voxels.as_slice())
-            .unwrap_or(&[]);
-        let volume_voxels_buf =
-            create_storage_buffer_nonempty(device, queue, "pt.volume_voxels", vol_slice);
-
+        let vol_slice: &[[f32; 4]] = scene.volume.as_ref().map(|v| v.voxels.as_slice()).unwrap_or(&[]);
         Self {
-            bvh_nodes_buf,
-            prim_refs_buf,
-            triangles_buf,
-            analytic_prims_buf,
-            materials_buf,
-            lights_buf,
-            volume_voxels_buf,
+            bvh_nodes_buf: create_storage_buffer_nonempty(device, queue, "pt.bvh_nodes", &bvh.nodes),
+            prim_refs_buf: create_storage_buffer_nonempty(device, queue, "pt.prim_refs", &bvh.prim_refs),
+            triangles_buf: create_storage_buffer_nonempty(device, queue, "pt.triangles", &scene.triangles),
+            analytic_prims_buf: create_storage_buffer_nonempty(device, queue, "pt.analytic_prims", &scene.analytic_prims),
+            materials_buf: create_storage_buffer_nonempty(device, queue, "pt.materials", &scene.materials),
+            lights_buf: create_storage_buffer_nonempty(device, queue, "pt.emissive_lights", &scene.lights),
+            volume_voxels_buf: create_storage_buffer_nonempty(device, queue, "pt.volume_voxels", vol_slice),
             bvh_node_count: bvh.nodes.len(),
             num_lights: scene.lights.len() as u32,
         }
     }
 
     pub fn update_materials(&self, queue: &wgpu::Queue, materials: &[GpuMaterial]) {
-        if !materials.is_empty() {
-            queue.write_buffer(&self.materials_buf, 0, bytemuck::cast_slice(materials));
-        }
+        if !materials.is_empty() { queue.write_buffer(&self.materials_buf, 0, bytemuck::cast_slice(materials)); }
     }
 }
 
@@ -361,234 +303,100 @@ pub struct PathTracerEngine {
 impl PathTracerEngine {
     pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pt.megakernel_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(PATH_TRACER_WGSL.into()),
+            label: Some("pt.megakernel_wgsl"), source: wgpu::ShaderSource::Wgsl(PATH_TRACER_WGSL.into()),
         });
-
-        let storage_ro = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
+        let storage_entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+            binding, visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
-
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pt.bgl"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
+                    binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
-                storage_ro(1),
-                storage_ro(2),
-                storage_ro(3),
-                storage_ro(4),
-                storage_ro(5),
-                storage_ro(6),
-                storage_ro(7),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                storage_entry(1, true), storage_entry(2, true), storage_entry(3, true), storage_entry(4, true),
+                storage_entry(5, true), storage_entry(6, true), storage_entry(7, true), storage_entry(8, false),
             ],
         });
-
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pt.pipeline_layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
+            label: Some("pt.pipeline_layout"), bind_group_layouts: &[Some(&bind_group_layout)], immediate_size: 0,
         });
-
         let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("pt.compute_pipeline"),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some("cs_path_trace"),
-            compilation_options: Default::default(),
-            cache: None,
+            label: Some("pt.compute_pipeline"), layout: Some(&pipeline_layout), module: &shader,
+            entry_point: Some("cs_path_trace"), compilation_options: Default::default(), cache: None,
         });
-
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pt.uniforms"),
-            size: std::mem::size_of::<PathTracerUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+            label: Some("pt.uniforms"), size: std::mem::size_of::<PathTracerUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-
-        Self {
-            bind_group_layout,
-            pipeline,
-            uniform_buffer,
-        }
+        Self { bind_group_layout, pipeline, uniform_buffer }
     }
 
     pub fn create_accum_buffer(&self, device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
-        let size = (width.max(1) as u64) * (height.max(1) as u64) * 16;
         device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pt.accum_buffer"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_SRC
-                | wgpu::BufferUsages::COPY_DST,
+            label: Some("pt.accum_buffer"), size: (width.max(1) as u64) * (height.max(1) as u64) * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn render_into_accum(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &PhysicalSceneData,
-        gpu_scene: &GpuSceneBuffers,
-        accum_buffer: &wgpu::Buffer,
-        width: u32,
-        height: u32,
-        samples: u32,
-        max_bounces: u32,
-        region: [u32; 4],
-        reset_region: bool,
+        &self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &PhysicalSceneData,
+        gpu_scene: &GpuSceneBuffers, accum_buffer: &wgpu::Buffer,
+        width: u32, height: u32, samples: u32, max_bounces: u32, region: [u32; 4], reset_region: bool,
     ) -> Result<f32> {
         self.render_into_accum_spectral(
-            device,
-            queue,
-            scene,
-            gpu_scene,
-            accum_buffer,
-            width,
-            height,
-            samples,
-            max_bounces,
-            region,
-            reset_region,
-            false,
+            device, queue, scene, gpu_scene, accum_buffer, width, height, samples, max_bounces, region, reset_region, false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn render_into_accum_spectral(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        scene: &PhysicalSceneData,
-        gpu_scene: &GpuSceneBuffers,
-        accum_buffer: &wgpu::Buffer,
-        width: u32,
-        height: u32,
-        samples: u32,
-        max_bounces: u32,
-        region: [u32; 4],
-        reset_region: bool,
-        spectral: bool,
+        &self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &PhysicalSceneData,
+        gpu_scene: &GpuSceneBuffers, accum_buffer: &wgpu::Buffer,
+        width: u32, height: u32, samples: u32, max_bounces: u32, region: [u32; 4], reset_region: bool, spectral: bool,
     ) -> Result<f32> {
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pt.bind_group"),
-            layout: &self.bind_group_layout,
+            label: Some("pt.bind_group"), layout: &self.bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gpu_scene.bvh_nodes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: gpu_scene.prim_refs_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: gpu_scene.triangles_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: gpu_scene.analytic_prims_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: gpu_scene.materials_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: gpu_scene.lights_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: gpu_scene.volume_voxels_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: accum_buffer.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: gpu_scene.bvh_nodes_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: gpu_scene.prim_refs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: gpu_scene.triangles_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: gpu_scene.analytic_prims_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: gpu_scene.materials_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: gpu_scene.lights_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: gpu_scene.volume_voxels_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: accum_buffer.as_entire_binding() },
             ],
         });
-
         let (origin, forward, right, up) = scene.camera.basis();
         let tan_half_fov = (scene.camera.fov_degrees.to_radians() * 0.5).tan();
         let aspect = (width.max(1) as f32) / (height.max(1) as f32);
         let sun_dir = Vec3::from_array(scene.environment.sun_direction).normalize_or_zero();
-        let sun_enabled = if !scene.environment.is_uniform_furnace
-            && (scene.environment.sun_color[0]
-                + scene.environment.sun_color[1]
-                + scene.environment.sun_color[2])
-                > 1e-4
-        {
-            1.0
+        let sun_sum = scene.environment.sun_color[0] + scene.environment.sun_color[1] + scene.environment.sun_color[2];
+        let sun_enabled = if !scene.environment.is_uniform_furnace && sun_sum > 1e-4 { 1.0 } else { 0.0 };
+        let (vol_min, vol_maj, vol_max, vol_g, vol_dims, vol_albedo_emit) = if let Some(ref vol) = scene.volume {
+            (vol.bounds_min, vol.majorant, vol.bounds_max, vol.phase_g, [vol.dims[0], vol.dims[1], vol.dims[2], 1],
+             [vol.albedo[0], vol.albedo[1], vol.albedo[2], vol.emission_scale])
         } else {
-            0.0
+            ([0.0; 3], 0.0, [0.0; 3], 0.0, [1, 1, 1, 0], [0.0; 4])
         };
-
-        let (vol_min, vol_maj, vol_max, vol_g, vol_dims, vol_albedo_emit) =
-            if let Some(ref vol) = scene.volume {
-                (
-                    vol.bounds_min,
-                    vol.majorant,
-                    vol.bounds_max,
-                    vol.phase_g,
-                    [vol.dims[0], vol.dims[1], vol.dims[2], 1],
-                    [
-                        vol.albedo[0],
-                        vol.albedo[1],
-                        vol.albedo[2],
-                        vol.emission_scale,
-                    ],
-                )
-            } else {
-                ([0.0; 3], 0.0, [0.0; 3], 0.0, [1, 1, 1, 0], [0.0; 4])
-            };
-
-        let rx0 = region[0].min(width);
-        let ry0 = region[1].min(height);
-        let rx1 = region[2].min(width).max(rx0);
-        let ry1 = region[3].min(height).max(ry0);
-        let dispatch_w = rx1 - rx0;
-        let dispatch_h = ry1 - ry0;
-        if dispatch_w == 0 || dispatch_h == 0 {
-            return Ok(0.0);
-        }
+        let (rx0, ry0) = (region[0].min(width), region[1].min(height));
+        let (rx1, ry1) = (region[2].min(width).max(rx0), region[3].min(height).max(ry0));
+        let (dispatch_w, dispatch_h) = (rx1 - rx0, ry1 - ry0);
+        if dispatch_w == 0 || dispatch_h == 0 { return Ok(0.0); }
 
         let start = Instant::now();
-        let batch_size = 4u32;
         let mut done = 0u32;
         while done < samples {
-            let spp_now = (samples - done).min(batch_size);
+            let spp_now = (samples - done).min(4);
+            let env = &scene.environment;
             let uniforms = PathTracerUniforms {
                 cam_origin_fov: [origin.x, origin.y, origin.z, tan_half_fov],
                 cam_forward_aspect: [forward.x, forward.y, forward.z, aspect],
@@ -597,50 +405,22 @@ impl PathTracerEngine {
                 viewport_samples: [width, height, done, spp_now],
                 region_bounds: [rx0, ry0, rx1, ry1],
                 counts_flags: [
-                    gpu_scene.num_lights,
-                    max_bounces,
-                    (if scene.environment.is_uniform_furnace { 1 } else { 0 })
-                        | (if spectral { 2 } else { 0 }),
-                    if reset_region && done == 0 { 1 } else { 0 },
+                    gpu_scene.num_lights, max_bounces,
+                    (env.is_uniform_furnace as u32) | ((spectral as u32) << 1),
+                    (reset_region && done == 0) as u32,
                 ],
-                sky_color_sun_rad: [
-                    scene.environment.sky_color[0],
-                    scene.environment.sky_color[1],
-                    scene.environment.sky_color[2],
-                    scene.environment.sun_angular_radius_deg.to_radians().cos(),
-                ],
-                ground_color_clamp: [
-                    scene.environment.ground_color[0],
-                    scene.environment.ground_color[1],
-                    scene.environment.ground_color[2],
-                    if scene.environment.is_uniform_furnace {
-                        0.0
-                    } else {
-                        24.0
-                    },
-                ],
+                sky_color_sun_rad: [env.sky_color[0], env.sky_color[1], env.sky_color[2], env.sun_angular_radius_deg.to_radians().cos()],
+                ground_color_clamp: [env.ground_color[0], env.ground_color[1], env.ground_color[2], if env.is_uniform_furnace { 0.0 } else { 24.0 }],
                 sun_dir_enabled: [sun_dir.x, sun_dir.y, sun_dir.z, sun_enabled],
-                sun_color_exposure: [
-                    scene.environment.sun_color[0],
-                    scene.environment.sun_color[1],
-                    scene.environment.sun_color[2],
-                    scene.environment.exposure,
-                ],
+                sun_color_exposure: [env.sun_color[0], env.sun_color[1], env.sun_color[2], env.exposure],
                 vol_min_majorant: [vol_min[0], vol_min[1], vol_min[2], vol_maj],
                 vol_max_phase_g: [vol_max[0], vol_max[1], vol_max[2], vol_g],
-                vol_dims_pad: vol_dims,
-                vol_albedo_emit,
+                vol_dims_pad: vol_dims, vol_albedo_emit,
             };
             queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
-
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pt.dispatch_encoder"),
-            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt.dispatch_encoder") });
             {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("pt.compute_pass"),
-                    timestamp_writes: None,
-                });
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt.compute_pass"), timestamp_writes: None });
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.dispatch_workgroups(dispatch_w.div_ceil(8), dispatch_h.div_ceil(8), 1);
@@ -649,182 +429,84 @@ impl PathTracerEngine {
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             done += spp_now;
         }
-
         Ok(start.elapsed().as_secs_f32() * 1000.0)
     }
 
     pub fn readback_accum_linear(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        accum_buffer: &wgpu::Buffer,
-        width: u32,
-        height: u32,
+        &self, device: &wgpu::Device, queue: &wgpu::Queue, accum_buffer: &wgpu::Buffer, width: u32, height: u32,
     ) -> Result<Vec<[f32; 4]>> {
         readback_vec4_buffer(device, queue, accum_buffer, (width as usize) * (height as usize))
     }
 }
 
 pub fn readback_vec4_buffer(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    src_buffer: &wgpu::Buffer,
-    pixel_count: usize,
+    device: &wgpu::Device, queue: &wgpu::Queue, src_buffer: &wgpu::Buffer, pixel_count: usize,
 ) -> Result<Vec<[f32; 4]>> {
     let byte_size = (pixel_count * 16) as u64;
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pt.readback_staging"),
-        size: byte_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
+        label: Some("pt.readback_staging"), size: byte_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
     });
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("pt.readback_encoder"),
-    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt.readback_encoder") });
     encoder.copy_buffer_to_buffer(src_buffer, 0, &staging, 0, byte_size);
     queue.submit(Some(encoder.finish()));
-
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
+    slice.map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    rx.recv()
-        .context("Waiting for GPU HDR readback")?
-        .context("Mapping HDR readback buffer")?;
-
-    let data = slice
-        .get_mapped_range()
-        .map_err(|error| anyhow::anyhow!("Map HDR readback range failed: {error:?}"))?;
+    rx.recv().context("Waiting for GPU HDR readback")?.context("Mapping HDR readback buffer")?;
+    let data = slice.get_mapped_range().map_err(|e| anyhow::anyhow!("Map HDR readback range failed: {e:?}"))?;
     let floats: &[[f32; 4]] = bytemuck::cast_slice(&data);
-    let mut out = Vec::with_capacity(pixel_count);
-    for px in floats {
+    let out = floats.iter().map(|px| {
         let inv_n = if px[3] > 0.0 { 1.0 / px[3] } else { 1.0 };
-        out.push([px[0] * inv_n, px[1] * inv_n, px[2] * inv_n, 1.0]);
-    }
+        [px[0] * inv_n, px[1] * inv_n, px[2] * inv_n, 1.0]
+    }).collect();
     drop(data);
     staging.unmap();
     Ok(out)
 }
 
-/// Narkowicz ACEScg filmic curve + exact IEC 61966-2-1 sRGB OETF transfer.
+/// Narkowicz ACEScg filmic curve + exact IEC 61966-2-1 sRGB OETF transfer (pure Fate).
 pub fn acescg_tonemap_srgb(rgb: Vec3, exposure: f32) -> [u8; 4] {
-    let x = (rgb * exposure).max(Vec3::ZERO);
-    let a = 2.51f32;
-    let b = 0.03f32;
-    let c = 2.43f32;
-    let d = 0.59f32;
-    let e = 0.14f32;
-    let mapped = ((x * (x * a + Vec3::splat(b)))
-        / (x * (x * c + Vec3::splat(d)) + Vec3::splat(e)))
-    .clamp(Vec3::ZERO, Vec3::ONE);
-    let to_srgb = |v: f32| -> u8 {
-        let s = if v <= 0.0031308 {
-            v * 12.92
-        } else {
-            1.055 * v.powf(1.0 / 2.4) - 0.055
-        };
-        (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-    };
-    [to_srgb(mapped.x), to_srgb(mapped.y), to_srgb(mapped.z), 255]
+    let m = crate::tonemap_and_measure_hdr_buffer(&[rgb.x as f64, rgb.y as f64, rgb.z as f64, 1.0], 1, 1, exposure as f64);
+    [m.rgba8_bytes[0] as u8, m.rgba8_bytes[1] as u8, m.rgba8_bytes[2] as u8, m.rgba8_bytes[3] as u8]
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn save_hdr_and_png(
-    hdr_linear: &[[f32; 4]],
-    width: u32,
-    height: u32,
-    exposure: f32,
-    png_path: &Path,
-    hdr_path: &Path,
-    scene_name: &str,
-    mode: &str,
-    samples: u32,
-    gpu_time_ms: f32,
-    bvh_nodes: usize,
-    triangles: usize,
-    analytic_prims: usize,
+    hdr_linear: &[[f32; 4]], width: u32, height: u32, exposure: f32,
+    png_path: &Path, hdr_path: &Path, scene_name: &str, mode: &str,
+    samples: u32, gpu_time_ms: f32, bvh_nodes: usize, triangles: usize, analytic_prims: usize,
 ) -> Result<RenderMetrics> {
-    if let Some(parent) = png_path.parent() {
-        if !parent.as_os_str().is_empty() {
+    for p in [png_path, hdr_path] {
+        if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
     }
-    if let Some(parent) = hdr_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
     let pixel_count = (width as usize) * (height as usize);
-    let mut rgb32f_data = Vec::with_capacity(pixel_count * 3);
-    let mut rgba8_data = Vec::with_capacity(pixel_count * 4);
-
-    let mut sum_luma = 0.0f64;
-    let mut min_luma = f32::INFINITY;
-    let mut max_luma = 0.0f32;
-    let mut max_abs_err_one = 0.0f32;
-    let mut nan_count = 0u32;
-
+    let (mut rgb32f_data, mut flat_rgba) = (Vec::with_capacity(pixel_count * 3), Vec::with_capacity(pixel_count * 4));
     for px in hdr_linear.iter().take(pixel_count) {
-        let r = px[0];
-        let g = px[1];
-        let b = px[2];
-        if !r.is_finite() || !g.is_finite() || !b.is_finite() {
-            nan_count += 1;
-            rgb32f_data.extend_from_slice(&[0.0, 0.0, 0.0]);
-            rgba8_data.extend_from_slice(&[0, 0, 0, 255]);
-            continue;
-        }
-        let r = r.max(0.0);
-        let g = g.max(0.0);
-        let b = b.max(0.0);
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        sum_luma += luma as f64;
-        min_luma = min_luma.min(luma);
-        max_luma = max_luma.max(luma);
-        max_abs_err_one = max_abs_err_one.max((luma - 1.0).abs());
-
-        rgb32f_data.extend_from_slice(&[r, g, b]);
-        let srgb = acescg_tonemap_srgb(Vec3::new(r, g, b), exposure);
-        rgba8_data.extend_from_slice(&srgb);
+        flat_rgba.extend_from_slice(&[px[0] as f64, px[1] as f64, px[2] as f64, px[3] as f64]);
+        let ok = px[0].is_finite() && px[1].is_finite() && px[2].is_finite();
+        rgb32f_data.extend_from_slice(&if ok { [px[0].max(0.0), px[1].max(0.0), px[2].max(0.0)] } else { [0.0; 3] });
     }
-
-    // Write scene-linear Radiance RGBE .hdr via image crate's built-in hdr codec
+    let m = crate::tonemap_and_measure_hdr_buffer(&flat_rgba, width as i64, height as i64, exposure as f64);
+    let rgba8_data: Vec<u8> = m.rgba8_bytes.into_iter().map(|b| b as u8).collect();
     let hdr_img = Rgb32FImage::from_raw(width, height, rgb32f_data)
         .ok_or_else(|| anyhow::anyhow!("Invalid RGB32F HDR buffer dimensions"))?;
     DynamicImage::ImageRgb32F(hdr_img)
         .save_with_format(hdr_path, ImageFormat::Hdr)
         .with_context(|| format!("Saving Radiance HDR {}", hdr_path.display()))?;
-
-    // Write ACEScg tone-mapped .png
-    let png_img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, rgba8_data)
-        .ok_or_else(|| anyhow::anyhow!("Invalid RGBA8 PNG buffer dimensions"))?;
-    png_img
+    ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba8_data)
+        .ok_or_else(|| anyhow::anyhow!("Invalid RGBA8 PNG buffer dimensions"))?
         .save(png_path)
         .with_context(|| format!("Saving PNG {}", png_path.display()))?;
-
-    let valid = (pixel_count as u32).saturating_sub(nan_count).max(1) as f64;
-    let mean_luma = (sum_luma / valid) as f32;
-    let energy_ok = (mean_luma - 1.0).abs() < 0.02 && nan_count == 0;
-
     Ok(RenderMetrics {
-        scene_name: scene_name.to_string(),
-        mode: mode.to_string(),
-        width,
-        height,
-        samples,
-        gpu_time_ms,
-        mean_luminance: mean_luma,
-        max_luminance: max_luma,
-        min_luminance: if min_luma.is_finite() { min_luma } else { 0.0 },
-        max_abs_error_from_one: max_abs_err_one,
-        nan_or_inf_pixels: nan_count,
-        energy_conservation_passed: energy_ok,
-        bvh_nodes,
-        triangles,
-        analytic_prims,
+        scene_name: scene_name.to_string(), mode: mode.to_string(), width, height, samples, gpu_time_ms,
+        mean_luminance: m.mean_luminance as f32, max_luminance: m.max_luminance as f32,
+        min_luminance: m.min_luminance as f32, max_abs_error_from_one: m.max_abs_error_from_one as f32,
+        nan_or_inf_pixels: m.nan_or_inf_pixels as u32, energy_conservation_passed: m.energy_conservation_passed,
+        bvh_nodes, triangles, analytic_prims,
     })
 }
 
@@ -1048,11 +730,8 @@ struct JsonPhysicalScene {
 }
 
 fn blackbody_tint_from_kelvin(kelvin: f32) -> [f32; 3] {
-    if kelvin <= 100.0 {
-        return [1.0, 1.0, 1.0];
-    }
-    let t = (kelvin / 3200.0).clamp(0.25, 2.5);
-    [1.0, (0.35 * t).clamp(0.12, 1.0), (0.08 * t * t).clamp(0.02, 1.0)]
+    let t = crate::blackbody_tint_from_kelvin(kelvin as f64);
+    [t[0] as f32, t[1] as f32, t[2] as f32]
 }
 
 pub fn load_physical_scene_json(path: &Path) -> Result<PhysicalSceneData> {
@@ -1347,238 +1026,110 @@ struct LabSummaryReport {
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_reference_lab(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    output_dir: &Path,
-    width: u32,
-    height: u32,
-    samples: u32,
-    scene_filter: Option<&[String]>,
-    spectral: bool,
+    device: &wgpu::Device, queue: &wgpu::Queue, output_dir: &Path,
+    width: u32, height: u32, samples: u32, scene_filter: Option<&[String]>, spectral: bool,
 ) -> Result<()> {
     std::fs::create_dir_all(output_dir)?;
     let engine = PathTracerEngine::new(device);
     let accum_buf = engine.create_accum_buffer(device, width, height);
-
     let selected_names: Vec<String> = match scene_filter {
         Some(list) if !list.is_empty() => list.to_vec(),
-        _ => ALL_REFERENCE_LAB_SCENES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect(),
+        _ => ALL_REFERENCE_LAB_SCENES.iter().map(|s| (*s).to_string()).collect(),
     };
-
-    // Deterministic CPU BVH oracle sanity check on Cornell Box before GPU lab
-    let cornell_check = build_cornell_box_scene();
-    let cornell_bvh = cornell_check.build_bvh();
-    let test_rays: Vec<(Vec3, Vec3)> = (0..64)
-        .map(|i| {
-            let fx = ((i % 8) as f32 / 7.0) * 1.4 - 0.7;
-            let fy = ((i / 8) as f32 / 7.0) * 1.4 - 0.7;
-            (Vec3::new(0.0, 1.0, 3.0), Vec3::new(fx, fy, -1.8).normalize())
-        })
-        .collect();
-    let (bvh_matched, bvh_mismatched) = crate::bvh::verify_bvh_against_bruteforce(
-        &cornell_bvh,
-        &cornell_check.triangles,
-        &cornell_check.analytic_prims,
-        &test_rays,
-    );
-
+    let (bvh_matched, bvh_mismatched) = crate::bvh::verify_bvh_oracle_64();
     let mut results = Vec::new();
     let mut white_furnace_passed = false;
-    let mode_label = if spectral {
-        "reference-spectral"
-    } else {
-        "reference"
-    };
+    let mode_label = if spectral { "reference-spectral" } else { "reference" };
 
     for slug in &selected_names {
         let scene = build_preset_scene(slug)?;
         let max_bounces = crate::reference_lab::recommended_max_bounces(&scene.scene_name);
         let gpu_scene = GpuSceneBuffers::upload(device, queue, &scene);
         let gpu_ms = engine.render_into_accum_spectral(
-            device,
-            queue,
-            &scene,
-            &gpu_scene,
-            &accum_buf,
-            width,
-            height,
-            samples,
-            max_bounces,
-            [0, 0, width, height],
-            true,
-            spectral,
+            device, queue, &scene, &gpu_scene, &accum_buf,
+            width, height, samples, max_bounces, [0, 0, width, height], true, spectral,
         )?;
         let hdr_linear = engine.readback_accum_linear(device, queue, &accum_buf, width, height)?;
-
         let png_path = output_dir.join(format!("{}.png", scene.scene_name));
         let hdr_path = output_dir.join(format!("{}.hdr", scene.scene_name));
         let metrics = save_hdr_and_png(
-            &hdr_linear,
-            width,
-            height,
-            scene.environment.exposure,
-            &png_path,
-            &hdr_path,
-            &scene.scene_name,
-            mode_label,
-            samples,
-            gpu_ms,
-            gpu_scene.bvh_node_count,
-            scene.triangles.len(),
-            scene.analytic_prims.len(),
+            &hdr_linear, width, height, scene.environment.exposure, &png_path, &hdr_path,
+            &scene.scene_name, mode_label, samples, gpu_ms,
+            gpu_scene.bvh_node_count, scene.triangles.len(), scene.analytic_prims.len(),
         )?;
-
-        if scene.scene_name == "white-furnace" {
-            white_furnace_passed = metrics.energy_conservation_passed;
-        }
+        if scene.scene_name == "white-furnace" { white_furnace_passed = metrics.energy_conservation_passed; }
         println!(
             "reference-lab {:22} | {:7.1} ms | mean_luma={:.4} | max_err_1={:.4} | nan={} | -> {}",
-            scene.scene_name,
-            metrics.gpu_time_ms,
-            metrics.mean_luminance,
-            metrics.max_abs_error_from_one,
-            metrics.nan_or_inf_pixels,
-            png_path.display()
+            scene.scene_name, metrics.gpu_time_ms, metrics.mean_luminance,
+            metrics.max_abs_error_from_one, metrics.nan_or_inf_pixels, png_path.display()
         );
         results.push(metrics);
     }
 
     let report = LabSummaryReport {
-        width,
-        height,
-        samples,
-        spectral,
-        bvh_cpu_verification_matched: bvh_matched,
-        bvh_cpu_verification_mismatched: bvh_mismatched,
-        white_furnace_energy_passed: white_furnace_passed,
-        scenes: results,
+        width, height, samples, spectral,
+        bvh_cpu_verification_matched: bvh_matched, bvh_cpu_verification_mismatched: bvh_mismatched,
+        white_furnace_energy_passed: white_furnace_passed, scenes: results,
     };
     let report_path = output_dir.join("lab-metrics.json");
     std::fs::write(&report_path, serde_json::to_string_pretty(&report)?)?;
     println!(
         "reference-lab summary written to {} (scenes={}, spectral={}, white_furnace_passed={}, bvh_oracle={}/{})",
-        report_path.display(),
-        selected_names.len(),
-        spectral,
-        white_furnace_passed,
-        bvh_matched,
-        bvh_matched + bvh_mismatched
+        report_path.display(), selected_names.len(), spectral, white_furnace_passed, bvh_matched, bvh_matched + bvh_mismatched
     );
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_scene_file(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    scene_path: &Path,
-    output_png: &Path,
-    width: u32,
-    height: u32,
-    samples: u32,
-    mode: &str,
-    spectral: bool,
+    device: &wgpu::Device, queue: &wgpu::Queue, scene_path: &Path, output_png: &Path,
+    width: u32, height: u32, samples: u32, mode: &str, spectral: bool,
 ) -> Result<()> {
     let scene = if let Some(preset) = scene_path.to_str().and_then(|s| s.strip_prefix("preset:")) {
         build_preset_scene(preset)?
     } else {
         load_physical_scene_json(scene_path)?
     };
-
-    let hdr_path = output_png.with_extension("hdr");
-    let metrics_path = output_png.with_extension("metrics.json");
+    let (hdr_path, metrics_path) = (output_png.with_extension("hdr"), output_png.with_extension("metrics.json"));
 
     if mode == "realtime" {
         let mut rt = crate::hybrid_realtime::HybridRealtimeRenderer::new(device, width, height);
         let gpu_scene = GpuSceneBuffers::upload(device, queue, &scene);
-        // Converge 6 temporal frames so SVGF + ReSTIR reach steady state
         let mut last_ms = 0.0;
         for frame_idx in 0..6u32 {
             last_ms = rt.render_frame(device, queue, &scene, &gpu_scene, frame_idx, frame_idx == 0)?;
         }
         let hdr_linear = rt.readback_output_linear(device, queue)?;
         let metrics = save_hdr_and_png(
-            &hdr_linear,
-            width,
-            height,
-            scene.environment.exposure,
-            output_png,
-            &hdr_path,
-            &scene.scene_name,
-            "realtime",
-            1,
-            last_ms,
-            gpu_scene.bvh_node_count,
-            scene.triangles.len(),
-            scene.analytic_prims.len(),
+            &hdr_linear, width, height, scene.environment.exposure, output_png, &hdr_path,
+            &scene.scene_name, "realtime", 1, last_ms,
+            gpu_scene.bvh_node_count, scene.triangles.len(), scene.analytic_prims.len(),
         )?;
         std::fs::write(&metrics_path, serde_json::to_string_pretty(&metrics)?)?;
-        println!(
-            "render-scene [realtime] {} | {:6.2} ms -> {}",
-            scene.scene_name,
-            last_ms,
-            output_png.display()
-        );
+        println!("render-scene [realtime] {} | {:6.2} ms -> {}", scene.scene_name, last_ms, output_png.display());
         return Ok(());
     }
 
-    let effective_samples = if mode == "cinema" {
-        samples.max(128)
-    } else {
-        samples
-    };
+    let effective_samples = if mode == "cinema" { samples.max(128) } else { samples };
     let max_bounces = if mode == "cinema" { 12 } else { 10 };
     let effective_spectral = spectral || mode == "spectral";
-
     let engine = PathTracerEngine::new(device);
     let gpu_scene = GpuSceneBuffers::upload(device, queue, &scene);
     let accum_buf = engine.create_accum_buffer(device, width, height);
     let gpu_ms = engine.render_into_accum_spectral(
-        device,
-        queue,
-        &scene,
-        &gpu_scene,
-        &accum_buf,
-        width,
-        height,
-        effective_samples,
-        max_bounces,
-        [0, 0, width, height],
-        true,
-        effective_spectral,
+        device, queue, &scene, &gpu_scene, &accum_buf,
+        width, height, effective_samples, max_bounces, [0, 0, width, height], true, effective_spectral,
     )?;
     let hdr_linear = engine.readback_accum_linear(device, queue, &accum_buf, width, height)?;
     let metrics = save_hdr_and_png(
-        &hdr_linear,
-        width,
-        height,
-        scene.environment.exposure,
-        output_png,
-        &hdr_path,
-        &scene.scene_name,
-        if effective_spectral {
-            "reference-spectral"
-        } else {
-            mode
-        },
-        effective_samples,
-        gpu_ms,
-        gpu_scene.bvh_node_count,
-        scene.triangles.len(),
-        scene.analytic_prims.len(),
+        &hdr_linear, width, height, scene.environment.exposure, output_png, &hdr_path,
+        &scene.scene_name, if effective_spectral { "reference-spectral" } else { mode },
+        effective_samples, gpu_ms, gpu_scene.bvh_node_count, scene.triangles.len(), scene.analytic_prims.len(),
     )?;
     std::fs::write(&metrics_path, serde_json::to_string_pretty(&metrics)?)?;
     println!(
         "render-scene [{}] {} ({} spp, spectral={}) | {:7.1} ms -> {}",
-        mode,
-        scene.scene_name,
-        effective_samples,
-        effective_spectral,
-        gpu_ms,
-        output_png.display()
+        mode, scene.scene_name, effective_samples, effective_spectral, gpu_ms, output_png.display()
     );
     Ok(())
 }
@@ -1638,7 +1189,7 @@ fn wpt_build_bvh_fate(items: &[(u32, Aabb)], nodes: &mut Vec<GpuWorldBvhNode>, p
             bounds_max: [nd.max_x as f32, nd.max_y as f32, nd.max_z as f32], prim_count: nd.primitive_count as u32,
         });
     }
-    prim_indices.extend(res.primitive_indices.iter().map(|&v| v as u32));
+    prim_indices.extend(res.primitive_indices.borrow().iter().map(|&v| v as u32));
     let root = node_base + res.root_node as u32;
     let r = nodes[root as usize];
     (root, Aabb { min: Vec3::from_array(r.bounds_min), max: Vec3::from_array(r.bounds_max) })
@@ -1731,28 +1282,27 @@ fn wpt_upload_tex_2d(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, fo
     (tex, view)
 }
 
-fn wpt_push_grid_tris(
-    gw: usize, gh: usize, pos: &[Vec3], nrm: &[Vec3], uv: &[Vec2], mat_idx: u32, pad: f32,
+fn wpt_push_indexed_mesh(
+    pr: &[f64], nr: &[f64], ur: &[f64], ir: &[i64], mat_idx: u32, pad: f32,
     triangles: &mut Vec<GpuWorldTriangle>, items: &mut Vec<(u32, Aabb)>,
 ) {
-    for gz in 0..gh {
-        for gx in 0..gw {
-            let i0 = gz * (gw + 1) + gx;
-            for [a, b, c] in [[i0, i0 + gw + 1, i0 + 1], [i0 + 1, i0 + gw + 1, i0 + gw + 2]] {
-                let (v0, v1, v2) = (pos[a], pos[b], pos[c]);
-                let (n0, n1, n2) = (nrm[a], nrm[b], nrm[c]);
-                let (u0, u1, u2) = (uv[a], uv[b], uv[c]);
-                let tid = triangles.len() as u32;
-                triangles.push(GpuWorldTriangle {
-                    v0_u0: [v0.x, v0.y, v0.z, u0.x], v1_v0: [v1.x, v1.y, v1.z, u0.y], v2_u1: [v2.x, v2.y, v2.z, u1.x],
-                    n0_v1: [n0.x, n0.y, n0.z, u1.y], n1_u2: [n1.x, n1.y, n1.z, u2.x], n2_v2: [n2.x, n2.y, n2.z, u2.y],
-                    tri_info: [mat_idx, 0, 0, 0],
-                });
-                let mut bb = Aabb::empty();
-                bb.grow_point(v0); bb.grow_point(v1); bb.grow_point(v2); bb.pad_epsilon(pad);
-                items.push((tid, bb));
-            }
-        }
+    for tri in ir.chunks_exact(3) {
+        let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let (v0, v1, v2) = (
+            Vec3::new(pr[a*3] as f32, pr[a*3+1] as f32, pr[a*3+2] as f32),
+            Vec3::new(pr[b*3] as f32, pr[b*3+1] as f32, pr[b*3+2] as f32),
+            Vec3::new(pr[c*3] as f32, pr[c*3+1] as f32, pr[c*3+2] as f32),
+        );
+        let tid = triangles.len() as u32;
+        triangles.push(GpuWorldTriangle {
+            v0_u0: [v0.x, v0.y, v0.z, ur[a*2] as f32], v1_v0: [v1.x, v1.y, v1.z, ur[a*2+1] as f32], v2_u1: [v2.x, v2.y, v2.z, ur[b*2] as f32],
+            n0_v1: [nr[a*3] as f32, nr[a*3+1] as f32, nr[a*3+2] as f32, ur[b*2+1] as f32],
+            n1_u2: [nr[b*3] as f32, nr[b*3+1] as f32, nr[b*3+2] as f32, ur[c*2] as f32],
+            n2_v2: [nr[c*3] as f32, nr[c*3+1] as f32, nr[c*3+2] as f32, ur[c*2+1] as f32],
+            tri_info: [mat_idx, 0, 0, 0],
+        });
+        let mut bb = Aabb::empty(); bb.grow_point(v0); bb.grow_point(v1); bb.grow_point(v2); bb.pad_epsilon(pad);
+        items.push((tid, bb));
     }
 }
 
@@ -1764,6 +1314,7 @@ pub fn run_world_pathtrace_suite(
 ) -> Result<()> {
     std::fs::create_dir_all(output_dir)?;
     let t_start = Instant::now();
+    let (ft, fh) = (manifest.fate_terrain(), manifest.fate_hydrology());
     let (mut bvh_nodes, mut prim_indices, mut triangles, mut materials) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut albedo_layers = vec![vec![255u8; (WPT_TILE_SIZE * WPT_TILE_SIZE * 4) as usize]];
     let mut normal_mr_layers = vec![wpt_pack_nmr(None, None, false)];
@@ -1780,11 +1331,14 @@ pub fn run_world_pathtrace_suite(
         let (mut dec_srgb, mut dec_nrm, mut dec_mr) = (HashMap::<usize, i32>::new(), HashMap::<usize, Vec<u8>>::new(), HashMap::<usize, Vec<u8>>::new());
         let mat_base = materials.len() as u32;
         for m in doc.materials() {
-            let name = m.name().unwrap_or("unnamed").to_lowercase();
             let pbr = m.pbr_metallic_roughness();
-            let is_foliage = ["leaf", "leaves", "fern", "shrub", "foliage", "grass", "twig", "needle", "moss", "flower", "petal", "lupine", "dandelion"].iter().any(|k| name.contains(k));
-            let masked = matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask) || (matches!(m.alpha_mode(), gltf::material::AlphaMode::Blend) && is_foliage);
-            let cutoff = if masked { m.alpha_cutoff().unwrap_or(0.42).clamp(0.24, 0.55) } else { 0.0 };
+            let cls = crate::classify_gltf_material(
+                m.name().unwrap_or("unnamed"),
+                matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask),
+                m.alpha_cutoff().unwrap_or(0.42) as f64,
+                matches!(m.alpha_mode(), gltf::material::AlphaMode::Blend),
+            );
+            let (is_foliage, masked, cutoff) = (cls.is_foliage, cls.is_alpha_masked, cls.alpha_cutoff as f32);
             let albedo_layer = pbr.base_color_texture().map(|t| {
                 let idx = t.texture().source().index();
                 *dec_srgb.entry(idx).or_insert_with(|| {
@@ -1849,7 +1403,7 @@ pub fn run_world_pathtrace_suite(
         gltf_cache.insert(key, cached_records.len()); cached_records.push(recs.clone()); asset_mesh_blases.push(recs);
     }
 
-    // Terrain BLAS
+    // Terrain BLAS (pure Fate mesh builder + optional micro-displacement)
     let (terrain_root, terrain_bounds) = {
         let tr = &manifest.terrain; let res = tr.grid_resolution.clamp(64, 320); let pbr = resolve_asset_path(&tr.pbr_directory)?;
         let stem = pbr.file_name().and_then(|s| s.to_str()).unwrap_or("forest_ground_04");
@@ -1863,40 +1417,27 @@ pub fn run_world_pathtrace_suite(
         let nmr_l = if nt.is_some() || rt.is_some() { let l = normal_mr_layers.len() as i32; normal_mr_layers.push(wpt_pack_nmr(nt.as_deref(), rt.as_deref(), true)); l } else { 0 };
         let tmat = materials.len() as u32;
         materials.push(GpuWorldMaterial { base_color_alpha: [tr.base_tint[0], tr.base_tint[1], tr.base_tint[2], 0.0], pbr_params: [0.0, tr.roughness_scale, tr.normal_scale, 0.0], emissive_uv: [0.0, 0.0, 0.0, 1.0], tex_layers: [diff_l, nmr_l, 0, WPT_SURF_TERRAIN as i32] });
-        let (mut pg, mut ng, mut ug) = (Vec::new(), Vec::new(), Vec::new());
-        for gz in 0..=res {
-            for gx in 0..=res {
-                let (u, v) = (gx as f32 / res as f32, gz as f32 / res as f32);
-                let (x, z) = ((u * 2.0 - 1.0) * tr.half_extent, (v * 2.0 - 1.0) * tr.half_extent);
-                let mut y = manifest.terrain_height(x, z);
-                if let Some(ref d) = disp {
-                    let px = (((u * tr.uv_repeat).fract() * d.width() as f32) as u32).min(d.width() - 1);
-                    let py = (((v * tr.uv_repeat).fract() * d.height() as f32) as u32).min(d.height() - 1);
-                    y += (d.get_pixel(px, py)[0] as f32 / 255.0 - 0.5) * 0.055 * (1.0 - 0.5 * manifest.creek_wetness(x, z));
-                }
-                let hx = manifest.terrain_height(x + 0.22, z) - manifest.terrain_height(x - 0.22, z);
-                let hz = manifest.terrain_height(x, z + 0.22) - manifest.terrain_height(x, z - 0.22);
-                pg.push(Vec3::new(x, y, z)); ng.push(Vec3::new(-hx, 0.44, -hz).normalize()); ug.push(Vec2::new(u * tr.uv_repeat, v * tr.uv_repeat));
+        let mut mesh = crate::build_manifest_terrain_mesh(tr.half_extent as f64, res as i64, tr.uv_repeat as f64, &ft, &fh);
+        if let Some(ref d) = disp {
+            for i in 0..(mesh.positions.len() / 3) {
+                let (x, z) = (mesh.positions[i * 3] as f32, mesh.positions[i * 3 + 2] as f32);
+                let px = (((mesh.uvs[i * 2] as f32).fract() * d.width() as f32) as u32).min(d.width() - 1);
+                let py = (((mesh.uvs[i * 2 + 1] as f32).fract() * d.height() as f32) as u32).min(d.height() - 1);
+                mesh.positions[i * 3 + 1] += ((d.get_pixel(px, py)[0] as f32 / 255.0 - 0.5) * 0.055 * (1.0 - 0.5 * manifest.creek_wetness(x, z))) as f64;
             }
         }
-        let mut items = Vec::with_capacity((res * res * 2) as usize);
-        wpt_push_grid_tris(res as usize, res as usize, &pg, &ng, &ug, tmat, 1e-3, &mut triangles, &mut items);
+        let mut items = Vec::with_capacity(mesh.indices.len() / 3);
+        wpt_push_indexed_mesh(&mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices, tmat, 1e-3, &mut triangles, &mut items);
         wpt_build_bvh_fate(&items, &mut bvh_nodes, &mut prim_indices)
     };
 
-    // Creek Water BLAS
+    // Creek Water BLAS (pure Fate mesh builder)
     let water_blas = if manifest.hydrology.active {
-        let hy = &manifest.hydrology; let (sz, sx) = (220usize, 12usize); let hw = hy.half_width * 0.96;
         let wmat = materials.len() as u32;
         materials.push(GpuWorldMaterial { base_color_alpha: [0.85, 0.95, 1.0, 0.0], pbr_params: [0.0, 0.03, 1.0, 0.0], emissive_uv: [0.0, 0.0, 0.0, 1.0], tex_layers: [0, 0, 4, WPT_SURF_WATER as i32] });
-        let (mut pg, mut ng, mut ug) = (Vec::new(), Vec::new(), Vec::new());
-        for iz in 0..=sz {
-            let vz = iz as f32 / sz as f32; let z = hy.z_minimum + (hy.z_maximum - hy.z_minimum) * vz; let cx = manifest.creek_center_x(z);
-            let wy = 0.5 * (manifest.terrain_height(cx - hy.half_width * 1.4, z) + manifest.terrain_height(cx + hy.half_width * 1.4, z)) - hy.water_surface_drop;
-            for ix in 0..=sx { let ux = ix as f32 / sx as f32; pg.push(Vec3::new(cx + (ux * 2.0 - 1.0) * hw, wy, z)); ng.push(Vec3::Y); ug.push(Vec2::new(ux, vz)); }
-        }
-        let mut items = Vec::with_capacity(sz * sx * 2);
-        wpt_push_grid_tris(sx, sz, &pg, &ng, &ug, wmat, 1e-3, &mut triangles, &mut items);
+        let mesh = crate::build_manifest_water_mesh(220, 12, &ft, &fh);
+        let mut items = Vec::with_capacity(mesh.indices.len() / 3);
+        wpt_push_indexed_mesh(&mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices, wmat, 1e-3, &mut triangles, &mut items);
         Some(wpt_build_bvh_fate(&items, &mut bvh_nodes, &mut prim_indices))
     } else { None };
 
@@ -1907,22 +1448,10 @@ pub fn run_world_pathtrace_suite(
         let grid: Vec<f64> = (0..w * h).map(|i| f32::from_le_bytes(bytes[16 + i * 4..20 + i * 4].try_into().unwrap()) as f64).collect();
         let step = if w >= 512 { 2i64 } else { 1i64 };
         let massif = crate::build_shasta_massif_mesh(&grid, w as i64, h as i64, step, mf.center_x as f64, mf.center_z as f64, mf.span_x as f64, mf.span_z as f64, mf.base_y as f64, mf.peak_relief as f64);
-        let (pr, nr, ur, ir) = (&massif.positions, &massif.normals, &massif.uvs, &massif.indices);
         let mmat = materials.len() as u32;
         materials.push(GpuWorldMaterial { base_color_alpha: [1.0, 1.0, 1.0, 0.0], pbr_params: [0.0, 0.90, 0.95, 0.0], emissive_uv: [0.0, 0.0, 0.0, 1.0], tex_layers: [0, 0, 0, WPT_SURF_MASSIF as i32] });
-        let mut items = Vec::with_capacity(ir.len() / 3);
-        for tri in ir.chunks_exact(3) {
-            let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let (v0, v1, v2) = (Vec3::new(pr[a*3] as f32, pr[a*3+1] as f32, pr[a*3+2] as f32), Vec3::new(pr[b*3] as f32, pr[b*3+1] as f32, pr[b*3+2] as f32), Vec3::new(pr[c*3] as f32, pr[c*3+1] as f32, pr[c*3+2] as f32));
-            let tid = triangles.len() as u32;
-            triangles.push(GpuWorldTriangle {
-                v0_u0: [v0.x, v0.y, v0.z, ur[a*2] as f32], v1_v0: [v1.x, v1.y, v1.z, ur[a*2+1] as f32], v2_u1: [v2.x, v2.y, v2.z, ur[b*2] as f32],
-                n0_v1: [nr[a*3] as f32, nr[a*3+1] as f32, nr[a*3+2] as f32, ur[b*2+1] as f32], n1_u2: [nr[b*3] as f32, nr[b*3+1] as f32, nr[b*3+2] as f32, ur[c*2] as f32], n2_v2: [nr[c*3] as f32, nr[c*3+1] as f32, nr[c*3+2] as f32, ur[c*2+1] as f32],
-                tri_info: [mmat, 0, 0, 0],
-            });
-            let mut bb = Aabb::empty(); bb.grow_point(v0); bb.grow_point(v1); bb.grow_point(v2); bb.pad_epsilon(1e-2);
-            items.push((tid, bb));
-        }
+        let mut items = Vec::with_capacity(massif.indices.len() / 3);
+        wpt_push_indexed_mesh(&massif.positions, &massif.normals, &massif.uvs, &massif.indices, mmat, 1e-2, &mut triangles, &mut items);
         let blas = wpt_build_bvh_fate(&items, &mut bvh_nodes, &mut prim_indices);
         let (ot, ov) = if !mf.ortho_path.is_empty() { let i = image::open(resolve_asset_path(&mf.ortho_path)?)?.to_rgba8(); wpt_upload_tex_2d(device, queue, "wpt.mo", wgpu::TextureFormat::Rgba8UnormSrgb, i.width(), i.height(), i.as_raw(), 4) } else { wpt_upload_tex_2d(device, queue, "wpt.mo", wgpu::TextureFormat::Rgba8UnormSrgb, 1, 1, &[255; 4], 4) };
         let (nt, nv) = if !mf.normal_path.is_empty() { let i = image::open(resolve_asset_path(&mf.normal_path)?)?.to_rgba8(); wpt_upload_tex_2d(device, queue, "wpt.mn", wgpu::TextureFormat::Rgba8Unorm, i.width(), i.height(), i.as_raw(), 4) } else { wpt_upload_tex_2d(device, queue, "wpt.mn", wgpu::TextureFormat::Rgba8Unorm, 1, 1, &[128, 128, 255, 255], 4) };
@@ -1933,7 +1462,7 @@ pub fn run_world_pathtrace_suite(
         (None, ot, ov, nt, nv)
     };
 
-    // Instances + TLAS via pure-Fate SAH BVH
+    // Instances + TLAS via pure-Fate placement TRS & SAH BVH
     let (mut instances, mut tlas_items) = (Vec::with_capacity(manifest.placements.len() + 4), Vec::with_capacity(manifest.placements.len() + 4));
     let mut push_inst = |m: Mat4, root: u32, mode: u32, oid: u32, tint: Vec3, wb: Aabb| {
         let id = instances.len() as u32; instances.push(wpt_make_instance(m, root, mode, oid, tint)); tlas_items.push((id, wb));
@@ -1945,9 +1474,13 @@ pub fn run_world_pathtrace_suite(
         let Some(ml) = asset_mesh_blases.get(p.asset_index).filter(|l| !l.is_empty()) else { continue; };
         let (root, lbounds, min_y, has_foliage) = ml[p.mesh_index % ml.len()];
         if lbounds.surface_area() <= 0.0 { continue; }
-        let sc = Vec3::from(p.scale); let y = manifest.terrain_height(p.x, p.z) - min_y * sc.y - p.sink_offset;
-        let rot = Quat::from_rotation_y(p.yaw) * Quat::from_rotation_x(p.tilt_x) * Quat::from_rotation_z(p.tilt_z);
-        let model = Mat4::from_scale_rotation_translation(sc, rot, Vec3::new(p.x, y, p.z));
+        let cols_rc = crate::compute_placement_transform_columns(
+            p.x as f64, p.z as f64, min_y as f64, p.sink_offset as f64,
+            p.scale[0] as f64, p.scale[1] as f64, p.scale[2] as f64,
+            p.yaw as f64, p.tilt_x as f64, p.tilt_z as f64, &ft, &fh,
+        );
+        let cols = cols_rc.borrow();
+        let model = Mat4::from_cols_array(&std::array::from_fn(|i| cols[i] as f32));
         let mode = if manifest.assets[p.asset_index].identifier.contains("campfire") { WPT_SURF_CAMPFIRE_LOGS } else if has_foliage { 5 } else { WPT_SURF_MESH };
         push_inst(model, root, mode, 100 + pi as u32, Vec3::from(p.tint), wpt_transform_aabb(&lbounds, model));
     }
@@ -2003,9 +1536,18 @@ pub fn run_world_pathtrace_suite(
         }).collect()
     } else {
         crate::build_pathtrace_shots(presets.len() as i64).into_iter().map(|spec| {
-            let cam = if spec.uses_preset { InteractiveCamera::from_preset(&presets[spec.preset_index as usize]) } else { InteractiveCamera::evaluate_keyframes(keyframes, spec.timeline_fraction as f32) };
-            let (fwd, right) = (cam.forward(), cam.right());
-            (spec.file_name, cam.position, fwd, right, right.cross(fwd).normalize(), cam.fov_degrees, 0.0, 4.0, spec.elapsed_seconds as f32)
+            let cam = if spec.uses_preset {
+                crate::make_camera_from_preset(presets[spec.preset_index as usize].clone())
+            } else {
+                crate::evaluate_camera_keyframes(keyframes, spec.timeline_fraction)
+            };
+            let (f, r) = (crate::camera_forward(&cam), crate::camera_right(&cam));
+            let (pos, fwd, right) = (
+                Vec3::new(cam.position_x as f32, cam.position_y as f32, cam.position_z as f32),
+                Vec3::new(f.x as f32, f.y as f32, f.z as f32),
+                Vec3::new(r.x as f32, r.y as f32, r.z as f32),
+            );
+            (spec.file_name, pos, fwd, right, right.cross(fwd).normalize(), cam.field_of_view_degrees as f32, 0.0, 4.0, spec.elapsed_seconds as f32)
         }).collect()
     };
     let accum = device.create_buffer(&wgpu::BufferDescriptor { label: Some("wpt.acc"), size: (width as u64) * (height as u64) * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
@@ -2049,8 +1591,9 @@ pub fn run_world_pathtrace_suite(
             else { crate::denoise_hdr_buffer(&rgb_in, width as i64, height as i64) }
         } else { crate::denoise_hdr_buffer(&rgb_in, width as i64, height as i64) };
         if video_spec.is_some() { prev_denoised = Some(denoised.clone()); }
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for c in denoised.chunks_exact(3) { rgba.extend_from_slice(&acescg_tonemap_srgb(Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32), li.exposure)); }
+        let flat_rgba: Vec<f64> = denoised.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 1.0]).collect();
+        let rgba: Vec<u8> = crate::tonemap_and_measure_hdr_buffer(&flat_rgba, width as i64, height as i64, li.exposure as f64)
+            .rgba8_bytes.into_iter().map(|b| b as u8).collect();
         let out_path = output_dir.join(&file_name);
         ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(width, height, rgba).ok_or_else(|| anyhow::anyhow!("Invalid RGBA"))?.save(&out_path)?;
         if video_spec.is_none() || frame_ord == 0 {

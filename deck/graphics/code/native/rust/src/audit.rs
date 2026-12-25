@@ -3,13 +3,13 @@ use image::{ImageBuffer, Rgba};
 use std::path::Path;
 use std::time::Instant;
 
-use crate::camera::{CameraKeyframe, CameraPreset, InteractiveCamera};
 use crate::ibl::IblResources;
 use crate::render_graph::RenderGraphTargets;
 use crate::renderer_2d::{HudTelemetry, VelloOverlayRenderer};
 use crate::renderer_3d::Renderer3d;
 use crate::video::readback_rgba_texture;
 use crate::world::WorldScene;
+use crate::{CameraKeyframe, CameraPreset, InteractiveCamera};
 
 #[allow(clippy::too_many_arguments)]
 pub fn run_visual_audit(
@@ -26,15 +26,10 @@ pub fn run_visual_audit(
     height: u32,
 ) -> Result<()> {
     std::fs::create_dir_all(output_directory)?;
-
     let targets = RenderGraphTargets::new(device, width, height);
     let output_texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("audit.output_rgba"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -46,15 +41,9 @@ pub fn run_visual_audit(
 
     let mut shots: Vec<(String, InteractiveCamera, f32, bool)> = Vec::new();
     for (idx, preset) in presets.iter().enumerate() {
-        let slug: String = preset
-            .name
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
         shots.push((
-            format!("{:02}-{slug}.png", idx + 1),
-            InteractiveCamera::from_preset(preset),
+            crate::slugify_audit_preset_name(&preset.name, (idx + 1) as i64),
+            crate::make_camera_from_preset(preset.clone()),
             (idx as f32) * 1.4,
             true,
         ));
@@ -62,36 +51,20 @@ pub fn run_visual_audit(
     for spec in crate::build_audit_timeline_shots() {
         shots.push((
             spec.file_name,
-            InteractiveCamera::evaluate_keyframes(keyframes, spec.timeline_fraction as f32),
+            crate::evaluate_camera_keyframes(keyframes, spec.timeline_fraction),
             spec.elapsed_seconds as f32,
             spec.show_hud,
         ));
     }
 
-    // Warm up Metal shader compilation (frame 0) then measure steady-state GPU time (frame 1)
     let mut last_gpu_ms = 16.6f32;
     for warm_idx in 0..2 {
         let warm_start = Instant::now();
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("audit.warmup"),
-        });
-        renderer_3d.encode_frame(
-            device,
-            queue,
-            &mut encoder,
-            &targets,
-            &output_view,
-            ibl,
-            scene,
-            &shots[0].1,
-            0.0,
-            false,
-        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("audit.warmup") });
+        renderer_3d.encode_frame(device, queue, &mut encoder, &targets, &output_view, ibl, scene, &shots[0].1, 0.0, false);
         queue.submit(Some(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        if warm_idx == 1 {
-            last_gpu_ms = warm_start.elapsed().as_secs_f32() * 1000.0;
-        }
+        if warm_idx == 1 { last_gpu_ms = warm_start.elapsed().as_secs_f32() * 1000.0; }
     }
 
     for (filename, camera, time_sec, show_hud) in &shots {
@@ -103,26 +76,12 @@ pub fn run_visual_audit(
                 frame_ms: last_gpu_ms,
                 width,
                 height,
-                yaw_radians: camera.yaw,
+                yaw_radians: camera.yaw as f32,
             };
             renderer_2d.render(device, queue, &targets.overlay_2d_view, &telemetry)?;
         }
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("audit.frame_encoder"),
-        });
-        renderer_3d.encode_frame(
-            device,
-            queue,
-            &mut encoder,
-            &targets,
-            &output_view,
-            ibl,
-            scene,
-            camera,
-            *time_sec,
-            *show_hud,
-        );
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("audit.frame_encoder") });
+        renderer_3d.encode_frame(device, queue, &mut encoder, &targets, &output_view, ibl, scene, camera, *time_sec, *show_hud);
         queue.submit(Some(encoder.finish()));
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let gpu_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -135,6 +94,5 @@ pub fn run_visual_audit(
         image_buf.save(&out_path)?;
         println!("audit shot {:28} {:6.2} ms -> {}", filename, gpu_ms, out_path.display());
     }
-
     Ok(())
 }

@@ -1,0 +1,561 @@
+# Pure-Fate unit test suite for `lab-volume`, `bvh-pack`, and
+# `pathtrace-driver`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find pi
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/lab/lab-volume
+  find build-campfire-volume-grid
+  find canonical-lab-scene-name
+  find is-known-lab-scene
+  find recommended-lab-max-bounces
+
+load @tool/graphics/render/bvh-pack
+  find build-reference-bvh-from-primitives
+  find verify-reference-bvh-oracle
+
+load @tool/graphics/render/pathtrace-driver
+  find blackbody-tint-from-kelvin
+  find compute-physical-camera-basis
+  find extract-emissive-lights
+  find tonemap-and-measure-hdr-buffer
+
+test 'campfire volume grid builds 32x48x32 flame and smoke voxels'
+  firm volume, build-campfire-volume-grid()
+
+  want is-same(volume.dimension-x, 32)
+  want is-same(volume.dimension-y, 48)
+  want is-same(volume.dimension-z, 32)
+  want is-same(volume.voxels.length, 196608)
+  want is-below(absolute(subtract(volume.bounds-min-x, -0.55)), 0.0001)
+  want is-below(absolute(subtract(volume.bounds-min-y, 0.05)), 0.0001)
+  want is-below(absolute(subtract(volume.bounds-max-y, 1.45)), 0.0001)
+  want is-below(absolute(subtract(volume.phase-g, 0.38)), 0.0001)
+  want is-below(absolute(subtract(volume.albedo-r, 0.64)), 0.0001)
+  want is-below(absolute(subtract(volume.albedo-g, 0.6)), 0.0001)
+  want is-below(absolute(subtract(volume.albedo-b, 0.56)), 0.0001)
+  want is-below(absolute(subtract(volume.emission-scale, 1.0)), 0.0001)
+  want is-above(volume.majorant, 1.0)
+
+  # Lower-center voxel `(16, 4, 16)` sits inside the active
+  # flame column with hot orange emission.
+  firm center-base
+    multiply(add(multiply(add(multiply(16, 48), 4), 32), 16), 4)
+
+  firm center-sigma, volume.voxels.get(center-base)
+  firm center-emit-r, volume.voxels.get(add(center-base, 1))
+  firm center-emit-g, volume.voxels.get(add(center-base, 2))
+  firm center-emit-b, volume.voxels.get(add(center-base, 3))
+
+  want is-above(center-sigma, 0.5)
+  want is-above(center-emit-r, 10.0)
+  want is-above(subtract(center-emit-r, center-emit-g), 0.0)
+  want is-above(subtract(center-emit-g, center-emit-b), 0.0)
+
+  # Outer corner `(0, 0, 0)` lies outside both flame and smoke
+  # radii.
+  want is-below(volume.voxels.get(0), 0.0001)
+  want is-below(volume.voxels.get(1), 0.0001)
+
+  # Upper smoke plume `(16, 30, 16)` has positive extinction and
+  # zero flame emission.
+  firm smoke-base
+    multiply(add(multiply(add(multiply(16, 48), 30), 32), 16), 4)
+
+  want is-above(volume.voxels.get(smoke-base), 0.1)
+  want is-below(volume.voxels.get(add(smoke-base, 1)), 0.0001)
+
+test 'lab scene aliases, bounce depths, and known-scene lookup match'
+  want is-same(canonical-lab-scene-name('furnace'), 'white-furnace')
+  want is-same(canonical-lab-scene-name('cornell'), 'cornell-box')
+  want is-same(canonical-lab-scene-name('leaf'), 'backlit-leaf')
+  want is-same(canonical-lab-scene-name('pine'), 'pine-needles')
+  want
+    is-same(canonical-lab-scene-name('pine-needles-leaf'), 'pine-needles')
+  want
+    is-same(canonical-lab-scene-name('campfire-wet-granite'), 'campfire')
+  want is-same(canonical-lab-scene-name('biome-canyon'), 'biome-canyon')
+
+  # Recommended bounce depths match `reference_lab.rs` (12, 10,
+  # and 8).
+  want is-same(recommended-lab-max-bounces('white-furnace'), 12)
+  want is-same(recommended-lab-max-bounces('cornell'), 12)
+  want is-same(recommended-lab-max-bounces('glass-caustics'), 12)
+  want is-same(recommended-lab-max-bounces('creek'), 12)
+  want is-same(recommended-lab-max-bounces('microscopic-zoom'), 12)
+  want is-same(recommended-lab-max-bounces('biome-cathedral'), 12)
+  want is-same(recommended-lab-max-bounces('biome-canyon'), 12)
+  want is-same(recommended-lab-max-bounces('candle'), 10)
+  want is-same(recommended-lab-max-bounces('snow-field'), 10)
+  want is-same(recommended-lab-max-bounces('human-skin'), 10)
+  want is-same(recommended-lab-max-bounces('biome-coastal'), 10)
+  want is-same(recommended-lab-max-bounces('campfire'), 8)
+  want is-same(recommended-lab-max-bounces('hero-ponderosa-tree'), 8)
+
+  # Known-scene checks accept all 20 canonical + 8 extended
+  # scenes and aliases.
+  want is-known-lab-scene('white-furnace')
+  want is-known-lab-scene('furnace')
+  want is-known-lab-scene('pine-needles-leaf')
+  want is-known-lab-scene('biome-savanna')
+  want is-known-lab-scene('hero-forest-floor-1m')
+  want is-known-lab-scene('hero-forest-floor-macro')
+  want is-known-lab-scene('hero-ponderosa-tree')
+  want is-known-lab-scene('hero-volcanic-boulder')
+  want not(is-known-lab-scene('nonexistent-scene'))
+
+test 'reference BVH packer and 64-ray oracle match brute force'
+  flex empty-floats, like list float
+    make list
+
+  flex empty-numbers, like list number
+    make list
+
+  firm empty-bvh
+    build-reference-bvh-from-primitives
+      bind triangle-vertex-0-x, empty-floats
+      bind triangle-vertex-0-y, empty-floats
+      bind triangle-vertex-0-z, empty-floats
+      bind triangle-vertex-1-x, empty-floats
+      bind triangle-vertex-1-y, empty-floats
+      bind triangle-vertex-1-z, empty-floats
+      bind triangle-vertex-2-x, empty-floats
+      bind triangle-vertex-2-y, empty-floats
+      bind triangle-vertex-2-z, empty-floats
+      bind triangle-material-index, empty-numbers
+      bind triangle-object-identity, empty-numbers
+      bind primitive-point-0-x, empty-floats
+      bind primitive-point-0-y, empty-floats
+      bind primitive-point-0-z, empty-floats
+      bind primitive-radius-0, empty-floats
+      bind primitive-point-1-x, empty-floats
+      bind primitive-point-1-y, empty-floats
+      bind primitive-point-1-z, empty-floats
+      bind primitive-radius-1, empty-floats
+      bind primitive-kind, empty-numbers
+      bind primitive-material-index, empty-numbers
+      bind primitive-object-identity, empty-numbers
+
+  want is-same(empty-bvh.node-count, 1)
+  want is-same(empty-bvh.nodes-f32.length, 6)
+  want is-same(empty-bvh.nodes-u32.length, 2)
+  want is-same(empty-bvh.prim-refs-u32.length, 4)
+
+  flex tri-v0x, like list float
+    make list
+
+  flex tri-v0y, like list float
+    make list
+
+  flex tri-v0z, like list float
+    make list
+
+  flex tri-v1x, like list float
+    make list
+
+  flex tri-v1y, like list float
+    make list
+
+  flex tri-v1z, like list float
+    make list
+
+  flex tri-v2x, like list float
+    make list
+
+  flex tri-v2y, like list float
+    make list
+
+  flex tri-v2z, like list float
+    make list
+
+  flex triangle-material, like list number
+    make list
+
+  flex triangle-identity, like list number
+    make list
+
+  tri-v0x.push(-1.0)
+  tri-v0y.push(0.0)
+  tri-v0z.push(0.0)
+  tri-v1x.push(0.0)
+  tri-v1y.push(0.0)
+  tri-v1z.push(0.0)
+  tri-v2x.push(-0.5)
+  tri-v2y.push(1.0)
+  tri-v2z.push(0.0)
+  triangle-material.push(2)
+  triangle-identity.push(11)
+
+  flex prim-p0x, like list float
+    make list
+
+  flex prim-p0y, like list float
+    make list
+
+  flex prim-p0z, like list float
+    make list
+
+  flex prim-r0, like list float
+    make list
+
+  flex prim-p1x, like list float
+    make list
+
+  flex prim-p1y, like list float
+    make list
+
+  flex prim-p1z, like list float
+    make list
+
+  flex prim-r1, like list float
+    make list
+
+  flex prim-kind, like list number
+    make list
+
+  flex primitive-material, like list number
+    make list
+
+  flex primitive-identity, like list number
+    make list
+
+  prim-p0x.push(2.0)
+  prim-p0y.push(0.5)
+  prim-p0z.push(0.0)
+  prim-r0.push(0.4)
+  prim-p1x.push(2.0)
+  prim-p1y.push(0.5)
+  prim-p1z.push(0.0)
+  prim-r1.push(0.4)
+  prim-kind.push(1)
+  primitive-material.push(3)
+  primitive-identity.push(22)
+
+  firm mixed-bvh
+    build-reference-bvh-from-primitives
+      bind triangle-vertex-0-x, tri-v0x
+      bind triangle-vertex-0-y, tri-v0y
+      bind triangle-vertex-0-z, tri-v0z
+      bind triangle-vertex-1-x, tri-v1x
+      bind triangle-vertex-1-y, tri-v1y
+      bind triangle-vertex-1-z, tri-v1z
+      bind triangle-vertex-2-x, tri-v2x
+      bind triangle-vertex-2-y, tri-v2y
+      bind triangle-vertex-2-z, tri-v2z
+      bind triangle-material-index, triangle-material
+      bind triangle-object-identity, triangle-identity
+      bind primitive-point-0-x, prim-p0x
+      bind primitive-point-0-y, prim-p0y
+      bind primitive-point-0-z, prim-p0z
+      bind primitive-radius-0, prim-r0
+      bind primitive-point-1-x, prim-p1x
+      bind primitive-point-1-y, prim-p1y
+      bind primitive-point-1-z, prim-p1z
+      bind primitive-radius-1, prim-r1
+      bind primitive-kind, prim-kind
+      bind primitive-material-index, primitive-material
+      bind primitive-object-identity, primitive-identity
+
+  want is-minimum(mixed-bvh.node-count, 1)
+  want
+    is-same(mixed-bvh.nodes-f32.length, multiply(mixed-bvh.node-count, 6))
+  want
+    is-same(mixed-bvh.nodes-u32.length, multiply(mixed-bvh.node-count, 2))
+  want is-same(mixed-bvh.prim-refs-u32.length, 8)
+  want is-below(mixed-bvh.nodes-f32.get(0), -0.99)
+  want is-above(mixed-bvh.nodes-f32.get(3), 2.39)
+
+  firm oracle-passed, verify-reference-bvh-oracle(64)
+
+  want is-same(oracle-passed, 64)
+
+test 'physical camera basis builds orthonormal frame and fallback'
+  firm basis
+    compute-physical-camera-basis
+      bind origin-x, 0.0
+      bind origin-y, 1.5
+      bind origin-z, 4.0
+      bind target-x, 0.0
+      bind target-y, 1.5
+      bind target-z, 0.0
+      bind up-x, 0.0
+      bind up-y, 1.0
+      bind up-z, 0.0
+      bind fov-degrees, 90.0
+      bind width, 1280
+      bind height, 720
+
+  want is-below(absolute(subtract(basis.forward-z, -1.0)), 0.0001)
+  want is-below(absolute(subtract(basis.right-x, 1.0)), 0.0001)
+  want is-below(absolute(subtract(basis.up-y, 1.0)), 0.0001)
+  want is-below(absolute(subtract(basis.tan-half-fov, 1.0)), 0.0001)
+  want
+    is-below absolute(subtract(basis.aspect, divide(1280.0, 720.0))), 0.0001
+
+  # Degenerate zero-length look and up vectors fall back safely
+  # to `-Z`, `+X`, `+Y`.
+  firm fallback-basis
+    compute-physical-camera-basis
+      bind origin-x, 2.0
+      bind origin-y, 3.0
+      bind origin-z, 4.0
+      bind target-x, 2.0
+      bind target-y, 3.0
+      bind target-z, 4.0
+      bind up-x, 0.0
+      bind up-y, 0.0
+      bind up-z, 0.0
+      bind fov-degrees, 60.0
+      bind width, 0
+      bind height, 0
+
+  want
+    is-below(absolute(subtract(fallback-basis.forward-z, -1.0)), 0.0001)
+  want is-below(absolute(subtract(fallback-basis.right-x, 1.0)), 0.0001)
+  want is-below(absolute(subtract(fallback-basis.up-y, 1.0)), 0.0001)
+  want is-below(absolute(subtract(fallback-basis.aspect, 1.0)), 0.0001)
+
+test 'HDR buffer tonemapper measures ACEScg sRGB, luma, and NaN'
+  # 2x1 uniform white furnace buffer (`luma = 1.0`) passes
+  # energy conservation.
+  firm furnace-rgba, like list float
+    make list
+      1.0, 1.0, 1.0, 1.0
+      1.0, 1.0, 1.0, 1.0
+
+  firm furnace-metrics
+    tonemap-and-measure-hdr-buffer
+      bind linear-rgba, furnace-rgba
+      bind width, 2
+      bind height, 1
+      bind exposure, 1.0
+
+  want is-same(furnace-metrics.rgba8-bytes.length, 8)
+  want is-same(furnace-metrics.nan-or-inf-pixels, 0)
+  want furnace-metrics.energy-conservation-passed
+  want
+    is-below absolute(subtract(furnace-metrics.mean-luminance, 1.0)), 0.0001
+  want
+    is-below(absolute(subtract(furnace-metrics.min-luminance, 1.0)), 0.0001)
+  want
+    is-below(absolute(subtract(furnace-metrics.max-luminance, 1.0)), 0.0001)
+  want is-below(furnace-metrics.max-abs-error-from-one, 0.0001)
+
+  # ACES(1.0) = 2.54 / 3.16 = 0.803797 -> sRGB = 232.
+  want is-same(furnace-metrics.rgba8-bytes.get(0), 232)
+  want is-same(furnace-metrics.rgba8-bytes.get(1), 232)
+  want is-same(furnace-metrics.rgba8-bytes.get(2), 232)
+  want is-same(furnace-metrics.rgba8-bytes.get(3), 255)
+
+  # Non-finite pixel (`0.0 / 0.0`) increments
+  # `nan-or-inf-pixels` and fails energy check.
+  firm bad-rgba, like list float
+    make list
+      1.0
+      1.0
+      1.0
+      1.0
+      divide(0.0, 0.0)
+      1.0
+      1.0
+      1.0
+
+  firm bad-metrics
+    tonemap-and-measure-hdr-buffer
+      bind linear-rgba, bad-rgba
+      bind width, 2
+      bind height, 1
+      bind exposure, 1.0
+
+  want is-same(bad-metrics.nan-or-inf-pixels, 1)
+  want not(bad-metrics.energy-conservation-passed)
+  want is-same(bad-metrics.rgba8-bytes.get(4), 0)
+  want is-same(bad-metrics.rgba8-bytes.get(7), 255)
+
+test 'blackbody Kelvin tint matches cold, tungsten, and daylight'
+  firm low-kelvin, blackbody-tint-from-kelvin(50.0)
+
+  want is-same(low-kelvin.length, 3)
+  want is-below(absolute(subtract(low-kelvin.get(0), 1.0)), 0.0001)
+  want is-below(absolute(subtract(low-kelvin.get(1), 1.0)), 0.0001)
+  want is-below(absolute(subtract(low-kelvin.get(2), 1.0)), 0.0001)
+
+  # At 3200 K: t = 1.0 -> [1.0, 0.35, 0.08].
+  firm tungsten, blackbody-tint-from-kelvin(3200.0)
+
+  want is-below(absolute(subtract(tungsten.get(0), 1.0)), 0.0001)
+  want is-below(absolute(subtract(tungsten.get(1), 0.35)), 0.0001)
+  want is-below(absolute(subtract(tungsten.get(2), 0.08)), 0.0001)
+
+  # At 6400 K: t = 2.0 -> [1.0, 0.70, 0.32].
+  firm daylight, blackbody-tint-from-kelvin(6400.0)
+
+  want is-below(absolute(subtract(daylight.get(1), 0.7)), 0.0001)
+  want is-below(absolute(subtract(daylight.get(2), 0.32)), 0.0001)
+
+test 'emissive light extractor packs triangle and sphere lights'
+  flex tri-v0x, like list float
+    make list
+
+  flex tri-v0y, like list float
+    make list
+
+  flex tri-v0z, like list float
+    make list
+
+  flex tri-v1x, like list float
+    make list
+
+  flex tri-v1y, like list float
+    make list
+
+  flex tri-v1z, like list float
+    make list
+
+  flex tri-v2x, like list float
+    make list
+
+  flex tri-v2y, like list float
+    make list
+
+  flex tri-v2z, like list float
+    make list
+
+  flex tri-area, like list float
+    make list
+
+  flex triangle-material, like list number
+    make list
+
+  # Triangle 0: matte (non-emissive, skipped).
+  tri-v0x.push(0.0)
+  tri-v0y.push(0.0)
+  tri-v0z.push(0.0)
+  tri-v1x.push(1.0)
+  tri-v1y.push(0.0)
+  tri-v1z.push(0.0)
+  tri-v2x.push(0.0)
+  tri-v2y.push(1.0)
+  tri-v2z.push(0.0)
+  tri-area.push(0.5)
+  triangle-material.push(0)
+
+  # Triangle 1: emissive ceiling panel (material 1, strength
+  # 2.0).
+  tri-v0x.push(-0.5)
+  tri-v0y.push(2.0)
+  tri-v0z.push(-0.5)
+  tri-v1x.push(0.5)
+  tri-v1y.push(2.0)
+  tri-v1z.push(-0.5)
+  tri-v2x.push(0.5)
+  tri-v2y.push(2.0)
+  tri-v2z.push(0.5)
+  tri-area.push(0.5)
+  triangle-material.push(1)
+
+  flex sph-cx, like list float
+    make list
+
+  flex sph-cy, like list float
+    make list
+
+  flex sph-cz, like list float
+    make list
+
+  flex sph-rad, like list float
+    make list
+
+  flex sphere-material, like list number
+    make list
+
+  # Sphere 0: emissive lantern bulb (material 1, radius 0.25).
+  sph-cx.push(1.0)
+  sph-cy.push(1.2)
+  sph-cz.push(-0.4)
+  sph-rad.push(0.25)
+  sphere-material.push(1)
+
+  # Sphere 1: out-of-range material index (skipped safely).
+  sph-cx.push(0.0)
+  sph-cy.push(0.0)
+  sph-cz.push(0.0)
+  sph-rad.push(0.5)
+  sphere-material.push(9)
+
+  flex material-red, like list float
+    make list
+
+  flex material-green, like list float
+    make list
+
+  flex material-blue, like list float
+    make list
+
+  flex material-strength, like list float
+    make list
+
+  material-red.push(0.0)
+  material-green.push(0.0)
+  material-blue.push(0.0)
+  material-strength.push(1.0)
+  material-red.push(4.0)
+  material-green.push(3.0)
+  material-blue.push(2.0)
+  material-strength.push(2.0)
+
+  firm lights
+    extract-emissive-lights
+      bind triangle-vertex-0-x, tri-v0x
+      bind triangle-vertex-0-y, tri-v0y
+      bind triangle-vertex-0-z, tri-v0z
+      bind triangle-vertex-1-x, tri-v1x
+      bind triangle-vertex-1-y, tri-v1y
+      bind triangle-vertex-1-z, tri-v1z
+      bind triangle-vertex-2-x, tri-v2x
+      bind triangle-vertex-2-y, tri-v2y
+      bind triangle-vertex-2-z, tri-v2z
+      bind triangle-area, tri-area
+      bind triangle-material-index, triangle-material
+      bind sphere-center-x, sph-cx
+      bind sphere-center-y, sph-cy
+      bind sphere-center-z, sph-cz
+      bind sphere-radius, sph-rad
+      bind sphere-material-index, sphere-material
+      bind material-emission-red, material-red
+      bind material-emission-green, material-green
+      bind material-emission-blue, material-blue
+      bind material-emission-strength, material-strength
+
+  want is-same(lights.count, 2)
+  want is-same(lights.types.length, 2)
+  want is-same(lights.material-indices.length, 2)
+  want is-same(lights.floats.length, 28)
+
+  # Light 0: triangle light with emission `[8.0, 6.0, 4.0]` and
+  # radius `0.0`.
+  want is-same(lights.types.get(0), 0)
+  want is-same(lights.material-indices.get(0), 1)
+  want is-below(absolute(subtract(lights.floats.get(6), 0.5)), 0.0001)
+  want is-below(absolute(subtract(lights.floats.get(10), 8.0)), 0.0001)
+  want is-below(absolute(subtract(lights.floats.get(11), 6.0)), 0.0001)
+  want is-below(absolute(subtract(lights.floats.get(12), 4.0)), 0.0001)
+  want is-below(absolute(lights.floats.get(13)), 0.0001)
+
+  # Light 1: sphere light with surface area `4 * pi * 0.25^2`
+  # and radius `0.25`.
+  firm expected-sphere-area, multiply(multiply(4.0, pi()), 0.0625)
+
+  want is-same(lights.types.get(1), 1)
+  want is-same(lights.material-indices.get(1), 1)
+  want is-below(absolute(subtract(lights.floats.get(14), 1.0)), 0.0001)
+  want
+    is-below absolute(subtract(lights.floats.get(20), expected-sphere-area))
+      0.0001
+  want is-below(absolute(subtract(lights.floats.get(24), 8.0)), 0.0001)
+  want is-below(absolute(subtract(lights.floats.get(27), 0.25)), 0.0001)

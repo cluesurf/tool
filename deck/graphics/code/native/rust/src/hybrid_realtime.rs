@@ -108,6 +108,62 @@ fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn make_compute_stage(
+    device: &wgpu::Device,
+    tag: &str,
+    wgsl: &str,
+    entry_point: &str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(tag),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(tag), entries });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(tag),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(tag),
+        layout: Some(&pl),
+        module: &shader,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    (bgl, pipeline)
+}
+
+fn make_buf_bg(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::BindGroupLayout,
+    buffers: &[&wgpu::Buffer],
+) -> wgpu::BindGroup {
+    let entries: Vec<wgpu::BindGroupEntry> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
+}
+
+fn dispatch_compute(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    pipeline: &wgpu::ComputePipeline,
+    bg: &wgpu::BindGroup,
+    wg_x: u32,
+    wg_y: u32,
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bg, &[]);
+    pass.dispatch_workgroups(wg_x, wg_y, 1);
+}
+
 impl HybridRealtimeRenderer {
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let width = width.max(1);
@@ -120,157 +176,47 @@ impl HybridRealtimeRenderer {
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
         }
-        let gbuf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rt.gbuffer_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(HYBRID_WGSL.into()),
-        });
-        let restir_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rt.restir_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(RESTIR_WGSL.into()),
-        });
-        let temporal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rt.svgf_temporal_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(SVGF_TEMPORAL_WGSL.into()),
-        });
-        let atrous_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("rt.svgf_atrous_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(SVGF_ATROUS_WGSL.into()),
-        });
 
-        let gbuffer_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt.gbuffer_bgl"),
-            entries: &[
-                uniform_entry(0),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, true),
-                storage_entry(5, true),
-                storage_entry(6, false),
-            ],
-        });
-        let gbuffer_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rt.gbuffer_pl"),
-            bind_group_layouts: &[Some(&gbuffer_bgl)],
-            immediate_size: 0,
-        });
-        let gbuffer_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rt.gbuffer_pipe"),
-            layout: Some(&gbuffer_pl),
-            module: &gbuf_shader,
-            entry_point: Some("cs_gbuffer_visibility"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let restir_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt.restir_bgl"),
-            entries: &[
-                uniform_entry(0),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, true),
-                storage_entry(5, true),
-                storage_entry(6, true),
-                storage_entry(7, true),
-                storage_entry(8, false),
-            ],
-        });
-        let restir_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rt.restir_pl"),
-            bind_group_layouts: &[Some(&restir_bgl)],
-            immediate_size: 0,
-        });
-        let restir_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rt.restir_pipe"),
-            layout: Some(&restir_pl),
-            module: &restir_shader,
-            entry_point: Some("cs_restir_di_gi"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let temporal_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt.temporal_bgl"),
-            entries: &[
-                uniform_entry(0),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, false),
-                storage_entry(4, true),
-                storage_entry(5, true),
-                storage_entry(6, false),
-                storage_entry(7, false),
-            ],
-        });
-        let temporal_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rt.temporal_pl"),
-            bind_group_layouts: &[Some(&temporal_bgl)],
-            immediate_size: 0,
-        });
-        let temporal_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rt.temporal_pipe"),
-            layout: Some(&temporal_pl),
-            module: &temporal_shader,
-            entry_point: Some("cs_svgf_temporal"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
-        let atrous_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("rt.atrous_bgl"),
-            entries: &[
-                uniform_entry(0),
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, false),
-            ],
-        });
-        let atrous_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("rt.atrous_pl"),
-            bind_group_layouts: &[Some(&atrous_bgl)],
-            immediate_size: 0,
-        });
-        let atrous_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("rt.atrous_pipe"),
-            layout: Some(&atrous_pl),
-            module: &atrous_shader,
-            entry_point: Some("cs_svgf_atrous"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let (gbuffer_bgl, gbuffer_pipeline) = make_compute_stage(
+            device, "rt.gbuffer", HYBRID_WGSL, "cs_gbuffer_visibility",
+            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, true), storage_entry(3, true), storage_entry(4, true), storage_entry(5, true), storage_entry(6, false)],
+        );
+        let (restir_bgl, restir_pipeline) = make_compute_stage(
+            device, "rt.restir", RESTIR_WGSL, "cs_restir_di_gi",
+            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, true), storage_entry(3, true), storage_entry(4, true), storage_entry(5, true), storage_entry(6, true), storage_entry(7, true), storage_entry(8, false)],
+        );
+        let (temporal_bgl, temporal_pipeline) = make_compute_stage(
+            device, "rt.svgf_temporal", SVGF_TEMPORAL_WGSL, "cs_svgf_temporal",
+            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, true), storage_entry(3, false), storage_entry(4, true), storage_entry(5, true), storage_entry(6, false), storage_entry(7, false)],
+        );
+        let (atrous_bgl, atrous_pipeline) = make_compute_stage(
+            device, "rt.svgf_atrous", SVGF_ATROUS_WGSL, "cs_svgf_atrous",
+            &[uniform_entry(0), storage_entry(1, true), storage_entry(2, true), storage_entry(3, true), storage_entry(4, false)],
+        );
 
         let make_storage = |label: &str, bytes: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
-
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rt.uniforms"),
-            size: std::mem::size_of::<HybridUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let make_atrous_u = |label: &str| {
+        let make_uniform = |label: &str, bytes: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: std::mem::size_of::<AtrousUniforms>() as u64,
+                size: bytes,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
         };
+
+        let uniform_buf = make_uniform("rt.uniforms", std::mem::size_of::<HybridUniforms>() as u64);
+        let atrous_size = std::mem::size_of::<AtrousUniforms>() as u64;
         let atrous_uniform_bufs = [
-            make_atrous_u("rt.atrous_u0"),
-            make_atrous_u("rt.atrous_u1"),
-            make_atrous_u("rt.atrous_u2"),
+            make_uniform("rt.atrous_u0", atrous_size),
+            make_uniform("rt.atrous_u1", atrous_size),
+            make_uniform("rt.atrous_u2", atrous_size),
         ];
 
         Self {
@@ -318,15 +264,8 @@ impl HybridRealtimeRenderer {
         }
         let sun_dir = Vec3::from_array(scene.environment.sun_direction).normalize_or_zero();
         let sun_enabled = if !scene.environment.is_uniform_furnace
-            && (scene.environment.sun_color[0]
-                + scene.environment.sun_color[1]
-                + scene.environment.sun_color[2])
-                > 1e-4
-        {
-            1.0
-        } else {
-            0.0
-        };
+            && (scene.environment.sun_color[0] + scene.environment.sun_color[1] + scene.environment.sun_color[2]) > 1e-4
+        { 1.0 } else { 0.0 };
 
         let uniforms = HybridUniforms {
             cam_origin_fov: [origin.x, origin.y, origin.z, tan_fov],
@@ -334,176 +273,36 @@ impl HybridRealtimeRenderer {
             cam_right_pad: [right.x, right.y, right.z, 0.0],
             cam_up_pad: [up.x, up.y, up.z, 0.0],
             prev_view_proj: self.prev_view_proj,
-            viewport_frame: [
-                self.width,
-                self.height,
-                frame_index,
-                if reset_history { 1 } else { 0 },
-            ],
-            counts_flags: [
-                gpu_scene.num_lights,
-                if scene.environment.is_uniform_furnace {
-                    1
-                } else {
-                    0
-                },
-                0,
-                0,
-            ],
+            viewport_frame: [self.width, self.height, frame_index, if reset_history { 1 } else { 0 }],
+            counts_flags: [gpu_scene.num_lights, if scene.environment.is_uniform_furnace { 1 } else { 0 }, 0, 0],
             sky_color_sun_rad: [
                 scene.environment.sky_color[0],
                 scene.environment.sky_color[1],
                 scene.environment.sky_color[2],
                 scene.environment.sun_angular_radius_deg.to_radians().cos(),
             ],
-            ground_color_pad: [
-                scene.environment.ground_color[0],
-                scene.environment.ground_color[1],
-                scene.environment.ground_color[2],
-                0.0,
-            ],
+            ground_color_pad: [scene.environment.ground_color[0], scene.environment.ground_color[1], scene.environment.ground_color[2], 0.0],
             sun_dir_enabled: [sun_dir.x, sun_dir.y, sun_dir.z, sun_enabled],
-            sun_color_exposure: [
-                scene.environment.sun_color[0],
-                scene.environment.sun_color[1],
-                scene.environment.sun_color[2],
-                scene.environment.exposure,
-            ],
+            sun_color_exposure: [scene.environment.sun_color[0], scene.environment.sun_color[1], scene.environment.sun_color[2], scene.environment.exposure],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
-        let (gbuf_curr, gbuf_prev) = if self.ping_toggle {
-            (&self.gbuf_b, &self.gbuf_a)
-        } else {
-            (&self.gbuf_a, &self.gbuf_b)
-        };
-        let (hist_in, hist_out) = if self.ping_toggle {
-            (&self.history_a, &self.history_b)
-        } else {
-            (&self.history_b, &self.history_a)
-        };
-        let (mom_in, mom_out) = if self.ping_toggle {
-            (&self.moments_a, &self.moments_b)
-        } else {
-            (&self.moments_b, &self.moments_a)
-        };
+        let (gbuf_curr, gbuf_prev) = if self.ping_toggle { (&self.gbuf_b, &self.gbuf_a) } else { (&self.gbuf_a, &self.gbuf_b) };
+        let (hist_in, hist_out) = if self.ping_toggle { (&self.history_a, &self.history_b) } else { (&self.history_b, &self.history_a) };
+        let (mom_in, mom_out) = if self.ping_toggle { (&self.moments_a, &self.moments_b) } else { (&self.moments_b, &self.moments_a) };
 
-        let gbuf_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt.gbuf_bg"),
-            layout: &self.gbuffer_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gpu_scene.bvh_nodes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: gpu_scene.prim_refs_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: gpu_scene.triangles_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: gpu_scene.analytic_prims_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: gpu_scene.materials_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: gbuf_curr.as_entire_binding(),
-                },
-            ],
-        });
-
-        let restir_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt.restir_bg"),
-            layout: &self.restir_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gpu_scene.bvh_nodes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: gpu_scene.prim_refs_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: gpu_scene.triangles_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: gpu_scene.analytic_prims_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: gpu_scene.materials_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: gpu_scene.lights_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: gbuf_curr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: self.restir_buf.as_entire_binding(),
-                },
-            ],
-        });
-
-        let temporal_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("rt.temporal_bg"),
-            layout: &self.temporal_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: gbuf_curr.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: gbuf_prev.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.restir_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: hist_in.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: mom_in.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: hist_out.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: mom_out.as_entire_binding(),
-                },
-            ],
-        });
+        let gbuf_bg = make_buf_bg(device, "rt.gbuf_bg", &self.gbuffer_bgl, &[
+            &self.uniform_buf, &gpu_scene.bvh_nodes_buf, &gpu_scene.prim_refs_buf,
+            &gpu_scene.triangles_buf, &gpu_scene.analytic_prims_buf, &gpu_scene.materials_buf, gbuf_curr,
+        ]);
+        let restir_bg = make_buf_bg(device, "rt.restir_bg", &self.restir_bgl, &[
+            &self.uniform_buf, &gpu_scene.bvh_nodes_buf, &gpu_scene.prim_refs_buf,
+            &gpu_scene.triangles_buf, &gpu_scene.analytic_prims_buf, &gpu_scene.materials_buf,
+            &gpu_scene.lights_buf, gbuf_curr, &self.restir_buf,
+        ]);
+        let temporal_bg = make_buf_bg(device, "rt.temporal_bg", &self.temporal_bgl, &[
+            &self.uniform_buf, gbuf_curr, gbuf_prev, &self.restir_buf, hist_in, mom_in, hist_out, mom_out,
+        ]);
 
         // Pre-upload 3 A-Trous pass uniforms (step 1, step 2, step 4 with final albedo remodulation)
         let steps = [
@@ -514,42 +313,13 @@ impl HybridRealtimeRenderer {
         let mut atrous_bgs = Vec::with_capacity(3);
         for (pass_idx, step_size, remodulate_flag, src_buf, dst_buf) in steps {
             let au = AtrousUniforms {
-                width: self.width,
-                height: self.height,
-                step_size,
-                remodulate_flag,
-                phi_color: 3.5,
-                phi_normal: 64.0,
-                phi_depth: 0.06,
-                pad1: 0.0,
+                width: self.width, height: self.height, step_size, remodulate_flag,
+                phi_color: 3.5, phi_normal: 64.0, phi_depth: 0.06, pad1: 0.0,
             };
             queue.write_buffer(&self.atrous_uniform_bufs[pass_idx], 0, bytemuck::bytes_of(&au));
-            atrous_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rt.atrous_bg"),
-                layout: &self.atrous_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.atrous_uniform_bufs[pass_idx].as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: gbuf_curr.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: mom_out.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: src_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: dst_buf.as_entire_binding(),
-                    },
-                ],
-            }));
+            atrous_bgs.push(make_buf_bg(device, "rt.atrous_bg", &self.atrous_bgl, &[
+                &self.atrous_uniform_bufs[pass_idx], gbuf_curr, mom_out, src_buf, dst_buf,
+            ]));
         }
 
         let wg_x = self.width.div_ceil(8);
@@ -558,44 +328,12 @@ impl HybridRealtimeRenderer {
 
         // Encode all 6 passes (G-Buffer + ReSTIR DI/GI + SVGF Temporal + 3 A-Trous) in one submission
         {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("rt.frame_passes"),
-            });
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rt.gbuffer_pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.gbuffer_pipeline);
-                pass.set_bind_group(0, &gbuf_bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rt.restir_pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.restir_pipeline);
-                pass.set_bind_group(0, &restir_bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rt.svgf_temporal_pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.temporal_pipeline);
-                pass.set_bind_group(0, &temporal_bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
-            }
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rt.frame_passes") });
+            dispatch_compute(&mut encoder, "rt.gbuffer_pass", &self.gbuffer_pipeline, &gbuf_bg, wg_x, wg_y);
+            dispatch_compute(&mut encoder, "rt.restir_pass", &self.restir_pipeline, &restir_bg, wg_x, wg_y);
+            dispatch_compute(&mut encoder, "rt.svgf_temporal_pass", &self.temporal_pipeline, &temporal_bg, wg_x, wg_y);
             for bg in &atrous_bgs {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("rt.atrous_pass"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.atrous_pipeline);
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(wg_x, wg_y, 1);
+                dispatch_compute(&mut encoder, "rt.atrous_pass", &self.atrous_pipeline, bg, wg_x, wg_y);
             }
             queue.submit(Some(encoder.finish()));
         }
@@ -691,33 +429,14 @@ pub fn run_realtime_benchmark(
     let accum = pt.create_accum_buffer(device, width, height);
     let ref_samples = 128u32;
     let ref_ms = pt.render_into_accum(
-        device,
-        queue,
-        &scene,
-        &gpu_scene,
-        &accum,
-        width,
-        height,
-        ref_samples,
-        10,
-        [0, 0, width, height],
-        true,
+        device, queue, &scene, &gpu_scene, &accum, width, height, ref_samples, 10, [0, 0, width, height], true,
     )?;
     let ref_linear = pt.readback_accum_linear(device, queue, &accum, width, height)?;
     let _ = save_hdr_and_png(
-        &ref_linear,
-        width,
-        height,
-        scene.environment.exposure,
-        &output_dir.join("reference-ground-truth.png"),
-        &output_dir.join("reference-ground-truth.hdr"),
-        &scene.scene_name,
-        "reference",
-        ref_samples,
-        ref_ms,
-        gpu_scene.bvh_node_count,
-        scene.triangles.len(),
-        scene.analytic_prims.len(),
+        &ref_linear, width, height, scene.environment.exposure,
+        &output_dir.join("reference-ground-truth.png"), &output_dir.join("reference-ground-truth.hdr"),
+        &scene.scene_name, "reference", ref_samples, ref_ms,
+        gpu_scene.bvh_node_count, scene.triangles.len(), scene.analytic_prims.len(),
     )?;
 
     // 2. Warmup + time 10 frames of Real-Time Hybrid (G-buffer + ReSTIR DI + SVGF) on GPU
@@ -726,43 +445,48 @@ pub fn run_realtime_benchmark(
 
     let mut frame_times_ms = Vec::with_capacity(10);
     for frame_idx in 1..=10u32 {
-        let ms = rt.render_frame(device, queue, &scene, &gpu_scene, frame_idx, false)?;
-        frame_times_ms.push(ms);
+        frame_times_ms.push(rt.render_frame(device, queue, &scene, &gpu_scene, frame_idx, false)?);
     }
     let rt_linear = rt.readback_output_linear(device, queue)?;
-    let (rms, psnr) = compute_rms_and_psnr(&ref_linear, &rt_linear, scene.environment.exposure);
 
-    let mean_ms = frame_times_ms.iter().sum::<f32>() / (frame_times_ms.len() as f32);
+    // 3. Measure temporal stability across 5 smooth camera pan frames driven by pure-Fate trajectory
+    let mut pan_frames = Vec::with_capacity(5);
+    let mut pan_scene = scene.clone();
+    for f in 0..5i64 {
+        let step = crate::compute_hybrid_benchmark_camera(
+            scene.camera.origin[0] as f64, scene.camera.origin[1] as f64, scene.camera.origin[2] as f64,
+            scene.camera.target[0] as f64, scene.camera.target[1] as f64, scene.camera.target[2] as f64,
+            f, 5,
+        );
+        pan_scene.camera.origin = [step.camera_origin_x as f32, step.camera_origin_y as f32, step.camera_origin_z as f32];
+        pan_scene.camera.target = [step.camera_target_x as f32, step.camera_target_y as f32, step.camera_target_z as f32];
+        let _ = rt.render_frame(device, queue, &pan_scene, &gpu_scene, step.frame_index as u32, step.reset_history)?;
+        pan_frames.push(rt.readback_output_linear(device, queue)?);
+    }
+
+    // 4. Aggregate timing, ACES-tonemapped RMS/PSNR, and temporal flicker in pure Fate
+    let flat_f64 = |buf: &[[f32; 4]]| -> Vec<f64> {
+        buf.iter().flat_map(|px| px.iter().map(|&c| c as f64)).collect()
+    };
+    let times_f64: Vec<f64> = frame_times_ms.iter().map(|&t| t as f64).collect();
+    let ref_f64 = flat_f64(&ref_linear);
+    let rt_f64 = flat_f64(&rt_linear);
+    let p0_f64 = flat_f64(&pan_frames[1]);
+    let p1_f64 = flat_f64(&pan_frames[2]);
+    let p2_f64 = flat_f64(&pan_frames[3]);
+    let summary = crate::summarize_hybrid_benchmark(
+        &times_f64, &ref_f64, &rt_f64, &p0_f64, &p1_f64, &p2_f64, width as i64, height as i64,
+    );
     let mut sorted = frame_times_ms.clone();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median_ms = sorted[sorted.len() / 2];
     let p95_ms = sorted[(sorted.len() - 1).min(((sorted.len() as f32) * 0.95) as usize)];
 
     let _ = save_hdr_and_png(
-        &rt_linear,
-        width,
-        height,
-        scene.environment.exposure,
-        &output_dir.join("realtime-frame-10.png"),
-        &output_dir.join("realtime-frame-10.hdr"),
-        &scene.scene_name,
-        "realtime",
-        1,
-        mean_ms,
-        gpu_scene.bvh_node_count,
-        scene.triangles.len(),
-        scene.analytic_prims.len(),
+        &rt_linear, width, height, scene.environment.exposure,
+        &output_dir.join("realtime-frame-10.png"), &output_dir.join("realtime-frame-10.hdr"),
+        &scene.scene_name, "realtime", 1, summary.mean_milliseconds as f32,
+        gpu_scene.bvh_node_count, scene.triangles.len(), scene.analytic_prims.len(),
     )?;
-
-    // 3. Measure temporal stability across 5 smooth camera pan frames
-    let mut pan_frames = Vec::with_capacity(5);
-    let mut pan_scene = scene.clone();
-    for f in 0..5u32 {
-        pan_scene.camera.origin[0] = scene.camera.origin[0] + (f as f32) * 0.015;
-        let _ = rt.render_frame(device, queue, &pan_scene, &gpu_scene, 20 + f, f == 0)?;
-        pan_frames.push(rt.readback_output_linear(device, queue)?);
-    }
-    let temporal_flicker = compute_temporal_flicker(&pan_frames, scene.environment.exposure);
 
     let report = RealtimeBenchmarkMetrics {
         scene_name: scene.scene_name,
@@ -770,28 +494,23 @@ pub fn run_realtime_benchmark(
         height,
         target_budget_ms: 16.67,
         frame_times_ms,
-        mean_frame_ms: mean_ms,
-        median_frame_ms: median_ms,
+        mean_frame_ms: summary.mean_milliseconds as f32,
+        median_frame_ms: summary.median_milliseconds as f32,
         p95_frame_ms: p95_ms,
-        fps_estimate: 1000.0 / mean_ms.max(0.01),
-        meets_60fps_budget: median_ms <= 16.67,
+        fps_estimate: summary.frames_per_second as f32,
+        meets_60fps_budget: summary.passed_60fps,
         reference_samples: ref_samples,
-        rms_vs_reference: rms,
-        psnr_db_vs_reference: psnr,
-        temporal_flicker,
+        rms_vs_reference: summary.rms_error as f32,
+        psnr_db_vs_reference: summary.psnr_decibels as f32,
+        temporal_flicker: summary.temporal_flicker as f32,
     };
 
     let metrics_path = output_dir.join("realtime-metrics.json");
     std::fs::write(&metrics_path, serde_json::to_string_pretty(&report)?)?;
     println!(
         "benchmark-realtime {}x{} | median={:.2} ms ({:.1} FPS) | RMS={:.4} | PSNR={:.2} dB | flicker={:.5} -> {}",
-        width,
-        height,
-        median_ms,
-        report.fps_estimate,
-        rms,
-        psnr,
-        temporal_flicker,
+        width, height, report.median_frame_ms, report.fps_estimate,
+        report.rms_vs_reference, report.psnr_db_vs_reference, report.temporal_flicker,
         metrics_path.display()
     );
     Ok(())

@@ -1,0 +1,328 @@
+# Pure-Fate real-time hybrid renderer benchmark trajectory generator and metric
+# summarizer for `@tool/graphics`. Replaces the horizontal pan step and
+# timing/quality/temporal-flicker aggregation logic from `hybrid_realtime.rs`.
+mark stable
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/visual-metrics
+  find compute-image-rms-psnr
+  find compute-temporal-flicker-metric
+  find tonemap-aces-filmic-rgb
+
+# Target 60 FPS frame budget in milliseconds (`1000 / 60`).
+firm hybrid-60fps-budget-milliseconds, 16.67
+
+# One camera pan frame step emitted for the real-time temporal stability pass.
+form hybrid-benchmark-step
+  link camera-origin-x, like float
+  link camera-origin-y, like float
+  link camera-origin-z, like float
+  link camera-target-x, like float
+  link camera-target-y, like float
+  link camera-target-z, like float
+  link frame-index, like number
+  link reset-history, like boolean
+
+# Aggregated timing, accuracy, and temporal-stability metrics for a real-time
+# hybrid benchmark run.
+form hybrid-benchmark-summary
+  link median-milliseconds, like float
+  link mean-milliseconds, like float
+  link frames-per-second, like float
+  link rms-error, like float
+  link psnr-decibels, like float
+  link temporal-flicker, like float
+  link passed-60fps, like boolean
+
+task minimum-driver-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-driver-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task maximum-driver-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task merge-sorted-run-pair, mark private
+  take source, like list float
+  take destination, like list float
+  take start, like number
+  take middle, like number
+  take finish, like number
+  like list float
+
+  firm total-items, subtract(finish, start)
+
+  flex output, destination
+  flex left-index, start
+  flex right-index, middle
+  flex step, 0
+
+  walk case, is-below(step, total-items)
+    fork
+      case is-minimum(left-index, middle)
+        output.push(source.get(right-index))
+        save right-index, add(right-index, 1)
+      case is-minimum(right-index, finish)
+        output.push(source.get(left-index))
+        save left-index, add(left-index, 1)
+      case is-maximum(source.get(left-index), source.get(right-index))
+        output.push(source.get(left-index))
+        save left-index, add(left-index, 1)
+      miss
+        output.push(source.get(right-index))
+        save right-index, add(right-index, 1)
+
+    save step, add(step, 1)
+
+  back output
+
+# Iterative bottom-up `O(N log N)` merge sort returning a fresh ascending copy
+# of `values` without mutating the caller's list.
+task sort-floats-ascending, mark private
+  take values, like list float
+  like list float
+
+  firm count, values.length
+
+  flex current, like list float
+    make list
+
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, count)
+    current.push(values.get(copy-index))
+    save copy-index, add(copy-index, 1)
+
+  case is-maximum(count, 1)
+    back current
+
+  flex run-width, 1
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, 62)
+    case is-minimum(run-width, count)
+      back current
+
+    flex merged, like list float
+      make list
+
+    firm span, multiply(run-width, 2)
+    firm run-count, divide(add(count, subtract(span, 1)), span)
+
+    flex run-index, 0
+
+    walk case, is-below(run-index, run-count)
+      firm start, multiply(run-index, span)
+      firm middle, minimum-driver-number(add(start, run-width), count)
+      firm finish, minimum-driver-number(add(start, span), count)
+
+      save merged
+        merge-sorted-run-pair
+          bind source, current
+          bind destination, merged
+          bind start
+          bind middle
+          bind finish
+
+      save run-index, add(run-index, 1)
+
+    save current, merged
+    save run-width, span
+    save pass-index, add(pass-index, 1)
+
+  back current
+
+# Convert a flat linear RGBA float buffer (`width * height * 4`) to a flat
+# ACES-tonemapped `[0..1]` sRGB RGB float buffer (`width * height * 3`),
+# matching `hybrid_realtime.rs` lines 631-655 bit-for-bit at `exposure = 1.0`.
+task tonemap-rgba-to-srgb-rgb, mark private
+  take linear-rgba, like list float
+  take width, like number
+  take height, like number
+  take exposure, like float
+  like list float
+
+  flex srgb-rgb, like list float
+    make list
+
+  firm safe-width, maximum-driver-number(width, 0)
+  firm safe-height, maximum-driver-number(height, 0)
+  firm requested-pixels, multiply(safe-width, safe-height)
+  firm available-pixels, divide(linear-rgba.length, 4)
+  firm pixel-count
+    minimum-driver-number(requested-pixels, available-pixels)
+
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 4)
+    firm red, linear-rgba.get(offset)
+    firm green, linear-rgba.get(add(offset, 1))
+    firm blue, linear-rgba.get(add(offset, 2))
+
+    firm mapped
+      tonemap-aces-filmic-rgb
+        bind red
+        bind green
+        bind blue
+        bind exposure
+
+    srgb-rgb.push(divide(to-decimal(mapped.red), 255.0))
+    srgb-rgb.push(divide(to-decimal(mapped.green), 255.0))
+    srgb-rgb.push(divide(to-decimal(mapped.blue), 255.0))
+
+    save pixel-index, add(pixel-index, 1)
+
+  back srgb-rgb
+
+# Compute one camera pan step for the real-time temporal stability benchmark,
+# matching `hybrid_realtime.rs` lines 760-762 (`origin.x + f * 0.015`,
+# `frame_index = 20 + f`, `reset_history = (f == 0)`).
+task compute-hybrid-benchmark-camera
+  take base-origin-x, like float
+  take base-origin-y, like float
+  take base-origin-z, like float
+  take base-target-x, like float
+  take base-target-y, like float
+  take base-target-z, like float
+  take frame-index, like number
+  take total-frames, like number
+  like hybrid-benchmark-step
+
+  flex clamped-index, maximum-driver-number(frame-index, 0)
+
+  case is-above(total-frames, 0)
+    firm maximum-index, subtract(total-frames, 1)
+    save clamped-index, minimum-driver-number(clamped-index, maximum-index)
+
+  firm pan-offset-x, multiply(to-decimal(clamped-index), 0.015)
+
+  back
+    make hybrid-benchmark-step
+      bind camera-origin-x, add(base-origin-x, pan-offset-x)
+      bind camera-origin-y, base-origin-y
+      bind camera-origin-z, base-origin-z
+      bind camera-target-x, base-target-x
+      bind camera-target-y, base-target-y
+      bind camera-target-z, base-target-z
+      bind frame-index, add(20, clamped-index)
+      bind reset-history, is-same(clamped-index, 0)
+
+# Summarize real-time hybrid benchmark timing (`median`, `mean`, `fps`,
+# `median <= 16.67 ms`) and ACES-tonemapped image quality (`RMS`, `PSNR dB`,
+# and second-difference `temporal-flicker`) via `@tool/graphics/render/visual-metrics`.
+task summarize-hybrid-benchmark
+  take frame-times-milliseconds, like list float
+  take reference-rgba, like list float
+  take realtime-rgba, like list float
+  take previous-rgba, like list float
+  take current-rgba, like list float
+  take next-rgba, like list float
+  take width, like number
+  take height, like number
+  like hybrid-benchmark-summary
+
+  firm sample-count, frame-times-milliseconds.length
+
+  flex mean-milliseconds, 0.0
+  flex median-milliseconds, 0.0
+  flex frames-per-second, 0.0
+  flex passed-60fps, false
+
+  case is-above(sample-count, 0)
+    flex time-sum, 0.0
+    flex sample-index, 0
+
+    walk case, is-below(sample-index, sample-count)
+      save time-sum, add(time-sum, frame-times-milliseconds.get(sample-index))
+      save sample-index, add(sample-index, 1)
+
+    save mean-milliseconds, divide(time-sum, to-decimal(sample-count))
+
+    firm sorted-times, sort-floats-ascending(frame-times-milliseconds)
+
+    save median-milliseconds, sorted-times.get(divide(sample-count, 2))
+    save frames-per-second
+      divide(1000.0, maximum-driver-float(mean-milliseconds, 0.01))
+    save passed-60fps
+      is-maximum(median-milliseconds, hybrid-60fps-budget-milliseconds)
+
+  firm reference-rgb
+    tonemap-rgba-to-srgb-rgb
+      bind linear-rgba, reference-rgba
+      bind width
+      bind height
+      bind exposure, 1.0
+
+  firm realtime-rgb
+    tonemap-rgba-to-srgb-rgb
+      bind linear-rgba, realtime-rgba
+      bind width
+      bind height
+      bind exposure, 1.0
+
+  firm previous-rgb
+    tonemap-rgba-to-srgb-rgb
+      bind linear-rgba, previous-rgba
+      bind width
+      bind height
+      bind exposure, 1.0
+
+  firm current-rgb
+    tonemap-rgba-to-srgb-rgb
+      bind linear-rgba, current-rgba
+      bind width
+      bind height
+      bind exposure, 1.0
+
+  firm next-rgb
+    tonemap-rgba-to-srgb-rgb
+      bind linear-rgba, next-rgba
+      bind width
+      bind height
+      bind exposure, 1.0
+
+  firm image-metrics, compute-image-rms-psnr(reference-rgb, realtime-rgb)
+
+  firm temporal-flicker
+    compute-temporal-flicker-metric
+      bind previous-rgb
+      bind current-rgb
+      bind next-rgb
+
+  back
+    make hybrid-benchmark-summary
+      bind median-milliseconds
+      bind mean-milliseconds
+      bind frames-per-second
+      bind rms-error, image-metrics.rms
+      bind psnr-decibels, image-metrics.psnr-db
+      bind temporal-flicker
+      bind passed-60fps

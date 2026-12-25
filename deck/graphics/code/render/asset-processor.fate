@@ -1,0 +1,469 @@
+# Pure-Fate sRGB transfer functions, alpha-coverage-preserving
+# 2x2 RGBA mipmap downsampling, and glTF foliage/bark material
+# classification heuristics for `@tool/graphics`. Matches
+# `assets.rs` bit-for-bit across every backend.
+mark stable
+
+load @fate/base/float
+  find power
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+  find to-lower-case
+
+load @tool/graphics/math
+  find clamp-float
+
+# Classified shading parameters derived from a glTF material's
+# name, alpha mode, alpha cutoff, and sidedness.
+form gltf-material-classification
+  link is-alpha-masked, like boolean
+  link is-foliage, like boolean
+  link is-bark, like boolean
+  link alpha-cutoff, like float
+  link wind-weight, like float
+  link subsurface-weight, like float
+  link surface-mode, like float
+
+task maximum-asset-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-asset-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-asset-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-asset-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task integer-floor-divide, mark private
+  take numerator, like number
+  take denominator, like number
+  like number
+
+  firm remainder, modulo(numerator, denominator)
+  back divide(subtract(numerator, remainder), denominator)
+
+# Convert one 8-bit sRGB channel (`0..255`) into scene-linear
+# reflectance matching `assets.rs::srgb_byte_to_linear`.
+task srgb-byte-to-linear
+  take byte-value, like number
+  like float
+
+  firm normalized
+    clamp-float
+      bind value, divide(to-decimal(byte-value), 255.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  case is-maximum(normalized, 0.04045)
+    back divide(normalized, 12.92)
+
+  back power(divide(add(normalized, 0.055), 1.055), 2.4)
+
+# Convert one scene-linear reflectance value in `[0.0, 1.0]`
+# into an 8-bit sRGB byte (`0..255`) matching
+# `assets.rs::linear_to_srgb_byte`.
+task linear-to-srgb-byte
+  take linear-value, like float
+  like number
+
+  firm clamped
+    clamp-float
+      bind value, linear-value
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  flex encoded, 0.0
+
+  fork
+    case is-maximum(clamped, 0.0031308)
+      save encoded, multiply(clamped, 12.92)
+    miss
+      save encoded
+        subtract(multiply(1.055, power(clamped, divide(1.0, 2.4))), 0.055)
+
+  firm scaled
+    clamp-float
+      bind value, add(multiply(encoded, 255.0), 0.5)
+      bind minimum-value, 0.0
+      bind maximum-value, 255.0
+
+  back to-number(round-down(scaled))
+
+# Downsample one RGBA8 mip level by 2x2 box filtering:
+# renormalized tangent-space normal averaging when `is-normal`,
+# alpha-weighted linear sRGB averaging with foliage coverage
+# preservation when `is-srgb`, and exact 4-texel integer average
+# for linear PBR channels.
+task downsample-rgba-mip-level
+  take source-rgba, like list number
+  take source-width, like number
+  take source-height, like number
+  take is-srgb, like boolean
+  take is-normal, like boolean
+  like list number
+
+  flex output, like list number
+    make list
+
+  firm expected-bytes, multiply(multiply(source-width, source-height), 4)
+
+  case
+    or
+      is-maximum(source-width, 0)
+      is-maximum(source-height, 0)
+      is-below(source-rgba.length, expected-bytes)
+
+    back output
+
+  firm next-width
+    maximum-asset-number(integer-floor-divide(source-width, 2), 1)
+
+  firm next-height
+    maximum-asset-number(integer-floor-divide(source-height, 2), 1)
+
+  firm maximum-source-x, subtract(source-width, 1)
+  firm maximum-source-y, subtract(source-height, 1)
+  flex destination-y, 0
+
+  walk case, is-below(destination-y, next-height)
+    firm source-y-0
+      minimum-asset-number(multiply(destination-y, 2), maximum-source-y)
+
+    firm source-y-1
+      minimum-asset-number add(multiply(destination-y, 2), 1)
+        maximum-source-y
+
+    firm row-offset-0, multiply(source-y-0, source-width)
+    firm row-offset-1, multiply(source-y-1, source-width)
+    flex destination-x, 0
+
+    walk case, is-below(destination-x, next-width)
+      firm source-x-0
+        minimum-asset-number(multiply(destination-x, 2), maximum-source-x)
+
+      firm source-x-1
+        minimum-asset-number add(multiply(destination-x, 2), 1)
+          maximum-source-x
+
+      firm offset-00, multiply(add(row-offset-0, source-x-0), 4)
+      firm offset-10, multiply(add(row-offset-0, source-x-1), 4)
+      firm offset-01, multiply(add(row-offset-1, source-x-0), 4)
+      firm offset-11, multiply(add(row-offset-1, source-x-1), 4)
+
+      fork
+        case is-normal
+          firm nx-00
+            subtract(divide(to-decimal(source-rgba.get(offset-00)), 127.5), 1.0)
+
+          firm ny-00
+            subtract divide(to-decimal(source-rgba.get(add(offset-00, 1))), 127.5)
+              1.0
+
+          firm nz-00
+            subtract divide(to-decimal(source-rgba.get(add(offset-00, 2))), 127.5)
+              1.0
+
+          firm nx-10
+            subtract(divide(to-decimal(source-rgba.get(offset-10)), 127.5), 1.0)
+
+          firm ny-10
+            subtract divide(to-decimal(source-rgba.get(add(offset-10, 1))), 127.5)
+              1.0
+
+          firm nz-10
+            subtract divide(to-decimal(source-rgba.get(add(offset-10, 2))), 127.5)
+              1.0
+
+          firm nx-01
+            subtract(divide(to-decimal(source-rgba.get(offset-01)), 127.5), 1.0)
+
+          firm ny-01
+            subtract divide(to-decimal(source-rgba.get(add(offset-01, 1))), 127.5)
+              1.0
+
+          firm nz-01
+            subtract divide(to-decimal(source-rgba.get(add(offset-01, 2))), 127.5)
+              1.0
+
+          firm nx-11
+            subtract(divide(to-decimal(source-rgba.get(offset-11)), 127.5), 1.0)
+
+          firm ny-11
+            subtract divide(to-decimal(source-rgba.get(add(offset-11, 1))), 127.5)
+              1.0
+
+          firm nz-11
+            subtract divide(to-decimal(source-rgba.get(add(offset-11, 2))), 127.5)
+              1.0
+
+          firm sum-x, add(add(nx-00, nx-10), add(nx-01, nx-11))
+          firm sum-y, add(add(ny-00, ny-10), add(ny-01, ny-11))
+          firm sum-z, add(add(nz-00, nz-10), add(nz-01, nz-11))
+
+          firm length-squared
+            add add(multiply(sum-x, sum-x), multiply(sum-y, sum-y))
+              multiply(sum-z, sum-z)
+
+          flex unit-x, 0.0
+          flex unit-y, 0.0
+          flex unit-z, 0.0
+
+          case is-above(length-squared, 0.000000000001)
+            firm inverse-length, divide(1.0, square-root(length-squared))
+            save unit-x, multiply(sum-x, inverse-length)
+            save unit-y, multiply(sum-y, inverse-length)
+            save unit-z, multiply(sum-z, inverse-length)
+
+          firm encoded-x
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-x, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          firm encoded-y
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-y, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          firm encoded-z
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-z, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          output.push(encoded-x)
+          output.push(encoded-y)
+          output.push(encoded-z)
+          output.push(255)
+        case is-srgb
+          firm alpha-00
+            divide(to-decimal(source-rgba.get(add(offset-00, 3))), 255.0)
+
+          firm alpha-10
+            divide(to-decimal(source-rgba.get(add(offset-10, 3))), 255.0)
+
+          firm alpha-01
+            divide(to-decimal(source-rgba.get(add(offset-01, 3))), 255.0)
+
+          firm alpha-11
+            divide(to-decimal(source-rgba.get(add(offset-11, 3))), 255.0)
+
+          firm weight-00, maximum-asset-float(alpha-00, 0.05)
+          firm weight-10, maximum-asset-float(alpha-10, 0.05)
+          firm weight-01, maximum-asset-float(alpha-01, 0.05)
+          firm weight-11, maximum-asset-float(alpha-11, 0.05)
+
+          firm weight-sum
+            add(add(weight-00, weight-10), add(weight-01, weight-11))
+
+          firm red-00, srgb-byte-to-linear(source-rgba.get(offset-00))
+          firm red-10, srgb-byte-to-linear(source-rgba.get(offset-10))
+          firm red-01, srgb-byte-to-linear(source-rgba.get(offset-01))
+          firm red-11, srgb-byte-to-linear(source-rgba.get(offset-11))
+          firm green-00, srgb-byte-to-linear(source-rgba.get(add(offset-00, 1)))
+          firm green-10, srgb-byte-to-linear(source-rgba.get(add(offset-10, 1)))
+          firm green-01, srgb-byte-to-linear(source-rgba.get(add(offset-01, 1)))
+          firm green-11, srgb-byte-to-linear(source-rgba.get(add(offset-11, 1)))
+          firm blue-00, srgb-byte-to-linear(source-rgba.get(add(offset-00, 2)))
+          firm blue-10, srgb-byte-to-linear(source-rgba.get(add(offset-10, 2)))
+          firm blue-01, srgb-byte-to-linear(source-rgba.get(add(offset-01, 2)))
+          firm blue-11, srgb-byte-to-linear(source-rgba.get(add(offset-11, 2)))
+
+          firm red-sum
+            add add(multiply(red-00, weight-00), multiply(red-10, weight-10))
+              add(multiply(red-01, weight-01), multiply(red-11, weight-11))
+
+          firm green-sum
+            add
+              add multiply(green-00, weight-00), multiply(green-10, weight-10)
+              add multiply(green-01, weight-01), multiply(green-11, weight-11)
+
+          firm blue-sum
+            add
+              add multiply(blue-00, weight-00), multiply(blue-10, weight-10)
+              add multiply(blue-01, weight-01), multiply(blue-11, weight-11)
+
+          firm average-alpha
+            multiply(add(add(alpha-00, alpha-10), add(alpha-01, alpha-11)), 0.25)
+
+          flex boosted-alpha, average-alpha
+
+          case
+            and
+              is-above(average-alpha, 0.15)
+              is-below(average-alpha, 0.99)
+
+            save boosted-alpha
+              minimum-asset-float(multiply(average-alpha, 1.12), 1.0)
+
+          firm encoded-alpha
+            to-number
+              round-down
+                clamp-float
+                  bind value, add(multiply(boosted-alpha, 255.0), 0.5)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          output.push(linear-to-srgb-byte(divide(red-sum, weight-sum)))
+          output.push(linear-to-srgb-byte(divide(green-sum, weight-sum)))
+          output.push(linear-to-srgb-byte(divide(blue-sum, weight-sum)))
+          output.push(encoded-alpha)
+        miss
+          firm red-total
+            add add(source-rgba.get(offset-00), source-rgba.get(offset-10))
+              add(source-rgba.get(offset-01), source-rgba.get(offset-11))
+
+          firm green-0, source-rgba.get(add(offset-00, 1))
+          firm green-1, source-rgba.get(add(offset-10, 1))
+          firm green-2, source-rgba.get(add(offset-01, 1))
+          firm green-3, source-rgba.get(add(offset-11, 1))
+          firm green-total, add(add(green-0, green-1), add(green-2, green-3))
+          firm blue-0, source-rgba.get(add(offset-00, 2))
+          firm blue-1, source-rgba.get(add(offset-10, 2))
+          firm blue-2, source-rgba.get(add(offset-01, 2))
+          firm blue-3, source-rgba.get(add(offset-11, 2))
+          firm blue-total, add(add(blue-0, blue-1), add(blue-2, blue-3))
+          firm alpha-0, source-rgba.get(add(offset-00, 3))
+          firm alpha-1, source-rgba.get(add(offset-10, 3))
+          firm alpha-2, source-rgba.get(add(offset-01, 3))
+          firm alpha-3, source-rgba.get(add(offset-11, 3))
+          firm alpha-total, add(add(alpha-0, alpha-1), add(alpha-2, alpha-3))
+
+          output.push(integer-floor-divide(red-total, 4))
+          output.push(integer-floor-divide(green-total, 4))
+          output.push(integer-floor-divide(blue-total, 4))
+          output.push(integer-floor-divide(alpha-total, 4))
+
+      save destination-x, add(destination-x, 1)
+
+    save destination-y, add(destination-y, 1)
+
+  back output
+
+# Classify a glTF material into foliage, bark, alpha-masking,
+# cutoff, wind, subsurface, and surface-mode shader flags
+# matching `assets.rs::load_gltf_asset`.
+task classify-gltf-material
+  take material-name, like text
+  take alpha-mode-mask, like boolean
+  take raw-alpha-cutoff, like float
+  take double-sided, like boolean
+  like gltf-material-classification
+
+  firm lower-name, to-lower-case(material-name)
+
+  firm is-foliage
+    or
+      contains(lower-name, 'leaf')
+      contains(lower-name, 'leaves')
+      contains(lower-name, 'fern')
+      contains(lower-name, 'shrub')
+      contains(lower-name, 'foliage')
+      contains(lower-name, 'grass')
+      contains(lower-name, 'twig')
+      contains(lower-name, 'needle')
+      contains(lower-name, 'moss')
+      contains(lower-name, 'flower')
+      contains(lower-name, 'petal')
+      contains(lower-name, 'lupine')
+      contains(lower-name, 'dandelion')
+
+  firm matches-bark
+    or
+      contains(lower-name, 'bark')
+      contains(lower-name, 'trunk')
+      contains(lower-name, 'wood')
+      contains(lower-name, 'log')
+      contains(lower-name, 'branch')
+      contains(lower-name, 'stem')
+
+  firm is-bark, and(not(is-foliage), matches-bark)
+
+  firm is-alpha-masked
+    or
+      alpha-mode-mask
+      and double-sided, is-foliage
+
+  flex alpha-cutoff, 0.0
+
+  case is-alpha-masked
+    flex candidate-cutoff, raw-alpha-cutoff
+
+    case is-maximum(candidate-cutoff, 0.0)
+      save candidate-cutoff, 0.42
+
+    save alpha-cutoff
+      clamp-float
+        bind value, candidate-cutoff
+        bind minimum-value, 0.25
+        bind maximum-value, 0.55
+
+  flex subsurface-weight, 0.0
+  flex wind-weight, 0.0
+
+  case is-foliage
+    save subsurface-weight, 0.52
+    save wind-weight, 0.018
+
+  flex surface-mode, 0.0
+
+  case is-alpha-masked
+    save surface-mode, add(surface-mode, 1.0)
+
+  case is-foliage
+    save surface-mode, add(surface-mode, 2.0)
+
+  back
+    make gltf-material-classification
+      bind is-alpha-masked
+      bind is-foliage
+      bind is-bark
+      bind alpha-cutoff
+      bind wind-weight
+      bind subsurface-weight
+      bind surface-mode
