@@ -1,0 +1,704 @@
+# Phase 4: Persistent Complete Ponderosa Pine Tree & Appearance-Preserving
+# Multiscale SGGX Canopy Voxel Aggregation (`@tool/world/persistent-tree`).
+#
+# Implements:
+#   1. Authoritative 8-level botanical hierarchy with deterministic persistent
+#      identities independent of camera distance:
+#        forest -> tree -> trunk -> primary-branch -> secondary-branch
+#        -> shoot -> needle-bundle -> needle
+#   2. O(N log N) appearance-preserving aggregation from explicit needles and
+#      shoots into directional `Tree64` / SGGX voxels preserving:
+#        - Projected coverage & silhouette
+#        - Directional opacity (`1 - exp(-tau)`) & shadow transmittance (`exp(-tau)`)
+#        - Symmetric 3x3 SGGX normal distribution covariance (`xx, yy, zz, xy, xz, yz`)
+#        - Area-weighted reflectance, thin translucency, and wind motion statistics
+#      continuously across voxel scales from `1 mm` (`0.001 m`) to `10 km` (`10000.0 m`).
+mark stable
+
+load @fate/base/float
+  find cosine
+  find exponent
+  find pi
+  find round-down
+  find sine
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find identity-quaternion
+  find make-bounding-box-3d
+  find make-vector-3
+  find vector-3
+
+load @tool/graphics/scene/world-scene
+  find geometry-curve-strand
+  find geometry-sparse-voxel
+  find geometry-triangles
+  find world-object
+
+# Eight authoritative levels in the persistent botanical hierarchy.
+form botanical-hierarchy-level
+  case level-forest
+  case level-tree
+  case level-trunk
+  case level-primary-branch
+  case level-secondary-branch
+  case level-shoot
+  case level-needle-bundle
+  case level-needle
+
+# Persistent botanical structural or foliage node with physical optical stats.
+form botanical-node
+  link identity, like number
+  link parent-identity, like number
+  link level, like botanical-hierarchy-level
+  link seed, like number
+  link start-position, like vector-3
+  link end-position, like vector-3
+  link radius-meters, like float
+  link normal-direction, like vector-3
+  link projected-area-square-meters, like float
+  link albedo-red, like float
+  link albedo-green, like float
+  link albedo-blue, like float
+  link transmission, like float
+  link stiffness-scale, like float
+
+# Complete persistent Ponderosa pine tree carrying full botanical & scene graphs.
+form persistent-ponderosa-tree
+  link forest-identity, like number
+  link tree-identity, like number
+  link seed, like number
+  link base-position, like vector-3
+  link height-meters, like float
+  link crown-radius-meters, like float
+  link nodes, like list botanical-node
+  link world-objects, like list world-object
+
+# Directional SGGX / Tree64 aggregated canopy voxel preserving optical and motion stats.
+form sggx-canopy-voxel
+  link voxel-x, like number
+  link voxel-y, like number
+  link voxel-z, like number
+  link voxel-size-meters, like float
+  link center, like vector-3
+  link projected-coverage, like float
+  link directional-opacity, like float
+  link shadow-transmittance, like float
+  link sggx-xx, like float
+  link sggx-yy, like float
+  link sggx-zz, like float
+  link sggx-xy, like float
+  link sggx-xz, like float
+  link sggx-yz, like float
+  link mean-albedo-red, like float
+  link mean-albedo-green, like float
+  link mean-albedo-blue, like float
+  link mean-transmission, like float
+  link wind-motion-amplitude, like float
+  link contributing-node-count, like number
+
+# Aggregated SGGX canopy voxel grid and global conservation diagnostics.
+form sggx-canopy-grid
+  link tree-identity, like number
+  link voxel-size-meters, like float
+  link voxels, like list sggx-canopy-voxel
+  link total-source-area-square-meters, like float
+  link total-aggregated-coverage, like float
+  link mean-directional-opacity, like float
+  link mean-shadow-transmittance, like float
+
+form quantized-node-sample, mark hide
+  link voxel-x, like number
+  link voxel-y, like number
+  link voxel-z, like number
+  link node, like botanical-node
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+task make-botanical-world-object, mark private
+  take node, like botanical-node
+  take material-index, like number
+  take strand-index, like number
+  like world-object
+
+  firm midpoint, node.start-position.add-vector(node.end-position).scale(0.5)
+  firm pad, positive-floor(node.radius-meters, 0.005)
+  firm bounds
+    make-bounding-box-3d
+      bind minimum, make-vector-3(subtract(midpoint.x, pad), subtract(midpoint.y, pad), subtract(midpoint.z, pad))
+      bind maximum, make-vector-3(add(midpoint.x, pad), add(midpoint.y, pad), add(midpoint.z, pad))
+
+  back
+    make world-object
+      bind identity, node.identity
+      bind parent-identity, node.parent-identity
+      bind seed, node.seed
+      bind position, midpoint
+      bind previous-position, midpoint
+      bind orientation, identity-quaternion()
+      bind geometry
+        make geometry-curve-strand
+          bind strand-index
+          bind segment-count, 1
+      bind material-index
+      bind bounds
+      bind revision, 1
+
+# Build a complete deterministic 8-level persistent Ponderosa pine tree
+# (`forest -> tree -> trunk -> primary-branch -> secondary-branch -> shoot ->
+# needle-bundle -> needle`) with zero camera-distance dependence.
+task build-persistent-ponderosa-tree
+  take forest-identity, like number
+  take tree-seed, like number
+  take base-position, like vector-3
+  take height-meters, like float
+  like persistent-ponderosa-tree
+
+  firm safe-height, positive-floor(height-meters, 6.0)
+  firm crown-radius, multiply(safe-height, 0.26)
+  firm tree-identity, add(multiply(forest-identity, 10000), add(1000, tree-seed))
+  firm trunk-identity, add(tree-identity, 1)
+
+  flex nodes, like list botanical-node
+    make list
+  flex world-objects, like list world-object
+    make list
+
+  firm up-normal
+    make vector-3
+      bind x, 0.0
+      bind y, 1.0
+      bind z, 0.0
+  firm side-normal
+    make vector-3
+      bind x, 1.0
+      bind y, 0.0
+      bind z, 0.0
+
+  # Level 0: Forest anchor node
+  firm forest-node
+    make botanical-node
+      bind identity, forest-identity
+      bind parent-identity, 0
+      bind level, make level-forest
+      bind seed, forest-identity
+      bind start-position, base-position
+      bind end-position, base-position
+      bind radius-meters, multiply(crown-radius, 4.0)
+      bind normal-direction, up-normal
+      bind projected-area-square-meters, 0.0
+      bind albedo-red, 0.12
+      bind albedo-green, 0.2
+      bind albedo-blue, 0.08
+      bind transmission, 0.0
+      bind stiffness-scale, 10.0
+
+  nodes.push(forest-node)
+
+  # Level 1: Tree root identity node
+  firm trunk-top
+    make vector-3
+      bind x, base-position.x
+      bind y, add(base-position.y, safe-height)
+      bind z, base-position.z
+
+  firm tree-node
+    make botanical-node
+      bind identity, tree-identity
+      bind parent-identity, forest-identity
+      bind level, make level-tree
+      bind seed, tree-seed
+      bind start-position, base-position
+      bind end-position, trunk-top
+      bind radius-meters, crown-radius
+      bind normal-direction, up-normal
+      bind projected-area-square-meters, 0.0
+      bind albedo-red, 0.26
+      bind albedo-green, 0.16
+      bind albedo-blue, 0.1
+      bind transmission, 0.0
+      bind stiffness-scale, 6.0
+
+  nodes.push(tree-node)
+  world-objects.push
+    make-botanical-world-object
+      bind node, tree-node
+      bind material-index, 0
+      bind strand-index, 0
+
+  # Level 2: Tapered Ponderosa trunk
+  firm trunk-radius, multiply(safe-height, 0.018)
+  firm trunk-node
+    make botanical-node
+      bind identity, trunk-identity
+      bind parent-identity, tree-identity
+      bind level, make level-trunk
+      bind seed, add(tree-seed, 2)
+      bind start-position, base-position
+      bind end-position, trunk-top
+      bind radius-meters, trunk-radius
+      bind normal-direction, side-normal
+      bind projected-area-square-meters, multiply(multiply(trunk-radius, 2.0), safe-height)
+      bind albedo-red, 0.285
+      bind albedo-green, 0.172
+      bind albedo-blue, 0.105
+      bind transmission, 0.0
+      bind stiffness-scale, 4.2
+
+  nodes.push(trunk-node)
+  world-objects.push
+    make-botanical-world-object
+      bind node, trunk-node
+      bind material-index, 0
+      bind strand-index, 1
+
+  # Levels 3..7: Primary branches -> secondary branches -> shoots -> needle-bundles -> needles
+  firm primary-count, 6
+  firm golden-angle, 2.3999632297
+  flex next-identifier, add(trunk-identity, 10)
+  flex primary-index, 0
+
+  walk case, is-below(primary-index, primary-count)
+    firm whorl-fraction, add(0.42, multiply(divide(to-decimal(primary-index), to-decimal(primary-count)), 0.52))
+    firm whorl-y, add(base-position.y, multiply(safe-height, whorl-fraction))
+    firm azimuth, add(multiply(to-decimal(primary-index), golden-angle), multiply(to-decimal(tree-seed), 0.13))
+    firm branch-length, multiply(crown-radius, subtract(1.15, multiply(0.65, whorl-fraction)))
+    firm branch-start
+      make vector-3
+        bind x, base-position.x
+        bind y, whorl-y
+        bind z, base-position.z
+    firm branch-end
+      make-vector-3
+        bind x, add(base-position.x, multiply(branch-length, cosine(azimuth)))
+        bind y, add(whorl-y, multiply(branch-length, 0.18))
+        bind z, add(base-position.z, multiply(branch-length, sine(azimuth)))
+    firm primary-identity, next-identifier
+    save next-identifier, add(next-identifier, 1)
+
+    firm primary-node
+      make botanical-node
+        bind identity, primary-identity
+        bind parent-identity, trunk-identity
+        bind level, make level-primary-branch
+        bind seed, add(tree-seed, add(100, primary-index))
+        bind start-position, branch-start
+        bind end-position, branch-end
+        bind radius-meters, multiply(trunk-radius, 0.32)
+        bind normal-direction, make-vector-3(cosine(azimuth), 0.3, sine(azimuth)).normalize()
+        bind projected-area-square-meters, multiply(multiply(trunk-radius, 0.64), branch-length)
+        bind albedo-red, 0.25
+        bind albedo-green, 0.16
+        bind albedo-blue, 0.095
+        bind transmission, 0.0
+        bind stiffness-scale, 2.0
+
+    nodes.push(primary-node)
+    world-objects.push
+      make-botanical-world-object
+        bind node, primary-node
+        bind material-index, 0
+        bind strand-index, world-objects.length
+
+    # Two secondary branches per primary branch
+    flex secondary-index, 0
+    walk case, is-below(secondary-index, 2)
+      firm side-sign, subtract(multiply(to-decimal(secondary-index), 2.0), 1.0)
+      firm secondary-azimuth, add(azimuth, multiply(side-sign, 0.55))
+      firm secondary-length, multiply(branch-length, 0.48)
+      firm secondary-start, branch-start.lerp(branch-end, add(0.45, multiply(to-decimal(secondary-index), 0.35)))
+      firm secondary-end
+        make-vector-3
+          bind x, add(secondary-start.x, multiply(secondary-length, cosine(secondary-azimuth)))
+          bind y, add(secondary-start.y, multiply(secondary-length, 0.22))
+          bind z, add(secondary-start.z, multiply(secondary-length, sine(secondary-azimuth)))
+      firm secondary-identity, next-identifier
+      save next-identifier, add(next-identifier, 1)
+
+      firm secondary-node
+        make botanical-node
+          bind identity, secondary-identity
+          bind parent-identity, primary-identity
+          bind level, make level-secondary-branch
+          bind seed, add(tree-seed, add(200, add(multiply(primary-index, 4), secondary-index)))
+          bind start-position, secondary-start
+          bind end-position, secondary-end
+          bind radius-meters, 0.025
+          bind normal-direction, make-vector-3(cosine(secondary-azimuth), 0.45, sine(secondary-azimuth)).normalize()
+          bind projected-area-square-meters, multiply(0.05, secondary-length)
+          bind albedo-red, 0.23
+          bind albedo-green, 0.15
+          bind albedo-blue, 0.09
+          bind transmission, 0.0
+          bind stiffness-scale, 1.1
+
+      nodes.push(secondary-node)
+      world-objects.push
+        make-botanical-world-object
+          bind node, secondary-node
+          bind material-index, 0
+          bind strand-index, world-objects.length
+
+      # Two terminal shoots per secondary branch
+      flex shoot-index, 0
+      walk case, is-below(shoot-index, 2)
+        firm shoot-azimuth, add(secondary-azimuth, multiply(subtract(to-decimal(shoot-index), 0.5), 0.7))
+        firm shoot-start, secondary-start.lerp(secondary-end, add(0.55, multiply(to-decimal(shoot-index), 0.4)))
+        firm shoot-end
+          make-vector-3
+            bind x, add(shoot-start.x, multiply(0.24, cosine(shoot-azimuth)))
+            bind y, add(shoot-start.y, 0.09)
+            bind z, add(shoot-start.z, multiply(0.24, sine(shoot-azimuth)))
+        firm shoot-identity, next-identifier
+        save next-identifier, add(next-identifier, 1)
+
+        firm shoot-node
+          make botanical-node
+            bind identity, shoot-identity
+            bind parent-identity, secondary-identity
+            bind level, make level-shoot
+            bind seed, add(tree-seed, add(400, add(multiply(primary-index, 12), add(multiply(secondary-index, 4), shoot-index))))
+            bind start-position, shoot-start
+            bind end-position, shoot-end
+            bind radius-meters, 0.008
+            bind normal-direction, make-vector-3(cosine(shoot-azimuth), 0.6, sine(shoot-azimuth)).normalize()
+            bind projected-area-square-meters, 0.006
+            bind albedo-red, 0.22
+            bind albedo-green, 0.15
+            bind albedo-blue, 0.085
+            bind transmission, 0.0
+            bind stiffness-scale, 0.55
+
+        nodes.push(shoot-node)
+        world-objects.push
+          make-botanical-world-object
+            bind node, shoot-node
+            bind material-index, 0
+            bind strand-index, world-objects.length
+
+        # Two fascicle needle-bundles per shoot, each carrying 3 Ponderosa needles
+        flex bundle-index, 0
+        walk case, is-below(bundle-index, 2)
+          firm bundle-position, shoot-start.lerp(shoot-end, add(0.45, multiply(to-decimal(bundle-index), 0.45)))
+          firm bundle-identity, next-identifier
+          save next-identifier, add(next-identifier, 1)
+          firm bundle-end
+            make vector-3
+              bind x, bundle-position.x
+              bind y, add(bundle-position.y, 0.02)
+              bind z, bundle-position.z
+
+          firm bundle-node
+            make botanical-node
+              bind identity, bundle-identity
+              bind parent-identity, shoot-identity
+              bind level, make level-needle-bundle
+              bind seed, add(bundle-identity, tree-seed)
+              bind start-position, bundle-position
+              bind end-position, bundle-end
+              bind radius-meters, 0.004
+              bind normal-direction, make-vector-3(cosine(shoot-azimuth), 0.72, sine(shoot-azimuth)).normalize()
+              bind projected-area-square-meters, 0.0012
+              bind albedo-red, 0.105
+              bind albedo-green, 0.228
+              bind albedo-blue, 0.074
+              bind transmission, 0.36
+              bind stiffness-scale, 0.32
+
+          nodes.push(bundle-node)
+          world-objects.push
+            make-botanical-world-object
+              bind node, bundle-node
+              bind material-index, 1
+              bind strand-index, world-objects.length
+
+          flex needle-index, 0
+          walk case, is-below(needle-index, 3)
+            firm needle-angle, add(shoot-azimuth, multiply(subtract(to-decimal(needle-index), 1.0), 0.38))
+            firm needle-tip
+              make-vector-3
+                bind x, add(bundle-position.x, multiply(0.16, cosine(needle-angle)))
+                bind y, add(bundle-position.y, 0.085)
+                bind z, add(bundle-position.z, multiply(0.16, sine(needle-angle)))
+            firm needle-normal, make-vector-3(cosine(needle-angle), 0.65, sine(needle-angle)).normalize()
+            firm needle-identity, next-identifier
+            save next-identifier, add(next-identifier, 1)
+
+            firm needle-node
+              make botanical-node
+                bind identity, needle-identity
+                bind parent-identity, bundle-identity
+                bind level, make level-needle
+                bind seed, add(needle-identity, tree-seed)
+                bind start-position, bundle-position
+                bind end-position, needle-tip
+                bind radius-meters, 0.0012
+                bind normal-direction, needle-normal
+                bind projected-area-square-meters, 0.00052
+                bind albedo-red, 0.102
+                bind albedo-green, 0.232
+                bind albedo-blue, 0.072
+                bind transmission, 0.38
+                bind stiffness-scale, 0.28
+
+            nodes.push(needle-node)
+            world-objects.push
+              make-botanical-world-object
+                bind node, needle-node
+                bind material-index, 1
+                bind strand-index, world-objects.length
+
+            save needle-index, add(needle-index, 1)
+          save bundle-index, add(bundle-index, 1)
+        save shoot-index, add(shoot-index, 1)
+      save secondary-index, add(secondary-index, 1)
+    save primary-index, add(primary-index, 1)
+
+  back
+    make persistent-ponderosa-tree
+      bind forest-identity
+      bind tree-identity
+      bind seed, tree-seed
+      bind base-position
+      bind height-meters, safe-height
+      bind crown-radius-meters, crown-radius
+      bind nodes
+      bind world-objects
+
+task compare-quantized-samples, mark private
+  take left, like quantized-node-sample
+  take right, like quantized-node-sample
+  like number
+
+  case is-below(left.voxel-z, right.voxel-z)
+    back -1
+  case is-above(left.voxel-z, right.voxel-z)
+    back 1
+  case is-below(left.voxel-y, right.voxel-y)
+    back -1
+  case is-above(left.voxel-y, right.voxel-y)
+    back 1
+  case is-below(left.voxel-x, right.voxel-x)
+    back -1
+  case is-above(left.voxel-x, right.voxel-x)
+    back 1
+  back 0
+
+# Stable O(N log N) bottom-up merge sort grouping canopy nodes by 3D voxel coordinate.
+task sort-quantized-samples, mark private
+  take samples, like list quantized-node-sample
+  like list quantized-node-sample
+
+  firm count, samples.length
+  case is-maximum(count, 1)
+    back samples
+
+  flex current, like list quantized-node-sample
+    make list
+  walk samples
+    take item
+    current.push(item)
+
+  flex width, 1
+  walk case, is-below(width, count)
+    flex next-buffer, like list quantized-node-sample
+      make list
+    flex left-start, 0
+
+    walk case, is-below(left-start, count)
+      flex middle, add(left-start, width)
+      case is-above(middle, count)
+        save middle, count
+      flex right-end, add(left-start, multiply(width, 2))
+      case is-above(right-end, count)
+        save right-end, count
+
+      flex left-cursor, left-start
+      flex right-cursor, middle
+
+      walk case, and(is-below(left-cursor, middle), is-below(right-cursor, right-end))
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+        fork
+          case is-maximum(compare-quantized-samples(left-item, right-item), 0)
+            next-buffer.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next-buffer.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, middle)
+        next-buffer.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next-buffer.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, add(left-start, multiply(width, 2))
+
+    save current, next-buffer
+    save width, multiply(width, 2)
+
+  back current
+
+# Appearance-preserving multiscale simplification from explicit shoots/needles
+# into directional `Tree64` / SGGX voxels across any scale from `1 mm` to `10 km`.
+# Preserves projected coverage, silhouette, directional opacity, Beer-Lambert
+# shadow transmittance, symmetric 3x3 SGGX normal covariance, reflectance,
+# transmission, and wind-compliance statistics in O(N log N) time.
+task aggregate-canopy-to-sggx-voxels
+  take tree, like persistent-ponderosa-tree
+  take voxel-size-meters, like float
+  like sggx-canopy-grid
+
+  firm clamped-size
+    clamp-float
+      bind value, voxel-size-meters
+      bind minimum-value, 0.001
+      bind maximum-value, 10000.0
+  firm voxel-face-area, multiply(clamped-size, clamped-size)
+
+  flex quantized, like list quantized-node-sample
+    make list
+  flex total-source-area, 0.0
+
+  walk tree.nodes
+    take node
+
+    case is-above(node.projected-area-square-meters, 0.0)
+      firm midpoint, node.start-position.add-vector(node.end-position).scale(0.5)
+      firm voxel-x, to-number(round-down(divide(midpoint.x, clamped-size)))
+      firm voxel-y, to-number(round-down(divide(midpoint.y, clamped-size)))
+      firm voxel-z, to-number(round-down(divide(midpoint.z, clamped-size)))
+
+      quantized.push
+        make quantized-node-sample
+          bind voxel-x
+          bind voxel-y
+          bind voxel-z
+          bind node
+      save total-source-area, add(total-source-area, node.projected-area-square-meters)
+
+  firm sorted, sort-quantized-samples(quantized)
+  flex voxels, like list sggx-canopy-voxel
+    make list
+  flex total-coverage, 0.0
+  flex opacity-sum, 0.0
+  flex transmittance-sum, 0.0
+
+  flex cursor, 0
+  walk case, is-below(cursor, sorted.length)
+    firm head-sample, sorted.get(cursor)
+    firm vx, head-sample.voxel-x
+    firm vy, head-sample.voxel-y
+    firm vz, head-sample.voxel-z
+
+    flex area-sum, 0.0
+    flex sggx-xx-sum, 0.0
+    flex sggx-yy-sum, 0.0
+    flex sggx-zz-sum, 0.0
+    flex sggx-xy-sum, 0.0
+    flex sggx-xz-sum, 0.0
+    flex sggx-yz-sum, 0.0
+    flex albedo-red-sum, 0.0
+    flex albedo-green-sum, 0.0
+    flex albedo-blue-sum, 0.0
+    flex transmission-sum, 0.0
+    flex compliance-sum, 0.0
+    flex node-count, 0
+
+    flex same-bucket, true
+    walk case, and(is-below(cursor, sorted.length), same-bucket)
+      firm sample, sorted.get(cursor)
+      firm matches, and(is-equal(sample.voxel-x, vx), is-equal(sample.voxel-y, vy), is-equal(sample.voxel-z, vz))
+      fork
+        case matches
+          firm node, sample.node
+          firm area, node.projected-area-square-meters
+          firm unit-normal, node.normal-direction.normalize()
+
+          save area-sum, add(area-sum, area)
+          save sggx-xx-sum, add(sggx-xx-sum, multiply(area, multiply(unit-normal.x, unit-normal.x)))
+          save sggx-yy-sum, add(sggx-yy-sum, multiply(area, multiply(unit-normal.y, unit-normal.y)))
+          save sggx-zz-sum, add(sggx-zz-sum, multiply(area, multiply(unit-normal.z, unit-normal.z)))
+          save sggx-xy-sum, add(sggx-xy-sum, multiply(area, multiply(unit-normal.x, unit-normal.y)))
+          save sggx-xz-sum, add(sggx-xz-sum, multiply(area, multiply(unit-normal.x, unit-normal.z)))
+          save sggx-yz-sum, add(sggx-yz-sum, multiply(area, multiply(unit-normal.y, unit-normal.z)))
+          save albedo-red-sum, add(albedo-red-sum, multiply(area, node.albedo-red))
+          save albedo-green-sum, add(albedo-green-sum, multiply(area, node.albedo-green))
+          save albedo-blue-sum, add(albedo-blue-sum, multiply(area, node.albedo-blue))
+          save transmission-sum, add(transmission-sum, multiply(area, node.transmission))
+          save compliance-sum, add(compliance-sum, multiply(area, divide(1.0, positive-floor(node.stiffness-scale, 0.1))))
+          save node-count, add(node-count, 1)
+          save cursor, add(cursor, 1)
+        miss
+          save same-bucket, false
+
+    firm safe-area, positive-floor(area-sum, 0.000001)
+    firm optical-depth, divide(area-sum, positive-floor(voxel-face-area, 0.000001))
+    firm shadow-transmittance, exponent(subtract(0.0, optical-depth))
+    firm directional-opacity, subtract(1.0, shadow-transmittance)
+    firm projected-coverage
+      clamp-float
+        bind value, directional-opacity
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    firm center
+      make-vector-3
+        bind x, multiply(add(to-decimal(vx), 0.5), clamped-size)
+        bind y, multiply(add(to-decimal(vy), 0.5), clamped-size)
+        bind z, multiply(add(to-decimal(vz), 0.5), clamped-size)
+
+    voxels.push
+      make sggx-canopy-voxel
+        bind voxel-x, vx
+        bind voxel-y, vy
+        bind voxel-z, vz
+        bind voxel-size-meters, clamped-size
+        bind center
+        bind projected-coverage
+        bind directional-opacity
+        bind shadow-transmittance
+        bind sggx-xx, divide(sggx-xx-sum, safe-area)
+        bind sggx-yy, divide(sggx-yy-sum, safe-area)
+        bind sggx-zz, divide(sggx-zz-sum, safe-area)
+        bind sggx-xy, divide(sggx-xy-sum, safe-area)
+        bind sggx-xz, divide(sggx-xz-sum, safe-area)
+        bind sggx-yz, divide(sggx-yz-sum, safe-area)
+        bind mean-albedo-red, divide(albedo-red-sum, safe-area)
+        bind mean-albedo-green, divide(albedo-green-sum, safe-area)
+        bind mean-albedo-blue, divide(albedo-blue-sum, safe-area)
+        bind mean-transmission, divide(transmission-sum, safe-area)
+        bind wind-motion-amplitude, divide(compliance-sum, safe-area)
+        bind contributing-node-count, node-count
+
+    save total-coverage, add(total-coverage, multiply(projected-coverage, voxel-face-area))
+    save opacity-sum, add(opacity-sum, directional-opacity)
+    save transmittance-sum, add(transmittance-sum, shadow-transmittance)
+
+  firm voxel-count-float, positive-floor(to-decimal(voxels.length), 1.0)
+
+  back
+    make sggx-canopy-grid
+      bind tree-identity, tree.tree-identity
+      bind voxel-size-meters, clamped-size
+      bind voxels
+      bind total-source-area-square-meters, total-source-area
+      bind total-aggregated-coverage, total-coverage
+      bind mean-directional-opacity, divide(opacity-sum, voxel-count-float)
+      bind mean-shadow-transmittance, divide(transmittance-sum, voxel-count-float)

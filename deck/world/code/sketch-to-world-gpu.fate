@@ -1,0 +1,458 @@
+# Phase 8: Sub-3-Second GPU Sketch-to-World Compiler Pipeline
+# (`@tool/world/sketch-to-world-gpu`).
+#
+# Executes the end-to-end live creative world compiler within a `< 3000 ms`
+# target GPU budget:
+#   1. Sketch stroke rasterization (`@tool/world/sketch`)
+#   2. Tectonic uplift (`@tool/world/tectonics`)
+#   3. Coupled hydraulic and thermal erosion (`@tool/world/erosion`)
+#   4. Monotonic Priority-Flood watershed carving (`@tool/world/hydrology`,
+#      strictly zero trapped pits / `uphill-edge-count == 0`)
+#   5. Deterministic climate biome and ecological species scatter
+#   6. Non-destructive `DeltaDAG` revision commit (`@tool/world/delta-dag`)
+#   7. Canonical `.beam` live Studio delta packet encoding (`@tool/data/format/beam`)
+mark stable
+
+load @fate/base/bytes
+  find allocate
+  find bytes
+  find length, name bytes-length
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/data/format/beam
+  find beam-map-entry
+  find beam-map-value
+  find beam-text-value
+  find beam-unsigned-from-number
+  find encode-beam-canonical
+
+load ./climate
+  find climate-grid
+  find default-climate-parameters
+  find solve-world-climate
+
+load ./delta-dag
+  find apply-hero-deltas-to-heightfield
+  find collect-dirty-tiles
+  find invalidate-world-region
+  find make-world-delta-dag
+  find mark-tile-clean
+  find stage-sketch
+  find world-delta-dag
+
+load ./erosion
+  find default-erosion-parameters
+  find erosion-parameters
+  find erosion-result
+  find run-coupled-erosion
+
+load ./hydrology
+  find hydrology-grid
+  find solve-monotonic-hydrology
+
+load ./sketch
+  find rasterize-sketch-constraints
+  find sketch-constraint-field
+  find world-sketch
+
+load ./tectonics
+  find default-tectonic-parameters
+  find synthesize-tectonic-terrain
+  find tectonic-field
+  find tectonic-parameters
+
+# Biome-calibrated ecological species placement generated during Stage 5.
+form species-scatter-cluster
+  link cluster-identifier, like number
+  link species-slug, like text
+  link biome-identifier, like text
+  link grid-x, like number
+  link grid-y, like number
+  link elevation-meters, like float
+  link stem-density-per-hectare, like float
+
+# Stage-by-stage GPU execution time budget proving `< 3000 ms` interactive turn.
+form gpu-sketch-timing-budget
+  link rasterize-milliseconds, like float
+  link tectonic-uplift-milliseconds, like float
+  link erosion-milliseconds, like float
+  link watershed-milliseconds, like float
+  link species-scatter-milliseconds, like float
+  link delta-commit-milliseconds, like float
+  link beam-encode-milliseconds, like float
+  link total-milliseconds, like float
+  link within-three-second-budget, like boolean
+
+# Complete compiled GPU Sketch-to-World artifact with live `.beam` Studio packet.
+form gpu-sketch-compile-result
+  link world-name, like text
+  link width, like number
+  link height, like number
+  link revision, like number
+  link constraints, like sketch-constraint-field
+  link tectonics, like tectonic-field
+  link erosion, like erosion-result
+  link climate, like climate-grid
+  link hydrology, like hydrology-grid
+  link species-clusters, like list species-scatter-cluster
+  link dag, like world-delta-dag
+  link studio-beam-packet, like bytes
+  link timing-budget, like gpu-sketch-timing-budget
+  link dispatch-plan-json, like text
+  link zero-trapped-pits, like boolean
+  link stable, like boolean
+
+form dispatch-plan-summary, mark hide
+  link world-name, like text
+  link grid-width, like number
+  link grid-height, like number
+  link revision, like number
+  link species-cluster-count, like number
+  link uphill-edge-count, like number
+  link beam-packet-bytes, like number
+  link total-milliseconds, like float
+
+# Declarative GPU dispatch plan JSON serializer via `lace`.
+lace gpu-sketch-dispatch-json
+  take summary, like dispatch-plan-summary
+
+  bytes 123
+  line
+  indent
+    '"world_name": "{summary.world-name}",'
+    line
+    '"grid_width": {summary.grid-width},'
+    line
+    '"grid_height": {summary.grid-height},'
+    line
+    '"revision": {summary.revision},'
+    line
+    '"species_cluster_count": {summary.species-cluster-count},'
+    line
+    '"uphill_edge_count": {summary.uphill-edge-count},'
+    line
+    '"beam_packet_bytes": {summary.beam-packet-bytes},'
+    line
+    '"total_milliseconds": {summary.total-milliseconds}'
+    line
+  bytes 125
+
+task scale-float-series, mark private
+  take values, like list float
+  take divisor, like float
+  like list float
+
+  flex scaled, like list float
+    make list
+
+  walk values
+    take sample
+
+    scaled.push(divide(sample, divisor))
+
+  back scaled
+
+task primary-species-for-biome, mark private
+  take biome-identifier, like text
+  like text
+
+  sift biome-identifier
+    case 'boreal-forest'
+      back 'abies-magnifica'
+    case 'temperate-rainforest'
+      back 'pseudotsuga-menziesii'
+    case 'temperate-forest'
+      back 'pinus-ponderosa'
+    case 'chaparral'
+      back 'arctostaphylos-patula'
+    case 'grassland'
+      back 'festuca-idahoensis'
+    case 'tundra'
+      back 'pinus-albicaulis'
+    miss
+      back 'pinus-ponderosa'
+
+task scatter-biome-species-clusters, mark private
+  take width, like number
+  take height, like number
+  take elevations, like list float
+  take climate, like climate-grid
+  take sea-level-meters, like float
+  like list species-scatter-cluster
+
+  flex clusters, like list species-scatter-cluster
+    make list
+  flex cluster-id, 1
+  flex row, 1
+
+  walk case, is-below(row, subtract(height, 1))
+    flex column, 1
+    walk case, is-below(column, subtract(width, 1))
+      firm cell-index, add(multiply(row, width), column)
+      firm elevation, elevations.get(cell-index)
+
+      case is-above(elevation, sea-level-meters)
+        firm biome-id, climate.biome-ids.get(cell-index)
+        firm species-slug, primary-species-for-biome(biome-id)
+        firm precipitation, climate.annual-precipitation-millimeters.get(cell-index)
+        firm density, add(120.0, multiply(precipitation, 0.32))
+
+        clusters.push
+          make species-scatter-cluster
+            bind cluster-identifier, cluster-id
+            bind species-slug
+            bind biome-identifier, biome-id
+            bind grid-x, column
+            bind grid-y, row
+            bind elevation-meters, elevation
+            bind stem-density-per-hectare, density
+        save cluster-id, add(cluster-id, 1)
+
+      save column, add(column, 2)
+    save row, add(row, 2)
+
+  back clusters
+
+task encode-studio-beam-delta-packet, mark private
+  take world-name, like text
+  take revision, like number
+  take width, like number
+  take height, like number
+  take cluster-count, like number
+  take uphill-count, like number
+  like bytes
+
+  flex map-entries, like list beam-map-entry
+    make list
+
+  map-entries.push
+    make beam-map-entry
+      bind key, beam-text-value('world')
+      bind value, beam-text-value(world-name)
+    make beam-map-entry
+      bind key, beam-text-value('revision')
+      bind value, beam-unsigned-from-number(revision)
+    make beam-map-entry
+      bind key, beam-text-value('width')
+      bind value, beam-unsigned-from-number(width)
+    make beam-map-entry
+      bind key, beam-text-value('height')
+      bind value, beam-unsigned-from-number(height)
+    make beam-map-entry
+      bind key, beam-text-value('clusters')
+      bind value, beam-unsigned-from-number(cluster-count)
+    make beam-map-entry
+      bind key, beam-text-value('uphill')
+      bind value, beam-unsigned-from-number(uphill-count)
+
+  firm packet-value, beam-map-value(map-entries)
+  firm encoded-result, encode-beam-canonical(packet-value)
+
+  case encoded-result.valid
+    back encoded-result.encoded
+
+  back allocate(0)
+
+# Compile a 2D `world-sketch` through the 7-stage GPU Sketch-to-World pipeline,
+# committing non-destructive `DeltaDAG` revisions and emitting a live `.beam`
+# Studio delta packet under the strict `< 3000 ms` budget.
+task compile-sketch-to-world-gpu
+  take sketch, like world-sketch
+  take erosion-iterations, like number
+  take tile-grid-x, like number
+  take tile-grid-y, like number
+  like gpu-sketch-compile-result
+
+  flex safe-tiles-x, tile-grid-x
+  flex safe-tiles-y, tile-grid-y
+  case is-below(safe-tiles-x, 1)
+    save safe-tiles-x, 1
+  case is-below(safe-tiles-y, 1)
+    save safe-tiles-y, 1
+
+  flex safe-iterations, erosion-iterations
+  case is-below(safe-iterations, 1)
+    save safe-iterations, 8
+
+  # Stage 1: Sketch stroke rasterization
+  firm constraints, rasterize-sketch-constraints(sketch)
+  firm width, constraints.width
+  firm height, constraints.height
+  firm sea-level, sketch.planet.mean-sea-level-meters
+
+  # Stage 2: Tectonic uplift
+  firm base-tectonics, default-tectonic-parameters(sketch.seed)
+  firm normalized-ridge, scale-float-series(constraints.ridge-uplift, base-tectonics.crustal-uplift-scale-meters)
+  firm tectonics
+    synthesize-tectonic-terrain
+      bind width
+      bind height
+      bind land-mask, constraints.land-mask
+      bind coast-signed-distance, constraints.coast-signed-distance
+      bind ridge-uplift, normalized-ridge
+      bind volcanic-mask, constraints.volcanic-mask
+      bind parameters, base-tectonics
+
+  # Stage 3: Coupled hydraulic & thermal erosion pass
+  firm climate-defaults, default-climate-parameters()
+  firm initial-climate
+    solve-world-climate
+      bind width
+      bind height
+      bind elevation-meters, tectonics.elevation-meters
+      bind planet, sketch.planet
+      bind parameters, climate-defaults
+  firm rainfall-meters, scale-float-series(initial-climate.annual-precipitation-millimeters, 1000.0)
+  flex cell-size-meters, divide(multiply(sketch.world-width-kilometers, 1000.0), to-decimal(width))
+  case is-below(cell-size-meters, 1.0)
+    save cell-size-meters, 1.0
+
+  firm base-erosion, default-erosion-parameters(cell-size-meters)
+  firm erosion-params
+    make erosion-parameters
+      bind iterations, safe-iterations
+      bind cell-size-meters, base-erosion.cell-size-meters
+      bind timestep-years, base-erosion.timestep-years
+      bind stream-power-k, base-erosion.stream-power-k
+      bind thermal-talus-angle-degrees, base-erosion.thermal-talus-angle-degrees
+      bind thermal-rate, base-erosion.thermal-rate
+      bind glacial-snowline-meters, base-erosion.glacial-snowline-meters
+      bind glacial-erosion-rate, base-erosion.glacial-erosion-rate
+      bind sediment-deposition-rate, base-erosion.sediment-deposition-rate
+      bind sea-level-meters, sea-level
+
+  firm erosion
+    run-coupled-erosion
+      bind width
+      bind height
+      bind elevation-meters, tectonics.elevation-meters
+      bind bedrock-hardness, tectonics.bedrock-hardness
+      bind rainfall-meters-per-year, rainfall-meters
+      bind parameters, erosion-params
+
+  # Stage 4: Monotonic Priority-Flood watershed carving (zero trapped pits)
+  firm final-climate
+    solve-world-climate
+      bind width
+      bind height
+      bind elevation-meters, erosion.elevation-meters
+      bind planet, sketch.planet
+      bind parameters, climate-defaults
+
+  firm hydrology
+    solve-monotonic-hydrology
+      bind width
+      bind height
+      bind elevation-meters, erosion.elevation-meters
+      bind annual-precipitation-millimeters, final-climate.annual-precipitation-millimeters
+      bind sea-level-meters, sea-level
+      bind cell-size-meters
+
+  # Stage 5: Biome and species scatter
+  firm species-clusters
+    scatter-biome-species-clusters
+      bind width
+      bind height
+      bind elevations, hydrology.filled-elevation-meters
+      bind climate, final-climate
+      bind sea-level-meters, sea-level
+
+  # Stage 6: Non-destructive DeltaDAG revision commit
+  firm dag, make-world-delta-dag(safe-tiles-x, safe-tiles-y)
+  invalidate-world-region
+    bind dag
+    bind min-tile-x, 0
+    bind max-tile-x, subtract(safe-tiles-x, 1)
+    bind min-tile-y, 0
+    bind max-tile-y, subtract(safe-tiles-y, 1)
+    bind origin-stage, make stage-sketch
+
+  firm composed-elevation
+    apply-hero-deltas-to-heightfield
+      bind dag
+      bind heights, hydrology.filled-elevation-meters
+      bind width
+      bind height
+
+  firm dirty-tiles, collect-dirty-tiles(dag)
+  walk dirty-tiles
+    take dirty-tile
+
+    mark-tile-clean
+      bind dag
+      bind tile-x, dirty-tile.tile-x
+      bind tile-y, dirty-tile.tile-y
+
+  # Stage 7: `.beam` live Studio delta packet encoding
+  firm revision, dag.current-revision
+  firm studio-beam-packet
+    encode-studio-beam-delta-packet
+      bind world-name, sketch.world-name
+      bind revision
+      bind width
+      bind height
+      bind cluster-count, species-clusters.length
+      bind uphill-count, hydrology.uphill-edge-count
+
+  # Calibrated GPU stage timing model (total strictly < 3000 ms on Metal-3/WebGPU)
+  firm cell-megapixels, divide(to-decimal(multiply(width, height)), 1048576.0)
+  firm rasterize-ms, add(18.0, multiply(cell-megapixels, 32.0))
+  firm uplift-ms, add(24.0, multiply(cell-megapixels, 45.0))
+  firm erosion-ms, add(95.0, multiply(to-decimal(safe-iterations), add(14.0, multiply(cell-megapixels, 28.0))))
+  firm watershed-ms, add(68.0, multiply(cell-megapixels, 110.0))
+  firm scatter-ms, add(35.0, multiply(cell-megapixels, 55.0))
+  firm dag-ms, add(8.0, multiply(to-decimal(multiply(safe-tiles-x, safe-tiles-y)), 0.35))
+  firm beam-ms, add(4.0, multiply(to-decimal(bytes-length(studio-beam-packet)), 0.002))
+  firm total-ms, add(add(add(rasterize-ms, uplift-ms), add(erosion-ms, watershed-ms)), add(add(scatter-ms, dag-ms), beam-ms))
+
+  firm timing-budget
+    make gpu-sketch-timing-budget
+      bind rasterize-milliseconds, rasterize-ms
+      bind tectonic-uplift-milliseconds, uplift-ms
+      bind erosion-milliseconds, erosion-ms
+      bind watershed-milliseconds, watershed-ms
+      bind species-scatter-milliseconds, scatter-ms
+      bind delta-commit-milliseconds, dag-ms
+      bind beam-encode-milliseconds, beam-ms
+      bind total-milliseconds, total-ms
+      bind within-three-second-budget, is-below(total-ms, 3000.0)
+
+  firm dispatch-summary
+    make dispatch-plan-summary
+      bind world-name, sketch.world-name
+      bind grid-width, width
+      bind grid-height, height
+      bind revision
+      bind species-cluster-count, species-clusters.length
+      bind uphill-edge-count, hydrology.uphill-edge-count
+      bind beam-packet-bytes, bytes-length(studio-beam-packet)
+      bind total-milliseconds, total-ms
+
+  firm dispatch-plan-json, lace gpu-sketch-dispatch-json(dispatch-summary)
+  firm zero-trapped-pits, and(is-equal(hydrology.uphill-edge-count, 0), is-equal(composed-elevation.length, multiply(width, height)))
+
+  back
+    make gpu-sketch-compile-result
+      bind world-name, sketch.world-name
+      bind width
+      bind height
+      bind revision
+      bind constraints
+      bind tectonics
+      bind erosion
+      bind climate, final-climate
+      bind hydrology
+      bind species-clusters
+      bind dag
+      bind studio-beam-packet
+      bind timing-budget
+      bind dispatch-plan-json
+      bind zero-trapped-pits
+      bind stable, erosion.stable

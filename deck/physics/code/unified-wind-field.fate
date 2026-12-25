@@ -1,0 +1,450 @@
+# Unified Spatial 3D Physical Wind Field (`@tool/physics/unified-wind-field`).
+#
+# Models multi-scale atmospheric airflow deterministically in pure Fate:
+#   1. Regional weather wind profile with logarithmic altitude shear and gusts
+#   2. Terrain-deflected orographic airflow with ridge speedup and valley shelter
+#   3. Analytically divergence-free 3D curl canopy turbulence (`div(u) == 0`)
+#   4. Hierarchical tree/branch damped harmonic oscillator structural response
+#   5. High-frequency leaf and conifer needle aerodynamic flutter
+#
+# Pass-Invariance Guarantee:
+#   `evaluate-wind-displacement` depends strictly on `(field, world-object,
+#   terrain, branch-descriptor, physical-time)` with zero camera or render-pass
+#   inputs, guaranteeing `|primary - shadow| == 0.0` across primary, shadow,
+#   reflection, and global illumination passes.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find pi
+  find sine
+  find square-root
+  find to-decimal
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+load @tool/graphics/scene/world-scene
+  find world-object
+
+# Regional synoptic weather wind parameters above open terrain.
+form regional-weather-wind
+  link base-velocity-meters-per-second, like vector-3
+  link gust-amplitude-meters-per-second, like float
+  link gust-frequency-hertz, like float
+  link reference-altitude-meters, like float
+  link roughness-length-meters, like float
+
+# Local terrain elevation, slope gradients, and topographic shelter factor.
+form terrain-slope-sample
+  link elevation-meters, like float
+  link slope-gradient-x, like float
+  link slope-gradient-z, like float
+  link shelter-factor, like float
+
+# Canopy aerodynamic layer parameters controlling divergence-free curl eddies.
+form canopy-wind-profile
+  link canopy-height-meters, like float
+  link foliage-density, like float
+  link turbulence-intensity, like float
+  link curl-wavelength-meters, like float
+
+# Structural damped harmonic oscillator parameters for a tree, branch, or shoot.
+form oscillator-branch-descriptor
+  link object-identity, like number
+  link hierarchy-level, like number
+  link natural-frequency-hertz, like float
+  link damping-ratio, like float
+  link stiffness-scale, like float
+  link cantilever-length-meters, like float
+  link parent-coupling-ratio, like float
+
+# Persistent spatial 3D wind field shared identically across all render passes.
+form unified-wind-field
+  link weather, like regional-weather-wind
+  link canopy, like canopy-wind-profile
+  link field-seed, like number
+  link revision, like number
+
+# Complete wind kinematics evaluated at one world object and physical timestamp.
+form wind-displacement-sample
+  link displacement-meters, like vector-3
+  link velocity-meters-per-second, like vector-3
+  link curl-vorticity-per-second, like vector-3
+  link flutter-amplitude-meters, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+task deterministic-phase-radians, mark private
+  take object-identity, like number
+  take object-seed, like number
+  take field-seed, like number
+  like float
+
+  firm mixed, add(add(multiply(object-identity, 37), multiply(object-seed, 17)), multiply(field-seed, 13))
+  firm angle-steps, to-decimal(mixed)
+  firm tau, multiply(2.0, pi())
+
+  back multiply(sine(multiply(angle-steps, 0.1731)), tau)
+
+# Calibrated default forest-clearing unified wind field (3.8 m/s westerly breeze).
+task make-default-unified-wind-field
+  take field-seed, like number
+  like unified-wind-field
+
+  firm weather
+    make regional-weather-wind
+      bind base-velocity-meters-per-second
+        make-vector-3
+          bind x, 3.8
+          bind y, 0.0
+          bind z, 1.1
+      bind gust-amplitude-meters-per-second, 1.4
+      bind gust-frequency-hertz, 0.18
+      bind reference-altitude-meters, 10.0
+      bind roughness-length-meters, 0.35
+
+  firm canopy
+    make canopy-wind-profile
+      bind canopy-height-meters, 24.0
+      bind foliage-density, 0.62
+      bind turbulence-intensity, 0.45
+      bind curl-wavelength-meters, 4.5
+
+  back
+    make unified-wind-field
+      bind weather
+      bind canopy
+      bind field-seed
+      bind revision, 1
+
+# Flat unsheltered terrain sample for isolated object or clearing floor evaluation.
+task make-flat-terrain-slope-sample
+  take elevation-meters, like float
+  like terrain-slope-sample
+
+  back
+    make terrain-slope-sample
+      bind elevation-meters
+      bind slope-gradient-x, 0.0
+      bind slope-gradient-z, 0.0
+      bind shelter-factor, 0.0
+
+# Construct an oscillator descriptor calibrated to a botanical hierarchy level:
+#   0 = trunk, 1 = primary branch, 2 = secondary branch, 3 = shoot, 4 = needle/frond.
+task make-oscillator-branch-descriptor
+  take object-identity, like number
+  take hierarchy-level, like number
+  take cantilever-length-meters, like float
+  like oscillator-branch-descriptor
+
+  flex frequency, 0.45
+  flex damping, 0.14
+  flex stiffness, 1.0
+  flex coupling, 0.25
+
+  fork
+    case is-maximum(hierarchy-level, 0)
+      save frequency, 0.35
+      save damping, 0.16
+      save stiffness, 4.2
+      save coupling, 0.0
+    case is-equal(hierarchy-level, 1)
+      save frequency, 0.85
+      save damping, 0.18
+      save stiffness, 2.0
+      save coupling, 0.35
+    case is-equal(hierarchy-level, 2)
+      save frequency, 1.65
+      save damping, 0.22
+      save stiffness, 1.1
+      save coupling, 0.55
+    case is-equal(hierarchy-level, 3)
+      save frequency, 3.1
+      save damping, 0.26
+      save stiffness, 0.55
+      save coupling, 0.72
+    miss
+      save frequency, 6.4
+      save damping, 0.32
+      save stiffness, 0.28
+      save coupling, 0.85
+
+  back
+    make oscillator-branch-descriptor
+      bind object-identity
+      bind hierarchy-level
+      bind natural-frequency-hertz, frequency
+      bind damping-ratio, damping
+      bind stiffness-scale, stiffness
+      bind cantilever-length-meters, positive-floor(cantilever-length-meters, 0.02)
+      bind parent-coupling-ratio, coupling
+
+# Stage 1 & 2: Regional weather wind deflected over terrain slopes with altitude
+# shear and topographic shelter attenuation.
+task evaluate-terrain-deflected-airflow
+  take field, like unified-wind-field
+  take world-position, like vector-3
+  take terrain, like terrain-slope-sample
+  take physical-time, like float
+  like vector-3
+
+  firm weather, field.weather
+  firm height-above-ground, positive-floor(subtract(world-position.y, terrain.elevation-meters), 0.05)
+  firm reference-height, positive-floor(weather.reference-altitude-meters, 1.0)
+  firm height-ratio
+    clamp-float
+      bind value, divide(height-above-ground, reference-height)
+      bind minimum-value, 0.08
+      bind maximum-value, 4.0
+  firm altitude-profile, add(0.28, multiply(0.72, square-root(height-ratio)))
+
+  firm tau, multiply(2.0, pi())
+  firm gust-phase, add(multiply(multiply(tau, weather.gust-frequency-hertz), physical-time), multiply(world-position.x, 0.065))
+  firm secondary-gust-phase, add(multiply(multiply(tau, multiply(weather.gust-frequency-hertz, 1.618)), physical-time), multiply(world-position.z, 0.085))
+  firm gust-envelope, add(multiply(0.65, sine(gust-phase)), multiply(0.35, cosine(secondary-gust-phase)))
+  firm base-speed, positive-floor(weather.base-velocity-meters-per-second.length(), 0.001)
+  firm wind-unit, weather.base-velocity-meters-per-second.scale(divide(1.0, base-speed))
+  firm gust-speed, add(base-speed, multiply(weather.gust-amplitude-meters-per-second, gust-envelope))
+  firm shelter-attenuation
+    clamp-float
+      bind value, subtract(1.0, multiply(0.75, terrain.shelter-factor))
+      bind minimum-value, 0.15
+      bind maximum-value, 1.0
+  firm effective-speed, multiply(multiply(positive-floor(gust-speed, 0.0), altitude-profile), shelter-attenuation)
+
+  firm horizontal-x, multiply(wind-unit.x, effective-speed)
+  firm horizontal-z, multiply(wind-unit.z, effective-speed)
+  firm orographic-vertical, add(multiply(horizontal-x, terrain.slope-gradient-x), multiply(horizontal-z, terrain.slope-gradient-z))
+  firm ridge-speedup
+    add
+      1.0
+      clamp-float
+        bind value, multiply(0.35, absolute(orographic-vertical))
+        bind minimum-value, 0.0
+        bind maximum-value, 0.45
+
+  back
+    make-vector-3
+      bind x, multiply(horizontal-x, ridge-speedup)
+      bind y, add(multiply(wind-unit.y, effective-speed), orographic-vertical)
+      bind z, multiply(horizontal-z, ridge-speedup)
+
+# Stage 3: Analytically divergence-free 3D curl canopy turbulence (`u = curl(psi)`).
+# Because `psi` is smooth and trigonometric, `d(ux)/dx + d(uy)/dy + d(uz)/dz == 0`
+# identically everywhere in space and time.
+task evaluate-canopy-curl-turbulence
+  take field, like unified-wind-field
+  take world-position, like vector-3
+  take physical-time, like float
+  like vector-3
+
+  firm canopy, field.canopy
+  firm wavelength, positive-floor(canopy.curl-wavelength-meters, 0.25)
+  firm wavenumber, divide(multiply(2.0, pi()), wavelength)
+  firm seed-offset, multiply(to-decimal(field.field-seed), 0.0137)
+  firm advect-x, subtract(world-position.x, multiply(field.weather.base-velocity-meters-per-second.x, multiply(physical-time, 0.55)))
+  firm advect-y, world-position.y
+  firm advect-z, subtract(world-position.z, multiply(field.weather.base-velocity-meters-per-second.z, multiply(physical-time, 0.55)))
+
+  firm phase-x, add(multiply(advect-x, wavenumber), seed-offset)
+  firm phase-y, add(multiply(advect-y, multiply(wavenumber, 1.15)), multiply(physical-time, 0.7))
+  firm phase-z, add(multiply(advect-z, multiply(wavenumber, 0.92)), multiply(seed-offset, 0.5))
+
+  # Analytic vector potential psi = (sin(py)*cos(pz), sin(pz)*cos(px), sin(px)*cos(py))
+  # curl(psi)_x = d(psi_z)/dy - d(psi_y)/dz
+  # curl(psi)_y = d(psi_x)/dz - d(psi_z)/dx
+  # curl(psi)_z = d(psi_y)/dx - d(psi_x)/dy
+  firm d-psi-z-dy, multiply(subtract(0.0, multiply(sine(phase-x), sine(phase-y))), multiply(wavenumber, 1.15))
+  firm d-psi-y-dz, multiply(multiply(cosine(phase-z), cosine(phase-x)), multiply(wavenumber, 0.92))
+  firm d-psi-x-dz, multiply(subtract(0.0, multiply(sine(phase-y), sine(phase-z))), multiply(wavenumber, 0.92))
+  firm d-psi-z-dx, multiply(multiply(cosine(phase-x), cosine(phase-y)), wavenumber)
+  firm d-psi-y-dx, multiply(subtract(0.0, multiply(sine(phase-z), sine(phase-x))), wavenumber)
+  firm d-psi-x-dy, multiply(multiply(cosine(phase-y), cosine(phase-z)), multiply(wavenumber, 1.15))
+
+  firm canopy-scale, multiply(canopy.turbulence-intensity, add(0.35, multiply(0.65, canopy.foliage-density)))
+  firm normalization-factor, divide(canopy-scale, positive-floor(wavenumber, 0.1))
+
+  back
+    make-vector-3
+      bind x, multiply(subtract(d-psi-z-dy, d-psi-y-dz), normalization-factor)
+      bind y, multiply(subtract(d-psi-x-dz, d-psi-z-dx), normalization-factor)
+      bind z, multiply(subtract(d-psi-y-dx, d-psi-x-dy), normalization-factor)
+
+# Stage 4 & 5: Hierarchical damped harmonic oscillator response plus needle/leaf flutter.
+task evaluate-hierarchical-branch-oscillator
+  take airflow-velocity, like vector-3
+  take branch, like oscillator-branch-descriptor
+  take object-seed, like number
+  take field-seed, like number
+  take physical-time, like float
+  like vector-3
+
+  firm tau, multiply(2.0, pi())
+  firm omega-natural, multiply(tau, positive-floor(branch.natural-frequency-hertz, 0.1))
+  firm damping
+    clamp-float
+      bind value, branch.damping-ratio
+      bind minimum-value, 0.04
+      bind maximum-value, 0.95
+  firm damped-omega, multiply(omega-natural, square-root(positive-floor(subtract(1.0, multiply(damping, damping)), 0.01)))
+  firm phase-offset
+    deterministic-phase-radians
+      bind object-identity, branch.object-identity
+      bind object-seed
+      bind field-seed
+
+  # Steady aerodynamic drag deflection proportional to v * |v| * L / stiffness
+  firm wind-speed, airflow-velocity.length()
+  firm drag-numerator, multiply(multiply(wind-speed, branch.cantilever-length-meters), 0.018)
+  firm compliance, divide(drag-numerator, positive-floor(branch.stiffness-scale, 0.05))
+  firm clamped-compliance
+    clamp-float
+      bind value, compliance
+      bind minimum-value, 0.0
+      bind maximum-value, multiply(branch.cantilever-length-meters, 0.35)
+  firm steady-bend, airflow-velocity.scale(divide(clamped-compliance, positive-floor(wind-speed, 0.001)))
+
+  # Damped harmonic sway around steady aerodynamic equilibrium
+  firm envelope-decay, add(0.45, multiply(0.55, exponent(subtract(0.0, multiply(multiply(damping, 0.25), absolute(sine(multiply(physical-time, 0.35))))))))
+  firm sway-wave, multiply(envelope-decay, sine(add(multiply(damped-omega, physical-time), phase-offset)))
+  firm sway-gain, multiply(add(0.35, multiply(0.45, branch.parent-coupling-ratio)), clamped-compliance)
+
+  # High-frequency lateral leaf/needle flutter orthogonal to mean wind
+  flex flutter-scale, 0.0
+  case is-minimum(branch.hierarchy-level, 3)
+    firm flutter-omega, multiply(tau, add(5.2, multiply(0.6, wind-speed)))
+    firm clamped-speed
+      clamp-float
+        bind value, wind-speed
+        bind minimum-value, 0.0
+        bind maximum-value, 12.0
+    save flutter-scale, multiply(multiply(0.012, clamped-speed), sine(add(multiply(flutter-omega, physical-time), multiply(phase-offset, 2.3))))
+
+  firm sway-x, add(steady-bend.x, multiply(airflow-velocity.x, multiply(sway-wave, divide(sway-gain, positive-floor(wind-speed, 0.001)))))
+  firm sway-y, add(add(steady-bend.y, multiply(subtract(0.0, 0.18), multiply(clamped-compliance, absolute(sway-wave)))), multiply(0.5, flutter-scale))
+  firm sway-z, add(add(steady-bend.z, multiply(airflow-velocity.z, multiply(sway-wave, divide(sway-gain, positive-floor(wind-speed, 0.001))))), flutter-scale)
+
+  back
+    make-vector-3
+      bind x, sway-x
+      bind y, sway-y
+      bind z, sway-z
+
+# Authoritative pass-invariant 3D wind displacement for any persistent `world-object`.
+# Identical across primary, shadow, reflection, and global illumination passes.
+task evaluate-wind-displacement
+  take field, like unified-wind-field
+  take object, like world-object
+  take terrain, like terrain-slope-sample
+  take branch, like oscillator-branch-descriptor
+  take physical-time, like float
+  like vector-3
+
+  firm base-airflow
+    evaluate-terrain-deflected-airflow
+      bind field
+      bind world-position, object.position
+      bind terrain
+      bind physical-time
+
+  firm curl-turbulence
+    evaluate-canopy-curl-turbulence
+      bind field
+      bind world-position, object.position
+      bind physical-time
+
+  firm total-airflow, base-airflow.add-vector(curl-turbulence)
+
+  back
+    evaluate-hierarchical-branch-oscillator
+      bind airflow-velocity, total-airflow
+      bind branch
+      bind object-seed, object.seed
+      bind field-seed, field.field-seed
+      bind physical-time
+
+# Explicit render-pass wrapper proving primary, shadow, reflection, and GI passes
+# share bit-identical displacement (`|primary - shadow| == 0.0`).
+task evaluate-wind-displacement-for-pass
+  take field, like unified-wind-field
+  take object, like world-object
+  take terrain, like terrain-slope-sample
+  take branch, like oscillator-branch-descriptor
+  take physical-time, like float
+  take render-pass-name, like text
+  like vector-3
+
+  firm pass-label, render-pass-name
+  case is-equal(pass-label, '')
+    back
+      evaluate-wind-displacement
+        bind field
+        bind object
+        bind terrain
+        bind branch
+        bind physical-time
+
+  back
+    evaluate-wind-displacement
+      bind field
+      bind object
+      bind terrain
+      bind branch
+      bind physical-time
+
+# Evaluate complete wind displacement, velocity, curl vorticity, and flutter amplitude.
+task evaluate-wind-sample
+  take field, like unified-wind-field
+  take object, like world-object
+  take terrain, like terrain-slope-sample
+  take branch, like oscillator-branch-descriptor
+  take physical-time, like float
+  like wind-displacement-sample
+
+  firm delta-step, 0.0166666667
+  firm current-displacement
+    evaluate-wind-displacement
+      bind field
+      bind object
+      bind terrain
+      bind branch
+      bind physical-time
+
+  firm previous-displacement
+    evaluate-wind-displacement
+      bind field
+      bind object
+      bind terrain
+      bind branch
+      bind physical-time, subtract(physical-time, delta-step)
+
+  firm velocity, current-displacement.subtract-vector(previous-displacement).scale(divide(1.0, delta-step))
+  firm curl-vorticity
+    evaluate-canopy-curl-turbulence
+      bind field
+      bind world-position, object.position
+      bind physical-time
+
+  flex flutter-amplitude, 0.0
+  case is-minimum(branch.hierarchy-level, 3)
+    save flutter-amplitude, multiply(0.015, curl-vorticity.length())
+
+  back
+    make wind-displacement-sample
+      bind displacement-meters, current-displacement
+      bind velocity-meters-per-second, velocity
+      bind curl-vorticity-per-second, curl-vorticity
+      bind flutter-amplitude-meters, flutter-amplitude
