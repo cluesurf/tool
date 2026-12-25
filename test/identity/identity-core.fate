@@ -95,9 +95,11 @@ load ../../deck/identity/code/authorization/policy
   find register-policy-rule
   find resource-descriptor
 
-load ../../deck/identity/code/authorization/sanitize
+load @tool/identity/authorization/sanitize
   find default-rich-text-policy
+  find html-sanitize-options
   find make-memory-secret-vault
+  find narrow-sanitized-html
   find sanitize-html
   find sanitize-url
 
@@ -693,3 +695,120 @@ test 'identity sanitize-url sanitize-html and memory secret-vault'
       want removed
     case error
       want false
+
+test 'identity sanitize: blocks unquoted > mXSS breakout, unsafe URL attributes, and srcdoc'
+  firm policy, default-rich-text-policy()
+
+  # Negative control 1: unescaped `>` inside quoted attributes (as emitted by `ammonia`/`html5ever`)
+  # must never terminate the tag early or promote attribute text into live DOM.
+  firm ammonia-double-quoted
+    narrow-sanitized-html('<a title="x><img src=x onerror=alert(1)>">hi</a>', policy)
+
+  want not(contains(ammonia-double-quoted, '<img'))
+  want not(contains(ammonia-double-quoted, 'onerror=alert(1)>">'))
+  want contains(ammonia-double-quoted, 'title="x&gt;&lt;img src=x onerror=alert(1)&gt;"')
+  want contains(ammonia-double-quoted, '>hi</a>')
+
+  firm ammonia-single-quoted
+    narrow-sanitized-html('<a title=\'x><img src=x onerror=alert(1)>\'>hi</a>', policy)
+
+  want not(contains(ammonia-single-quoted, '<img'))
+  want contains(ammonia-single-quoted, 'title="x&gt;&lt;img src=x onerror=alert(1)&gt;"')
+  want contains(ammonia-single-quoted, '>hi</a>')
+
+  firm full-pipeline-mxss
+    sanitize-html('<a title="x><img src=x onerror=alert(1)>">hi</a>', policy)
+
+  want not(contains(full-pipeline-mxss, '<img'))
+  want contains(full-pipeline-mxss, '>hi</a>')
+
+  # Negative control 2: URL-bearing attributes (`action`, `formaction`, `xlink:href`,
+  # `poster`, `cite`, `data`) enforce URL scheme checks and `srcdoc` is always blocked.
+  flex extended-tags, like list, like text
+    make list
+  extended-tags.push('form')
+  extended-tags.push('button')
+  extended-tags.push('a')
+  extended-tags.push('video')
+  extended-tags.push('blockquote')
+  extended-tags.push('object')
+  extended-tags.push('iframe')
+
+  flex extended-attributes
+    like hash
+      like text
+      like list, like text
+    make hash
+
+  flex form-attributes, like list, like text
+    make list
+  form-attributes.push('action')
+  extended-attributes.set('form', form-attributes)
+
+  flex button-attributes, like list, like text
+    make list
+  button-attributes.push('formaction')
+  extended-attributes.set('button', button-attributes)
+
+  flex link-attributes, like list, like text
+    make list
+  link-attributes.push('href')
+  link-attributes.push('xlink:href')
+  extended-attributes.set('a', link-attributes)
+
+  flex video-attributes, like list, like text
+    make list
+  video-attributes.push('poster')
+  extended-attributes.set('video', video-attributes)
+
+  flex quote-attributes, like list, like text
+    make list
+  quote-attributes.push('cite')
+  extended-attributes.set('blockquote', quote-attributes)
+
+  flex object-attributes, like list, like text
+    make list
+  object-attributes.push('data')
+  extended-attributes.set('object', object-attributes)
+
+  flex frame-attributes, like list, like text
+    make list
+  frame-attributes.push('src')
+  frame-attributes.push('srcdoc')
+  extended-attributes.set('iframe', frame-attributes)
+
+  flex https-schemes, like list, like text
+    make list
+  https-schemes.push('https')
+
+  firm custom-policy
+    make html-sanitize-options
+      bind allowed-tags, extended-tags
+      bind allowed-attributes, extended-attributes
+      bind allowed-url-schemes, https-schemes
+
+  firm unsafe-url-markup
+    '<form action="javascript:alert(1)"><button formaction="javascript:alert(2)">go</button></form><a xlink:href="javascript:alert(3)" href="https://clue.surf/ok">ok</a><video poster="data:text/html,evil"></video><blockquote cite="vbscript:evil">q</blockquote><object data="javascript:alert(4)"></object><iframe srcdoc="<script>alert(5)</script>" src="https://clue.surf/embed"></iframe>'
+
+  firm narrowed-urls, narrow-sanitized-html(unsafe-url-markup, custom-policy)
+
+  want not(contains(narrowed-urls, 'javascript:'))
+  want not(contains(narrowed-urls, 'data:text/html'))
+  want not(contains(narrowed-urls, 'vbscript:'))
+  want not(contains(narrowed-urls, 'srcdoc'))
+  want not(contains(narrowed-urls, 'alert('))
+  want contains(narrowed-urls, 'href="https://clue.surf/ok"')
+  want contains(narrowed-urls, 'src="https://clue.surf/embed"')
+
+  # Negative control 3: sanitize-url rejects control bytes (`\t`, `\r`, `\n`, `\0`).
+  sift sanitize-url('ht\ttp://example.com')
+    case some
+      want false
+    case none
+      want true
+
+  sift sanitize-url('https://example.com/a\rb')
+    case some
+      want false
+    case none
+      want true

@@ -744,3 +744,179 @@ test 'unified session token codec and HTTP cookie session-store bridge', mark as
       save disabled-reason, 'unexpected-guest'
 
   want is-equal(disabled-reason, 'account-disabled')
+
+test 'wire bridge: unconditional redirect guard, CRLF header filtering, and RFC 9113 cookie joining'
+  # Negative control 1: empty-body 302 with unsafe `Location` fails closed with 400 and no Location header.
+  flex js-redirect-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  js-redirect-headers.set('Location', 'javascript:alert(1)')
+
+  firm empty-body-js-redirect
+    make response
+      bind status, 302
+      bind body, ''
+      bind headers, js-redirect-headers
+
+  firm wire-js-redirect
+    call to-base-server-response
+      bind method, 'GET'
+      bind path, '/jump'
+      bind answer, empty-body-js-redirect
+
+  want is-equal(wire-js-redirect.status, 400)
+  want is-equal(wire-js-redirect.body, 'invalid redirect location')
+
+  flex saw-js-location, false
+
+  walk wire-js-redirect.headers
+    take entry
+
+    case is-equal(entry.name, 'Location')
+      save saw-js-location, true
+    case is-equal(entry.name, 'location')
+      save saw-js-location, true
+
+  want not(saw-js-location)
+
+  # Negative control 2: typed 302 with protocol-relative `//evil.com` in `location` fails closed with 400.
+  flex typed-redirect-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  typed-redirect-headers.set('Content-Type', 'text/plain; charset=utf-8')
+  typed-redirect-headers.set('location', '//evil.com/phish')
+
+  firm typed-bad-redirect
+    make response
+      bind status, 302
+      bind body, 'redirecting'
+      bind headers, typed-redirect-headers
+
+  firm wire-typed-redirect
+    call to-base-server-response
+      bind method, 'GET'
+      bind path, '/jump'
+      bind answer, typed-bad-redirect
+
+  want is-equal(wire-typed-redirect.status, 400)
+
+  # Negative control 3: unsafe `Location` supplied via `extra-headers` fails closed with 400.
+  firm extra-bad-redirect
+    make response
+      bind status, 302
+      bind body, ''
+  firm extra-with-location
+    extra-bad-redirect.with-extra-header('LOCATION', '/ok\r\nSet-Cookie: pwn=1')
+  firm wire-extra-redirect
+    call to-base-server-response
+      bind method, 'GET'
+      bind path, '/jump'
+      bind answer, extra-with-location
+
+  want is-equal(wire-extra-redirect.status, 400)
+
+  # Positive control: empty-body 302 with safe relative `Location` passes unchanged.
+  flex safe-redirect-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  safe-redirect-headers.set('Location', '/dashboard')
+
+  firm safe-empty-redirect
+    make response
+      bind status, 302
+      bind body, ''
+      bind headers, safe-redirect-headers
+
+  firm wire-safe-redirect
+    call to-base-server-response
+      bind method, 'GET'
+      bind path, '/go'
+      bind answer, safe-empty-redirect
+
+  want is-equal(wire-safe-redirect.status, 302)
+
+  # Negative control 4: CRLF, NUL, and invalid header names are stripped from wire responses.
+  flex dirty-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  dirty-headers.set('X-Clean', 'ok-value')
+  dirty-headers.set('X-Injected', 'first\r\nSet-Cookie: evil=1')
+  dirty-headers.set('X-Null', 'bad\0value')
+  dirty-headers.set('Bad Name', 'value')
+
+  firm dirty-response
+    make response
+      bind status, 200
+      bind body, 'ok'
+      bind headers, dirty-headers
+
+  firm wire-cleaned
+    call to-base-server-response
+      bind method, 'GET'
+      bind path, '/clean'
+      bind answer, dirty-response
+
+  flex saw-clean, false
+  flex saw-dirty, false
+
+  walk wire-cleaned.headers
+    take entry
+
+    case is-equal(entry.name, 'X-Clean')
+      save saw-clean, true
+    case is-equal(entry.name, 'X-Injected')
+      save saw-dirty, true
+    case is-equal(entry.name, 'X-Null')
+      save saw-dirty, true
+    case is-equal(entry.name, 'Bad Name')
+      save saw-dirty, true
+
+  want saw-clean
+  want not(saw-dirty)
+
+  firm http-cleaned, to-base-http-response(dirty-response)
+
+  want is-equal(http-cleaned.headers.get-or('x-clean', ''), 'ok-value')
+  want not(http-cleaned.headers.has('x-injected'))
+  want not(http-cleaned.headers.has('x-null'))
+  want not(http-cleaned.headers.has('bad name'))
+
+  # Positive control: repeated case-variant `cookie` headers join with `; ` per RFC 9113.
+  flex repeated-cookie-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  repeated-cookie-headers.set('Cookie', 'sid=abc')
+  repeated-cookie-headers.set('cookie', 'theme=dark')
+
+  firm cookie-request
+    make base-server-request
+      bind method, 'GET'
+      bind url, '/profile'
+      bind path, '/profile'
+      bind query, ''
+      bind headers, repeated-cookie-headers
+      bind body, ''
+      bind dock, 0
+
+  firm adapted-cookie-request, from-base-server-request(cookie-request)
+  firm joined-cookies, adapted-cookie-request.headers.get-or('cookie', '')
+
+  want contains(joined-cookies, '; ')
+  want not(contains(joined-cookies, ', '))
+  want contains(joined-cookies, 'sid=abc')
+  want contains(joined-cookies, 'theme=dark')

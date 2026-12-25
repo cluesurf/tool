@@ -14,12 +14,31 @@ load @fate/base/list
 load @fate/base/maybe
   find maybe
 
+load @fate/base/native/cloudflare/queue
+  find queue-message
+  find queue-producer
+
+load @fate/base/result
+  find result
+
 load @fate/base/text
   find contains
   find starts-with
 
+load @tool/database/mask
+  find database-error
+  find database-handle
+  find write-outcome
+
 load @tool/database/sqlite/base
   find open-sqlite-database
+
+load @tool/database/value
+  find sql-param
+  find sql-row
+
+load @tool/cluster/cloudflare-queue
+  find open-cloudflare-queue
 
 load @tool/cluster/job-queue
   find enqueue-job
@@ -42,6 +61,9 @@ load @tool/cluster/queue-store
   find queued-job-status-name
 
 load @tool/cluster/database-drivers
+  find database-lease-store
+  find database-queue-store
+  find open-database-lease-store
   find open-sqlite-lease-store
   find open-sqlite-queue-store
 
@@ -553,3 +575,530 @@ test 'messaging smtp: endpoint SSRF guard, multi-line EHLO parser, and fail-clos
       want, contains(reason, 'smtp-starttls-upgrade-unavailable')
     miss
       want, false
+
+test 'cluster database-drivers: atomic lease conflict rejection and rows-affected fail-closed guards'
+  sift open-sqlite-database(':memory:', wait true)
+    case error
+      take problem
+      read problem
+      want, false
+    case okay
+      take database
+      firm real-handle, database.to-handle()
+
+      sift
+        open-sqlite-lease-store
+          bind database, database
+          bind table-prefix, 'atomic'
+          wait true
+        case error
+          take problem
+          read problem
+          want, false
+        case okay
+          take lease-store
+          sift
+            lease-store.acquire
+              bind resource-key, 'lock:shared'
+              bind holder-identifier, 'node-a'
+              bind duration-seconds, 60
+              bind now-seconds, 500
+              wait true
+            case error
+              take problem
+              read problem
+              want, false
+            case okay
+              take outcome
+              sift outcome
+                case lease-acquired
+                  take record
+                  want, is-equal(record.fencing-generation, 1)
+                case lease-busy
+                  take holder
+                  take generation
+                  take expires
+                  read holder
+                  read generation
+                  read expires
+                  want, false
+
+          # Sequential active-lease attempt reports lease-busy cleanly.
+          sift
+            lease-store.acquire
+              bind resource-key, 'lock:shared'
+              bind holder-identifier, 'node-b'
+              bind duration-seconds, 60
+              bind now-seconds, 520
+              wait true
+            case error
+              take problem
+              read problem
+              want, false
+            case okay
+              take outcome
+              sift outcome
+                case lease-busy
+                  take holder
+                  take generation
+                  take expires
+                  read expires
+                  want, is-equal(holder, 'node-a')
+                  want, is-equal(generation, 1)
+                case lease-acquired
+                  take record
+                  read record
+                  want, false
+
+          # Negative control 1: simulated concurrent TOCTOU acquire where `query-first-row`
+          # sees `none` hits the real SQLite `ON CONFLICT ... DO UPDATE ... WHERE` guard,
+          # updates 0 rows, fails closed with `fenced-out`, and preserves `node-a`'s lease.
+          firm stale-read-handle
+            make database-handle
+              bind driver-name, 'sqlite-stale-read'
+              bind query-rows
+                task stale-query-rows, mark async
+                  take statement, like text
+                  take parameters, like list, like sql-param
+                  like result
+                    like list, like sql-row
+                    like database-error
+
+                  back
+                    real-handle.query
+                      bind statement, statement
+                      bind parameters, parameters
+                      wait true
+              bind query-first-row
+                task stale-query-first-row, mark async
+                  take statement, like text
+                  take parameters, like list, like sql-param
+                  like result
+                    like maybe, like sql-row
+                    like database-error
+
+                  read statement
+                  read parameters
+                  firm absent, like maybe, like sql-row
+                    make none
+                  back
+                    make okay
+                      bind value, absent
+              bind execute-statement
+                task stale-execute, mark async
+                  take statement, like text
+                  take parameters, like list, like sql-param
+                  like result
+                    like write-outcome
+                    like database-error
+
+                  back
+                    real-handle.execute
+                      bind statement, statement
+                      bind parameters, parameters
+                      wait true
+              bind begin-work
+                task stale-begin, mark async
+                  like result
+                    like boolean
+                    like database-error
+
+                  back real-handle.begin(wait true)
+              bind commit-work
+                task stale-commit, mark async
+                  like result
+                    like boolean
+                    like database-error
+
+                  back real-handle.commit(wait true)
+              bind rollback-work
+                task stale-rollback, mark async
+                  like result
+                    like boolean
+                    like database-error
+
+                  back real-handle.rollback(wait true)
+              bind close-handle
+                task stale-close, mark async
+                  like result
+                    like boolean
+                    like database-error
+
+                  back
+                    make okay
+                      bind value, true
+
+          sift
+            open-database-lease-store
+              bind database, stale-read-handle
+              bind table-prefix, 'atomic'
+              wait true
+            case error
+              take problem
+              read problem
+              want, false
+            case okay
+              take raced-store
+              sift
+                raced-store.acquire
+                  bind resource-key, 'lock:shared'
+                  bind holder-identifier, 'node-b'
+                  bind duration-seconds, 60
+                  bind now-seconds, 520
+                  wait true
+                case okay
+                  take ignored
+                  read ignored
+                  want, false
+                case error
+                  take problem
+                  sift problem
+                    case fenced-out
+                      take expected-generation
+                      take given-generation
+                      take reason
+                      read expected-generation
+                      read given-generation
+                      want, is-equal(reason, 'lease-acquire-contention')
+                    miss
+                      want, false
+
+          # Verify `node-a` still owns the unexpired lease at generation 1 in SQLite.
+          sift lease-store.get('lock:shared', wait true)
+            case error
+              take problem
+              read problem
+              want, false
+            case okay
+              take maybe-lease
+              sift maybe-lease
+                case none
+                  want, false
+                case some
+                  take current-lease
+                  want, is-equal(current-lease.holder-identifier, 'node-a')
+                  want, is-equal(current-lease.fencing-generation, 1)
+
+          # Negative control 2: zero `rows-affected` on `renew`, `release`, `complete`, and `fail`
+          # all fail closed with `cluster-error.fenced-out`.
+          firm zero-write-handle
+            make database-handle
+              bind driver-name, 'sqlite-zero-write'
+              bind query-rows
+                task zero-query-rows, mark async
+                  take statement, like text
+                  take parameters, like list, like sql-param
+                  like result
+                    like list, like sql-row
+                    like database-error
+
+                  back
+                    real-handle.query
+                      bind statement, statement
+                      bind parameters, parameters
+                      wait true
+              bind query-first-row
+                task zero-query-first-row, mark async
+                  take statement, like text
+                  take parameters, like list, like sql-param
+                  like result
+                    like maybe, like sql-row
+                    like database-error
+
+                  back
+                    real-handle.query-one
+                      bind statement, statement
+                      bind parameters, parameters
+                      wait true
+              bind execute-statement
+                task zero-execute, mark async
+                  take statement, like text
+                  take parameters, like list, like sql-param
+                  like result
+                    like write-outcome
+                    like database-error
+
+                  read statement
+                  read parameters
+                  firm no-insert, like maybe, like number
+                    make none
+                  firm empty-write
+                    make write-outcome
+                      bind rows-affected, 0
+                      bind last-insert-identifier, no-insert
+                  back
+                    make okay
+                      bind value, empty-write
+              bind begin-work
+                task zero-begin, mark async
+                  like result
+                    like boolean
+                    like database-error
+
+                  back real-handle.begin(wait true)
+              bind commit-work
+                task zero-commit, mark async
+                  like result
+                    like boolean
+                    like database-error
+
+                  back real-handle.commit(wait true)
+              bind rollback-work
+                task zero-rollback, mark async
+                  like result
+                    like boolean
+                    like database-error
+
+                  back real-handle.rollback(wait true)
+              bind close-handle
+                task zero-close, mark async
+                  like result
+                    like boolean
+                    like database-error
+
+                  back
+                    make okay
+                      bind value, true
+
+          firm contended-lease-store
+            make database-lease-store
+              bind database, zero-write-handle
+              bind table-name, 'atomic_leases'
+
+          sift
+            contended-lease-store.renew
+              bind resource-key, 'lock:shared'
+              bind holder-identifier, 'node-a'
+              bind fencing-generation, 1
+              bind duration-seconds, 60
+              bind now-seconds, 520
+              wait true
+            case okay
+              take ignored
+              read ignored
+              want, false
+            case error
+              take problem
+              sift problem
+                case fenced-out
+                  take expected-generation
+                  take given-generation
+                  take reason
+                  read expected-generation
+                  read given-generation
+                  want, is-equal(reason, 'lease-lost-on-renew')
+                miss
+                  want, false
+
+          sift
+            contended-lease-store.release
+              bind resource-key, 'lock:shared'
+              bind holder-identifier, 'node-a'
+              bind fencing-generation, 1
+              bind now-seconds, 525
+              wait true
+            case okay
+              take ignored
+              read ignored
+              want, false
+            case error
+              take problem
+              sift problem
+                case fenced-out
+                  take expected-generation
+                  take given-generation
+                  take reason
+                  read expected-generation
+                  read given-generation
+                  want, is-equal(reason, 'lease-lost-on-release')
+                miss
+                  want, false
+
+          sift
+            open-sqlite-queue-store
+              bind database, database
+              bind table-prefix, 'atomic'
+              wait true
+            case error
+              take problem
+              read problem
+              want, false
+            case okay
+              take queue-store
+              firm options
+                make enqueue-options
+                  bind priority, 1
+                  bind delay-seconds, 0
+                  bind maximum-attempts, 3
+                  bind now-seconds, 100
+
+              queue-store.enqueue
+                bind queue-name, 'jobs'
+                bind payload, '\{"step":1\}'
+                bind options, options
+                wait true
+
+              sift
+                queue-store.claim
+                  bind queue-name, 'jobs'
+                  bind worker-identifier, 'worker-alpha'
+                  bind lease-duration-seconds, 30
+                  bind now-seconds, 100
+                  wait true
+                case error
+                  take problem
+                  read problem
+                  want, false
+                case okay
+                  take claimed-maybe
+                  sift claimed-maybe
+                    case none
+                      want, false
+                    case some
+                      take claimed
+                      firm contended-queue-store
+                        make database-queue-store
+                          bind database, zero-write-handle
+                          bind table-name, 'atomic_jobs'
+
+                      sift
+                        contended-queue-store.complete
+                          bind job-identifier, claimed.job.job-identifier
+                          bind worker-identifier, 'worker-alpha'
+                          bind fencing-generation, claimed.fencing-generation
+                          bind now-seconds, 110
+                          wait true
+                        case okay
+                          take ignored
+                          read ignored
+                          want, false
+                        case error
+                          take problem
+                          sift problem
+                            case fenced-out
+                              take expected-generation
+                              take given-generation
+                              take reason
+                              read expected-generation
+                              read given-generation
+                              want, is-equal(reason, 'lease-lost-on-complete')
+                            miss
+                              want, false
+
+                      sift
+                        contended-queue-store.fail
+                          bind job-identifier, claimed.job.job-identifier
+                          bind worker-identifier, 'worker-alpha'
+                          bind fencing-generation, claimed.fencing-generation
+                          bind error-message, 'transient'
+                          bind retry-delay-seconds, 5
+                          bind now-seconds, 110
+                          wait true
+                        case okay
+                          take ignored
+                          read ignored
+                          want, false
+                        case error
+                          take problem
+                          sift problem
+                            case fenced-out
+                              take expected-generation
+                              take given-generation
+                              take reason
+                              read expected-generation
+                              read given-generation
+                              want, is-equal(reason, 'lease-lost-on-fail')
+                            miss
+                              want, false
+
+      database.close(wait true)
+
+test 'cluster cloudflare-queue: rejects complete and fail after lease expiry'
+  firm dummy-producer
+    make queue-producer
+      bind dock, 0
+  firm store, open-cloudflare-queue(dummy-producer)
+  firm delivered
+    make queue-message
+      bind id, 'cf-msg-expiry-1'
+      bind body, '\{"event":"sync"\}'
+      bind attempts, 0
+      bind dock, 0
+
+  store.register-delivered-message
+    bind queue-name, 'events'
+    bind message, delivered
+    bind now-seconds, 100
+
+  sift
+    store.claim
+      bind queue-name, 'events'
+      bind worker-identifier, 'worker-cf'
+      bind lease-duration-seconds, 30
+      bind now-seconds, 100
+      wait true
+    case error
+      take problem
+      read problem
+      want, false
+    case okay
+      take claimed-maybe
+      sift claimed-maybe
+        case none
+          want, false
+        case some
+          take claimed
+          want, is-equal(claimed.fencing-generation, 1)
+          want, is-equal(claimed.lease-expires-at-seconds, 130)
+
+          # Negative control 1: complete at exact expiry boundary (`130`) fails closed with `lease-expired`.
+          sift
+            store.complete
+              bind job-identifier, claimed.job.job-identifier
+              bind worker-identifier, 'worker-cf'
+              bind fencing-generation, 1
+              bind now-seconds, 130
+              wait true
+            case okay
+              take ignored
+              read ignored
+              want, false
+            case error
+              take problem
+              sift problem
+                case fenced-out
+                  take expected-generation
+                  take given-generation
+                  take reason
+                  read expected-generation
+                  read given-generation
+                  want, is-equal(reason, 'lease-expired')
+                miss
+                  want, false
+
+          # Negative control 2: fail past expiry (`135`) fails closed with `lease-expired`.
+          sift
+            store.fail
+              bind job-identifier, claimed.job.job-identifier
+              bind worker-identifier, 'worker-cf'
+              bind fencing-generation, 1
+              bind error-message, 'timed-out'
+              bind retry-delay-seconds, 10
+              bind now-seconds, 135
+              wait true
+            case okay
+              take ignored
+              read ignored
+              want, false
+            case error
+              take problem
+              sift problem
+                case fenced-out
+                  take expected-generation
+                  take given-generation
+                  take reason
+                  read expected-generation
+                  read given-generation
+                  want, is-equal(reason, 'lease-expired')
+                miss
+                  want, false

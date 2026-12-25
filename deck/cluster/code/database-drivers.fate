@@ -248,6 +248,7 @@ form database-lease-store
         case okay
           take existing-maybe
           flex next-generation, 1
+          flex expected-prior-generation, 0
 
           sift existing-maybe
             case some
@@ -260,6 +261,7 @@ form database-lease-store
                         bind current-holder, existing.holder-identifier
                         bind current-generation, existing.fencing-generation
                         bind expires-at-seconds, existing.expires-at-seconds
+              save expected-prior-generation, existing.fencing-generation
               save next-generation, add(existing.fencing-generation, 1)
             case none
               code 0
@@ -273,8 +275,10 @@ form database-lease-store
           parameters.push(sql-number(now-seconds))
           parameters.push(sql-number(expires-at))
           parameters.push(sql-number(0))
+          parameters.push(sql-number(now-seconds))
+          parameters.push(sql-number(expected-prior-generation))
           firm sql
-            'INSERT INTO {self.table-name} (resource_key, holder_identifier, fencing_generation, acquired_at_seconds, expires_at_seconds, released) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(resource_key) DO UPDATE SET holder_identifier = excluded.holder_identifier, fencing_generation = excluded.fencing_generation, acquired_at_seconds = excluded.acquired_at_seconds, expires_at_seconds = excluded.expires_at_seconds, released = 0'
+            'INSERT INTO {self.table-name} (resource_key, holder_identifier, fencing_generation, acquired_at_seconds, expires_at_seconds, released) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(resource_key) DO UPDATE SET holder_identifier = excluded.holder_identifier, fencing_generation = excluded.fencing_generation, acquired_at_seconds = excluded.acquired_at_seconds, expires_at_seconds = excluded.expires_at_seconds, released = 0 WHERE ({self.table-name}.released = 1 OR {self.table-name}.expires_at_seconds <= ?) AND {self.table-name}.fencing_generation = ?'
           firm saved
             self.database.execute
               bind statement, sql
@@ -289,7 +293,15 @@ form database-lease-store
                   bind value, map-database-cluster-error(problem)
             case okay
               take outcome
-              read outcome
+              case is-unequal(outcome.rows-affected, 1)
+                back
+                  make error
+                    bind value
+                      make cluster-error.fenced-out
+                        bind expected-generation, next-generation
+                        bind given-generation, expected-prior-generation
+                        bind reason, 'lease-acquire-contention'
+
               firm acquired
                 make lease-record
                   bind resource-key, resource-key
@@ -427,8 +439,10 @@ form database-lease-store
               parameters.push(sql-number(new-expiry))
               parameters.push(sql-text(resource-key))
               parameters.push(sql-number(fencing-generation))
+              parameters.push(sql-text(holder-identifier))
+              parameters.push(sql-number(now-seconds))
               firm sql
-                'UPDATE {self.table-name} SET expires_at_seconds = ? WHERE resource_key = ? AND fencing_generation = ? AND released = 0'
+                'UPDATE {self.table-name} SET expires_at_seconds = ? WHERE resource_key = ? AND fencing_generation = ? AND holder_identifier = ? AND released = 0 AND expires_at_seconds > ?'
               firm updated
                 self.database.execute
                   bind statement, sql
@@ -443,7 +457,15 @@ form database-lease-store
                       bind value, map-database-cluster-error(problem)
                 case okay
                   take outcome
-                  read outcome
+                  case is-unequal(outcome.rows-affected, 1)
+                    back
+                      make error
+                        bind value
+                          make cluster-error.fenced-out
+                            bind expected-generation, add(fencing-generation, 1)
+                            bind given-generation, fencing-generation
+                            bind reason, 'lease-lost-on-renew'
+
                   firm renewed
                     make lease-record
                       bind resource-key, lease.resource-key
@@ -502,8 +524,10 @@ form database-lease-store
                 make list
               parameters.push(sql-text(resource-key))
               parameters.push(sql-number(fencing-generation))
+              parameters.push(sql-text(holder-identifier))
+              parameters.push(sql-number(now-seconds))
               firm sql
-                'UPDATE {self.table-name} SET released = 1 WHERE resource_key = ? AND fencing_generation = ?'
+                'UPDATE {self.table-name} SET released = 1 WHERE resource_key = ? AND fencing_generation = ? AND holder_identifier = ? AND released = 0 AND expires_at_seconds > ?'
               firm updated
                 self.database.execute
                   bind statement, sql
@@ -518,7 +542,15 @@ form database-lease-store
                       bind value, map-database-cluster-error(problem)
                 case okay
                   take outcome
-                  read outcome
+                  case is-unequal(outcome.rows-affected, 1)
+                    back
+                      make error
+                        bind value
+                          make cluster-error.fenced-out
+                            bind expected-generation, add(fencing-generation, 1)
+                            bind given-generation, fencing-generation
+                            bind reason, 'lease-lost-on-release'
+
                   firm released-record
                     make lease-record
                       bind resource-key, lease.resource-key
@@ -905,8 +937,10 @@ form database-queue-store
               parameters.push(sql-number(now-seconds))
               parameters.push(sql-text(job-identifier))
               parameters.push(sql-number(fencing-generation))
+              parameters.push(sql-text(worker-identifier))
+              parameters.push(sql-number(now-seconds))
               firm sql
-                'UPDATE {self.table-name} SET status = ?, last_error = ?, updated_at_seconds = ? WHERE job_identifier = ? AND fencing_generation = ?'
+                'UPDATE {self.table-name} SET status = ?, last_error = ?, updated_at_seconds = ? WHERE job_identifier = ? AND fencing_generation = ? AND active_worker = ? AND status = \'claimed\' AND lease_expires_at_seconds > ?'
               firm updated
                 self.database.execute
                   bind statement, sql
@@ -921,7 +955,15 @@ form database-queue-store
                       bind value, map-database-cluster-error(problem)
                 case okay
                   take outcome
-                  read outcome
+                  case is-unequal(outcome.rows-affected, 1)
+                    back
+                      make error
+                        bind value
+                          make cluster-error.fenced-out
+                            bind expected-generation, add(fencing-generation, 1)
+                            bind given-generation, fencing-generation
+                            bind reason, 'lease-lost-on-complete'
+
                   back
                     make okay
                       bind value
@@ -1014,8 +1056,10 @@ form database-queue-store
               parameters.push(sql-number(now-seconds))
               parameters.push(sql-text(job-identifier))
               parameters.push(sql-number(fencing-generation))
+              parameters.push(sql-text(worker-identifier))
+              parameters.push(sql-number(now-seconds))
               firm sql
-                'UPDATE {self.table-name} SET status = ?, available_at_seconds = ?, active_worker = ?, lease_expires_at_seconds = ?, last_error = ?, updated_at_seconds = ? WHERE job_identifier = ? AND fencing_generation = ?'
+                'UPDATE {self.table-name} SET status = ?, available_at_seconds = ?, active_worker = ?, lease_expires_at_seconds = ?, last_error = ?, updated_at_seconds = ? WHERE job_identifier = ? AND fencing_generation = ? AND active_worker = ? AND status = \'claimed\' AND lease_expires_at_seconds > ?'
               firm updated
                 self.database.execute
                   bind statement, sql
@@ -1030,7 +1074,15 @@ form database-queue-store
                       bind value, map-database-cluster-error(problem)
                 case okay
                   take outcome
-                  read outcome
+                  case is-unequal(outcome.rows-affected, 1)
+                    back
+                      make error
+                        bind value
+                          make cluster-error.fenced-out
+                            bind expected-generation, add(fencing-generation, 1)
+                            bind given-generation, fencing-generation
+                            bind reason, 'lease-lost-on-fail'
+
                   back
                     make okay
                       bind value

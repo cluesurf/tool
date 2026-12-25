@@ -51,13 +51,19 @@ load @fate/base/json
   find set-field
 
 load @fate/base/network/http
-  find request
+  find cancel-exchange
+  find open-exchange
+  find read-exchange
 
 load @fate/base/float
   find to-number
 
 load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
   find to-base64
+  find to-text, name bytes-to-text
 
 load @tool/network/http/native/security
   find is-private-or-local-host
@@ -107,9 +113,114 @@ form hyperdrive-transport-mode
     link target-name, like text
     link reason, like text
 
+# Maximum response payload accepted from a Hyperdrive HTTP bridge (16 MiB).
+firm maximum-hyperdrive-response-bytes, 16777216
+
+# Return whether `value` contains any ASCII control character
+# (`0x00..0x1f` or `0x7f`, including CR, LF, TAB, and NUL).
+task has-hyperdrive-control-byte, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Return whether `value` contains any byte illegal inside an HTTPS
+# endpoint URL (control bytes `<= 0x20`, DEL `0x7f`, or backslash `\`).
+task has-hyperdrive-illegal-url-byte, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+
+    case or(is-maximum(code, 32), is-equal(code, 127), is-equal(code, 92))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Parse a strict decimal TCP port (`1..65535`), returning `-1` when invalid.
+task parse-hyperdrive-port, mark private
+  take raw-port, like text
+  like number
+
+  firm raw, bytes-from-text(raw-port)
+  firm total, bytes-length(raw)
+
+  case or(is-equal(total, 0), is-above(total, 5))
+    back -1
+
+  flex parsed, 0
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back -1
+
+    save parsed, add(multiply(parsed, 10), subtract(code, 48))
+    save index, add(index, 1)
+
+  case or(is-below(parsed, 1), is-above(parsed, 65535))
+    back -1
+
+  back parsed
+
+# Validate an optional Hyperdrive `Authorization` header value,
+# rejecting CR (`\r`), LF (`\n`), NUL (`\0`), and all ASCII
+# control bytes (`< 0x20` or `0x7f`) to block HTTP header injection.
+task validate-hyperdrive-authorization-header
+  take header-value, like text
+  like result
+    like text
+    like database-error
+
+  case has-hyperdrive-control-byte(header-value)
+    back
+      make error
+        bind value
+          make database-error.connection-failed
+            bind message, 'Hyperdrive authorization header contains illegal control characters'
+
+  back
+    make okay
+      bind value, header-value
+
 # Validate a Hyperdrive HTTP bridge endpoint URL: requires `https://`,
-# rejects whitespace, control characters, userinfo (`@`), and SSRF
-# private/local hosts unless `allow-private-hosts` is explicitly set.
+# delimits authority strictly on `/`, `?`, and `#`, rejects whitespace,
+# backslashes, control bytes (`<= 0x20` or `0x7f`), userinfo (`@`),
+# invalid TCP ports, and SSRF private/local hosts unless
+# `allow-private-hosts` is explicitly set.
 task validate-hyperdrive-endpoint
   take raw-url, like text
   take allow-private-hosts, like boolean
@@ -118,16 +229,16 @@ task validate-hyperdrive-endpoint
     like text
     like database-error
 
+  case has-hyperdrive-control-byte(raw-url)
+    back
+      make error
+        bind value
+          make database-error.connection-failed
+            bind message, 'Hyperdrive endpoint URL contains illegal control characters'
+
   firm trimmed, trim(raw-url)
 
-  case
-    or
-      is-absent(trimmed)
-      contains(trimmed, ' ')
-      contains(trimmed, '\r')
-      contains(trimmed, '\n')
-      contains(trimmed, '\\')
-
+  case or(is-absent(trimmed), has-hyperdrive-illegal-url-byte(trimmed))
     back
       make error
         bind value
@@ -146,23 +257,26 @@ task validate-hyperdrive-endpoint
   firm after-scheme
     substring
       bind value, trimmed
-      bind start, 8
-      bind end, rune-count(trimmed)
+      bind start-index, 8
+      bind end-index, rune-count(trimmed)
   firm slash-at, index-of(after-scheme, '/')
   firm query-at, index-of(after-scheme, '?')
+  firm fragment-at, index-of(after-scheme, '#')
   flex authority-end, rune-count(after-scheme)
 
   case and(is-minimum(slash-at, 0), is-below(slash-at, authority-end))
     save authority-end, slash-at
   case and(is-minimum(query-at, 0), is-below(query-at, authority-end))
     save authority-end, query-at
+  case and(is-minimum(fragment-at, 0), is-below(fragment-at, authority-end))
+    save authority-end, fragment-at
 
   firm authority
     to-lower-case
       substring
         bind value, after-scheme
-        bind start, 0
-        bind end, authority-end
+        bind start-index, 0
+        bind end-index, authority-end
 
   case or(is-absent(authority), contains(authority, '@'))
     back
@@ -172,14 +286,79 @@ task validate-hyperdrive-endpoint
             bind message, 'Hyperdrive endpoint URL has missing host or forbidden userinfo'
 
   flex host, authority
-  firm colon-at, index-of(authority, ':')
 
-  case is-minimum(colon-at, 0)
-    save host
-      substring
-        bind value, authority
-        bind start, 0
-        bind end, colon-at
+  fork
+    case starts-with(authority, '[')
+      firm close-bracket, index-of(authority, ']')
+
+      case is-below(close-bracket, 0)
+        back
+          make error
+            bind value
+              make database-error.connection-failed
+                bind message, 'Hyperdrive endpoint URL has malformed IPv6 host'
+
+      save host
+        substring
+          bind value, authority
+          bind start-index, 0
+          bind end-index, add(close-bracket, 1)
+
+      firm bracket-tail
+        substring
+          bind value, authority
+          bind start-index, add(close-bracket, 1)
+          bind end-index, rune-count(authority)
+
+      case is-present(bracket-tail)
+        case not(starts-with(bracket-tail, ':'))
+          back
+            make error
+              bind value
+                make database-error.connection-failed
+                  bind message, 'Hyperdrive endpoint URL has invalid characters after IPv6 host'
+
+        firm ipv6-port-text
+          substring
+            bind value, bracket-tail
+            bind start-index, 1
+            bind end-index, rune-count(bracket-tail)
+
+        case is-below(parse-hyperdrive-port(ipv6-port-text), 1)
+          back
+            make error
+              bind value
+                make database-error.connection-failed
+                  bind message, 'Hyperdrive endpoint URL has invalid TCP port'
+    miss
+      firm colon-at, index-of(authority, ':')
+
+      case is-minimum(colon-at, 0)
+        firm port-text
+          substring
+            bind value, authority
+            bind start-index, add(colon-at, 1)
+            bind end-index, rune-count(authority)
+
+        case is-below(parse-hyperdrive-port(port-text), 1)
+          back
+            make error
+              bind value
+                make database-error.connection-failed
+                  bind message, 'Hyperdrive endpoint URL has invalid TCP port'
+
+        save host
+          substring
+            bind value, authority
+            bind start-index, 0
+            bind end-index, colon-at
+
+  case is-absent(host)
+    back
+      make error
+        bind value
+          make database-error.connection-failed
+            bind message, 'Hyperdrive endpoint URL has missing host'
 
   case and(not(allow-private-hosts), is-private-or-local-host(host))
     back
@@ -383,6 +562,124 @@ task decode-hyperdrive-rows
     make okay
       bind value, parsed-rows
 
+# Submit one parameterized SQL request to a validated Hyperdrive
+# HTTP bridge with automatic redirects disabled (`redirect: 'refuse'`)
+# and strict 3xx / CRLF / response-size fail-closed guards so
+# `Authorization` credentials are never forwarded across redirects.
+task send-hyperdrive-bridge-request
+  mark private
+  mark async
+  take configuration, like hyperdrive-configuration
+  take statement, like text
+  take parameters, like list, like sql-param
+  like result
+    like text
+    like database-error
+
+  firm checked-endpoint
+    validate-hyperdrive-endpoint
+      bind raw-url, configuration.endpoint-url
+      bind allow-private-hosts, configuration.allow-private-hosts
+
+  sift checked-endpoint
+    case error
+      take problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take safe-url
+      firm checked-authorization
+        validate-hyperdrive-authorization-header(configuration.authorization-header)
+
+      sift checked-authorization
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take safe-authorization
+          firm body-json, build-hyperdrive-request-body(statement, parameters)
+          firm body-bytes, bytes-from-text(body-json)
+          flex headers
+            like hash
+              like text
+              like text
+            make hash
+          headers.set('content-type', 'application/json')
+
+          case is-present(safe-authorization)
+            headers.set('authorization', safe-authorization)
+
+          flex response-status, 0
+          flex response-body, ''
+          flex redirect-blocked, false
+          flex transport-failed, false
+          flex transport-error, ''
+
+          fork
+            mark unsafe
+            firm exchange
+              open-exchange
+                bind method, 'POST'
+                bind url, safe-url
+                bind body, body-bytes
+                bind header, headers
+                bind timeout, configuration.timeout-milliseconds
+                bind redirect, 'refuse'
+                wait true
+            save response-status, exchange.status
+
+            fork
+              case and(is-minimum(exchange.status, 300), is-below(exchange.status, 400))
+                cancel-exchange(exchange)
+                save redirect-blocked, true
+              miss
+                firm raw-body
+                  read-exchange
+                    bind exchange, exchange
+                    bind limit, maximum-hyperdrive-response-bytes
+                    wait true
+                firm decoded-body, bytes-to-text(raw-body)
+                save response-body, decoded-body
+
+          halt take
+            take problem
+            save transport-failed, true
+            save transport-error, problem.note
+
+          case redirect-blocked
+            back
+              make error
+                bind value
+                  make database-error.connection-failed
+                    bind message, 'Hyperdrive HTTP bridge refused redirect response: HTTP {response-status}'
+
+          case transport-failed
+            flex detail, transport-error
+
+            case is-absent(detail)
+              save detail, 'Hyperdrive HTTP bridge transport failed or refused redirect'
+
+            back
+              make error
+                bind value
+                  make database-error.connection-failed
+                    bind message, detail
+
+          case or(is-below(response-status, 200), is-minimum(response-status, 300))
+            back
+              make error
+                bind value
+                  make database-error.query-failed
+                    bind statement, statement
+                    bind message, 'HTTP {response-status}: {response-body}'
+
+          back
+            make okay
+              bind value, response-body
+
 # PostgreSQL database adapter for Cloudflare Hyperdrive / HTTPS SQL
 # bridges and explicit fail-closed unsupported-TCP environments.
 # Wears both `sql-executor` and `database`.
@@ -492,66 +789,21 @@ form hyperdrive-postgres-database
 
         case http-bridge
           take configuration
-          firm checked
-            validate-hyperdrive-endpoint
-              bind raw-url, configuration.endpoint-url
-              bind allow-private-hosts, configuration.allow-private-hosts
+          firm sent
+            send-hyperdrive-bridge-request
+              bind configuration, configuration
+              bind statement, statement
+              bind parameters, parameters
+              wait true
 
-          sift checked
+          sift sent
             case error
               take problem
               back
                 make error
                   bind value, problem
             case okay
-              take safe-url
-              firm body-json, build-hyperdrive-request-body(statement, parameters)
-              flex headers
-                like hash
-                  like text
-                  like text
-                make hash
-              headers.set('content-type', 'application/json')
-
-              case is-present(configuration.authorization-header)
-                headers.set('authorization', configuration.authorization-header)
-
-              flex response-status, 0
-              flex response-body, ''
-              flex transport-error, ''
-
-              fork
-                mark unsafe
-                firm response
-                  call request
-                    bind method, 'POST'
-                    bind url, safe-url
-                    bind body, body-json
-                    bind header, headers
-                    bind timeout, configuration.timeout-milliseconds
-                    wait true
-                save response-status, response.status
-                save response-body, response.body
-
-              halt take
-                take problem
-                save transport-error, problem.note
-
-              case is-present(transport-error)
-                back
-                  make error
-                    bind value
-                      make database-error.connection-failed
-                        bind message, transport-error
-
-              case or(is-below(response-status, 200), is-minimum(response-status, 300))
-                back
-                  make error
-                    bind value
-                      make database-error.query-failed
-                        bind statement, statement
-                        bind message, 'HTTP {response-status}: {response-body}'
-
+              take response-body
               back decode-hyperdrive-rows(response-body)
 
     task query-one, mark async
@@ -617,66 +869,21 @@ form hyperdrive-postgres-database
 
         case http-bridge
           take configuration
-          firm checked
-            validate-hyperdrive-endpoint
-              bind raw-url, configuration.endpoint-url
-              bind allow-private-hosts, configuration.allow-private-hosts
+          firm sent
+            send-hyperdrive-bridge-request
+              bind configuration, configuration
+              bind statement, statement
+              bind parameters, parameters
+              wait true
 
-          sift checked
+          sift sent
             case error
               take problem
               back
                 make error
                   bind value, problem
             case okay
-              take safe-url
-              firm body-json, build-hyperdrive-request-body(statement, parameters)
-              flex headers
-                like hash
-                  like text
-                  like text
-                make hash
-              headers.set('content-type', 'application/json')
-
-              case is-present(configuration.authorization-header)
-                headers.set('authorization', configuration.authorization-header)
-
-              flex response-status, 0
-              flex response-body, ''
-              flex transport-error, ''
-
-              fork
-                mark unsafe
-                firm response
-                  call request
-                    bind method, 'POST'
-                    bind url, safe-url
-                    bind body, body-json
-                    bind header, headers
-                    bind timeout, configuration.timeout-milliseconds
-                    wait true
-                save response-status, response.status
-                save response-body, response.body
-
-              halt take
-                take problem
-                save transport-error, problem.note
-
-              case is-present(transport-error)
-                back
-                  make error
-                    bind value
-                      make database-error.connection-failed
-                        bind message, transport-error
-
-              case or(is-below(response-status, 200), is-minimum(response-status, 300))
-                back
-                  make error
-                    bind value
-                      make database-error.query-failed
-                        bind statement, statement
-                        bind message, 'HTTP {response-status}: {response-body}'
-
+              take response-body
               flex affected, 0
 
               fork
@@ -815,23 +1022,34 @@ task open-hyperdrive-http-database
           bind value, problem
     case okay
       take safe-url
-      firm normalized
-        make hyperdrive-configuration
-          bind endpoint-url, safe-url
-          bind authorization-header, configuration.authorization-header
-          bind timeout-milliseconds, configuration.timeout-milliseconds
-          bind allow-private-hosts, configuration.allow-private-hosts
-      flex closed-box, like list, like boolean
-        make list
-      closed-box.push(false)
-      back
-        make okay
-          bind value
-            make hyperdrive-postgres-database
-              bind mode
-                make hyperdrive-transport-mode.http-bridge
-                  bind configuration, normalized
-              bind closed-box, closed-box
+      firm checked-authorization
+        validate-hyperdrive-authorization-header(configuration.authorization-header)
+
+      sift checked-authorization
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take safe-authorization
+          firm normalized
+            make hyperdrive-configuration
+              bind endpoint-url, safe-url
+              bind authorization-header, safe-authorization
+              bind timeout-milliseconds, configuration.timeout-milliseconds
+              bind allow-private-hosts, configuration.allow-private-hosts
+          flex closed-box, like list, like boolean
+            make list
+          closed-box.push(false)
+          back
+            make okay
+              bind value
+                make hyperdrive-postgres-database
+                  bind mode
+                    make hyperdrive-transport-mode.http-bridge
+                      bind configuration, normalized
+                  bind closed-box, closed-box
 
 # Construct a fail-closed PostgreSQL `database` handle for targets
 # where direct TCP sockets are unavailable (such as browsers or

@@ -28,6 +28,12 @@ load @tool/database/postgres
   find make-postgres-configuration
   find postgres-configuration
 
+load @tool/database/postgres/hyperdrive
+  find hyperdrive-configuration
+  find open-hyperdrive-http-database
+  find validate-hyperdrive-authorization-header
+  find validate-hyperdrive-endpoint
+
 load @tool/database/value
   find decode-host-sql-param
   find encode-postgres-param
@@ -157,7 +163,9 @@ test 'postgres: typed uuid, jsonb, timestamp, text-array, and uuid-array paramet
   fields.set('ids', decode-host-sql-param(boxed-ids))
   fields.set('sqlite_tags', decode-host-sql-param(sqlite-tags))
 
-  firm row, make sql-row, bind fields, fields
+  firm row
+    make sql-row
+      bind fields, fields
 
   want is-equal(unwrap-or(row.get-text('id'), ''), id-text)
   want is-equal(unwrap-or(row.get-text('payload'), ''), json-text)
@@ -306,3 +314,149 @@ test 'redis: URL parsing, AUTH/SELECT handshake encoding, and complete RESP2 fra
   want contains(node-redis, 'parseResp2Frame')
   want contains(node-redis, 'authWire')
   want contains(node-redis, 'selectWire')
+
+test 'postgres hyperdrive: fragment SSRF, userinfo, control bytes, CRLF authorization, and redirect refusal'
+  # Positive controls: public HTTPS URL with fragment and clean Bearer header validate.
+  sift validate-hyperdrive-endpoint('https://sql.example.com/v1/query#section', false)
+    case okay
+      take safe-url
+      want is-equal(safe-url, 'https://sql.example.com/v1/query#section')
+    case error
+      take problem
+      read problem
+      want false
+
+  sift validate-hyperdrive-authorization-header('Bearer clean-token-01')
+    case okay
+      take safe-header
+      want is-equal(safe-header, 'Bearer clean-token-01')
+    case error
+      take problem
+      read problem
+      want false
+
+  # Negative controls: `#` fragment authority SSRF bypasses fail closed.
+  sift validate-hyperdrive-endpoint('https://169.254.169.254#allowed.example', false)
+    case okay
+      take ignored
+      read ignored
+      want false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          take message
+          want contains(message, 'SSRF')
+        miss
+          want false
+
+  sift validate-hyperdrive-endpoint('https://127.0.0.1#ok.example', false)
+    case okay
+      take ignored
+      read ignored
+      want false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          take message
+          want contains(message, 'SSRF')
+        miss
+          want false
+
+  # Negative control: userinfo (`@`) authority smuggling fails closed.
+  sift validate-hyperdrive-endpoint('https://user@allowed.example', false)
+    case okay
+      take ignored
+      read ignored
+      want false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          take message
+          want contains(message, 'userinfo')
+        miss
+          want false
+
+  # Negative controls: backslashes and ASCII control bytes in endpoint URL fail closed.
+  sift validate-hyperdrive-endpoint('https://allowed.example\\evil', false)
+    case okay
+      take ignored
+      read ignored
+      want false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          want true
+        miss
+          want false
+
+  sift validate-hyperdrive-endpoint('https://allowed.example/v1\r\nX-Injected: 1', false)
+    case okay
+      take ignored
+      read ignored
+      want false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          want true
+        miss
+          want false
+
+  # Negative controls: CRLF and NUL injection in authorization-header fail closed.
+  sift validate-hyperdrive-authorization-header('Bearer ok\r\nX-Injected: 1')
+    case okay
+      take ignored
+      read ignored
+      want false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          take message
+          want contains(message, 'control')
+        miss
+          want false
+
+  sift validate-hyperdrive-authorization-header('Bearer ok\0tail')
+    case okay
+      take ignored
+      read ignored
+      want false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          want true
+        miss
+          want false
+
+  firm bad-auth-configuration
+    make hyperdrive-configuration
+      bind endpoint-url, 'https://sql.example.com/v1/query'
+      bind authorization-header, 'Bearer bad\r\nX-Injected: 1'
+
+  sift open-hyperdrive-http-database(bad-auth-configuration)
+    case okay
+      take ignored
+      read ignored
+      want false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          want true
+        miss
+          want false
+
+  # Verify Hyperdrive bridge disables automatic redirect following.
+  firm hyperdrive-source
+    read-deck-file
+      bind relative-path, 'code/postgres/hyperdrive.fate'
+      bind workspace-path, 'deck/database/code/postgres/hyperdrive.fate'
+
+  want contains(hyperdrive-source, 'open-exchange')
+  want contains(hyperdrive-source, 'bind redirect, \'refuse\'')
