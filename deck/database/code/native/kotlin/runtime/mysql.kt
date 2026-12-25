@@ -1,4 +1,4 @@
-// Kotlin MySQL native runtime shim wrapping JDBC (`java.sql.DriverManager`).
+// minimal-shim-ok: Kotlin MySQL native runtime shim wrapping JDBC (`java.sql.DriverManager`) with `fieldKeys` for unified `sql-row` decoding.
 // Prepended via `bind mysql, name 'global:mysql'`.
 object mysql {
     private val validHostPattern = Regex("^(?:\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$")
@@ -279,6 +279,9 @@ object mysql {
 
     fun hasField(row: Any, name: String): Boolean =
         (row as? Map<*, *>)?.get(name) != null
+
+    fun fieldKeys(row: Any): MutableList<String> =
+        ((row as? Map<*, *>)?.keys?.map { it.toString() } ?: emptyList()).toMutableList()
 
     fun field(row: Any, name: String): String =
         (row as? Map<*, *>)?.get(name)?.toString() ?: ""

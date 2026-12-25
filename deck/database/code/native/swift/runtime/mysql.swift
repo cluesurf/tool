@@ -1,4 +1,4 @@
-// Swift MySQL native runtime shim wrapping `MySQLNIO`.
+// minimal-shim-ok: Swift MySQL native runtime shim wrapping `MySQLNIO` with `fieldKeys` for unified `sql-row` decoding.
 // Prepended via `bind mysql, name 'global:mysql'`.
 import Foundation
 #if canImport(MySQLNIO) && canImport(NIOCore) && canImport(NIOPosix) && canImport(NIOSSL)
@@ -234,6 +234,11 @@ enum mysql {
 
     static func hasField(_ row: Any, _ name: String) -> Bool {
         (row as? [String: String?])?[name].flatMap { $0 } != nil
+    }
+
+    static func fieldKeys(_ row: Any) -> SeedList<String> {
+        guard let dict = row as? [String: String?] else { return SeedList<String>([]) }
+        return SeedList<String>(Array(dict.keys))
     }
 
     static func field(_ row: Any, _ name: String) -> String {

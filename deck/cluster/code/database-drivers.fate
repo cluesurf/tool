@@ -1,0 +1,1153 @@
+# Persistent SQL-backed `@tool/cluster` drivers wearing `mask lease-store`
+# and `mask queue-store` over any `@tool/database` `database-handle`
+# (SQLite, PostgreSQL, MySQL, Cloudflare D1, or Hyperdrive).
+#
+# Every query is strictly parameterized with typed `sql-param` values,
+# enforces monotonic `fencing_generation` transitions, reclaims expired
+# leases safely, and rejects stale workers without mutating newer owners.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find to-hex
+
+load @fate/base/cryptography/random
+  find fill-bytes
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find trim
+
+load @tool/database/value
+  find sql-number
+  find sql-param
+  find sql-row
+  find sql-text
+
+load @tool/database/mask
+  find database-error
+  find database-handle
+
+load @tool/database/sqlite/base
+  find sqlite-database
+
+load ./lease
+  find cluster-error
+  find lease-acquire-result
+  find lease-check-result
+  find lease-record
+  find lease-store
+
+load ./queue-store
+  find claimed-job
+  find default-enqueue-options
+  find enqueue-options
+  find parse-queued-job-status
+  find queue-store
+  find queued-job
+  find queued-job-status
+  find queued-job-status-name
+
+# Validate a SQL table prefix against `^[A-Za-z_][A-Za-z0-9_]{0,31}$`.
+task validate-cluster-table-prefix, mark private
+  take raw-prefix, like text
+  like result
+    like text
+    like cluster-error
+
+  firm trimmed, trim(raw-prefix)
+  firm octets, from-text(trimmed)
+  firm total, bytes-length(octets)
+
+  case or(is-equal(total, 0), is-above(total, 32))
+    back
+      make error
+        bind value
+          make cluster-error.invalid-input
+            bind reason, 'table-prefix must be 1..32 ASCII identifier characters'
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, octets
+        bind index, index
+        bind fallback, 0
+    firm is-alpha
+      or
+        and(is-minimum(code, 65), is-maximum(code, 90))
+        and(is-minimum(code, 97), is-maximum(code, 122))
+        is-equal(code, 95)
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+
+    case and(is-equal(index, 0), not(is-alpha))
+      back
+        make error
+          bind value
+            make cluster-error.invalid-input
+              bind reason, 'table-prefix must start with a letter or underscore'
+
+    case and(not(is-alpha), not(is-digit))
+      back
+        make error
+          bind value
+            make cluster-error.invalid-input
+              bind reason, 'table-prefix contains illegal characters'
+
+    save index, add(index, 1)
+
+  back
+    make okay
+      bind value, trimmed
+
+# Map a `@tool/database` `database-error` into `@tool/cluster`
+# `cluster-error`.
+task map-database-cluster-error, mark private
+  take problem, like database-error
+  like cluster-error
+
+  sift problem
+    case unsupported
+      take reason
+      back
+        make cluster-error.unsupported
+          bind reason, reason
+    case closed
+      back
+        make cluster-error.backend-failure
+          bind message, 'database handle is closed'
+    case connection-failed
+      take message
+      back
+        make cluster-error.backend-failure
+          bind message, message
+    case query-failed
+      take statement
+      take message
+      read statement
+      back
+        make cluster-error.backend-failure
+          bind message, message
+    case constraint-violation
+      take message
+      back
+        make cluster-error.backend-failure
+          bind message, message
+    case failed
+      take message
+      back
+        make cluster-error.backend-failure
+          bind message, message
+
+# Read a text column from `row` with an empty-string fallback.
+task read-row-text, mark private
+  take row, like sql-row
+  take column, like text
+  like text
+
+  sift row.get-text(column)
+    case some
+      take value
+      back value
+    case none
+      back ''
+
+# Read a number column from `row` with a zero fallback.
+task read-row-number, mark private
+  take row, like sql-row
+  take column, like text
+  like number
+
+  sift row.get-number(column)
+    case some
+      take value
+      back value
+    case none
+      back 0
+
+# Decode one SQL row into a `lease-record`.
+task decode-lease-row, mark private
+  take row, like sql-row
+  like lease-record
+
+  firm released-flag, is-equal(read-row-number(row, 'released'), 1)
+
+  back
+    make lease-record
+      bind resource-key, read-row-text(row, 'resource_key')
+      bind holder-identifier, read-row-text(row, 'holder_identifier')
+      bind fencing-generation, read-row-number(row, 'fencing_generation')
+      bind acquired-at-seconds, read-row-number(row, 'acquired_at_seconds')
+      bind expires-at-seconds, read-row-number(row, 'expires_at_seconds')
+      bind released, released-flag
+
+# Decode one SQL row into a `queued-job`.
+task decode-job-row, mark private
+  take row, like sql-row
+  like queued-job
+
+  back
+    make queued-job
+      bind job-identifier, read-row-text(row, 'job_identifier')
+      bind queue-name, read-row-text(row, 'queue_name')
+      bind payload, read-row-text(row, 'payload')
+      bind status, parse-queued-job-status(read-row-text(row, 'status'))
+      bind priority, read-row-number(row, 'priority')
+      bind available-at-seconds, read-row-number(row, 'available_at_seconds')
+      bind attempts, read-row-number(row, 'attempts')
+      bind maximum-attempts, read-row-number(row, 'maximum_attempts')
+      bind active-worker, read-row-text(row, 'active_worker')
+      bind fencing-generation, read-row-number(row, 'fencing_generation')
+      bind lease-expires-at-seconds, read-row-number(row, 'lease_expires_at_seconds')
+      bind last-error, read-row-text(row, 'last_error')
+      bind created-at-seconds, read-row-number(row, 'created_at_seconds')
+      bind updated-at-seconds, read-row-number(row, 'updated_at_seconds')
+
+# Persistent SQL-backed lease store wearing `mask lease-store`.
+form database-lease-store
+  link database, like database-handle
+  link table-name, like text
+
+  wear lease-store
+    task acquire, mark async
+      take self
+      take resource-key, like text
+      take holder-identifier, like text
+      take duration-seconds, like number
+      take now-seconds, like number
+      like result
+        like lease-acquire-result
+        like cluster-error
+
+      case or(is-absent(resource-key), is-absent(holder-identifier), is-maximum(duration-seconds, 0))
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'resource-key, holder-identifier, and positive duration-seconds are required'
+
+      firm loaded, self.get(resource-key, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take existing-maybe
+          flex next-generation, 1
+
+          sift existing-maybe
+            case some
+              take existing
+              case and(not(existing.released), is-above(existing.expires-at-seconds, now-seconds))
+                back
+                  make okay
+                    bind value
+                      make lease-acquire-result.lease-busy
+                        bind current-holder, existing.holder-identifier
+                        bind current-generation, existing.fencing-generation
+                        bind expires-at-seconds, existing.expires-at-seconds
+              save next-generation, add(existing.fencing-generation, 1)
+            case none
+              code 0
+
+          firm expires-at, add(now-seconds, duration-seconds)
+          flex parameters, like list, like sql-param
+            make list
+          parameters.push(sql-text(resource-key))
+          parameters.push(sql-text(holder-identifier))
+          parameters.push(sql-number(next-generation))
+          parameters.push(sql-number(now-seconds))
+          parameters.push(sql-number(expires-at))
+          parameters.push(sql-number(0))
+          firm sql
+            'INSERT INTO {self.table-name} (resource_key, holder_identifier, fencing_generation, acquired_at_seconds, expires_at_seconds, released) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(resource_key) DO UPDATE SET holder_identifier = excluded.holder_identifier, fencing_generation = excluded.fencing_generation, acquired_at_seconds = excluded.acquired_at_seconds, expires_at_seconds = excluded.expires_at_seconds, released = 0'
+          firm saved
+            self.database.execute
+              bind statement, sql
+              bind parameters, parameters
+              wait true
+
+          sift saved
+            case error
+              take problem
+              back
+                make error
+                  bind value, map-database-cluster-error(problem)
+            case okay
+              take outcome
+              read outcome
+              firm acquired
+                make lease-record
+                  bind resource-key, resource-key
+                  bind holder-identifier, holder-identifier
+                  bind fencing-generation, next-generation
+                  bind acquired-at-seconds, now-seconds
+                  bind expires-at-seconds, expires-at
+                  bind released, false
+              back
+                make okay
+                  bind value
+                    make lease-acquire-result.lease-acquired
+                      bind lease, acquired
+
+    task validate, mark async
+      take self
+      take resource-key, like text
+      take holder-identifier, like text
+      take fencing-generation, like number
+      take now-seconds, like number
+      like result
+        like lease-check-result
+        like cluster-error
+
+      firm loaded, self.get(resource-key, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take existing-maybe
+          sift existing-maybe
+            case none
+              back
+                make okay
+                  bind value
+                    make lease-check-result.lease-stale
+                      bind expected-generation, 0
+                      bind given-generation, fencing-generation
+                      bind reason, 'lease-not-found'
+            case some
+              take existing
+              case is-unequal(existing.fencing-generation, fencing-generation)
+                back
+                  make okay
+                    bind value
+                      make lease-check-result.lease-stale
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'stale-fencing-generation'
+              case is-unequal(existing.holder-identifier, holder-identifier)
+                back
+                  make okay
+                    bind value
+                      make lease-check-result.lease-stale
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'holder-mismatch'
+              case existing.released
+                back
+                  make okay
+                    bind value
+                      make lease-check-result.lease-stale
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'lease-released'
+              case is-minimum(now-seconds, existing.expires-at-seconds)
+                back
+                  make okay
+                    bind value
+                      make lease-check-result.lease-stale
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'lease-expired'
+              back
+                make okay
+                  bind value
+                    make lease-check-result.lease-current
+                      bind lease, existing
+
+    task renew, mark async
+      take self
+      take resource-key, like text
+      take holder-identifier, like text
+      take fencing-generation, like number
+      take extension-seconds, like number
+      take now-seconds, like number
+      like result
+        like lease-check-result
+        like cluster-error
+
+      case is-maximum(extension-seconds, 0)
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'extension-seconds must be positive'
+
+      firm checked
+        self.validate
+          bind resource-key, resource-key
+          bind holder-identifier, holder-identifier
+          bind fencing-generation, fencing-generation
+          bind now-seconds, now-seconds
+          wait true
+
+      sift checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take status
+          sift status
+            case lease-stale
+              take expected-generation
+              take given-generation
+              take reason
+              back
+                make okay
+                  bind value
+                    make lease-check-result.lease-stale
+                      bind expected-generation, expected-generation
+                      bind given-generation, given-generation
+                      bind reason, reason
+            case lease-current
+              take lease
+              firm new-expiry, add(now-seconds, extension-seconds)
+              flex parameters, like list, like sql-param
+                make list
+              parameters.push(sql-number(new-expiry))
+              parameters.push(sql-text(resource-key))
+              parameters.push(sql-number(fencing-generation))
+              firm sql
+                'UPDATE {self.table-name} SET expires_at_seconds = ? WHERE resource_key = ? AND fencing_generation = ? AND released = 0'
+              firm updated
+                self.database.execute
+                  bind statement, sql
+                  bind parameters, parameters
+                  wait true
+
+              sift updated
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, map-database-cluster-error(problem)
+                case okay
+                  take outcome
+                  read outcome
+                  firm renewed
+                    make lease-record
+                      bind resource-key, lease.resource-key
+                      bind holder-identifier, lease.holder-identifier
+                      bind fencing-generation, lease.fencing-generation
+                      bind acquired-at-seconds, lease.acquired-at-seconds
+                      bind expires-at-seconds, new-expiry
+                      bind released, false
+                  back
+                    make okay
+                      bind value
+                        make lease-check-result.lease-current
+                          bind lease, renewed
+
+    task release, mark async
+      take self
+      take resource-key, like text
+      take holder-identifier, like text
+      take fencing-generation, like number
+      take now-seconds, like number
+      like result
+        like lease-check-result
+        like cluster-error
+
+      firm checked
+        self.validate
+          bind resource-key, resource-key
+          bind holder-identifier, holder-identifier
+          bind fencing-generation, fencing-generation
+          bind now-seconds, now-seconds
+          wait true
+
+      sift checked
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take status
+          sift status
+            case lease-stale
+              take expected-generation
+              take given-generation
+              take reason
+              back
+                make okay
+                  bind value
+                    make lease-check-result.lease-stale
+                      bind expected-generation, expected-generation
+                      bind given-generation, given-generation
+                      bind reason, reason
+            case lease-current
+              take lease
+              flex parameters, like list, like sql-param
+                make list
+              parameters.push(sql-text(resource-key))
+              parameters.push(sql-number(fencing-generation))
+              firm sql
+                'UPDATE {self.table-name} SET released = 1 WHERE resource_key = ? AND fencing_generation = ?'
+              firm updated
+                self.database.execute
+                  bind statement, sql
+                  bind parameters, parameters
+                  wait true
+
+              sift updated
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, map-database-cluster-error(problem)
+                case okay
+                  take outcome
+                  read outcome
+                  firm released-record
+                    make lease-record
+                      bind resource-key, lease.resource-key
+                      bind holder-identifier, lease.holder-identifier
+                      bind fencing-generation, lease.fencing-generation
+                      bind acquired-at-seconds, lease.acquired-at-seconds
+                      bind expires-at-seconds, lease.expires-at-seconds
+                      bind released, true
+                  back
+                    make okay
+                      bind value
+                        make lease-check-result.lease-current
+                          bind lease, released-record
+
+    task get, mark async
+      take self
+      take resource-key, like text
+      like result
+        like maybe, like lease-record
+        like cluster-error
+
+      flex parameters, like list, like sql-param
+        make list
+      parameters.push(sql-text(resource-key))
+      firm sql
+        'SELECT resource_key, holder_identifier, fencing_generation, acquired_at_seconds, expires_at_seconds, released FROM {self.table-name} WHERE resource_key = ?'
+      firm queried
+        self.database.query-one
+          bind statement, sql
+          bind parameters, parameters
+          wait true
+
+      sift queried
+        case error
+          take problem
+          back
+            make error
+              bind value, map-database-cluster-error(problem)
+        case okay
+          take maybe-row
+          sift maybe-row
+            case none
+              firm absent, like maybe, like lease-record
+                make none
+              back
+                make okay
+                  bind value, absent
+            case some
+              take row
+              firm found
+                make some
+                  bind value, decode-lease-row(row)
+              back
+                make okay
+                  bind value, found
+
+# Initialize the SQL lease table and open a `database-lease-store`
+# backed by any `@tool/database` `database-handle`.
+task open-database-lease-store, mark async
+  take database, like database-handle
+  take table-prefix, like text
+    fall 'tool_cluster'
+  like result
+    like database-lease-store
+    like cluster-error
+
+  sift validate-cluster-table-prefix(table-prefix)
+    case error
+      take problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take clean-prefix
+      firm table-name, '{clean-prefix}_leases'
+      flex empty, like list, like sql-param
+        make list
+      firm ddl
+        'CREATE TABLE IF NOT EXISTS {table-name} (resource_key TEXT PRIMARY KEY, holder_identifier TEXT NOT NULL, fencing_generation INTEGER NOT NULL, acquired_at_seconds INTEGER NOT NULL, expires_at_seconds INTEGER NOT NULL, released INTEGER NOT NULL DEFAULT 0)'
+      firm created
+        database.execute
+          bind statement, ddl
+          bind parameters, empty
+          wait true
+
+      sift created
+        case error
+          take problem
+          back
+            make error
+              bind value, map-database-cluster-error(problem)
+        case okay
+          take outcome
+          read outcome
+          back
+            make okay
+              bind value
+                make database-lease-store
+                  bind database, database
+                  bind table-name, table-name
+
+# Open a `database-lease-store` backed directly by a `sqlite-database`.
+task open-sqlite-lease-store, mark async
+  take database, like sqlite-database
+  take table-prefix, like text
+    fall 'tool_cluster'
+  like result
+    like database-lease-store
+    like cluster-error
+
+  back
+    open-database-lease-store
+      bind database, database.to-handle()
+      bind table-prefix, table-prefix
+      wait true
+
+# Persistent SQL-backed queue store wearing `mask queue-store`.
+form database-queue-store
+  link database, like database-handle
+  link table-name, like text
+
+  wear queue-store
+    task enqueue, mark async
+      take self
+      take queue-name, like text
+      take payload, like text
+      take options, like enqueue-options
+        fall default-enqueue-options()
+      like result
+        like queued-job
+        like cluster-error
+
+      firm clean-queue, trim(queue-name)
+
+      case is-absent(clean-queue)
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'queue-name must not be empty'
+
+      case is-below(options.delay-seconds, 0)
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'delay-seconds must be non-negative'
+
+      case is-maximum(options.maximum-attempts, 0)
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'maximum-attempts must be positive'
+
+      firm identifier, 'job-{to-hex(fill-bytes(8))}'
+      firm available-at, add(options.now-seconds, options.delay-seconds)
+      flex parameters, like list, like sql-param
+        make list
+      parameters.push(sql-text(identifier))
+      parameters.push(sql-text(clean-queue))
+      parameters.push(sql-text(payload))
+      parameters.push(sql-text('ready'))
+      parameters.push(sql-number(options.priority))
+      parameters.push(sql-number(available-at))
+      parameters.push(sql-number(0))
+      parameters.push(sql-number(options.maximum-attempts))
+      parameters.push(sql-text(''))
+      parameters.push(sql-number(0))
+      parameters.push(sql-number(0))
+      parameters.push(sql-text(''))
+      parameters.push(sql-number(options.now-seconds))
+      parameters.push(sql-number(options.now-seconds))
+      firm sql
+        'INSERT INTO {self.table-name} (job_identifier, queue_name, payload, status, priority, available_at_seconds, attempts, maximum_attempts, active_worker, fencing_generation, lease_expires_at_seconds, last_error, created_at_seconds, updated_at_seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      firm inserted
+        self.database.execute
+          bind statement, sql
+          bind parameters, parameters
+          wait true
+
+      sift inserted
+        case error
+          take problem
+          back
+            make error
+              bind value, map-database-cluster-error(problem)
+        case okay
+          take outcome
+          read outcome
+          back
+            make okay
+              bind value
+                make queued-job
+                  bind job-identifier, identifier
+                  bind queue-name, clean-queue
+                  bind payload, payload
+                  bind status, make queued-job-status.queued-ready
+                  bind priority, options.priority
+                  bind available-at-seconds, available-at
+                  bind attempts, 0
+                  bind maximum-attempts, options.maximum-attempts
+                  bind active-worker, ''
+                  bind fencing-generation, 0
+                  bind lease-expires-at-seconds, 0
+                  bind last-error, ''
+                  bind created-at-seconds, options.now-seconds
+                  bind updated-at-seconds, options.now-seconds
+
+    task claim, mark async
+      take self
+      take queue-name, like text
+      take worker-identifier, like text
+      take lease-duration-seconds, like number
+      take now-seconds, like number
+      like result
+        like maybe, like claimed-job
+        like cluster-error
+
+      firm clean-queue, trim(queue-name)
+      firm clean-worker, trim(worker-identifier)
+
+      case or(is-absent(clean-queue), is-absent(clean-worker), is-maximum(lease-duration-seconds, 0))
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'queue-name, worker-identifier, and positive lease-duration-seconds are required'
+
+      flex select-parameters, like list, like sql-param
+        make list
+      select-parameters.push(sql-text(clean-queue))
+      select-parameters.push(sql-number(now-seconds))
+      select-parameters.push(sql-number(now-seconds))
+      firm select-sql
+        'SELECT job_identifier, queue_name, payload, status, priority, available_at_seconds, attempts, maximum_attempts, active_worker, fencing_generation, lease_expires_at_seconds, last_error, created_at_seconds, updated_at_seconds FROM {self.table-name} WHERE queue_name = ? AND ((status = \'ready\' AND available_at_seconds <= ?) OR (status = \'claimed\' AND lease_expires_at_seconds <= ?)) ORDER BY priority DESC, created_at_seconds ASC, job_identifier ASC LIMIT 1'
+      firm queried
+        self.database.query-one
+          bind statement, select-sql
+          bind parameters, select-parameters
+          wait true
+
+      sift queried
+        case error
+          take problem
+          back
+            make error
+              bind value, map-database-cluster-error(problem)
+        case okay
+          take maybe-row
+          sift maybe-row
+            case none
+              firm absent, like maybe, like claimed-job
+                make none
+              back
+                make okay
+                  bind value, absent
+            case some
+              take row
+              firm selected, decode-job-row(row)
+              firm next-generation, add(selected.fencing-generation, 1)
+              firm next-attempts, add(selected.attempts, 1)
+              firm expires-at, add(now-seconds, lease-duration-seconds)
+              flex update-parameters, like list, like sql-param
+                make list
+              update-parameters.push(sql-text('claimed'))
+              update-parameters.push(sql-text(clean-worker))
+              update-parameters.push(sql-number(next-generation))
+              update-parameters.push(sql-number(next-attempts))
+              update-parameters.push(sql-number(expires-at))
+              update-parameters.push(sql-number(now-seconds))
+              update-parameters.push(sql-text(selected.job-identifier))
+              update-parameters.push(sql-number(selected.fencing-generation))
+              firm update-sql
+                'UPDATE {self.table-name} SET status = ?, active_worker = ?, fencing_generation = ?, attempts = ?, lease_expires_at_seconds = ?, updated_at_seconds = ? WHERE job_identifier = ? AND fencing_generation = ?'
+              firm updated
+                self.database.execute
+                  bind statement, update-sql
+                  bind parameters, update-parameters
+                  wait true
+
+              sift updated
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, map-database-cluster-error(problem)
+                case okay
+                  take outcome
+                  case is-equal(outcome.rows-affected, 0)
+                    firm lost-race, like maybe, like claimed-job
+                      make none
+                    back
+                      make okay
+                        bind value, lost-race
+
+                  firm updated-job
+                    make queued-job
+                      bind job-identifier, selected.job-identifier
+                      bind queue-name, selected.queue-name
+                      bind payload, selected.payload
+                      bind status, make queued-job-status.queued-claimed
+                      bind priority, selected.priority
+                      bind available-at-seconds, selected.available-at-seconds
+                      bind attempts, next-attempts
+                      bind maximum-attempts, selected.maximum-attempts
+                      bind active-worker, clean-worker
+                      bind fencing-generation, next-generation
+                      bind lease-expires-at-seconds, expires-at
+                      bind last-error, selected.last-error
+                      bind created-at-seconds, selected.created-at-seconds
+                      bind updated-at-seconds, now-seconds
+                  firm claimed
+                    make claimed-job
+                      bind job, updated-job
+                      bind worker-identifier, clean-worker
+                      bind fencing-generation, next-generation
+                      bind lease-expires-at-seconds, expires-at
+                  firm found
+                    make some
+                      bind value, claimed
+                  back
+                    make okay
+                      bind value, found
+
+    task complete, mark async
+      take self
+      take job-identifier, like text
+      take worker-identifier, like text
+      take fencing-generation, like number
+      take now-seconds, like number
+      like result
+        like queued-job
+        like cluster-error
+
+      firm loaded, self.get(job-identifier, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take maybe-job
+          sift maybe-job
+            case none
+              back
+                make error
+                  bind value
+                    make cluster-error.not-found
+                      bind identifier, job-identifier
+            case some
+              take existing
+              case is-unequal(existing.fencing-generation, fencing-generation)
+                back
+                  make error
+                    bind value
+                      make cluster-error.fenced-out
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'stale-fencing-generation'
+              case is-unequal(existing.active-worker, worker-identifier)
+                back
+                  make error
+                    bind value
+                      make cluster-error.fenced-out
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'worker-mismatch'
+              case is-minimum(now-seconds, existing.lease-expires-at-seconds)
+                back
+                  make error
+                    bind value
+                      make cluster-error.fenced-out
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'lease-expired'
+
+              flex parameters, like list, like sql-param
+                make list
+              parameters.push(sql-text('completed'))
+              parameters.push(sql-text(''))
+              parameters.push(sql-number(now-seconds))
+              parameters.push(sql-text(job-identifier))
+              parameters.push(sql-number(fencing-generation))
+              firm sql
+                'UPDATE {self.table-name} SET status = ?, last_error = ?, updated_at_seconds = ? WHERE job_identifier = ? AND fencing_generation = ?'
+              firm updated
+                self.database.execute
+                  bind statement, sql
+                  bind parameters, parameters
+                  wait true
+
+              sift updated
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, map-database-cluster-error(problem)
+                case okay
+                  take outcome
+                  read outcome
+                  back
+                    make okay
+                      bind value
+                        make queued-job
+                          bind job-identifier, existing.job-identifier
+                          bind queue-name, existing.queue-name
+                          bind payload, existing.payload
+                          bind status, make queued-job-status.queued-completed
+                          bind priority, existing.priority
+                          bind available-at-seconds, existing.available-at-seconds
+                          bind attempts, existing.attempts
+                          bind maximum-attempts, existing.maximum-attempts
+                          bind active-worker, existing.active-worker
+                          bind fencing-generation, existing.fencing-generation
+                          bind lease-expires-at-seconds, existing.lease-expires-at-seconds
+                          bind last-error, ''
+                          bind created-at-seconds, existing.created-at-seconds
+                          bind updated-at-seconds, now-seconds
+
+    task fail, mark async
+      take self
+      take job-identifier, like text
+      take worker-identifier, like text
+      take fencing-generation, like number
+      take error-message, like text
+      take retry-delay-seconds, like number
+      take now-seconds, like number
+      like result
+        like queued-job
+        like cluster-error
+
+      firm loaded, self.get(job-identifier, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take maybe-job
+          sift maybe-job
+            case none
+              back
+                make error
+                  bind value
+                    make cluster-error.not-found
+                      bind identifier, job-identifier
+            case some
+              take existing
+              case is-unequal(existing.fencing-generation, fencing-generation)
+                back
+                  make error
+                    bind value
+                      make cluster-error.fenced-out
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'stale-fencing-generation'
+              case is-unequal(existing.active-worker, worker-identifier)
+                back
+                  make error
+                    bind value
+                      make cluster-error.fenced-out
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'worker-mismatch'
+              case is-minimum(now-seconds, existing.lease-expires-at-seconds)
+                back
+                  make error
+                    bind value
+                      make cluster-error.fenced-out
+                        bind expected-generation, existing.fencing-generation
+                        bind given-generation, fencing-generation
+                        bind reason, 'lease-expired'
+
+              flex next-status, make queued-job-status.queued-ready
+              flex next-available, add(now-seconds, retry-delay-seconds)
+
+              case is-minimum(existing.attempts, existing.maximum-attempts)
+                save next-status, make queued-job-status.queued-dead
+                save next-available, existing.available-at-seconds
+
+              flex parameters, like list, like sql-param
+                make list
+              parameters.push(sql-text(queued-job-status-name(next-status)))
+              parameters.push(sql-number(next-available))
+              parameters.push(sql-text(''))
+              parameters.push(sql-number(0))
+              parameters.push(sql-text(error-message))
+              parameters.push(sql-number(now-seconds))
+              parameters.push(sql-text(job-identifier))
+              parameters.push(sql-number(fencing-generation))
+              firm sql
+                'UPDATE {self.table-name} SET status = ?, available_at_seconds = ?, active_worker = ?, lease_expires_at_seconds = ?, last_error = ?, updated_at_seconds = ? WHERE job_identifier = ? AND fencing_generation = ?'
+              firm updated
+                self.database.execute
+                  bind statement, sql
+                  bind parameters, parameters
+                  wait true
+
+              sift updated
+                case error
+                  take problem
+                  back
+                    make error
+                      bind value, map-database-cluster-error(problem)
+                case okay
+                  take outcome
+                  read outcome
+                  back
+                    make okay
+                      bind value
+                        make queued-job
+                          bind job-identifier, existing.job-identifier
+                          bind queue-name, existing.queue-name
+                          bind payload, existing.payload
+                          bind status, next-status
+                          bind priority, existing.priority
+                          bind available-at-seconds, next-available
+                          bind attempts, existing.attempts
+                          bind maximum-attempts, existing.maximum-attempts
+                          bind active-worker, ''
+                          bind fencing-generation, existing.fencing-generation
+                          bind lease-expires-at-seconds, 0
+                          bind last-error, error-message
+                          bind created-at-seconds, existing.created-at-seconds
+                          bind updated-at-seconds, now-seconds
+
+    task get, mark async
+      take self
+      take job-identifier, like text
+      like result
+        like maybe, like queued-job
+        like cluster-error
+
+      flex parameters, like list, like sql-param
+        make list
+      parameters.push(sql-text(job-identifier))
+      firm sql
+        'SELECT job_identifier, queue_name, payload, status, priority, available_at_seconds, attempts, maximum_attempts, active_worker, fencing_generation, lease_expires_at_seconds, last_error, created_at_seconds, updated_at_seconds FROM {self.table-name} WHERE job_identifier = ?'
+      firm queried
+        self.database.query-one
+          bind statement, sql
+          bind parameters, parameters
+          wait true
+
+      sift queried
+        case error
+          take problem
+          back
+            make error
+              bind value, map-database-cluster-error(problem)
+        case okay
+          take maybe-row
+          sift maybe-row
+            case none
+              firm absent, like maybe, like queued-job
+                make none
+              back
+                make okay
+                  bind value, absent
+            case some
+              take row
+              firm found
+                make some
+                  bind value, decode-job-row(row)
+              back
+                make okay
+                  bind value, found
+
+# Initialize the SQL jobs table and open a `database-queue-store`
+# backed by any `@tool/database` `database-handle`.
+task open-database-queue-store, mark async
+  take database, like database-handle
+  take table-prefix, like text
+    fall 'tool_cluster'
+  like result
+    like database-queue-store
+    like cluster-error
+
+  sift validate-cluster-table-prefix(table-prefix)
+    case error
+      take problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take clean-prefix
+      firm table-name, '{clean-prefix}_jobs'
+      flex empty, like list, like sql-param
+        make list
+      firm ddl
+        'CREATE TABLE IF NOT EXISTS {table-name} (job_identifier TEXT PRIMARY KEY, queue_name TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, available_at_seconds INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, maximum_attempts INTEGER NOT NULL DEFAULT 3, active_worker TEXT NOT NULL DEFAULT \'\', fencing_generation INTEGER NOT NULL DEFAULT 0, lease_expires_at_seconds INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT \'\', created_at_seconds INTEGER NOT NULL DEFAULT 0, updated_at_seconds INTEGER NOT NULL DEFAULT 0)'
+      firm created
+        database.execute
+          bind statement, ddl
+          bind parameters, empty
+          wait true
+
+      sift created
+        case error
+          take problem
+          back
+            make error
+              bind value, map-database-cluster-error(problem)
+        case okay
+          take outcome
+          read outcome
+          back
+            make okay
+              bind value
+                make database-queue-store
+                  bind database, database
+                  bind table-name, table-name
+
+# Open a `database-queue-store` backed directly by a `sqlite-database`.
+task open-sqlite-queue-store, mark async
+  take database, like sqlite-database
+  take table-prefix, like text
+    fall 'tool_cluster'
+  like result
+    like database-queue-store
+    like cluster-error
+
+  back
+    open-database-queue-store
+      bind database, database.to-handle()
+      bind table-prefix, table-prefix
+      wait true

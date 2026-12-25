@@ -1,0 +1,563 @@
+# Paired positive and negative-control contract tests for:
+# - Unified async `mask sql-executor` & `mask database` (`memory-database`,
+#   `sqlite-database`, `with-transaction` commit, rollback, and halt)
+# - Cloudflare Hyperdrive HTTP-bridge Postgres validation & fail-closed
+#   `database-error.unsupported` where raw TCP is unavailable
+# - Shared pure-Fate RESP2 TCP wire framing (`@tool/database/redis/tcp-wire`)
+# - Query-builder-only engine transport capability markers
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+
+load @tool/database/mask
+  find database-error
+  find database-handle
+  find engine-transport-capability
+  find memory-database
+  find open-memory-database
+  find with-transaction
+
+load @tool/database/value
+  find sql-number
+  find sql-param
+  find sql-text
+
+load @tool/database/sqlite/base
+  find open-sqlite-database
+
+load @tool/database/postgres/hyperdrive
+  find build-hyperdrive-request-body
+  find decode-hyperdrive-rows
+  find hyperdrive-configuration
+  find hyperdrive-engine-profile
+  find make-unsupported-postgres-database
+  find open-hyperdrive-http-database
+  find validate-hyperdrive-endpoint
+
+load @tool/database/redis/tcp-wire
+  find build-redis-wire-frames
+  find encode-resp2-wire-envelope
+  find parse-resp2-wire-frame
+
+load @tool/database/mongodb/base
+  find mongodb-engine-profile
+  find mongodb-socket-unsupported-error
+
+load @tool/database/duckdb/base
+  find duckdb-engine-profile
+  find duckdb-socket-unsupported-error
+
+load @tool/database/neo4j/base
+  find neo4j-engine-profile
+  find neo4j-socket-unsupported-error
+
+load @tool/database/clickhouse/base
+  find clickhouse-engine-profile
+  find clickhouse-socket-unsupported-error
+
+load @tool/database/cassandra/base
+  find cassandra-engine-profile
+  find cassandra-socket-unsupported-error
+
+load @tool/database/cockroachdb/base
+  find cockroachdb-engine-profile
+  find cockroachdb-socket-unsupported-error
+
+test 'database mask: async memory-database execute, query, transaction commit, rollback, and closed refusal'
+  firm store, open-memory-database()
+  flex first-parameters, like list, like sql-param
+    make list
+  first-parameters.push(sql-text('alpha'))
+
+  sift
+    store.execute
+      bind statement, 'INSERT INTO items VALUES (?)'
+      bind parameters, first-parameters
+      wait true
+    case okay
+      take summary
+      want, is-equal(summary.rows-affected, 1)
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Positive control: with-transaction commits on okay.
+  firm committed
+    with-transaction
+      bind store, store
+      bind action
+        task insert-item, mark async
+          take executor, like memory-database
+          like result
+            like number
+            like database-error
+
+          flex nested-parameters, like list, like sql-param
+            make list
+          nested-parameters.push(sql-text('beta'))
+          firm wrote
+            executor.execute
+              bind statement, 'INSERT INTO items VALUES (?)'
+              bind parameters, nested-parameters
+              wait true
+
+          sift wrote
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take outcome
+              back
+                make okay
+                  bind value, outcome.rows-affected
+      wait true
+
+  sift committed
+    case okay
+      take written-count
+      want, is-equal(written-count, 1)
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Negative control: with-transaction rolls back writes when callback returns error.
+  firm aborted
+    with-transaction
+      bind store, store
+      bind action
+        task abort-insert, mark async
+          take executor, like memory-database
+          like result
+            like number
+            like database-error
+
+          flex rolled-parameters, like list, like sql-param
+            make list
+          rolled-parameters.push(sql-text('gamma'))
+          executor.execute
+            bind statement, 'INSERT INTO items VALUES (?)'
+            bind parameters, rolled-parameters
+            wait true
+          back
+            make error
+              bind value
+                make database-error.constraint-violation
+                  bind message, 'duplicate key'
+      wait true
+
+  sift aborted
+    case okay
+      take ignored
+      read ignored
+      want, false
+    case error
+      take problem
+      sift problem
+        case constraint-violation
+          take message
+          want, is-equal(message, 'duplicate key')
+        miss
+          want, false
+
+  flex empty-parameters, like list, like sql-param
+    make list
+
+  sift
+    store.query
+      bind statement, 'SELECT * FROM items'
+      bind parameters, empty-parameters
+      wait true
+    case okay
+      take rows
+      want, is-equal(rows.length, 2)
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Negative control: closed database refuses further queries with database-error.closed.
+  sift store.close(wait true)
+    case okay
+      take closed
+      want, is-equal(closed, true)
+    case error
+      take problem
+      read problem
+      want, false
+
+  sift
+    store.query
+      bind statement, 'SELECT * FROM items'
+      bind parameters, empty-parameters
+      wait true
+    case okay
+      take rows
+      read rows
+      want, false
+    case error
+      take problem
+      sift problem
+        case closed
+          want, true
+        miss
+          want, false
+
+test 'database sqlite: unified async sqlite-database CRUD, rollback, and handle erasure'
+  sift open-sqlite-database(':memory:', wait true)
+    case error
+      take problem
+      read problem
+      want, false
+    case okay
+      take database
+      firm handle, database.to-handle()
+      flex empty-parameters, like list, like sql-param
+        make list
+
+      sift
+        handle.execute
+          bind statement, 'CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL)'
+          bind parameters, empty-parameters
+          wait true
+        case okay
+          take created
+          read created
+          want, true
+        case error
+          take problem
+          read problem
+          want, false
+
+      flex insert-parameters, like list, like sql-param
+        make list
+      insert-parameters.push(sql-number(1))
+      insert-parameters.push(sql-text('first-note'))
+
+      sift
+        handle.execute
+          bind statement, 'INSERT INTO notes (id, title) VALUES (?, ?)'
+          bind parameters, insert-parameters
+          wait true
+        case okay
+          take summary
+          want, is-equal(summary.rows-affected, 1)
+        case error
+          take problem
+          read problem
+          want, false
+
+      # Negative control: transaction rollback leaves row table unchanged.
+      sift
+        with-transaction
+          bind store, handle
+          bind action
+            task insert-then-fail, mark async
+              take executor, like database-handle
+              like result
+                like boolean
+                like database-error
+
+              flex second-parameters, like list, like sql-param
+                make list
+              second-parameters.push(sql-number(2))
+              second-parameters.push(sql-text('rolled-back'))
+              executor.execute
+                bind statement, 'INSERT INTO notes (id, title) VALUES (?, ?)'
+                bind parameters, second-parameters
+                wait true
+              back
+                make error
+                  bind value
+                    make database-error.failed
+                      bind message, 'abort-tx'
+          wait true
+        case okay
+          take ignored
+          read ignored
+          want, false
+        case error
+          take problem
+          read problem
+          want, true
+
+      sift
+        handle.query
+          bind statement, 'SELECT id, title FROM notes ORDER BY id ASC'
+          bind parameters, empty-parameters
+          wait true
+        case okay
+          take rows
+          want, is-equal(rows.length, 1)
+        case error
+          take problem
+          read problem
+          want, false
+
+      handle.close(wait true)
+
+test 'database hyperdrive: HTTPS/SSRF validation, JSON bridge encoding, and fail-closed unsupported TCP'
+  # Positive control: public HTTPS bridge validates cleanly.
+  sift validate-hyperdrive-endpoint('https://sql.example.com/v1/query', false)
+    case okay
+      take safe-url
+      want, is-equal(safe-url, 'https://sql.example.com/v1/query')
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Negative controls: plaintext HTTP and loopback SSRF are refused.
+  sift validate-hyperdrive-endpoint('http://sql.example.com/v1/query', false)
+    case okay
+      take ignored
+      read ignored
+      want, false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          take message
+          want, contains(message, 'https://')
+        miss
+          want, false
+
+  sift validate-hyperdrive-endpoint('https://127.0.0.1:8443/query', false)
+    case okay
+      take ignored
+      read ignored
+      want, false
+    case error
+      take problem
+      sift problem
+        case connection-failed
+          take message
+          want, contains(message, 'SSRF')
+        miss
+          want, false
+
+  # Positive control: bridge payload encoding and JSON row decoding.
+  flex bridge-parameters, like list, like sql-param
+    make list
+  bridge-parameters.push(sql-text('alice'))
+  bridge-parameters.push(sql-number(42))
+  firm body-json, build-hyperdrive-request-body('SELECT $1, $2', bridge-parameters)
+  want, contains(body-json, 'SELECT $1, $2')
+  want, contains(body-json, 'alice')
+
+  sift decode-hyperdrive-rows('\{"rows":[\{"name":"alice","count":42\}]\}')
+    case okay
+      take rows
+      want, is-equal(rows.length, 1)
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Negative control: raw-TCP-unavailable handle returns database-error.unsupported.
+  firm unsupported-db, make-unsupported-postgres-database('cloudflare-worker')
+  flex empty-parameters, like list, like sql-param
+    make list
+
+  sift
+    unsupported-db.query
+      bind statement, 'SELECT 1'
+      bind parameters, empty-parameters
+      wait true
+    case okay
+      take rows
+      read rows
+      want, false
+    case error
+      take problem
+      sift problem
+        case unsupported
+          take reason
+          want, contains(reason, 'cloudflare-worker')
+        miss
+          want, false
+
+  # Negative control: stateless HTTP bridge rejects interactive begin().
+  firm bridge-configuration
+    make hyperdrive-configuration
+      bind endpoint-url, 'https://sql.example.com/v1/query'
+  sift open-hyperdrive-http-database(bridge-configuration)
+    case error
+      take problem
+      read problem
+      want, false
+    case okay
+      take bridge-db
+      sift bridge-db.begin(wait true)
+        case okay
+          take started
+          read started
+          want, false
+        case error
+          take problem
+          sift problem
+            case unsupported
+              take reason
+              want, contains(reason, 'interactive transactions')
+            miss
+              want, false
+
+  firm profile, hyperdrive-engine-profile()
+  want, is-equal(profile.engine-name, 'postgres-hyperdrive')
+
+test 'database redis tcp-wire: RESP2 frame building, parsing, and protocol-error negative controls'
+  firm frames
+    build-redis-wire-frames
+      bind wire-payload, '*1\r\n$4\r\nPING\r\n'
+      bind database-index, 2
+      bind auth-wire, '*2\r\n$4\r\nAUTH\r\n$6\r\nsecret\r\n'
+      bind select-wire, ''
+  want, is-equal(frames.length, 3)
+  want, contains(frames.get(1), 'SELECT')
+
+  # Positive controls: simple string, bulk string, null, array.
+  sift
+    parse-resp2-wire-frame
+      bind buffer, '+PONG\r\n'
+      bind offset, 0
+      bind depth, 0
+    case parsed-frame
+      take frame
+      take next-offset
+      want, is-equal(next-offset, 7)
+      want, contains(encode-resp2-wire-envelope(frame), 'PONG')
+    miss
+      want, false
+
+  sift
+    parse-resp2-wire-frame
+      bind buffer, '$5\r\nhello\r\n'
+      bind offset, 0
+      bind depth, 0
+    case parsed-frame
+      take frame
+      take next-offset
+      want, is-equal(next-offset, 11)
+      want, contains(encode-resp2-wire-envelope(frame), 'hello')
+    miss
+      want, false
+
+  sift
+    parse-resp2-wire-frame
+      bind buffer, '*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n'
+      bind offset, 0
+      bind depth, 0
+    case parsed-frame
+      take frame
+      take next-offset
+      read next-offset
+      want, contains(encode-resp2-wire-envelope(frame), 'foo')
+    miss
+      want, false
+
+  # Negative controls: truncated bulk -> incomplete; malformed prefix/length -> protocol error.
+  sift
+    parse-resp2-wire-frame
+      bind buffer, '$5\r\nhel'
+      bind offset, 0
+      bind depth, 0
+    case parsed-incomplete
+      want, true
+    miss
+      want, false
+
+  sift
+    parse-resp2-wire-frame
+      bind buffer, '$-2\r\n'
+      bind offset, 0
+      bind depth, 0
+    case parsed-protocol-error
+      take message
+      want, contains(message, 'negative')
+    miss
+      want, false
+
+  sift
+    parse-resp2-wire-frame
+      bind buffer, '!bad\r\n'
+      bind offset, 0
+      bind depth, 0
+    case parsed-protocol-error
+      take message
+      want, contains(message, 'prefix')
+    miss
+      want, false
+
+test 'database engines: query-builder-only engines explicitly advertise capability and fail closed'
+  want, is-equal(mongodb-engine-profile().engine-name, 'mongodb')
+  want, is-equal(duckdb-engine-profile().engine-name, 'duckdb')
+  want, is-equal(neo4j-engine-profile().engine-name, 'neo4j')
+  want, is-equal(clickhouse-engine-profile().engine-name, 'clickhouse')
+  want, is-equal(cassandra-engine-profile().engine-name, 'cassandra')
+  want, is-equal(cockroachdb-engine-profile().engine-name, 'cockroachdb')
+
+  sift mongodb-socket-unsupported-error()
+    case unsupported
+      take reason
+      want, contains(reason, 'mongodb')
+    miss
+      want, false
+
+  sift duckdb-socket-unsupported-error()
+    case unsupported
+      take reason
+      want, contains(reason, 'duckdb')
+    miss
+      want, false
+
+  sift neo4j-socket-unsupported-error()
+    case unsupported
+      take reason
+      want, contains(reason, 'neo4j')
+    miss
+      want, false
+
+  sift clickhouse-socket-unsupported-error()
+    case unsupported
+      take reason
+      want, contains(reason, 'clickhouse')
+    miss
+      want, false
+
+  sift cassandra-socket-unsupported-error()
+    case unsupported
+      take reason
+      want, contains(reason, 'cassandra')
+    miss
+      want, false
+
+  sift cockroachdb-socket-unsupported-error()
+    case unsupported
+      take reason
+      want, contains(reason, 'cockroachdb')
+    miss
+      want, false
+
+  sift cockroachdb-engine-profile().capability
+    case transport-postgresql-wire-compatible
+      want, true
+    miss
+      want, false
+
+  sift duckdb-engine-profile().capability
+    case transport-query-builder-only
+      want, true
+    miss
+      want, false

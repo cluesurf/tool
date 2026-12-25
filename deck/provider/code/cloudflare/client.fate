@@ -22,6 +22,7 @@ load @fate/base/json
   find is-null
   find is-object
   find is-text
+  find json-kind
   find make-array
   find make-object
   find parse, name json-parse
@@ -84,68 +85,17 @@ form cloudflare-r2-bucket
   link location, like text
   link creation-date, like text
 
-# Safe text extraction from a JSON object field.
-task read-json-text, mark private
-  take source, like dynamic
-  take field-name, like text
-  like text
-
-  case not(is-object(source))
-    back ''
-
-  firm value, get-field(source, field-name)
-
-  case is-text(value)
-    back as-text(value)
-
-  back ''
-
-# Safe integer extraction from a JSON object field.
-task read-json-number, mark private
-  take source, like dynamic
-  take field-name, like text
-  like number
-
-  case not(is-object(source))
-    back 0
-
-  firm value, get-field(source, field-name)
-
-  case
-    or
-      is-null(value)
-      is-text(value)
-      is-array(value)
-      is-object(value)
-      is-boolean(value)
-
-    back 0
-
-  back to-number(as-number(value))
-
-# Safe boolean extraction from a JSON object field.
-task read-json-boolean, mark private
-  take source, like dynamic
-  take field-name, like text
-  take fallback, like boolean
-  like boolean
-
-  case not(is-object(source))
-    back fallback
-
-  firm value, get-field(source, field-name)
-
-  case is-boolean(value)
-    back as-boolean(value)
-
-  back fallback
-
 # Extract the first Cloudflare API error message when `success`
-# is false in a v4 response envelope.
+# is false in a v4 JSON response envelope text.
 task extract-cloudflare-error, mark private
-  take envelope, like dynamic
+  take raw-body, like text
   take fallback, like text
   like text
+
+  firm envelope, json-parse(raw-body)
+
+  case not(is-object(envelope))
+    back fallback
 
   firm errors, get-field(envelope, 'errors')
 
@@ -155,10 +105,15 @@ task extract-cloudflare-error, mark private
       is-above(array-size(errors), 0)
 
     firm first, array-item(errors, 0)
-    firm message, read-json-text(first, 'message')
 
-    case is-unequal(trim(message), '')
-      back message
+    case is-object(first)
+      firm message-raw, get-field(first, 'message')
+
+      case is-text(message-raw)
+        firm message, as-text(message-raw)
+
+        case is-unequal(trim(message), '')
+          back message
 
   back fallback
 
@@ -238,7 +193,11 @@ task query-d1-database, mark async
                 bind message, 'cloudflare d1 response is not a JSON object'
                 bind retryable, false
 
-      firm outer-success, read-json-boolean(parsed, 'success', false)
+      flex outer-success, false
+      firm outer-success-raw, get-field(parsed, 'success')
+
+      case is-boolean(outer-success-raw)
+        save outer-success, as-boolean(outer-success-raw)
 
       case not(outer-success)
         back
@@ -248,8 +207,9 @@ task query-d1-database, mark async
                 bind kind, make error-kind.bad-request
                 bind status-code, reply.status
                 bind message
-                  extract-cloudflare-error parsed
-                    'cloudflare d1 query returned success=false'
+                  extract-cloudflare-error
+                    bind raw-body, reply.body
+                    bind fallback, 'cloudflare d1 query returned success=false'
                 bind retryable, false
 
       flex rows-json, '[]'
@@ -266,7 +226,11 @@ task query-d1-database, mark async
         firm first-entry, array-item(result-field, 0)
 
         case is-object(first-entry)
-          save inner-success, read-json-boolean(first-entry, 'success', true)
+          firm inner-raw, get-field(first-entry, 'success')
+
+          case is-boolean(inner-raw)
+            save inner-success, as-boolean(inner-raw)
+
           firm rows-field, get-field(first-entry, 'results')
 
           case is-array(rows-field)
@@ -275,8 +239,15 @@ task query-d1-database, mark async
           firm meta-field, get-field(first-entry, 'meta')
 
           case is-object(meta-field)
-            save changes, read-json-number(meta-field, 'changes')
-            save duration-milliseconds, read-json-number(meta-field, 'duration')
+            firm changes-raw, get-field(meta-field, 'changes')
+
+            case is-equal(json-kind(changes-raw), 'number')
+              save changes, to-number(as-number(changes-raw))
+
+            firm duration-raw, get-field(meta-field, 'duration')
+
+            case is-equal(json-kind(duration-raw), 'number')
+              save duration-milliseconds, to-number(as-number(duration-raw))
 
       back
         make okay
@@ -419,7 +390,11 @@ task list-r2-buckets, mark async
                   'cloudflare r2 bucket list response is not a JSON object'
                 bind retryable, false
 
-      firm outer-success, read-json-boolean(parsed, 'success', false)
+      flex outer-success, false
+      firm outer-success-raw, get-field(parsed, 'success')
+
+      case is-boolean(outer-success-raw)
+        save outer-success, as-boolean(outer-success-raw)
 
       case not(outer-success)
         back
@@ -429,8 +404,9 @@ task list-r2-buckets, mark async
                 bind kind, make error-kind.bad-request
                 bind status-code, reply.status
                 bind message
-                  extract-cloudflare-error parsed
-                    'cloudflare r2 list returned success=false'
+                  extract-cloudflare-error
+                    bind raw-body, reply.body
+                    bind fallback, 'cloudflare r2 list returned success=false'
                 bind retryable, false
 
       flex buckets, like list, like cloudflare-r2-bucket
@@ -449,11 +425,29 @@ task list-r2-buckets, mark async
           firm item, array-item(bucket-array, index)
 
           case is-object(item)
+            flex bucket-name, ''
+            firm name-raw, get-field(item, 'name')
+
+            case is-text(name-raw)
+              save bucket-name, as-text(name-raw)
+
+            flex bucket-location, ''
+            firm location-raw, get-field(item, 'location')
+
+            case is-text(location-raw)
+              save bucket-location, as-text(location-raw)
+
+            flex creation-date, ''
+            firm date-raw, get-field(item, 'creation_date')
+
+            case is-text(date-raw)
+              save creation-date, as-text(date-raw)
+
             buckets.push
               make cloudflare-r2-bucket
-                bind name, read-json-text(item, 'name')
-                bind location, read-json-text(item, 'location')
-                bind creation-date, read-json-text(item, 'creation_date')
+                bind name, bucket-name
+                bind location, bucket-location
+                bind creation-date, creation-date
 
           save index, add(index, 1)
 

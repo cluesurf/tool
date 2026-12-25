@@ -20,6 +20,7 @@ load @fate/base/json
   find is-null
   find is-object
   find is-text
+  find json-kind
   find make-array
   find make-object
   find parse, name json-parse
@@ -75,96 +76,94 @@ form digitalocean-domain
   link name, like text
   link time-to-live, like number
 
-# Safe text extraction from a JSON object field.
-task read-field-text, mark private
-  take source, like dynamic
-  take field-name, like text
-  like text
-
-  case not(is-object(source))
-    back ''
-
-  firm value, get-field(source, field-name)
-
-  case is-text(value)
-    back as-text(value)
-
-  back ''
-
-# Safe integer extraction from a JSON object field.
-task read-field-number, mark private
-  take source, like dynamic
-  take field-name, like text
-  like number
-
-  case not(is-object(source))
-    back 0
-
-  firm value, get-field(source, field-name)
-
-  case
-    or
-      is-null(value)
-      is-text(value)
-      is-array(value)
-      is-object(value)
-      is-boolean(value)
-
-    back 0
-
-  back to-number(as-number(value))
-
-# Decode a single DigitalOcean v2 droplet JSON object.
-task decode-droplet, mark private
-  take node, like dynamic
+# Decode a single DigitalOcean v2 droplet JSON object text.
+task decode-droplet-json, mark private
+  take raw-json, like text
   like digitalocean-droplet
 
-  firm identifier, read-field-number(node, 'id')
-  firm name, read-field-text(node, 'name')
-  firm status, read-field-text(node, 'status')
+  firm node, json-parse(raw-json)
+  flex identifier, 0
+  flex name, ''
+  flex status, ''
   flex region-slug, ''
-  firm region-node, get-field(node, 'region')
-
-  fork
-    case is-object(region-node)
-      save region-slug, read-field-text(region-node, 'slug')
-    miss
-      case is-text(region-node)
-        save region-slug, as-text(region-node)
-
-  flex size-slug, read-field-text(node, 'size_slug')
-
-  case is-absent(size-slug)
-    firm size-node, get-field(node, 'size')
-
-    case is-object(size-node)
-      save size-slug, read-field-text(size-node, 'slug')
-
+  flex size-slug, ''
   flex public-ipv4, ''
-  firm networks-node, get-field(node, 'networks')
 
-  case is-object(networks-node)
-    firm v4-array, get-field(networks-node, 'v4')
+  case is-object(node)
+    firm id-raw, get-field(node, 'id')
 
-    case is-array(v4-array)
-      firm count, array-size(v4-array)
-      flex index, 0
+    case is-equal(json-kind(id-raw), 'number')
+      save identifier, to-number(as-number(id-raw))
 
-      walk case, is-below(index, count)
-        firm entry, array-item(v4-array, index)
+    firm name-raw, get-field(node, 'name')
 
-        case is-object(entry)
-          firm net-type, read-field-text(entry, 'type')
-          firm ip-address, read-field-text(entry, 'ip_address')
+    case is-text(name-raw)
+      save name, as-text(name-raw)
 
-          case
-            and
-              is-equal(net-type, 'public')
-              is-absent(public-ipv4)
+    firm status-raw, get-field(node, 'status')
 
-            save public-ipv4, ip-address
+    case is-text(status-raw)
+      save status, as-text(status-raw)
 
-        save index, add(index, 1)
+    firm region-node, get-field(node, 'region')
+
+    fork
+      case is-object(region-node)
+        firm region-slug-raw, get-field(region-node, 'slug')
+
+        case is-text(region-slug-raw)
+          save region-slug, as-text(region-slug-raw)
+      miss
+        case is-text(region-node)
+          save region-slug, as-text(region-node)
+
+    firm size-slug-raw, get-field(node, 'size_slug')
+
+    case is-text(size-slug-raw)
+      save size-slug, as-text(size-slug-raw)
+
+    case is-absent(size-slug)
+      firm size-node, get-field(node, 'size')
+
+      case is-object(size-node)
+        firm nested-size-raw, get-field(size-node, 'slug')
+
+        case is-text(nested-size-raw)
+          save size-slug, as-text(nested-size-raw)
+
+    firm networks-node, get-field(node, 'networks')
+
+    case is-object(networks-node)
+      firm v4-array, get-field(networks-node, 'v4')
+
+      case is-array(v4-array)
+        firm count, array-size(v4-array)
+        flex index, 0
+
+        walk case, is-below(index, count)
+          firm entry, array-item(v4-array, index)
+
+          case is-object(entry)
+            flex net-type, ''
+            firm type-raw, get-field(entry, 'type')
+
+            case is-text(type-raw)
+              save net-type, as-text(type-raw)
+
+            flex ip-address, ''
+            firm ip-raw, get-field(entry, 'ip_address')
+
+            case is-text(ip-raw)
+              save ip-address, as-text(ip-raw)
+
+            case
+              and
+                is-equal(net-type, 'public')
+                is-absent(public-ipv4)
+
+              save public-ipv4, ip-address
+
+          save index, add(index, 1)
 
   back
     make digitalocean-droplet
@@ -236,7 +235,9 @@ task list-droplets, mark async
           firm item, array-item(droplet-array, index)
 
           case is-object(item)
-            droplets.push(decode-droplet(item))
+            firm droplet-json, json-format(item)
+
+            droplets.push(decode-droplet-json(droplet-json))
 
           save index, add(index, 1)
 
@@ -310,7 +311,11 @@ task create-droplet, mark async
                   'digitalocean create droplet response missing droplet object'
                 bind retryable, false
 
-      back make okay, bind value, decode-droplet(droplet-node)
+      firm droplet-json, json-format(droplet-node)
+
+      back
+        make okay
+          bind value, decode-droplet-json(droplet-json)
 
 # Destroy a Droplet by numeric identifier
 # (`DELETE /v2/droplets/{id}`).
@@ -387,10 +392,22 @@ task list-domains, mark async
           firm item, array-item(domain-array, index)
 
           case is-object(item)
+            flex domain-name, ''
+            firm domain-name-raw, get-field(item, 'name')
+
+            case is-text(domain-name-raw)
+              save domain-name, as-text(domain-name-raw)
+
+            flex domain-ttl, 0
+            firm ttl-raw, get-field(item, 'ttl')
+
+            case is-equal(json-kind(ttl-raw), 'number')
+              save domain-ttl, to-number(as-number(ttl-raw))
+
             domains.push
               make digitalocean-domain
-                bind name, read-field-text(item, 'name')
-                bind time-to-live, read-field-number(item, 'ttl')
+                bind name, domain-name
+                bind time-to-live, domain-ttl
 
           save index, add(index, 1)
 

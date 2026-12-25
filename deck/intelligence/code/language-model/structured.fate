@@ -7,26 +7,22 @@ mark stable
 
 load @fate/base/float
   find round-down
+  find to-decimal
 
 load @fate/base/hash
   find hash
   find keys
 
 load @fate/base/json
-  find array-item
-  find array-size
-  find as-number
-  find as-text
   find format, name json-format
-  find get-field
-  find is-array
-  find is-boolean
-  find is-null
-  find is-object
-  find is-text
-  find json-kind
-  find object-keys
   find parse, name json-parse
+
+load @fate/data/base
+  find data
+
+load @fate/data/json
+  find from-dynamic
+  find to-dynamic
 
 load @fate/base/list
   find get
@@ -437,10 +433,48 @@ task check-length-bounds, mark private
 
   back updated
 
-# Validate a parsed dynamic JSON `value` against a recursive
+# Return the JSON kind label for a typed `data` node.
+task structured-data-kind, mark private
+  take value, like data
+  like text
+
+  sift value
+    case blank
+      back 'null'
+    case flag
+      back 'boolean'
+    case number
+      back 'number'
+    case decimal
+      back 'number'
+    case text
+      back 'string'
+    case array
+      back 'array'
+    case hash
+      back 'object'
+    case graft
+      back 'null'
+
+# Extract a float from a numeric `data` node (either integer or decimal).
+task structured-data-float, mark private
+  take value, like data
+  like float
+
+  sift value
+    case number
+      take whole
+      back to-decimal(whole)
+    case decimal
+      take decimal-value
+      back decimal-value
+    miss
+      back 0.0
+
+# Validate a parsed typed JSON `data` value against a recursive
 # `json-schema` at `path`, returning all collected errors.
 task validate-json-value, mark roam
-  take value, like dynamic
+  take value, like data
   take schema, like json-schema
   take path, like text
     fall '$'
@@ -452,7 +486,7 @@ task validate-json-value, mark roam
   sift schema.kind
     case any
       case is-above(schema.enum-values.length, 0)
-        firm formatted, json-format(value)
+        firm formatted, json-format(to-dynamic(value, true))
 
         case not(list-contains-text(schema.enum-values, formatted))
           errors.push('{path}: value {formatted} is not in enum-values')
@@ -460,34 +494,39 @@ task validate-json-value, mark roam
       back errors
 
     case null
-      case not(is-null(value))
-        firm actual-kind, json-kind(value)
+      case not(value.is-blank())
+        firm actual-kind, structured-data-kind(value)
 
         errors.push('{path}: expected null, got {actual-kind}')
 
       back errors
 
     case boolean
-      case not(is-boolean(value))
-        firm actual-kind, json-kind(value)
+      case value.as-boolean().is-none()
+        firm actual-kind, structured-data-kind(value)
 
         errors.push('{path}: expected boolean, got {actual-kind}')
 
       back errors
 
     case number
-      firm actual-kind, json-kind(value)
+      firm actual-kind, structured-data-kind(value)
 
       case is-unequal(actual-kind, 'number')
         errors.push('{path}: expected number, got {actual-kind}')
         back errors
 
-      firm numeric-value, as-number(value)
+      firm numeric-value, structured-data-float(value)
 
-      save errors, check-numeric-bounds(numeric-value, schema, path, errors)
+      save errors
+        check-numeric-bounds
+          bind number-value, numeric-value
+          bind schema, schema
+          bind path, path
+          bind errors, errors
 
       case is-above(schema.enum-values.length, 0)
-        firm formatted, json-format(value)
+        firm formatted, json-format(to-dynamic(value, true))
 
         case not(list-contains-text(schema.enum-values, formatted))
           errors.push('{path}: number {formatted} is not in enum-values')
@@ -495,21 +534,26 @@ task validate-json-value, mark roam
       back errors
 
     case integer
-      firm actual-kind, json-kind(value)
+      firm actual-kind, structured-data-kind(value)
 
       case is-unequal(actual-kind, 'number')
         errors.push('{path}: expected integer, got {actual-kind}')
         back errors
 
-      firm numeric-value, as-number(value)
+      firm numeric-value, structured-data-float(value)
 
       case is-unequal(numeric-value, round-down(numeric-value))
         errors.push('{path}: expected integer, got non-integer {numeric-value}')
 
-      save errors, check-numeric-bounds(numeric-value, schema, path, errors)
+      save errors
+        check-numeric-bounds
+          bind number-value, numeric-value
+          bind schema, schema
+          bind path, path
+          bind errors, errors
 
       case is-above(schema.enum-values.length, 0)
-        firm formatted, json-format(value)
+        firm formatted, json-format(to-dynamic(value, true))
 
         case not(list-contains-text(schema.enum-values, formatted))
           errors.push('{path}: integer {formatted} is not in enum-values')
@@ -517,103 +561,127 @@ task validate-json-value, mark roam
       back errors
 
     case string
-      case not(is-text(value))
-        firm actual-kind, json-kind(value)
+      sift value.as-text()
+        case none
+          firm actual-kind, structured-data-kind(value)
 
-        errors.push('{path}: expected string, got {actual-kind}')
-        back errors
+          errors.push('{path}: expected string, got {actual-kind}')
+          back errors
+        case some
+          take text-value
+          firm text-length, rune-count(text-value)
 
-      firm text-value, as-text(value)
-      firm text-length, rune-count(text-value)
+          save errors
+            check-length-bounds
+              bind actual-length, text-length
+              bind schema, schema
+              bind path, path
+              bind label, 'length'
+              bind errors, errors
 
-      save errors, check-length-bounds(text-length, schema, path, 'length', errors)
+          case is-above(schema.enum-values.length, 0)
+            case not(list-contains-text(schema.enum-values, text-value))
+              errors.push('{path}: string "{text-value}" is not in enum-values')
 
-      case is-above(schema.enum-values.length, 0)
-        case not(list-contains-text(schema.enum-values, text-value))
-          errors.push('{path}: string "{text-value}" is not in enum-values')
-
-      back errors
+          back errors
 
     case array
-      case not(is-array(value))
-        firm actual-kind, json-kind(value)
-
-        errors.push('{path}: expected array, got {actual-kind}')
-        back errors
-
-      firm item-count, array-size(value)
-
-      save errors, check-length-bounds(item-count, schema, path, 'array length', errors)
-
-      sift schema.items
-        case some
-          take value, name item-schema
-          flex item-index, 0
-
-          walk case, is-below(item-index, item-count)
-            firm element, array-item(value, item-index)
-            firm element-path, '{path}[{item-index}]'
-            firm element-errors
-              validate-json-value(element, item-schema, element-path)
-
-            save errors, append-errors(errors, element-errors)
-
-            save item-index, add(item-index, 1)
+      sift value.items()
         case none
-          void
+          firm actual-kind, structured-data-kind(value)
 
-      back errors
+          errors.push('{path}: expected array, got {actual-kind}')
+          back errors
+        case some
+          take elements
+          firm item-count, elements.length
+
+          save errors
+            check-length-bounds
+              bind actual-length, item-count
+              bind schema, schema
+              bind path, path
+              bind label, 'array length'
+              bind errors, errors
+
+          sift schema.items
+            case some
+              take value, name item-schema
+              flex item-index, 0
+
+              walk case, is-below(item-index, item-count)
+                firm element, elements.get(item-index)
+                firm element-path, '{path}[{item-index}]'
+                firm element-errors
+                  validate-json-value
+                    bind value, element
+                    bind schema, item-schema
+                    bind path, element-path
+
+                save errors, append-errors(errors, element-errors)
+                save item-index, add(item-index, 1)
+            case none
+              void
+
+          back errors
 
     case object
-      case not(is-object(value))
-        firm actual-kind, json-kind(value)
+      sift value.entries()
+        case none
+          firm actual-kind, structured-data-kind(value)
 
-        errors.push('{path}: expected object, got {actual-kind}')
-        back errors
+          errors.push('{path}: expected object, got {actual-kind}')
+          back errors
+        case some
+          take pairs
+          flex present-set
+            like hash
+              like text
+              like boolean
+            make hash
 
-      firm present-keys, object-keys(value)
-      flex present-set
-        like hash
-          like text
-          like boolean
-        make hash
-      flex present-index, 0
-      firm present-total, present-keys.length
+          walk pairs
+            take entry
+            present-set.set(entry.name, true)
 
-      walk case, is-below(present-index, present-total)
-        present-set.set(get(present-keys, present-index), true)
-        save present-index, add(present-index, 1)
+          flex required-index, 0
+          firm required-total, schema.required-fields.length
 
-      flex required-index, 0
-      firm required-total, schema.required-fields.length
+          walk case, is-below(required-index, required-total)
+            firm required-name, get(schema.required-fields, required-index)
 
-      walk case, is-below(required-index, required-total)
-        firm required-name, get(schema.required-fields, required-index)
+            case not(present-set.has(required-name))
+              errors.push('{path}: missing required field "{required-name}"')
 
-        case not(present-set.has(required-name))
-          errors.push('{path}: missing required field "{required-name}"')
+            save required-index, add(required-index, 1)
 
-        save required-index, add(required-index, 1)
+          firm schema-property-keys, keys(schema.properties)
+          flex property-index, 0
+          firm property-total, schema-property-keys.length
 
-      firm schema-property-keys, keys(schema.properties)
-      flex property-index, 0
-      firm property-total, schema-property-keys.length
+          walk case, is-below(property-index, property-total)
+            firm property-name, get(schema-property-keys, property-index)
 
-      walk case, is-below(property-index, property-total)
-        firm property-name, get(schema-property-keys, property-index)
+            case present-set.has(property-name)
+              firm property-schema, schema.properties.get(property-name)
 
-        case present-set.has(property-name)
-          firm property-schema, schema.properties.get(property-name)
-          firm property-value, get-field(value, property-name)
-          firm property-path, '{path}.{property-name}'
-          firm property-errors
-            validate-json-value(property-value, property-schema, property-path)
+              sift value.get(property-name)
+                case some
+                  take property-value
+                  firm property-path, '{path}.{property-name}'
+                  firm property-errors
+                    validate-json-value
+                      bind value, property-value
+                      bind schema, property-schema
+                      bind path, property-path
 
-          save errors, append-errors(errors, property-errors)
+                  save errors, append-errors(errors, property-errors)
+                case none
+                  void
 
-        save property-index, add(property-index, 1)
+            save property-index, add(property-index, 1)
 
-      back errors
+          back errors
 
 # Extract JSON from `raw-text`, parse it safely, and validate
 # it against `schema`.
@@ -626,8 +694,12 @@ task validate-json-text, mark roam
 
   fork
     mark unsafe
-    firm parsed, json-parse(extracted)
-    firm errors, validate-json-value(parsed, schema, '$')
+    firm parsed, from-dynamic(json-parse(extracted), true)
+    firm errors
+      validate-json-value
+        bind value, parsed
+        bind schema, schema
+        bind path, '$'
 
     back
       make schema-validation-report

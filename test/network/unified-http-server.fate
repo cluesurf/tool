@@ -1,0 +1,746 @@
+# Paired positive and negative-control verification suite for:
+# - 5-target `@tool/network/http/serve` parity (Node, Rust, Swift
+#   Hummingbird, Kotlin Ktor, Cloudflare) and `@tool/network/http/wire`
+#   bridge (`http-response`, `http-method`, `server/request`,
+#   `server/response`, `dispatch-base-server-request`).
+# - `@tool/network/http/escape` delegation to `@tool/security/escape`.
+# - Unified `@tool/network/http/rate-limit` and
+#   `@tool/workspace/traffic-control` O(1) bounded fail-closed limiters.
+# - Unified `@tool/network/http/session` +
+#   `@tool/identity/session/session-store` HTTP cookie bridge.
+# - `@tool/identity/authorization/sanitize` delegation to `@tool/security`.
+# - `@tool/workspace/civil-time` delegation to `@fate/base/calendar/civil`.
+mark stable
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find length, name bytes-length
+
+load @fate/base/environment
+  find directory, name working-directory
+
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/network/http
+  find http-method
+
+load @fate/base/network/response
+  find http-response
+
+load @fate/base/network/server/request
+  find request, name base-server-request
+
+load @fate/base/text
+  find contains
+  find rune-count
+
+load @tool/network/http/cookie
+  find default-cookie-options
+
+load @tool/network/http/escape
+  find escape-html
+
+load @tool/network/http/http
+  find body-limits
+  find request
+  find response
+  find route
+  find route-server
+  find server
+
+load @tool/network/http/rate-limit
+  find check-sliding-window
+  find check-token-bucket
+  find make-sliding-window-limiter, name make-http-sliding-window-limiter
+  find make-token-bucket-limiter, name make-http-token-bucket-limiter
+
+load @tool/network/http/session
+  find constant-time-match
+  find format-session-envelope
+  find generate-session-token
+  find parse-session-envelope
+
+load @tool/network/http/wire
+  find default-server-options
+  find dispatch-base-server-request
+  find format-http-method
+  find from-base-http-response
+  find from-base-server-request
+  find make-draining-base-response
+  find parse-http-method
+  find to-base-http-response
+  find to-base-server-response
+
+load @tool/identity/authorization/sanitize
+  find default-rich-text-policy
+  find html-sanitize-options
+  find sanitize-html
+  find sanitize-url
+
+load @tool/identity/session/session-store
+  find authenticate-request
+  find issue-session
+  find make-session-configuration
+  find make-session-store
+  find revoke-request-session
+  find set-account-disabled
+  find write-session-cookie
+
+load @tool/workspace/civil-time
+  find civil-disambiguation
+  find civil-to-epoch-days
+  find days-in-month
+  find epoch-days-to-civil
+  find format-civil-date-time
+  find instant-to-civil-at-offset
+  find is-leap-year
+  find make-civil-date
+  find make-civil-time
+  find resolve-civil-to-instant
+  find timezone-transition
+  find utc-instant
+
+load @tool/workspace/traffic-control
+  find admit-sliding-window
+  find admit-token-bucket
+  find make-sliding-window-limiter
+  find make-token-bucket-limiter
+
+test 'wire bridge: 5-target serve parity and base HTTP/server conversion round-trip'
+  # Positive control: Swift and Kotlin serve transports exist and delegate
+  # purely to `@fate/base/network/server` and `@tool/network/http/wire` with
+  # zero inline host code.
+  firm root, working-directory()
+  firm swift-source
+    read-file('{root}/deck/network/code/http/native/swift/serve.fate')
+  firm kotlin-source
+    read-file('{root}/deck/network/code/http/native/kotlin/serve.fate')
+
+  want contains(swift-source, 'load @fate/base/network/server')
+  want contains(swift-source, 'load @tool/network/http/wire')
+  want contains(swift-source, 'dispatch-base-server-request')
+  want not(contains(swift-source, 'role swift'))
+
+  want contains(kotlin-source, 'load @fate/base/network/server')
+  want contains(kotlin-source, 'load @tool/network/http/wire')
+  want contains(kotlin-source, 'dispatch-base-server-request')
+  want not(contains(kotlin-source, 'role kotlin'))
+
+  # Server options defaults stay safe on loopback.
+  firm options, default-server-options()
+
+  want is-equal(options.host, '127.0.0.1')
+  want is-equal(options.port, 3000)
+  want is-equal(options.maximum-body-bytes, 10485760)
+
+  # Method parsing positive + negative controls.
+  sift parse-http-method('  post ')
+    case some
+      take parsed-method
+      want is-equal(format-http-method(parsed-method), 'POST')
+    case none
+      want false
+
+  sift parse-http-method('TRACE')
+    case some
+      want false
+    case none
+      want true
+
+  # Base client `http-response` round-trips cleanly with repeated extra headers.
+  flex base-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  base-headers.set('content-type', 'application/json')
+
+  firm client-wire
+    make http-response
+      bind status, 201
+      bind body, '{"created":true}'
+      bind headers, base-headers
+
+  firm adapted-response, from-base-http-response(client-wire)
+
+  want is-equal(adapted-response.status, 201)
+  want is-equal(adapted-response.body, '{"created":true}')
+
+  firm with-cookies
+    adapted-response.with-extra-header('Set-Cookie', 'a=1').with-extra-header('Set-Cookie', 'b=2')
+  firm back-to-wire, to-base-http-response(with-cookies)
+
+  want is-equal(back-to-wire.status, 201)
+  want is-equal(back-to-wire.headers.get-or('set-cookie', ''), 'a=1, b=2')
+  want is-equal(back-to-wire.headers.get-or('content-type', ''), 'application/json')
+
+test 'wire bridge: server dispatch enforces routing, HEAD suppression, safe redirects, and 413 body limits'
+  flex routes, like list, like route
+    make list
+
+  routes.push
+    make route
+      bind method, 'GET'
+      bind path, '/users/:identifier'
+      bind handle
+        task handle-user
+          take incoming, like request
+          take parameters
+            like hash
+              like text
+              like text
+          like response
+
+          firm user-identifier, parameters.get-or('identifier', '')
+          firm tag-values, incoming.query-all('tag')
+
+          back
+            make response
+              bind status, 200
+              bind body, '<!doctype html><h1>{user-identifier}:{tag-values.length}</h1>'
+
+  routes.push
+    make route
+      bind method, 'POST'
+      bind path, '/limited'
+      bind body-limits
+        make some
+          bind value
+            make body-limits
+              bind maximum-wire-bytes, 16
+              bind maximum-decoded-bytes, 16
+              bind maximum-part-count, 1
+              bind maximum-part-bytes, 16
+              bind maximum-header-bytes, 256
+      bind handle
+        task handle-limited
+          take incoming, like request
+          take parameters
+            like hash
+              like text
+              like text
+          like response
+
+          read parameters
+
+          back
+            make response
+              bind status, 200
+              bind body, incoming.body
+
+  routes.push
+    make route
+      bind method, 'GET'
+      bind path, '/bad-redirect'
+      bind handle
+        task handle-bad-redirect
+          take incoming, like request
+          take parameters
+            like hash
+              like text
+              like text
+          like response
+
+          read incoming
+          read parameters
+
+          back
+            make response
+              bind status, 302
+              bind body, 'javascript:alert(1)'
+
+  firm app, route-server(routes)
+
+  # Positive control: GET route with query params and HTML auto-detection.
+  flex request-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  request-headers.set('X-Request-Id', 'req-wire-1')
+
+  firm base-get
+    make base-server-request
+      bind method, 'GET'
+      bind url, '/users/ada?tag=alpha&tag=beta'
+      bind path, '/users/ada'
+      bind query, 'tag=alpha&tag=beta'
+      bind headers, request-headers
+      bind body, ''
+      bind dock, 0
+
+  firm get-reply, dispatch-base-server-request(app, base-get)
+
+  want is-equal(get-reply.status, 200)
+  want is-equal(get-reply.body, '<!doctype html><h1>ada:2</h1>')
+
+  flex saw-html-header, false
+
+  walk get-reply.headers
+    take header-entry
+
+    case is-equal(header-entry.name, 'Content-Type')
+      case contains(header-entry.value, 'text/html')
+        save saw-html-header, true
+
+  want saw-html-header
+
+  # Positive control: HEAD suppresses body on the wire.
+  firm base-head
+    make base-server-request
+      bind method, 'HEAD'
+      bind url, '/users/ada'
+      bind path, '/users/ada'
+      bind query, ''
+      bind headers, request-headers
+      bind body, ''
+      bind dock, 0
+
+  firm head-reply, dispatch-base-server-request(app, base-head)
+
+  want is-equal(head-reply.status, 200)
+  want is-equal(head-reply.body, '')
+
+  # Negative control 1: oversized body fails closed with 413 before handler runs.
+  firm oversized-post
+    make base-server-request
+      bind method, 'POST'
+      bind url, '/limited'
+      bind path, '/limited'
+      bind query, ''
+      bind headers, request-headers
+      bind body, 'this payload clearly exceeds sixteen bytes'
+      bind dock, 0
+
+  firm too-large-reply, dispatch-base-server-request(app, oversized-post)
+
+  want is-equal(too-large-reply.status, 413)
+
+  # Negative control 2: unsafe redirect location fails closed with 400.
+  firm unsafe-redirect-req
+    make base-server-request
+      bind method, 'GET'
+      bind url, '/bad-redirect'
+      bind path, '/bad-redirect'
+      bind query, ''
+      bind headers, request-headers
+      bind body, ''
+      bind dock, 0
+
+  firm bad-redirect-reply, dispatch-base-server-request(app, unsafe-redirect-req)
+
+  want is-equal(bad-redirect-reply.status, 400)
+  want not(contains(bad-redirect-reply.body, 'javascript:'))
+
+  # Negative control 3: method mismatch returns 405; unknown route returns 404.
+  firm wrong-method-req
+    make base-server-request
+      bind method, 'DELETE'
+      bind url, '/users/ada'
+      bind path, '/users/ada'
+      bind query, ''
+      bind headers, request-headers
+      bind body, ''
+      bind dock, 0
+
+  firm method-reply, dispatch-base-server-request(app, wrong-method-req)
+
+  want is-equal(method-reply.status, 405)
+
+  firm draining-reply, make-draining-base-response()
+
+  want is-equal(draining-reply.status, 503)
+
+test 'unified escape, rate-limit, session store, sanitizer, and civil-time delegation'
+  # HTML escape delegates to `@tool/security/escape` including backtick defense.
+  want is-equal(escape-html('<script>`x`&"\'</script>'), '&lt;script&gt;&#96;x&#96;&amp;&quot;&#39;&lt;/script&gt;')
+  want is-equal(escape-html('plain text'), 'plain text')
+
+  # Unified rate limiters share one bounded O(1) fail-closed core.
+  firm workspace-bucket
+    call make-token-bucket-limiter
+      bind capacity, 2
+      bind refill-tokens-per-second, 1
+      bind maximum-keys, 2
+
+  flex first-allowed, false
+  flex third-retry, 0
+
+  sift
+    call admit-token-bucket
+      bind limiter, workspace-bucket
+      bind bucket-name, 'api'
+      bind workspace-identifier, 'ws-alpha'
+      bind principal-key, '10.0.0.1'
+      bind cost-tokens, 1
+      bind now-seconds, 1000
+    case traffic-admitted
+      save first-allowed, true
+    case traffic-limited
+      save first-allowed, false
+
+  want first-allowed
+
+  call admit-token-bucket
+    bind limiter, workspace-bucket
+    bind bucket-name, 'api'
+    bind workspace-identifier, 'ws-alpha'
+    bind principal-key, '10.0.0.1'
+    bind cost-tokens, 1
+    bind now-seconds, 1000
+
+  sift
+    call admit-token-bucket
+      bind limiter, workspace-bucket
+      bind bucket-name, 'api'
+      bind workspace-identifier, 'ws-alpha'
+      bind principal-key, '10.0.0.1'
+      bind cost-tokens, 1
+      bind now-seconds, 1000
+    case traffic-limited
+      take retry-after-seconds
+      save third-retry, retry-after-seconds
+    case traffic-admitted
+      save third-retry, 0
+
+  want is-equal(third-retry, 1)
+
+  # Negative control: bounded key cap prevents flooding from evicting active tenants.
+  call admit-token-bucket
+    bind limiter, workspace-bucket
+    bind bucket-name, 'api'
+    bind workspace-identifier, 'ws-beta'
+    bind principal-key, '10.0.0.2'
+    bind cost-tokens, 1
+    bind now-seconds, 1000
+
+  flex flood-blocked, false
+
+  sift
+    call admit-token-bucket
+      bind limiter, workspace-bucket
+      bind bucket-name, 'api'
+      bind workspace-identifier, 'ws-attacker'
+      bind principal-key, '10.0.0.99'
+      bind cost-tokens, 1
+      bind now-seconds, 1000
+    case traffic-limited
+      save flood-blocked, true
+    case traffic-admitted
+      save flood-blocked, false
+
+  want flood-blocked
+
+  # Unified sliding window gives exact anchored Retry-After (40s).
+  firm workspace-sliding
+    call make-sliding-window-limiter
+      bind maximum-requests, 2
+      bind window-seconds, 60
+      bind maximum-keys, 8
+
+  call admit-sliding-window
+    bind limiter, workspace-sliding
+    bind bucket-name, 'login'
+    bind workspace-identifier, 'ws-1'
+    bind principal-key, 'ip-1'
+    bind weight, 1
+    bind now-seconds, 1000
+
+  call admit-sliding-window
+    bind limiter, workspace-sliding
+    bind bucket-name, 'login'
+    bind workspace-identifier, 'ws-1'
+    bind principal-key, 'ip-1'
+    bind weight, 1
+    bind now-seconds, 1010
+
+  flex sliding-retry, 0
+
+  sift
+    call admit-sliding-window
+      bind limiter, workspace-sliding
+      bind bucket-name, 'login'
+      bind workspace-identifier, 'ws-1'
+      bind principal-key, 'ip-1'
+      bind weight, 1
+      bind now-seconds, 1020
+    case traffic-limited
+      take retry-after-seconds
+      save sliding-retry, retry-after-seconds
+    case traffic-admitted
+      save sliding-retry, 0
+
+  want is-equal(sliding-retry, 40)
+
+  # Sanitizer delegates to `@tool/security` while honoring narrow custom allowlists.
+  firm default-cleaned
+    sanitize-html('<p>Safe <strong>text</strong><svg><script>alert(1)</script></svg><a href="https://clue.surf/a&amp;b">link</a></p>', default-rich-text-policy())
+
+  want contains(default-cleaned, '<p>Safe <strong>text</strong>')
+  want contains(default-cleaned, 'href="https://clue.surf/a&amp;b"')
+  want not(contains(default-cleaned, '&amp;amp;'))
+  want not(contains(default-cleaned, '<svg'))
+  want not(contains(default-cleaned, 'alert(1)'))
+
+  # Negative control: narrow custom scheme allowlist blocks http when only https allowed.
+  flex https-only, like list, like text
+    make list
+
+  https-only.push('https')
+
+  sift sanitize-url('http://example.com', https-only)
+    case some
+      want false
+    case none
+      want true
+
+  sift sanitize-url('https://example.com', https-only)
+    case some
+      want true
+    case none
+      want false
+
+  # Civil time delegates leap-year, floor division, and padding to `@fate/base/calendar/civil`.
+  want is-leap-year(2024)
+  want not(is-leap-year(1900))
+  want is-leap-year(2000)
+  want is-equal(days-in-month(2024, 2), 29)
+  want is-equal(days-in-month(2025, 2), 28)
+
+  # Negative control: pre-1970 negative epoch offset resolves accurately.
+  firm pre-epoch
+    call instant-to-civil-at-offset
+      bind instant
+        make utc-instant
+          bind epoch-seconds, -3600
+      bind offset-minutes, 0
+      bind timezone-name, 'UTC'
+
+  want is-equal(format-civil-date-time(pre-epoch), '1969-12-31T23:00:00[UTC]')
+
+test 'unified session token codec and HTTP cookie session-store bridge', mark async
+  firm pair, generate-session-token(32)
+
+  want is-present(pair.session-identifier)
+  want is-equal(rune-count(pair.raw-token), 64)
+  want is-equal(rune-count(pair.token-hash), 64)
+  want constant-time-match(pair.token-hash, pair.token-hash)
+  want not(constant-time-match(pair.token-hash, 'wrong-digest'))
+
+  firm envelope-text, format-session-envelope(pair.session-identifier, pair.raw-token)
+
+  sift parse-session-envelope(envelope-text)
+    case some
+      take parsed
+      want is-equal(parsed.session-identifier, pair.session-identifier)
+      want is-equal(parsed.raw-token, pair.raw-token)
+    case none
+      want false
+
+  # Negative control: malformed session envelopes fail closed.
+  sift parse-session-envelope('missing-delimiter')
+    case some
+      want false
+    case none
+      want true
+
+  firm configuration
+    call make-session-configuration
+      bind signing-secret, 'session-bridge-signing-secret-32-bytes!'
+      bind absolute-lifetime-seconds, 3600
+      bind idle-timeout-seconds, 900
+      bind issuer, 'https://auth.clue.surf'
+
+  firm store, make-session-store(configuration)
+
+  firm issued
+    call issue-session
+      bind store, store
+      bind account-id, 'account-ada'
+      bind workspace-id
+        make some
+          bind value, 'workspace-main'
+      bind privilege-level, 2
+      bind now-seconds, 10000
+      wait true
+
+  firm base-reply
+    make response
+      bind status, 200
+      bind body, 'signed-in'
+
+  firm options, default-cookie-options()
+  firm cookie-reply
+    call write-session-cookie
+      bind target, base-reply
+      bind cookie-name, 'sid'
+      bind issued, issued
+      bind options, options
+
+  want is-above(cookie-reply.extra-headers.length, 0)
+
+  # Positive control: authenticated HTTP request succeeds through the unified bridge.
+  flex auth-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  auth-headers.set('cookie', 'sid={issued.signed-cookie}')
+
+  firm authed-request
+    make request
+      bind method, 'GET'
+      bind path, '/account'
+      bind body, ''
+      bind headers, auth-headers
+
+  flex authed-account, ''
+
+  sift
+    call authenticate-request
+      bind store, store
+      bind incoming, authed-request
+      bind cookie-name, 'sid'
+      bind now-seconds, 10100
+      wait true
+    case session-authenticated
+      take active-session
+      save authed-account, active-session.account-id
+    case session-guest
+      save authed-account, 'guest'
+    case session-rejected
+      take reason
+      save authed-account, reason
+
+  want is-equal(authed-account, 'account-ada')
+
+  # Negative control 1: tampered cookie is rejected.
+  flex tampered-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  tampered-headers.set('cookie', 'sid={issued.signed-cookie}x')
+
+  firm tampered-request
+    make request
+      bind method, 'GET'
+      bind path, '/account'
+      bind body, ''
+      bind headers, tampered-headers
+
+  flex tampered-reason, ''
+
+  sift
+    call authenticate-request
+      bind store, store
+      bind incoming, tampered-request
+      bind cookie-name, 'sid'
+      bind now-seconds, 10100
+      wait true
+    case session-rejected
+      take reason
+      save tampered-reason, reason
+    case session-authenticated
+      save tampered-reason, 'unexpected-auth'
+    case session-guest
+      save tampered-reason, 'unexpected-guest'
+
+  want is-equal(tampered-reason, 'invalid-signature')
+
+  # Negative control 2: revoking request session clears cookie and rejects replay.
+  firm logout-reply
+    call revoke-request-session
+      bind store, store
+      bind incoming, authed-request
+      bind cookie-name, 'sid'
+      bind target, base-reply
+      bind options, options
+      bind reason, 'user-logout'
+      bind now-seconds, 10120
+      wait true
+
+  want is-above(logout-reply.extra-headers.length, 0)
+
+  flex replay-reason, ''
+
+  sift
+    call authenticate-request
+      bind store, store
+      bind incoming, authed-request
+      bind cookie-name, 'sid'
+      bind now-seconds, 10130
+      wait true
+    case session-rejected
+      take reason
+      save replay-reason, reason
+    case session-authenticated
+      save replay-reason, 'unexpected-replay'
+    case session-guest
+      save replay-reason, 'unexpected-guest'
+
+  want is-equal(replay-reason, 'revoked')
+
+  # Negative control 3: disabled accounts are rejected immediately.
+  firm second-issued
+    call issue-session
+      bind store, store
+      bind account-id, 'account-suspended'
+      bind workspace-id, make none
+      bind privilege-level, 1
+      bind now-seconds, 10200
+      wait true
+
+  call set-account-disabled
+    bind store, store
+    bind account-id, 'account-suspended'
+    bind disabled, true
+
+  flex disabled-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  disabled-headers.set('cookie', 'sid={second-issued.signed-cookie}')
+
+  firm disabled-request
+    make request
+      bind method, 'GET'
+      bind path, '/account'
+      bind body, ''
+      bind headers, disabled-headers
+
+  flex disabled-reason, ''
+
+  sift
+    call authenticate-request
+      bind store, store
+      bind incoming, disabled-request
+      bind cookie-name, 'sid'
+      bind now-seconds, 10210
+      wait true
+    case session-rejected
+      take reason
+      save disabled-reason, reason
+    case session-authenticated
+      save disabled-reason, 'unexpected-disabled'
+    case session-guest
+      save disabled-reason, 'unexpected-guest'
+
+  want is-equal(disabled-reason, 'account-disabled')

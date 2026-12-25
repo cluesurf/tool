@@ -784,4 +784,60 @@ const domHost = {
     const kids = Array.from(source.childNodes)
     parent.replaceChildren(...kids)
   },
+
+  createText(doc: Document, value: string): Text {
+    return doc.createTextNode(value)
+  },
+
+  pageBody(doc: Document): HTMLElement {
+    return doc.body
+  },
+
+  setText(node: Node, value: string): void {
+    node.textContent = value
+  },
+
+  setStyle(el: HTMLElement, property: string, value: string): void {
+    el.style.setProperty(property, value, '')
+  },
+
+  focusNode(el: HTMLElement): void {
+    el.focus()
+  },
+
+  blurNode(el: HTMLElement): void {
+    el.blur()
+  },
+
+  addClass(el: Element, name: string): void {
+    el.classList.add(name)
+  },
+
+  removeClass(el: Element, name: string): void {
+    el.classList.remove(name)
+  },
+
+  measureWidth(el: Element): number {
+    return el.clientWidth
+  },
+
+  appendNode(parent: Node, child: Node): void {
+    parent.appendChild(child)
+  },
+
+  replaceNode(oldNode: ChildNode, newNode: Node): void {
+    oldNode.replaceWith(newNode)
+  },
+
+  removeNode(node: ChildNode): void {
+    node.remove()
+  },
+
+  getValue(el: any): string {
+    return String(el?.value ?? '')
+  },
+
+  setValue(el: any, value: string): void {
+    el.value = value
+  },
 }

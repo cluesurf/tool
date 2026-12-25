@@ -5,9 +5,18 @@
 #
 # - C-C8: Neo4j Cypher parameterization, backslash-before-quote
 #   escaping, and strict identifier/version validation
+# - C-C9: Kotlin Postgres SQL lexer (`$1` in strings/comments/
+#   dollar-quotes, parameter reordering/duplication) and JDBC
+#   URL gadget-property allowlist/denylist in `validateJdbcUrl`
+# - C-H9: Rust/Kotlin MySQL `VerifyIdentity`, Rust `postgres-client`
+#   remote TLS enforcement, and Node `postgres.ts` structural
+#   `sslmode` URL/conninfo parsing
 # - C-H10: MySQL backslash-before-quote escaping and NUL rejection
-# - C-H11: Bounded byte-level RESP2 decoder rejecting oversized
-#   array/bulk counts, deep nesting, and UTF-8 desync
+# - C-H11: Bounded iterative byte-level RESP2 decoder rejecting
+#   oversized array/bulk counts, deep nesting, negative lengths,
+#   and UTF-8 desync
+# - C-M3: Zero inline `role typescript` blocks in `deck/graphics`
+#   `woodland-host` and `macro-host` modules
 # - C-H12: Storage NUL/CTL key rejection, measured payload byte
 #   enforcement, atomic upload quota reservation, S3 SSRF guard,
 #   and confined-directory disk object store
@@ -36,6 +45,12 @@ load @fate/base/bytes
   find from-byte-list
   find from-text
 
+load @fate/base/environment
+  find directory, name working-directory
+
+load @fate/base/file
+  find read, name read-file
+
 load @fate/base/file/temporary
   find make, name make-temporary
 
@@ -61,6 +76,7 @@ load @fate/base/text/unicode
 
 load @fate/data/base
   find data
+  find data-entry
 
 load ../../deck/database/code/neo4j/base
   find cypher-create-node
@@ -114,7 +130,11 @@ load ../../deck/storage/code/sigv4
 load ../../deck/data/code/validation/schema
   find list-schema
   find number-schema
+  find object-schema
+  find optional-schema
+  find schema
   find text-schema
+  find union-schema
 
 load ../../deck/grammar/code/blob/zip/form
   find zip-archive
@@ -413,6 +433,38 @@ test 'C-H11: RESP2 decoder decodes multi-byte UTF-8 and blocks OOM/nesting DoS'
   firm deep-reply, decode-resp2-reply(deep-parts.join(''))
 
   want, not(deep-reply.ok)
+
+  # Positive controls: empty array, nested arrays, and RESP2 nulls.
+  firm empty-array-reply, decode-resp2-reply('*0\r\n')
+
+  want, empty-array-reply.ok
+  want, is-equal(empty-array-reply.value, '[]')
+
+  firm nested-array-reply, decode-resp2-reply('*2\r\n*1\r\n+OK\r\n*0\r\n')
+
+  want, nested-array-reply.ok
+  want, is-equal(nested-array-reply.value, '[["OK"],[]]')
+
+  firm null-bulk-reply, decode-resp2-reply('$-1\r\n')
+
+  want, null-bulk-reply.ok
+
+  firm null-array-reply, decode-resp2-reply('*-1\r\n')
+
+  want, null-array-reply.ok
+
+  # Negative controls 5-7: invalid negative lengths and bad bulk terminator.
+  firm bad-neg-bulk, decode-resp2-reply('$-2\r\n')
+
+  want, not(bad-neg-bulk.ok)
+
+  firm bad-neg-array, decode-resp2-reply('*-2\r\n')
+
+  want, not(bad-neg-array.ok)
+
+  firm bad-bulk-term, decode-resp2-reply('$2\r\nhiXX')
+
+  want, not(bad-bulk-term.ok)
 
 # ---------------------------------------------------------------------------
 # C-H12: Storage key validation, measured bytes, atomic quota, S3 SSRF, disk
@@ -1302,3 +1354,192 @@ test 'C-H18: MCP transport blocks SSRF endpoints, CRLF headers, and error sessio
 
   want, not(apply-mcp-session-update(client, bad-session-response))
   want, is-equal(client.session-id, 'sess-valid-123')
+
+# ---------------------------------------------------------------------------
+# C-C9: Kotlin Postgres SQL lexer & JDBC URL gadget property guard
+# ---------------------------------------------------------------------------
+test 'C-C9: Kotlin Postgres SQL lexer handles quotes/comments/dollar-quotes/reordering and blocks JDBC gadgets'
+  firm root, working-directory()
+  firm kotlin-pg-src
+    read-file('{root}/deck/database/code/native/kotlin/runtime/postgres.kt')
+
+  # Lexer must preserve strings, escape strings, quoted identifiers, line/nested block
+  # comments, and `$tag$`/`$$` dollar-quoted blocks without rewriting embedded `$1`.
+  want, contains(kotlin-pg-src, 'fun rewritePlaceholders(')
+  want, contains(kotlin-pg-src, 'private fun matchDollarQuoteTag(')
+  want, contains(kotlin-pg-src, 'if (ch == \'-\' && i + 1 < n && sql[i + 1] == \'-\')')
+  want, contains(kotlin-pg-src, 'if (ch == \'/\' && i + 1 < n && sql[i + 1] == \'*\')')
+  want, contains(kotlin-pg-src, 'var depth = 1')
+  want, contains(kotlin-pg-src, 'if ((ch == \'E\' || ch == \'e\') && i + 1 < n && sql[i + 1] == \'\\\'\'')
+  want, contains(kotlin-pg-src, 'if (ch == \'\\\'\')')
+  want, contains(kotlin-pg-src, 'if (ch == \'"\')')
+  want, contains(kotlin-pg-src, 'val tag = matchDollarQuoteTag(sql, i)')
+
+  # Parameter reordering/duplication (`$2, $1, $2`) and strict bounds check.
+  want, contains(kotlin-pg-src, 'reordered.add(params[oneBased - 1])')
+  want, contains(kotlin-pg-src, 'if (oneBased < 1 || oneBased > params.size)')
+  want, not(contains(kotlin-pg-src, 'Regex("\\$\\d+")'))
+
+  # `validateJdbcUrl` enforces scheme allowlist, control/semicolon rejection, URLDecoder
+  # canonicalization, allowlist, and explicit dangerous JDBC gadget denylist.
+  want, contains(kotlin-pg-src, 'fun validateJdbcUrl(')
+  want, contains(kotlin-pg-src, 'allowedJdbcParams')
+  want, contains(kotlin-pg-src, 'blockedJdbcParams')
+  want, contains(kotlin-pg-src, '"socketfactory"')
+  want, contains(kotlin-pg-src, '"socketfactoryarg"')
+  want, contains(kotlin-pg-src, '"sslfactory"')
+  want, contains(kotlin-pg-src, '"sslfactoryarg"')
+  want, contains(kotlin-pg-src, '"loggerfile"')
+  want, contains(kotlin-pg-src, '"authenticationpluginclassname"')
+  want, contains(kotlin-pg-src, 'java.net.URLDecoder.decode(rawKey, "UTF-8")')
+  want, contains(kotlin-pg-src, 'c == \';\'')
+  want, contains(kotlin-pg-src, 'lowerKey in blockedJdbcParams || lowerKey !in allowedJdbcParams')
+
+# ---------------------------------------------------------------------------
+# C-H9: Database TLS verification & structural sslmode enforcement
+# ---------------------------------------------------------------------------
+test 'C-H9: Rust/Kotlin MySQL verify identity, Rust postgres-client requires remote TLS, Node postgres parses sslmode structurally'
+  firm root, working-directory()
+  firm rust-mysql-src
+    read-file('{root}/deck/database/code/native/rust/runtime/mysql.rs')
+  firm kotlin-mysql-src
+    read-file('{root}/deck/database/code/native/kotlin/runtime/mysql.kt')
+  firm rust-pg-src
+    read-file('{root}/deck/database/code/native/rust/runtime/postgres-client.rs')
+  firm node-pg-src
+    read-file('{root}/deck/database/code/native/node/runtime/postgres.ts')
+
+  # Rust MySQL must verify server certificate identity when TLS is enabled.
+  want, contains(rust-mysql-src, 'sqlx::mysql::MySqlSslMode::VerifyIdentity')
+  want, not(contains(rust-mysql-src, 'MySqlSslMode::Preferred'))
+  want, not(contains(rust-mysql-src, 'MySqlSslMode::Required'))
+
+  # Kotlin MySQL must enforce VERIFY_IDENTITY + verifyServerCertificate and disable JDBC gadgets.
+  want, contains(kotlin-mysql-src, '"VERIFY_IDENTITY"')
+  want, contains(kotlin-mysql-src, 'props.setProperty("verifyServerCertificate", if (tls) "true" else "false")')
+  want, contains(kotlin-mysql-src, 'props.setProperty("allowLoadLocalInfile", "false")')
+  want, contains(kotlin-mysql-src, 'props.setProperty("autoDeserialize", "false")')
+  want, contains(kotlin-mysql-src, 'props.setProperty("allowMultiQueries", "false")')
+
+  # Rust postgres-client must refuse silent cleartext fallback on remote hosts.
+  want, contains(rust-pg-src, 'fn parse_pg_sslmode_param(')
+  want, contains(rust-pg-src, 'fn is_pg_loopback_config(')
+  want, contains(rust-pg-src, 'if require_tls || !is_loopback')
+  want, contains(rust-pg-src, 'cleartext fallback refused for remote host')
+
+  # Node postgres.ts must parse `sslmode` structurally (URL/conninfo), never substring matching.
+  want, contains(node-pg-src, 'function parsePostgresSslMode(')
+  want, contains(node-pg-src, 'new URL(trimmed)')
+  want, contains(node-pg-src, 'parsed.searchParams.entries()')
+  want, contains(node-pg-src, 'sslMode !== \'disable\'')
+  want, contains(node-pg-src, 'rejectUnauthorized: true')
+  want, not(contains(node-pg-src, 'includes(\'sslmode=disable\')'))
+
+# ---------------------------------------------------------------------------
+# C-M3 & Wave 6 hygiene: zero inline `role typescript` in graphics hosts &
+# bounded iterative RESP2/schema execution with modern `lead`/`land` contracts
+# ---------------------------------------------------------------------------
+test 'C-M3: graphics woodland-host and macro-host contain zero inline role typescript blocks and RESP2/schema are bounded'
+  firm root, working-directory()
+
+  firm woodland-root
+    read-file('{root}/deck/graphics/code/3d/voxel/woodland-host.fate')
+  firm woodland-browser
+    read-file('{root}/deck/graphics/code/3d/voxel/native/browser/woodland-host.fate')
+  firm woodland-node
+    read-file('{root}/deck/graphics/code/3d/voxel/native/node/woodland-host.fate')
+  firm macro-root
+    read-file('{root}/deck/graphics/code/3d/voxel/macro-host.fate')
+  firm macro-browser
+    read-file('{root}/deck/graphics/code/3d/voxel/native/browser/macro-host.fate')
+  firm macro-node
+    read-file('{root}/deck/graphics/code/3d/voxel/native/node/macro-host.fate')
+  firm macro-rust
+    read-file('{root}/deck/graphics/code/3d/voxel/native/rust/macro-host.fate')
+  firm macro-swift
+    read-file('{root}/deck/graphics/code/3d/voxel/native/swift/macro-host.fate')
+  firm macro-kotlin
+    read-file('{root}/deck/graphics/code/3d/voxel/native/kotlin/macro-host.fate')
+
+  want, not(contains(woodland-root, 'role typescript'))
+  want, not(contains(woodland-browser, 'role typescript'))
+  want, not(contains(woodland-node, 'role typescript'))
+  want, not(contains(macro-root, 'role typescript'))
+  want, not(contains(macro-browser, 'role typescript'))
+  want, not(contains(macro-node, 'role typescript'))
+  want, not(contains(macro-rust, 'role typescript'))
+  want, not(contains(macro-swift, 'role typescript'))
+  want, not(contains(macro-kotlin, 'role typescript'))
+
+  want, contains(woodland-browser, 'bind woodland-host, name \'global:woodland-host\'')
+  want, contains(macro-browser, 'bind native-window')
+
+  # Bounded iterative RESP2 & schema validation have zero `mark roam`, and contracts use `lead`/`land`.
+  firm redis-src
+    read-file('{root}/deck/database/code/redis/base.fate')
+  firm schema-src
+    read-file('{root}/deck/data/code/validation/schema.fate')
+  firm db-verify-src
+    read-file('{root}/deck/database/code/verify.fate')
+  firm cluster-lease-src
+    read-file('{root}/deck/cluster/code/lease.fate')
+
+  want, not(contains(redis-src, 'mark roam'))
+  want, not(contains(schema-src, 'mark roam'))
+  want, not(contains(db-verify-src, '\n  must '))
+  want, not(contains(cluster-lease-src, '\n  must '))
+  want, contains(db-verify-src, 'land is-equal(back,')
+  want, contains(cluster-lease-src, 'land is-above(back,')
+
+  # Positive & negative controls for bounded iterative object/optional/union schema validation.
+  flex variants, like list, like schema
+    make list
+
+  variants.push(text-schema())
+  variants.push(number-schema())
+
+  firm union-validator, union-schema(variants)
+
+  firm ok-text
+    make data.text
+      bind value, 'ok'
+  firm ok-number
+    make data.number
+      bind value, 42
+  firm bad-flag
+    make data.flag
+      bind value, true
+
+  want, union-validator.parse(ok-text).is-okay()
+  want, union-validator.parse(ok-number).is-okay()
+  want, union-validator.parse(bad-flag).is-error()
+
+  flex fields
+    like hash
+      like text
+      like schema
+    make hash
+
+  fields.set('name', text-schema())
+  fields.set('note', optional-schema(text-schema()))
+
+  firm obj-validator, object-schema(fields)
+
+  flex valid-entries, like list, like data-entry
+    make list
+
+  valid-entries.push
+    make data-entry
+      bind name, 'name'
+      bind base, ok-text
+
+  firm valid-obj
+    make data.hash
+      bind list, valid-entries
+
+  firm empty-obj
+    make data.hash
+      bind list, make list
+
+  want, obj-validator.parse(valid-obj).is-okay()
+  want, obj-validator.parse(empty-obj).is-error()

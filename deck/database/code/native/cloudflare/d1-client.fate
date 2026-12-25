@@ -7,6 +7,21 @@ mark stable
 
 bind d1, name 'global:d1'
 
+bind native-d1-database, name 'any'
+  mark type
+
+bind native-d1-bindings, name 'any'
+  mark type
+
+bind native-d1-prepared, name 'any'
+  mark type
+
+bind native-d1-batch-entry, name 'any'
+  mark type
+
+load @tool/database/native/{platform}/database-value
+  find native-db-value
+
 load @fate/base/maybe
   find maybe
 
@@ -33,10 +48,278 @@ load @tool/database/value
   find decode-host-sql-row
   find host-is-present
 
+load @tool/database/mask
+  find database
+  find database-error
+  find database-handle
+  find sql-executor
+  find write-outcome
+
 # A Cloudflare Workers D1 database binding handle
-# (`env.<D1_BINDING>`), bound strictly per request.
+# (`env.<D1_BINDING>`), bound strictly per request. Wears the
+# unified async `sql-executor` and `database` masks (interactive
+# `begin`/`commit`/`rollback` return `database-error.unsupported`
+# because D1 executes atomic transactions via `d1-transaction`).
 form d1-database
-  link dock, like dynamic
+  link dock, like native-d1-database
+
+  task to-handle
+    take self
+    like database-handle
+
+    firm store, self
+    back
+      make database-handle
+        bind driver-name, 'cloudflare-d1'
+        bind query-rows
+          task query-rows, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like list, like sql-row
+              like database-error
+
+            back
+              store.query
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind query-first-row
+          task query-first-row, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like maybe, like sql-row
+              like database-error
+
+            back
+              store.query-one
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind execute-statement
+          task execute-statement, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like write-outcome
+              like database-error
+
+            back
+              store.execute
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind begin-work
+          task begin-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.begin(wait true)
+        bind commit-work
+          task commit-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.commit(wait true)
+        bind rollback-work
+          task rollback-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.rollback(wait true)
+        bind close-handle
+          task close-handle, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.close(wait true)
+
+  wear sql-executor
+    task query, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like list, like sql-row
+        like database-error
+
+      fork
+        mark unsafe
+        firm rows
+          call d1-query-all
+            bind database, self
+            bind sql, statement
+            bind params, parameters
+            wait true
+        back
+          make okay
+            bind value, rows
+
+      halt take
+        take problem
+        back
+          make error
+            bind value
+              make database-error.query-failed
+                bind statement, statement
+                bind message, problem.note
+
+    task query-one, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like maybe, like sql-row
+        like database-error
+
+      fork
+        mark unsafe
+        firm row
+          call d1-query-one
+            bind database, self
+            bind sql, statement
+            bind params, parameters
+            wait true
+        back
+          make okay
+            bind value, row
+
+      halt take
+        take problem
+        back
+          make error
+            bind value
+              make database-error.query-failed
+                bind statement, statement
+                bind message, problem.note
+
+    task execute, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      fork
+        mark unsafe
+        firm summary
+          call d1-execute
+            bind database, self
+            bind sql, statement
+            bind params, parameters
+            wait true
+        flex identifier, like maybe, like number
+          make none
+
+        case is-above(summary.last-insert-id, 0)
+          save identifier
+            make some
+              bind value, summary.last-insert-id
+
+        back
+          make okay
+            bind value
+              make write-outcome
+                bind rows-affected, summary.changes
+                bind last-insert-identifier, identifier
+
+      halt take
+        take problem
+        back
+          make error
+            bind value
+              make database-error.query-failed
+                bind statement, statement
+                bind message, problem.note
+
+    task run, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      back
+        self.execute
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+
+  wear database
+    task begin, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      read self
+      back
+        make error
+          bind value
+            make database-error.unsupported
+              bind reason, 'Cloudflare D1 does not support interactive multi-round-trip transactions; use d1-transaction or d1-batch instead'
+
+    task commit, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin(wait true)
+
+    task rollback, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin(wait true)
+
+    task begin-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin(wait true)
+
+    task commit-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.commit(wait true)
+
+    task rollback-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.rollback(wait true)
+
+    task close, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      read self
+      back
+        make okay
+          bind value, true
 
 # One parameterized statement for `d1-batch` or
 # `d1-transaction`.
@@ -188,75 +471,81 @@ task rewrite-d1-placeholders
   back join(parts, '')
 
 # ---- typed runtime helpers backed by runtime/d1.ts ----
+task cf-d1-is-present, mark private
+  take dock, like native-d1-database
+  like boolean
+
+  back not(d1.is-null(dock))
+
 task cf-d1-from-env, mark private
-  take bindings, like dynamic
+  take bindings, like native-d1-bindings
   take binding-name, like text
-  like dynamic
+  like native-d1-database
 
   back d1.from-env(bindings, binding-name)
 
 task cf-d1-query-all, mark async
-  take dock, like dynamic
+  take dock, like native-d1-database
   take sql, like text
-  take params, like list, like dynamic
-  like list, like dynamic
+  take params, like list, like native-db-value
+  like list, like native-db-value
 
   back d1.query-all(dock, sql, params, wait true)
 
 task cf-d1-query-one, mark async
-  take dock, like dynamic
+  take dock, like native-d1-database
   take sql, like text
-  take params, like list, like dynamic
-  like dynamic
+  take params, like list, like native-db-value
+  like native-db-value
 
   back d1.query-one(dock, sql, params, wait true)
 
 task cf-d1-execute, mark async
-  take dock, like dynamic
+  take dock, like native-d1-database
   take sql, like text
-  take params, like list, like dynamic
+  take params, like list, like native-db-value
   like list, like number
 
   back d1.execute(dock, sql, params, wait true)
 
 task cf-d1-prepare
-  take dock, like dynamic
+  take dock, like native-d1-database
   take sql, like text
-  take params, like list, like dynamic
-  like dynamic
+  take params, like list, like native-db-value
+  like native-d1-prepared
 
   back d1.prepare(dock, sql, params)
 
 task cf-d1-batch, mark async
-  take dock, like dynamic
-  take prepared, like list, like dynamic
-  like list, like list, like dynamic
+  take dock, like native-d1-database
+  take prepared, like list, like native-d1-prepared
+  like list, like list, like native-db-value
 
   back d1.batch(dock, prepared, wait true)
 
 task cf-d1-batch-detailed
   mark async
   mark private
-  take dock, like dynamic
-  take prepared, like list, like dynamic
-  like list, like dynamic
+  take dock, like native-d1-database
+  take prepared, like list, like native-d1-prepared
+  like list, like native-d1-batch-entry
 
   back d1.batch-detailed(dock, prepared, wait true)
 
 task cf-d1-entry-rows, mark private
-  take entry, like dynamic
-  like list, like dynamic
+  take entry, like native-d1-batch-entry
+  like list, like native-db-value
 
   back d1.entry-rows(entry)
 
 task cf-d1-entry-changes, mark private
-  take entry, like dynamic
+  take entry, like native-d1-batch-entry
   like number
 
   back d1.entry-changes(entry)
 
 task cf-d1-entry-last-row-id, mark private
-  take entry, like dynamic
+  take entry, like native-d1-batch-entry
   like number
 
   back d1.entry-last-row-id(entry)
@@ -265,16 +554,18 @@ task cf-d1-entry-last-row-id, mark private
 # Wrap a Workers D1 binding (`env.<NAME>`) into a typed
 # `d1-database`.
 task d1-from-binding
-  take binding, like dynamic
+  take binding, like native-d1-database
   like d1-database
 
-  back make d1-database, bind dock, binding
+  back
+    make d1-database
+      bind dock, binding
 
 # Extract a named per-request D1 binding directly from a
 # Cloudflare Worker `env` object without retaining any shared
 # module-global handle across requests.
 task d1-from-env
-  take bindings, like dynamic
+  take bindings, like native-d1-bindings
   take binding-name, like text
     fall text 'DB'
   like maybe, like d1-database
@@ -282,8 +573,12 @@ task d1-from-env
   firm found, cf-d1-from-env(bindings, binding-name)
 
   fork
-    case host-is-present(found)
-      back make some, bind value, make d1-database, bind dock, found
+    case cf-d1-is-present(found)
+      back
+        make some
+          bind value
+            make d1-database
+              bind dock, found
     miss
       back make none
 
@@ -360,7 +655,7 @@ task d1-batch, mark async
   take statements, like list, like d1-statement
   like list, like list, like sql-row
 
-  flex prepared, like list, like dynamic
+  flex prepared, like list, like native-d1-prepared
     make list
 
   walk statements
@@ -398,7 +693,7 @@ task d1-transaction, mark async
     like list, like d1-batch-result
     like text
 
-  flex prepared, like list, like dynamic
+  flex prepared, like list, like native-d1-prepared
     make list
 
   walk statements
@@ -411,7 +706,7 @@ task d1-transaction, mark async
       bind list, prepared
       bind item, cf-d1-prepare(database.dock, normalized-sql, bound)
 
-  flex entries, like list, like dynamic
+  flex entries, like list, like native-d1-batch-entry
     make list
 
   flex failed, false

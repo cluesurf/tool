@@ -1,0 +1,465 @@
+# Browser key-value storage adapters wearing the canonical async
+# `@tool/storage/kv` `mask key-value-store`:
+#
+# - `indexeddb-kv-store`: wraps browser `window.indexedDB` through the
+#   minimal host shim `./runtime/indexeddb.ts`.
+# - `web-storage-kv-store`: wraps `@fate/base/native/browser/storage`
+#   (`localStorage` or `sessionStorage`) with typed `web-storage-scope`.
+mark stable
+
+bind indexeddb, name 'global:indexeddb'
+
+bind native-indexeddb-value, name 'unknown'
+  mark type
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find starts-with
+  find trim
+
+load @fate/base/native/browser/storage
+  find get, name web-storage-get
+  find list-keys, name web-storage-list-keys
+  find remove, name web-storage-remove
+  find set, name web-storage-set
+
+load @tool/storage/storage
+  find storage-error
+
+load @tool/storage/kv
+  find default-key-value-list-options
+  find default-key-value-set-options
+  find key-value-list-options
+  find key-value-list-page
+  find key-value-set-options
+  find key-value-store
+  find validate-kv-key
+
+# Typed Web Storage scope (`localStorage` vs `sessionStorage`).
+form web-storage-scope
+  case local
+  case session
+
+# Convert `web-storage-scope` to the storage shim selector string.
+task web-storage-scope-name, mark private
+  take scope, like web-storage-scope
+  like text
+
+  sift scope
+    case local
+      back 'local'
+    case session
+      back 'session'
+
+# Paginate a sorted key list according to `options` (`prefix`,
+# `limit`, `cursor`).
+task paginate-kv-keys, mark private
+  take raw-keys, like list, like text
+  take options, like key-value-list-options
+  like key-value-list-page
+
+  firm sorted-keys, sort(raw-keys, from-texts)
+  flex found-keys, like list, like text
+    make list
+  flex complete, true
+  flex next-cursor, like maybe, like text
+    make none
+  flex after-cursor, true
+  flex cursor-text, ''
+
+  sift options.cursor
+    case some
+      take marker
+      save cursor-text, marker
+      save after-cursor, false
+    case none
+      code 0
+
+  walk sorted-keys
+    take entry-key
+
+    fork
+      case not(after-cursor)
+        case is-equal(entry-key, cursor-text)
+          save after-cursor, true
+      miss
+        case or(is-absent(options.prefix), starts-with(entry-key, options.prefix))
+          fork
+            case is-minimum(found-keys.length, options.limit)
+              save complete, false
+            miss
+              found-keys.push(entry-key)
+              save next-cursor
+                make some
+                  bind value, entry-key
+
+  case complete
+    save next-cursor, make none
+
+  back
+    make key-value-list-page
+      bind keys, found-keys
+      bind cursor, next-cursor
+      bind complete, complete
+
+# Browser IndexedDB key-value store wearing `mask key-value-store`.
+form indexeddb-kv-store
+  link database-name, like text
+  link store-name, like text
+
+  wear key-value-store
+    task get, mark async
+      take self
+      take key, like text
+      like result
+        like maybe, like text
+        like storage-error
+
+      case not(indexeddb.is-available())
+        back
+          make error
+            bind value
+              make storage-error.unsupported
+                bind reason, 'browser IndexedDB is unavailable in this environment'
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          fork
+            mark unsafe
+            firm raw
+              indexeddb.get
+                bind database-name, self.database-name
+                bind store-name, self.store-name
+                bind key, clean-key
+                wait true
+
+            fork
+              case indexeddb.is-present(raw)
+                firm found
+                  make some
+                    bind value, indexeddb.as-text(raw)
+                back
+                  make okay
+                    bind value, found
+              miss
+                firm absent, like maybe, like text
+                  make none
+                back
+                  make okay
+                    bind value, absent
+
+          halt take
+            take problem
+            back
+              make error
+                bind value
+                  make storage-error.backend-failure
+                    bind message, problem.note
+
+    task set, mark async
+      take self
+      take key, like text
+      take value, like text
+      take options, like key-value-set-options
+        fall default-key-value-set-options()
+      like result
+        like boolean
+        like storage-error
+
+      case not(indexeddb.is-available())
+        back
+          make error
+            bind value
+              make storage-error.unsupported
+                bind reason, 'browser IndexedDB is unavailable in this environment'
+
+      sift options.ttl-seconds
+        case some
+          take ttl
+          case is-maximum(ttl, 0)
+            back
+              make error
+                bind value
+                  make storage-error.invalid-key
+                    bind reason, 'ttl-seconds must be positive'
+        case none
+          code 0
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          fork
+            mark unsafe
+            indexeddb.set
+              bind database-name, self.database-name
+              bind store-name, self.store-name
+              bind key, clean-key
+              bind value, value
+              wait true
+            back
+              make okay
+                bind value, true
+
+          halt take
+            take problem
+            back
+              make error
+                bind value
+                  make storage-error.backend-failure
+                    bind message, problem.note
+
+    task remove, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      case not(indexeddb.is-available())
+        back
+          make error
+            bind value
+              make storage-error.unsupported
+                bind reason, 'browser IndexedDB is unavailable in this environment'
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          fork
+            mark unsafe
+            indexeddb.remove
+              bind database-name, self.database-name
+              bind store-name, self.store-name
+              bind key, clean-key
+              wait true
+            back
+              make okay
+                bind value, true
+
+          halt take
+            take problem
+            back
+              make error
+                bind value
+                  make storage-error.backend-failure
+                    bind message, problem.note
+
+    task list, mark async
+      take self
+      take options, like key-value-list-options
+        fall default-key-value-list-options()
+      like result
+        like key-value-list-page
+        like storage-error
+
+      case not(indexeddb.is-available())
+        back
+          make error
+            bind value
+              make storage-error.unsupported
+                bind reason, 'browser IndexedDB is unavailable in this environment'
+
+      fork
+        mark unsafe
+        firm all-keys
+          indexeddb.keys
+            bind database-name, self.database-name
+            bind store-name, self.store-name
+            wait true
+        back
+          make okay
+            bind value, paginate-kv-keys(all-keys, options)
+
+      halt take
+        take problem
+        back
+          make error
+            bind value
+              make storage-error.backend-failure
+                bind message, problem.note
+
+# Open a browser IndexedDB `indexeddb-kv-store` wearing
+# `mask key-value-store`.
+task open-indexeddb-kv
+  take database-name, like text
+    fall 'fate_storage'
+  take store-name, like text
+    fall 'kv'
+  like result
+    like indexeddb-kv-store
+    like storage-error
+
+  firm clean-database, trim(database-name)
+  firm clean-store, trim(store-name)
+
+  case or(is-absent(clean-database), is-absent(clean-store))
+    back
+      make error
+        bind value
+          make storage-error.invalid-key
+            bind reason, 'IndexedDB database-name and store-name must not be empty'
+
+  back
+    make okay
+      bind value
+        make indexeddb-kv-store
+          bind database-name, clean-database
+          bind store-name, clean-store
+
+# Browser Web Storage (`localStorage` / `sessionStorage`) adapter
+# wearing `mask key-value-store`.
+form web-storage-kv-store
+  link scope, like web-storage-scope
+
+  wear key-value-store
+    task get, mark async
+      take self
+      take key, like text
+      like result
+        like maybe, like text
+        like storage-error
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          firm scope-name, web-storage-scope-name(self.scope)
+          firm all-keys, web-storage-list-keys(scope-name)
+          flex exists, false
+
+          walk all-keys
+            take existing-key
+            case is-equal(existing-key, clean-key)
+              save exists, true
+
+          case not(exists)
+            firm absent, like maybe, like text
+              make none
+            back
+              make okay
+                bind value, absent
+
+          firm value, web-storage-get(clean-key, scope-name)
+          firm found
+            make some
+              bind value, value
+          back
+            make okay
+              bind value, found
+
+    task set, mark async
+      take self
+      take key, like text
+      take value, like text
+      take options, like key-value-set-options
+        fall default-key-value-set-options()
+      like result
+        like boolean
+        like storage-error
+
+      sift options.ttl-seconds
+        case some
+          take ttl
+          case is-maximum(ttl, 0)
+            back
+              make error
+                bind value
+                  make storage-error.invalid-key
+                    bind reason, 'ttl-seconds must be positive'
+        case none
+          code 0
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          firm scope-name, web-storage-scope-name(self.scope)
+          web-storage-set
+            bind key, clean-key
+            bind value, value
+            bind store, scope-name
+          back
+            make okay
+              bind value, true
+
+    task remove, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          firm scope-name, web-storage-scope-name(self.scope)
+          web-storage-remove(clean-key, scope-name)
+          back
+            make okay
+              bind value, true
+
+    task list, mark async
+      take self
+      take options, like key-value-list-options
+        fall default-key-value-list-options()
+      like result
+        like key-value-list-page
+        like storage-error
+
+      firm scope-name, web-storage-scope-name(self.scope)
+      firm all-keys, web-storage-list-keys(scope-name)
+      back
+        make okay
+          bind value, paginate-kv-keys(all-keys, options)
+
+# Open a browser `localStorage` or `sessionStorage` KV store wearing
+# `mask key-value-store`.
+task open-web-storage-kv
+  take scope, like web-storage-scope
+    fall make web-storage-scope.local
+  like web-storage-kv-store
+
+  back
+    make web-storage-kv-store
+      bind scope, scope

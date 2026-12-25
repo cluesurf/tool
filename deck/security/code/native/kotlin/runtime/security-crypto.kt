@@ -293,15 +293,11 @@ object securityCrypto {
         hashPasswordPbkdf2(password, saltHex)
 
     fun hashPasswordScrypt(password: String, saltHex: String): String {
-        val _p = password
-        val _s = saltHex
-        return ""
+        throw UnsupportedOperationException("scrypt unavailable on JVM without BouncyCastle; use PBKDF2/Argon2")
     }
 
     fun hashPasswordScryptLegacy(password: String, saltHex: String): String {
-        val _p = password
-        val _s = saltHex
-        return ""
+        throw UnsupportedOperationException("scrypt unavailable on JVM without BouncyCastle; use PBKDF2/Argon2")
     }
 
     fun verifyJwtHs256(token: String, secret: String, nowSeconds: Long): String {

@@ -60,18 +60,12 @@ load @fate/base/json
   find push-item
   find from-text, name json-from-text
   find from-number, name json-from-number
-  find is-object
-  find is-array
-  find is-text
-  find is-boolean
-  find is-null
-  find get-field
-  find as-text
-  find as-number
-  find as-boolean
-  find array-size
-  find array-item
-  find object-keys
+
+load @fate/data/base
+  find data
+
+load @fate/data/json
+  find from-dynamic
 
 load @fate/base/float
   find to-decimal, name float-from-number
@@ -444,45 +438,62 @@ task sign-jwt-eddsa, mark async
   firm sig-b64, base64url-encode(sig)
   back '{signing-input}.{sig-b64}'
 
-# Read an optional text field from a parsed JSON object.
+# Return the ordered keys of a typed `data` hash.
+task jwt-object-keys, mark private
+  take object, like data
+  like list, like text
+
+  flex names, like list, like text
+    make list
+
+  sift object.entries()
+    case some
+      take pairs
+      walk pairs
+        take entry
+        names.push(entry.name)
+    case none
+      void
+
+  back names
+
+# Read an optional text field from a parsed typed JSON object.
 task json-maybe-text, mark private
-  take obj, like dynamic
+  take object, like data
   take field-name, like text
   like maybe, like text
 
-  firm raw, get-field(obj, field-name)
-  fork
-    case is-text(raw)
-      back make some, bind value, as-text(raw)
-    miss
+  sift object.get(field-name)
+    case some
+      take field-value
+      back field-value.as-text()
+    case none
       back make none
 
-# Read an optional integer field from a parsed JSON object.
+# Read an optional integer field from a parsed typed JSON object.
 task json-maybe-number, mark private
-  take obj, like dynamic
+  take object, like data
   take field-name, like text
   like maybe, like number
 
-  firm raw, get-field(obj, field-name)
-  case or(is-null(raw), is-text(raw), is-boolean(raw), is-array(raw), is-object(raw))
-    back make none
+  sift object.get(field-name)
+    case some
+      take field-value
 
-  flex result-num, 0
-  flex ok, false
-
-  fork
-    mark unsafe
-    save result-num, float-to-number(as-number(raw))
-    save ok, true
-
-  halt take
-    take problem
-    read problem
-
-  fork
-    case ok
-      back make some, bind value, result-num
-    miss
+      sift field-value
+        case number
+          take whole
+          back
+            make some
+              bind value, whole
+        case decimal
+          take decimal-value
+          back
+            make some
+              bind value, float-to-number(decimal-value)
+        miss
+          back make none
+    case none
       back make none
 
 # Parse a compact 3-part JWS (`header.payload.signature`) without
@@ -544,32 +555,40 @@ task parse-jwt
         take raw-sig
         save sig-bytes, raw-sig
 
-  flex header-obj, make-object()
-  flex payload-obj, make-object()
+  flex header-obj, like data
+    make data.blank
+  flex payload-obj, like data
+    make data.blank
   flex json-ok, false
 
   fork
     mark unsafe
-    save header-obj, parse-json(header-json-text)
-    save payload-obj, parse-json(payload-json-text)
+    save header-obj, from-dynamic(parse-json(header-json-text), true)
+    save payload-obj, from-dynamic(parse-json(payload-json-text), true)
     save json-ok, true
 
   halt take
     take problem
     read problem
 
-  case or(not(json-ok), not(is-object(header-obj)), not(is-object(payload-obj)))
-    back make error, bind value, 'invalid-jwt-json'
+  case or(not(json-ok), not(header-obj.is-hash()), not(payload-obj.is-hash()))
+    back
+      make error
+        bind value, 'invalid-jwt-json'
 
-  firm header-keys, object-keys(header-obj)
+  firm header-keys, jwt-object-keys(header-obj)
 
   case header-keys.contains('crit')
-    back make error, bind value, 'unsupported-critical-header'
+    back
+      make error
+        bind value, 'unsupported-critical-header'
 
   flex alg, ''
   sift json-maybe-text(header-obj, 'alg')
     case none
-      back make error, bind value, 'missing-jwt-algorithm'
+      back
+        make error
+          bind value, 'missing-jwt-algorithm'
     case some
       take v
       save alg, v
@@ -580,7 +599,7 @@ task parse-jwt
       bind token-type, json-maybe-text(header-obj, 'typ')
       bind key-identifier, json-maybe-text(header-obj, 'kid')
 
-  firm payload-keys, object-keys(payload-obj)
+  firm payload-keys, jwt-object-keys(payload-obj)
 
   # Fail closed when registered numeric/string claims are present
   # with wrong JSON types (e.g. `exp: "never"`, `nbf: true`, `exp: null`).
@@ -588,7 +607,9 @@ task parse-jwt
   case payload-keys.contains('exp')
     sift parsed-exp
       case none
-        back make error, bind value, 'invalid-jwt-exp'
+        back
+          make error
+            bind value, 'invalid-jwt-exp'
       case some
         take v
         read v
@@ -597,7 +618,9 @@ task parse-jwt
   case payload-keys.contains('nbf')
     sift parsed-nbf
       case none
-        back make error, bind value, 'invalid-jwt-nbf'
+        back
+          make error
+            bind value, 'invalid-jwt-nbf'
       case some
         take v
         read v
@@ -606,40 +629,70 @@ task parse-jwt
   case payload-keys.contains('iat')
     sift parsed-iat
       case none
-        back make error, bind value, 'invalid-jwt-iat'
+        back
+          make error
+            bind value, 'invalid-jwt-iat'
       case some
         take v
         read v
 
-  case and(payload-keys.contains('sub'), not(is-text(get-field(payload-obj, 'sub'))))
-    back make error, bind value, 'invalid-jwt-sub'
-  case and(payload-keys.contains('iss'), not(is-text(get-field(payload-obj, 'iss'))))
-    back make error, bind value, 'invalid-jwt-iss'
+  case and(payload-keys.contains('sub'), json-maybe-text(payload-obj, 'sub').is-none())
+    back
+      make error
+        bind value, 'invalid-jwt-sub'
+  case and(payload-keys.contains('iss'), json-maybe-text(payload-obj, 'iss').is-none())
+    back
+      make error
+        bind value, 'invalid-jwt-iss'
 
   flex audiences, like list, like text
     make list
-  firm raw-aud, get-field(payload-obj, 'aud')
 
   case payload-keys.contains('aud')
-    fork
-      case is-text(raw-aud)
-        audiences.push(as-text(raw-aud))
-      case is-array(raw-aud)
-        firm count, array-size(raw-aud)
-        flex index, 0
-        walk case, is-below(index, count)
-          firm elem, array-item(raw-aud, index)
-          case not(is-text(elem))
-            back make error, bind value, 'invalid-jwt-aud'
-          audiences.push(as-text(elem))
-          save index, add(index, 1)
-      miss
-        back make error, bind value, 'invalid-jwt-aud'
+    sift payload-obj.get('aud')
+      case none
+        back
+          make error
+            bind value, 'invalid-jwt-aud'
+      case some
+        take raw-aud
+
+        sift raw-aud.as-text()
+          case some
+            take single-audience
+            audiences.push(single-audience)
+          case none
+            sift raw-aud.items()
+              case some
+                take elements
+                walk elements
+                  take elem
+                  sift elem.as-text()
+                    case some
+                      take aud-text
+                      audiences.push(aud-text)
+                    case none
+                      back
+                        make error
+                          bind value, 'invalid-jwt-aud'
+              case none
+                back
+                  make error
+                    bind value, 'invalid-jwt-aud'
 
   flex email-verified, false
-  firm raw-ev, get-field(payload-obj, 'email_verified')
-  case is-boolean(raw-ev)
-    save email-verified, as-boolean(raw-ev)
+
+  sift payload-obj.get('email_verified')
+    case some
+      take raw-ev
+      sift raw-ev.as-boolean()
+        case some
+          take ev-flag
+          save email-verified, ev-flag
+        case none
+          void
+    case none
+      void
 
   flex custom
     like hash
@@ -650,9 +703,12 @@ task parse-jwt
   walk payload-keys
     take k
     case not(is-registered-jwt-claim(k))
-      firm val, get-field(payload-obj, k)
-      case is-text(val)
-        custom.set(k, as-text(val))
+      sift json-maybe-text(payload-obj, k)
+        case some
+          take custom-text
+          custom.set(k, custom-text)
+        case none
+          void
 
   firm claims
     make jwt-claims
@@ -831,25 +887,30 @@ task parse-oidc-discovery
     like oidc-discovery-document
     like text
 
-  flex doc-obj, make-object()
+  flex doc-obj, like data
+    make data.blank
   flex parsed-ok, false
 
   fork
     mark unsafe
-    save doc-obj, parse-json(json-text)
+    save doc-obj, from-dynamic(parse-json(json-text), true)
     save parsed-ok, true
 
   halt take
     take problem
     read problem
 
-  case or(not(parsed-ok), not(is-object(doc-obj)))
-    back make error, bind value, 'invalid-oidc-discovery-json'
+  case or(not(parsed-ok), not(doc-obj.is-hash()))
+    back
+      make error
+        bind value, 'invalid-oidc-discovery-json'
 
   flex issuer, ''
   sift json-maybe-text(doc-obj, 'issuer')
     case none
-      back make error, bind value, 'missing-oidc-issuer'
+      back
+        make error
+          bind value, 'missing-oidc-issuer'
     case some
       take v
       save issuer, v
@@ -857,7 +918,9 @@ task parse-oidc-discovery
   flex auth-ep, ''
   sift json-maybe-text(doc-obj, 'authorization_endpoint')
     case none
-      back make error, bind value, 'missing-oidc-authorization-endpoint'
+      back
+        make error
+          bind value, 'missing-oidc-authorization-endpoint'
     case some
       take v
       save auth-ep, v
@@ -865,7 +928,9 @@ task parse-oidc-discovery
   flex token-ep, ''
   sift json-maybe-text(doc-obj, 'token_endpoint')
     case none
-      back make error, bind value, 'missing-oidc-token-endpoint'
+      back
+        make error
+          bind value, 'missing-oidc-token-endpoint'
     case some
       take v
       save token-ep, v
@@ -873,23 +938,34 @@ task parse-oidc-discovery
   flex jwks-uri, ''
   sift json-maybe-text(doc-obj, 'jwks_uri')
     case none
-      back make error, bind value, 'missing-oidc-jwks-uri'
+      back
+        make error
+          bind value, 'missing-oidc-jwks-uri'
     case some
       take v
       save jwks-uri, v
 
   flex algs, like list, like text
     make list
-  firm raw-algs, get-field(doc-obj, 'id_token_signing_alg_values_supported')
 
-  case is-array(raw-algs)
-    firm count, array-size(raw-algs)
-    flex index, 0
-    walk case, is-below(index, count)
-      firm item, array-item(raw-algs, index)
-      case is-text(item)
-        algs.push(as-text(item))
-      save index, add(index, 1)
+  sift doc-obj.get('id_token_signing_alg_values_supported')
+    case some
+      take raw-algs
+      sift raw-algs.items()
+        case some
+          take elements
+          walk elements
+            take item
+            sift item.as-text()
+              case some
+                take alg-name
+                algs.push(alg-name)
+              case none
+                void
+        case none
+          void
+    case none
+      void
 
   back
     make okay

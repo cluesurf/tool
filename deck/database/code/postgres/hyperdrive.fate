@@ -1,0 +1,856 @@
+# Cloudflare Hyperdrive and HTTP-bridge PostgreSQL adapter wearing
+# the unified async `sql-executor` and `database` masks, plus an
+# explicit fail-closed `unsupported` PostgreSQL database constructor
+# for targets where direct TCP sockets are unavailable (browsers and
+# Cloudflare Workers without Hyperdrive/HTTP proxy).
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find contains
+  find index-of
+  find rune-count
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-boolean
+  find as-number
+  find as-text
+  find format, name format-json
+  find from-boolean
+  find from-number
+  find from-text, name json-from-text
+  find get-field
+  find is-array
+  find is-boolean
+  find is-null
+  find is-object
+  find is-text
+  find make-array
+  find make-null
+  find make-object
+  find object-keys
+  find parse, name parse-json
+  find push-item
+  find set-field
+
+load @fate/base/network/http
+  find request
+
+load @fate/base/float
+  find to-number
+
+load @fate/base/bytes
+  find to-base64
+
+load @tool/network/http/native/security
+  find is-private-or-local-host
+
+load @tool/database/value
+  find sql-param
+  find sql-row
+
+load @tool/database/mask
+  find database
+  find database-engine-profile
+  find database-error
+  find database-handle
+  find engine-transport-capability
+  find make-unsupported-database-error
+  find sql-executor
+  find write-outcome
+
+# Transport capability descriptor for Cloudflare Hyperdrive / HTTP
+# PostgreSQL bridges.
+task hyperdrive-engine-profile
+  like database-engine-profile
+
+  back
+    make database-engine-profile
+      bind engine-name, 'postgres-hyperdrive'
+      bind capability, make engine-transport-capability.transport-http-bridge
+      bind summary, 'PostgreSQL over HTTPS JSON bridge or Cloudflare Hyperdrive binding; raw TCP fails closed with database-error.unsupported'
+
+# Configuration for an HTTPS PostgreSQL JSON query bridge (such as
+# Cloudflare Hyperdrive worker proxy, Neon serverless HTTP, or
+# Supabase PostgREST RPC gateway).
+form hyperdrive-configuration
+  link endpoint-url, like text
+  link authorization-header, like text
+    fall ''
+  link timeout-milliseconds, like number
+    fall 15000
+  link allow-private-hosts, like boolean
+    fall false
+
+# Backing transport mode for `hyperdrive-postgres-database`.
+form hyperdrive-transport-mode
+  case http-bridge
+    link configuration, like hyperdrive-configuration
+  case raw-tcp-unavailable
+    link target-name, like text
+    link reason, like text
+
+# Validate a Hyperdrive HTTP bridge endpoint URL: requires `https://`,
+# rejects whitespace, control characters, userinfo (`@`), and SSRF
+# private/local hosts unless `allow-private-hosts` is explicitly set.
+task validate-hyperdrive-endpoint
+  take raw-url, like text
+  take allow-private-hosts, like boolean
+    fall false
+  like result
+    like text
+    like database-error
+
+  firm trimmed, trim(raw-url)
+
+  case
+    or
+      is-absent(trimmed)
+      contains(trimmed, ' ')
+      contains(trimmed, '\r')
+      contains(trimmed, '\n')
+      contains(trimmed, '\\')
+
+    back
+      make error
+        bind value
+          make database-error.connection-failed
+            bind message, 'Hyperdrive endpoint URL is empty or contains illegal characters'
+
+  firm lowered, to-lower-case(trimmed)
+
+  case not(starts-with(lowered, 'https://'))
+    back
+      make error
+        bind value
+          make database-error.connection-failed
+            bind message, 'Hyperdrive HTTP bridge endpoint must use https:// scheme'
+
+  firm after-scheme
+    substring
+      bind value, trimmed
+      bind start, 8
+      bind end, rune-count(trimmed)
+  firm slash-at, index-of(after-scheme, '/')
+  firm query-at, index-of(after-scheme, '?')
+  flex authority-end, rune-count(after-scheme)
+
+  case and(is-minimum(slash-at, 0), is-below(slash-at, authority-end))
+    save authority-end, slash-at
+  case and(is-minimum(query-at, 0), is-below(query-at, authority-end))
+    save authority-end, query-at
+
+  firm authority
+    to-lower-case
+      substring
+        bind value, after-scheme
+        bind start, 0
+        bind end, authority-end
+
+  case or(is-absent(authority), contains(authority, '@'))
+    back
+      make error
+        bind value
+          make database-error.connection-failed
+            bind message, 'Hyperdrive endpoint URL has missing host or forbidden userinfo'
+
+  flex host, authority
+  firm colon-at, index-of(authority, ':')
+
+  case is-minimum(colon-at, 0)
+    save host
+      substring
+        bind value, authority
+        bind start, 0
+        bind end, colon-at
+
+  case and(not(allow-private-hosts), is-private-or-local-host(host))
+    back
+      make error
+        bind value
+          make database-error.connection-failed
+            bind message, 'Hyperdrive endpoint host blocked by SSRF guard: {host}'
+
+  back
+    make okay
+      bind value, trimmed
+
+# Encode a `sql-param` list as a JSON array inside the HTTP bridge
+# request payload.
+task encode-bridge-parameters, mark private
+  take parameters, like list, like sql-param
+  like text
+
+  flex encoded, make-array()
+
+  walk parameters
+    take parameter, like sql-param
+
+    sift parameter
+      case text
+        take value
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, json-from-text(value)
+      case number
+        take value
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, from-number(value)
+      case float
+        take value
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, from-number(value)
+      case boolean
+        take value
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, from-boolean(value)
+      case bytes
+        take value
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, json-from-text(to-base64(value))
+      case uuid
+        take value
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, json-from-text(value)
+      case jsonb
+        take value
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, json-from-text(value)
+      case timestamp
+        take value
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, json-from-text(value)
+      case text-array
+        take items
+        flex inner, make-array()
+        walk items
+          take element
+          save inner
+            push-item
+              bind value, inner
+              bind item, json-from-text(element)
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, inner
+      case uuid-array
+        take items
+        flex inner, make-array()
+        walk items
+          take element
+          save inner
+            push-item
+              bind value, inner
+              bind item, json-from-text(element)
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, inner
+      case null
+        save encoded
+          push-item
+            bind value, encoded
+            bind item, make-null()
+
+  back format-json(encoded)
+
+# Build the JSON request body sent to a Hyperdrive HTTP SQL bridge.
+task build-hyperdrive-request-body
+  take statement, like text
+  take parameters, like list, like sql-param
+  like text
+
+  flex envelope, make-object()
+  save envelope
+    set-field
+      bind value, envelope
+      bind key, 'sql'
+      bind field, json-from-text(statement)
+  firm parsed-parameters, parse-json(encode-bridge-parameters(parameters))
+  save envelope
+    set-field
+      bind value, envelope
+      bind key, 'parameters'
+      bind field, parsed-parameters
+  back format-json(envelope)
+
+# Decode a JSON response body `{ "rows": [...], "rows_affected": N }`
+# from an HTTP SQL bridge into typed `sql-row` records.
+task decode-hyperdrive-rows
+  take response-body, like text
+  like result
+    like list, like sql-row
+    like database-error
+
+  flex parsed-rows, like list, like sql-row
+    make list
+  flex failed-note, ''
+
+  fork
+    mark unsafe
+    firm root, parse-json(response-body)
+    firm rows-node, get-field(root, 'rows')
+
+    case is-array(rows-node)
+      firm total, array-size(rows-node)
+      flex row-index, 0
+
+      walk case, is-below(row-index, total)
+        firm raw-row, array-item(rows-node, row-index)
+        flex fields
+          like hash
+            like text
+            like sql-param
+          make hash
+
+        case is-object(raw-row)
+          firm column-names, object-keys(raw-row)
+
+          walk column-names
+            take column-name
+            firm raw-value, get-field(raw-row, column-name)
+
+            fork
+              case is-null(raw-value)
+                fields.set(column-name, make sql-param.null)
+              case is-text(raw-value)
+                firm text-param
+                  make sql-param.text
+                    bind value, as-text(raw-value)
+                fields.set(column-name, text-param)
+              case is-boolean(raw-value)
+                firm bool-param
+                  make sql-param.boolean
+                    bind value, as-boolean(raw-value)
+                fields.set(column-name, bool-param)
+              miss
+                firm number-param
+                  make sql-param.number
+                    bind value, to-number(as-number(raw-value))
+                fields.set(column-name, number-param)
+
+        firm decoded-row
+          make sql-row
+            bind fields, fields
+        parsed-rows.push(decoded-row)
+        save row-index, add(row-index, 1)
+
+  halt take
+    take problem
+    save failed-note, problem.note
+
+  case is-present(failed-note)
+    back
+      make error
+        bind value
+          make database-error.query-failed
+            bind statement, ''
+            bind message, 'failed to decode Hyperdrive JSON response: {failed-note}'
+
+  back
+    make okay
+      bind value, parsed-rows
+
+# PostgreSQL database adapter for Cloudflare Hyperdrive / HTTPS SQL
+# bridges and explicit fail-closed unsupported-TCP environments.
+# Wears both `sql-executor` and `database`.
+form hyperdrive-postgres-database
+  link mode, like hyperdrive-transport-mode
+  link closed-box, like list, like boolean
+
+  task to-handle
+    take self
+    like database-handle
+
+    firm store, self
+    back
+      make database-handle
+        bind driver-name, 'postgres-hyperdrive'
+        bind query-rows
+          task query-rows, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like list, like sql-row
+              like database-error
+
+            back
+              store.query
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind query-first-row
+          task query-first-row, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like maybe, like sql-row
+              like database-error
+
+            back
+              store.query-one
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind execute-statement
+          task execute-statement, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like write-outcome
+              like database-error
+
+            back
+              store.execute
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind begin-work
+          task begin-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.begin(wait true)
+        bind commit-work
+          task commit-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.commit(wait true)
+        bind rollback-work
+          task rollback-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.rollback(wait true)
+        bind close-handle
+          task close-handle, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.close(wait true)
+
+  wear sql-executor
+    task query, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like list, like sql-row
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      sift self.mode
+        case raw-tcp-unavailable
+          take target-name
+          take reason
+          back
+            make error
+              bind value
+                make-unsupported-database-error(target-name, reason)
+
+        case http-bridge
+          take configuration
+          firm checked
+            validate-hyperdrive-endpoint
+              bind raw-url, configuration.endpoint-url
+              bind allow-private-hosts, configuration.allow-private-hosts
+
+          sift checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take safe-url
+              firm body-json, build-hyperdrive-request-body(statement, parameters)
+              flex headers
+                like hash
+                  like text
+                  like text
+                make hash
+              headers.set('content-type', 'application/json')
+
+              case is-present(configuration.authorization-header)
+                headers.set('authorization', configuration.authorization-header)
+
+              flex response-status, 0
+              flex response-body, ''
+              flex transport-error, ''
+
+              fork
+                mark unsafe
+                firm response
+                  call request
+                    bind method, 'POST'
+                    bind url, safe-url
+                    bind body, body-json
+                    bind header, headers
+                    bind timeout, configuration.timeout-milliseconds
+                    wait true
+                save response-status, response.status
+                save response-body, response.body
+
+              halt take
+                take problem
+                save transport-error, problem.note
+
+              case is-present(transport-error)
+                back
+                  make error
+                    bind value
+                      make database-error.connection-failed
+                        bind message, transport-error
+
+              case or(is-below(response-status, 200), is-minimum(response-status, 300))
+                back
+                  make error
+                    bind value
+                      make database-error.query-failed
+                        bind statement, statement
+                        bind message, 'HTTP {response-status}: {response-body}'
+
+              back decode-hyperdrive-rows(response-body)
+
+    task query-one, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like maybe, like sql-row
+        like database-error
+
+      firm listed
+        self.query
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+
+      sift listed
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take rows
+          fork
+            case is-above(rows.length, 0)
+              firm first-row
+                make maybe.some
+                  bind value, rows.at(0)
+              back
+                make okay
+                  bind value, first-row
+            miss
+              firm absent-row, like maybe, like sql-row
+                make maybe.none
+              back
+                make okay
+                  bind value, absent-row
+
+    task execute, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      sift self.mode
+        case raw-tcp-unavailable
+          take target-name
+          take reason
+          back
+            make error
+              bind value
+                make-unsupported-database-error(target-name, reason)
+
+        case http-bridge
+          take configuration
+          firm checked
+            validate-hyperdrive-endpoint
+              bind raw-url, configuration.endpoint-url
+              bind allow-private-hosts, configuration.allow-private-hosts
+
+          sift checked
+            case error
+              take problem
+              back
+                make error
+                  bind value, problem
+            case okay
+              take safe-url
+              firm body-json, build-hyperdrive-request-body(statement, parameters)
+              flex headers
+                like hash
+                  like text
+                  like text
+                make hash
+              headers.set('content-type', 'application/json')
+
+              case is-present(configuration.authorization-header)
+                headers.set('authorization', configuration.authorization-header)
+
+              flex response-status, 0
+              flex response-body, ''
+              flex transport-error, ''
+
+              fork
+                mark unsafe
+                firm response
+                  call request
+                    bind method, 'POST'
+                    bind url, safe-url
+                    bind body, body-json
+                    bind header, headers
+                    bind timeout, configuration.timeout-milliseconds
+                    wait true
+                save response-status, response.status
+                save response-body, response.body
+
+              halt take
+                take problem
+                save transport-error, problem.note
+
+              case is-present(transport-error)
+                back
+                  make error
+                    bind value
+                      make database-error.connection-failed
+                        bind message, transport-error
+
+              case or(is-below(response-status, 200), is-minimum(response-status, 300))
+                back
+                  make error
+                    bind value
+                      make database-error.query-failed
+                        bind statement, statement
+                        bind message, 'HTTP {response-status}: {response-body}'
+
+              flex affected, 0
+
+              fork
+                mark unsafe
+                firm root, parse-json(response-body)
+                firm count-field, get-field(root, 'rows_affected')
+                case not(is-null(count-field))
+                  save affected, to-number(as-number(count-field))
+
+              halt take
+                take problem
+                read problem
+
+              firm absent-identifier, like maybe, like number
+                make none
+              back
+                make okay
+                  bind value
+                    make write-outcome
+                      bind rows-affected, affected
+                      bind last-insert-identifier, absent-identifier
+
+    task run, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      back
+        self.execute
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+
+  wear database
+    task begin, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      sift self.mode
+        case raw-tcp-unavailable
+          take target-name
+          take reason
+          back
+            make error
+              bind value
+                make-unsupported-database-error(target-name, reason)
+        case http-bridge
+          take configuration
+          read configuration
+          back
+            make error
+              bind value
+                make database-error.unsupported
+                  bind reason, 'stateless HTTP SQL bridges do not support multi-request interactive transactions; submit an atomic server-side transaction batch instead'
+
+    task commit, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin(wait true)
+
+    task rollback, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin(wait true)
+
+    task begin-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin(wait true)
+
+    task commit-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.commit(wait true)
+
+    task rollback-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.rollback(wait true)
+
+    task close, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      self.closed-box.set(0, true)
+      back
+        make okay
+          bind value, true
+
+# Open a validated HTTPS PostgreSQL bridge (Cloudflare Hyperdrive
+# proxy or serverless HTTP gateway) wearing `sql-executor` + `database`.
+task open-hyperdrive-http-database
+  take configuration, like hyperdrive-configuration
+  like result
+    like hyperdrive-postgres-database
+    like database-error
+
+  firm checked
+    validate-hyperdrive-endpoint
+      bind raw-url, configuration.endpoint-url
+      bind allow-private-hosts, configuration.allow-private-hosts
+
+  sift checked
+    case error
+      take problem
+      back
+        make error
+          bind value, problem
+    case okay
+      take safe-url
+      firm normalized
+        make hyperdrive-configuration
+          bind endpoint-url, safe-url
+          bind authorization-header, configuration.authorization-header
+          bind timeout-milliseconds, configuration.timeout-milliseconds
+          bind allow-private-hosts, configuration.allow-private-hosts
+      flex closed-box, like list, like boolean
+        make list
+      closed-box.push(false)
+      back
+        make okay
+          bind value
+            make hyperdrive-postgres-database
+              bind mode
+                make hyperdrive-transport-mode.http-bridge
+                  bind configuration, normalized
+              bind closed-box, closed-box
+
+# Construct a fail-closed PostgreSQL `database` handle for targets
+# where direct TCP sockets are unavailable (such as browsers or
+# Cloudflare Workers without Hyperdrive). Every query, execute, and
+# transaction call returns `error(database-error.unsupported(...))`.
+task make-unsupported-postgres-database
+  take target-name, like text
+  take reason, like text
+    fall 'direct PostgreSQL TCP sockets are unavailable on this target; configure an HTTPS SQL bridge or Cloudflare Hyperdrive binding'
+  like hyperdrive-postgres-database
+
+  flex closed-box, like list, like boolean
+    make list
+  closed-box.push(false)
+
+  back
+    make hyperdrive-postgres-database
+      bind mode
+        make hyperdrive-transport-mode.raw-tcp-unavailable
+          bind target-name, target-name
+          bind reason, reason
+      bind closed-box, closed-box

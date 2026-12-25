@@ -1,0 +1,337 @@
+# Cloudflare Workers R2 object storage adapter wearing the canonical
+# async `@tool/storage` `mask object-store`. Wraps
+# `@fate/base/native/cloudflare/r2` (`r2-bucket`) with normalized key
+# checks and typed `storage-error` handling.
+mark stable
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/native/cloudflare/r2
+  find r2-bucket
+  find r2-delete
+  find r2-get
+  find r2-head
+  find r2-list
+  find r2-put-bytes
+  find r2-put-options
+
+load ./storage
+  find default-object-list-options
+  find default-object-put-options
+  find normalize-object-key
+  find object-entry
+  find object-list-options
+  find object-list-page
+  find object-metadata
+  find object-put-options
+  find object-store
+  find storage-error
+
+# Cloudflare R2 object store driver wearing `mask object-store`.
+form r2-object-store
+  link bucket, like r2-bucket
+
+  wear object-store
+    task get, mark async
+      take self
+      take key, like text
+      like result
+        like maybe, like object-entry
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          fork
+            mark unsafe
+            firm loaded
+              r2-get
+                bind bucket, self.bucket
+                bind key, clean-key
+                wait true
+
+            sift loaded
+              case none
+                firm absent, like maybe, like object-entry
+                  make none
+                back
+                  make okay
+                    bind value, absent
+              case some
+                take item
+                firm entry
+                  make object-entry
+                    bind key, item.key
+                    bind body, item.body
+                    bind size, item.size
+                    bind etag, item.etag
+                    bind content-type, item.content-type
+                firm found
+                  make some
+                    bind value, entry
+                back
+                  make okay
+                    bind value, found
+
+          halt take
+            take problem
+            back
+              make error
+                bind value
+                  make storage-error.backend-failure
+                    bind message, problem.note
+
+    task set, mark async
+      take self
+      take key, like text
+      take body, like bytes
+      take options, like object-put-options
+        fall default-object-put-options()
+      like result
+        like object-metadata
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          firm r2-options
+            make r2-put-options
+              bind content-type, options.content-type
+              bind cache-control, options.cache-control
+          firm wrapped-options
+            make some
+              bind value, r2-options
+
+          fork
+            mark unsafe
+            firm head
+              r2-put-bytes
+                bind bucket, self.bucket
+                bind key, clean-key
+                bind value, body
+                bind options, wrapped-options
+                wait true
+
+            back
+              make okay
+                bind value
+                  make object-metadata
+                    bind key, head.key
+                    bind size, head.size
+                    bind etag, head.etag
+                    bind content-type, head.content-type
+
+          halt take
+            take problem
+            back
+              make error
+                bind value
+                  make storage-error.backend-failure
+                    bind message, problem.note
+
+    task has, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          fork
+            mark unsafe
+            firm head
+              r2-head
+                bind bucket, self.bucket
+                bind key, clean-key
+                wait true
+
+            sift head
+              case some
+                take found
+                read found
+                back
+                  make okay
+                    bind value, true
+              case none
+                back
+                  make okay
+                    bind value, false
+
+          halt take
+            take problem
+            back
+              make error
+                bind value
+                  make storage-error.backend-failure
+                    bind message, problem.note
+
+    task remove, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          fork
+            mark unsafe
+            r2-delete
+              bind bucket, self.bucket
+              bind key, clean-key
+              wait true
+            back
+              make okay
+                bind value, true
+
+          halt take
+            take problem
+            back
+              make error
+                bind value
+                  make storage-error.backend-failure
+                    bind message, problem.note
+
+    task list, mark async
+      take self
+      take options, like object-list-options
+        fall default-object-list-options()
+      like result
+        like object-list-page
+        like storage-error
+
+      fork
+        mark unsafe
+        firm page
+          r2-list
+            bind bucket, self.bucket
+            bind prefix, options.prefix
+            bind limit, options.limit
+            bind cursor, options.cursor
+            wait true
+        flex items, like list, like object-metadata
+          make list
+
+        walk page.objects
+          take head
+          firm meta
+            make object-metadata
+              bind key, head.key
+              bind size, head.size
+              bind etag, head.etag
+              bind content-type, head.content-type
+          items.push(meta)
+
+        back
+          make okay
+            bind value
+              make object-list-page
+                bind items, items
+                bind cursor, page.cursor
+                bind truncated, page.truncated
+
+      halt take
+        take problem
+        back
+          make error
+            bind value
+              make storage-error.backend-failure
+                bind message, problem.note
+
+    task copy, mark async
+      take self
+      take source-key, like text
+      take destination-key, like text
+      like result
+        like object-metadata
+        like storage-error
+
+      firm loaded, self.get(source-key, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take found
+          sift found
+            case none
+              back
+                make error
+                  bind value
+                    make storage-error.not-found
+                      bind key, source-key
+            case some
+              take entry
+              firm no-cache, like maybe, like text
+                make none
+              flex empty-metadata
+                like hash
+                  like text
+                  like text
+                make hash
+              firm put-options
+                make object-put-options
+                  bind content-type, entry.content-type
+                  bind cache-control, no-cache
+                  bind metadata, empty-metadata
+
+              back
+                self.set
+                  bind key, destination-key
+                  bind body, entry.body
+                  bind options, put-options
+                  wait true
+
+# Open a Cloudflare Workers R2 `r2-object-store` wearing
+# `mask object-store` from a typed `r2-bucket` binding.
+task open-r2-store
+  take bucket, like r2-bucket
+  like r2-object-store
+
+  back
+    make r2-object-store
+      bind bucket, bucket

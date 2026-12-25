@@ -258,14 +258,16 @@ form schema
 
   # Validate and normalize `input` against this schema,
   # returning `okay(normalized)` or `error(issues)`.
-  task parse, mark roam
+  task parse
     take self
     take input, like data
     like result
       like data
       like list, like validation-issue
 
-    firm collector, make validation-collector, bind issues, make list
+    firm collector
+      make validation-collector
+        bind issues, make list
     flex path, like list, like text
       make list
     firm parsed
@@ -277,9 +279,13 @@ form schema
         bind depth, 0
 
     case is-above(collector.issues.length, 0)
-      back make error, bind value, collector.issues
+      back
+        make error
+          bind value, collector.issues
 
-    back make okay, bind value, parsed
+    back
+      make okay
+        bind value, parsed
 
 # ---- Composable schema constructors ----
 task text-schema
@@ -740,9 +746,32 @@ task validate-numeric-value, mark private
 
   back original
 
+# Maximum iterative state transitions per `schema.parse` invocation
+# so adversarial nested or union inputs always terminate cleanly.
+firm schema-max-steps, 100000
+
+# Explicit stack frame for bounded iterative schema validation
+# (`kind-tag`: 0 = list, 1 = object, 2 = union; zero recursion).
+form schema-frame, mark shared
+  link kind-tag, like number
+  link parent-path, like list, like text
+  link parent-collector, like validation-collector
+  link parent-depth, like number
+  link cursor, like number
+  link active-field-key, like text
+  link list-elem-schema, like schema
+  link list-source-items, like list, like data
+  link list-out-items, like list, like data
+  link object-validator, like schema
+  link object-source-entries, like list, like data-entry
+  link object-keys, like list, like text
+  link object-out-entries, like list, like data-entry
+  link union-variants, like list, like schema
+  link union-input, like data
+  link probe-collector, like validation-collector
+
 task validate-schema-node
   mark private
-  mark roam
   take validator, like schema
   take input, like data
   take path, like list, like text
@@ -750,175 +779,410 @@ task validate-schema-node
   take depth, like number
   like data
 
-  case is-above(depth, schema-max-recursion-depth)
-    push-issue(collector, path, 'max_depth_exceeded', 'schema validation exceeded maximum nesting depth')
-    back input
+  flex stack, like list, like schema-frame
+    make list
+  flex mode, 0
+  flex cur-validator, validator
+  flex cur-input, input
+  flex cur-path, path
+  flex cur-collector, collector
+  flex cur-depth, depth
+  flex cur-result, input
+  flex finished, false
+  flex steps, 0
 
-  sift validator.kind
-    case kind-text
-      sift input
-        case text
-          take value
-          back validate-text-value(validator, value, path, collector)
-        miss
-          push-issue(collector, path, 'invalid_type', 'expected text')
-          back input
+  walk case, and(not(finished), is-below(steps, schema-max-steps))
+    save steps, add(steps, 1)
 
-    case kind-number
-      sift input
-        case number
-          take value
-          back validate-numeric-value(validator, to-decimal(value), input, path, collector)
-        case decimal
-          take value
-          back validate-numeric-value(validator, value, input, path, collector)
-        miss
-          push-issue(collector, path, 'invalid_type', 'expected number')
-          back input
+    fork
+      case is-equal(mode, 0)
+        fork
+          case is-above(cur-depth, schema-max-recursion-depth)
+            push-issue
+              bind collector, cur-collector
+              bind path, cur-path
+              bind code, 'max_depth_exceeded'
+              bind message, 'schema validation exceeded maximum nesting depth'
+            save cur-result, cur-input
+            save mode, 1
+          miss
+            sift cur-validator.kind
+              case kind-text
+                sift cur-input
+                  case text
+                    take value
+                    save cur-result
+                      validate-text-value
+                        bind validator, cur-validator
+                        bind raw-value, value
+                        bind path, cur-path
+                        bind collector, cur-collector
+                    save mode, 1
+                  miss
+                    push-issue
+                      bind collector, cur-collector
+                      bind path, cur-path
+                      bind code, 'invalid_type'
+                      bind message, 'expected text'
+                    save cur-result, cur-input
+                    save mode, 1
 
-    case kind-boolean
-      sift input
-        case flag
-          back input
-        miss
-          push-issue(collector, path, 'invalid_type', 'expected boolean')
-          back input
+              case kind-number
+                sift cur-input
+                  case number
+                    take value
+                    save cur-result
+                      validate-numeric-value
+                        bind validator, cur-validator
+                        bind value, to-decimal(value)
+                        bind original, cur-input
+                        bind path, cur-path
+                        bind collector, cur-collector
+                    save mode, 1
+                  case decimal
+                    take value
+                    save cur-result
+                      validate-numeric-value
+                        bind validator, cur-validator
+                        bind value, value
+                        bind original, cur-input
+                        bind path, cur-path
+                        bind collector, cur-collector
+                    save mode, 1
+                  miss
+                    push-issue
+                      bind collector, cur-collector
+                      bind path, cur-path
+                      bind code, 'invalid_type'
+                      bind message, 'expected number'
+                    save cur-result, cur-input
+                    save mode, 1
 
-    case kind-list
-      sift input
-        case array
-          take items
-          firm count-decimal, to-decimal(items.length)
+              case kind-boolean
+                sift cur-input
+                  case flag
+                    save cur-result, cur-input
+                    save mode, 1
+                  miss
+                    push-issue
+                      bind collector, cur-collector
+                      bind path, cur-path
+                      bind code, 'invalid_type'
+                      bind message, 'expected boolean'
+                    save cur-result, cur-input
+                    save mode, 1
 
-          sift validator.minimum-bound
-            case some
-              take bound
+              case kind-list
+                sift cur-input
+                  case array
+                    take items
+                    firm count-decimal, to-decimal(items.length)
 
-              case is-below(count-decimal, bound)
-                push-issue collector, path, 'too_small'
-                  'expected at least {bound} items'
-            case none
-              void
+                    sift cur-validator.minimum-bound
+                      case some
+                        take bound
 
-          sift validator.maximum-bound
-            case some
-              take bound
+                        case is-below(count-decimal, bound)
+                          push-issue
+                            bind collector, cur-collector
+                            bind path, cur-path
+                            bind code, 'too_small'
+                            bind message, 'expected at least {bound} items'
+                      case none
+                        void
 
-              case is-above(count-decimal, bound)
-                push-issue collector, path, 'too_big'
-                  'expected at most {bound} items'
-            case none
-              void
+                    sift cur-validator.maximum-bound
+                      case some
+                        take bound
 
-          flex validated-items, like list, like data
-            make list
-          flex index, 0
+                        case is-above(count-decimal, bound)
+                          push-issue
+                            bind collector, cur-collector
+                            bind path, cur-path
+                            bind code, 'too_big'
+                            bind message, 'expected at most {bound} items'
+                      case none
+                        void
 
-          walk items
-            take item
+                    fork
+                      case and(is-above(items.length, 0), is-above(cur-validator.item-schema.length, 0))
+                        firm elem-schema, get(cur-validator.item-schema, 0)
+                        flex out-items, like list, like data
+                          make list
+                        flex empty-source-entries, like list, like data-entry
+                          make list
+                        flex empty-keys, like list, like text
+                          make list
+                        flex empty-out-entries, like list, like data-entry
+                          make list
+                        flex empty-variants, like list, like schema
+                          make list
+
+                        stack.push
+                          make schema-frame
+                            bind kind-tag, 0
+                            bind parent-path, cur-path
+                            bind parent-collector, cur-collector
+                            bind parent-depth, cur-depth
+                            bind cursor, 0
+                            bind active-field-key, ''
+                            bind list-elem-schema, elem-schema
+                            bind list-source-items, items
+                            bind list-out-items, out-items
+                            bind object-validator, cur-validator
+                            bind object-source-entries, empty-source-entries
+                            bind object-keys, empty-keys
+                            bind object-out-entries, empty-out-entries
+                            bind union-variants, empty-variants
+                            bind union-input, cur-input
+                            bind probe-collector, cur-collector
+
+                        firm child-path, cur-path.copy()
+                        child-path.push('0')
+
+                        save cur-validator, elem-schema
+                        save cur-input, items.get(0)
+                        save cur-path, child-path
+                        save cur-depth, add(cur-depth, 1)
+                      miss
+                        save cur-result
+                          make data.array
+                            bind list, items
+                        save mode, 1
+                  miss
+                    push-issue
+                      bind collector, cur-collector
+                      bind path, cur-path
+                      bind code, 'invalid_type'
+                      bind message, 'expected list'
+                    save cur-result, cur-input
+                    save mode, 1
+
+              case kind-object
+                sift cur-input
+                  case hash
+                    take entries
+                    firm field-keys, keys(cur-validator.object-fields)
+                    flex empty-source-items, like list, like data
+                      make list
+                    flex empty-out-items, like list, like data
+                      make list
+                    flex out-entries, like list, like data-entry
+                      make list
+                    flex empty-variants, like list, like schema
+                      make list
+
+                    stack.push
+                      make schema-frame
+                        bind kind-tag, 1
+                        bind parent-path, cur-path
+                        bind parent-collector, cur-collector
+                        bind parent-depth, cur-depth
+                        bind cursor, 0
+                        bind active-field-key, ''
+                        bind list-elem-schema, cur-validator
+                        bind list-source-items, empty-source-items
+                        bind list-out-items, empty-out-items
+                        bind object-validator, cur-validator
+                        bind object-source-entries, entries
+                        bind object-keys, field-keys
+                        bind object-out-entries, out-entries
+                        bind union-variants, empty-variants
+                        bind union-input, cur-input
+                        bind probe-collector, cur-collector
+
+                    save mode, 2
+                  miss
+                    push-issue
+                      bind collector, cur-collector
+                      bind path, cur-path
+                      bind code, 'invalid_type'
+                      bind message, 'expected object'
+                    save cur-result, cur-input
+                    save mode, 1
+
+              case kind-optional
+                sift cur-input
+                  case blank
+                    save cur-result, cur-input
+                    save mode, 1
+                  miss
+                    fork
+                      case is-above(cur-validator.item-schema.length, 0)
+                        firm inner-schema, get(cur-validator.item-schema, 0)
+                        save cur-validator, inner-schema
+                        save cur-depth, add(cur-depth, 1)
+                      miss
+                        save cur-result, cur-input
+                        save mode, 1
+
+              case kind-union
+                fork
+                  case is-equal(cur-validator.union-variants.length, 0)
+                    push-issue
+                      bind collector, cur-collector
+                      bind path, cur-path
+                      bind code, 'invalid_union'
+                      bind message, 'input did not match any union variant'
+                    save cur-result, cur-input
+                    save mode, 1
+                  miss
+                    firm probe-collector
+                      make validation-collector
+                        bind issues, make list
+                    flex empty-source-items, like list, like data
+                      make list
+                    flex empty-out-items, like list, like data
+                      make list
+                    flex empty-source-entries, like list, like data-entry
+                      make list
+                    flex empty-keys, like list, like text
+                      make list
+                    flex empty-out-entries, like list, like data-entry
+                      make list
+
+                    stack.push
+                      make schema-frame
+                        bind kind-tag, 2
+                        bind parent-path, cur-path
+                        bind parent-collector, cur-collector
+                        bind parent-depth, cur-depth
+                        bind cursor, 0
+                        bind active-field-key, ''
+                        bind list-elem-schema, cur-validator
+                        bind list-source-items, empty-source-items
+                        bind list-out-items, empty-out-items
+                        bind object-validator, cur-validator
+                        bind object-source-entries, empty-source-entries
+                        bind object-keys, empty-keys
+                        bind object-out-entries, empty-out-entries
+                        bind union-variants, cur-validator.union-variants
+                        bind union-input, cur-input
+                        bind probe-collector, probe-collector
+
+                    save cur-validator, cur-validator.union-variants.get(0)
+                    save cur-collector, probe-collector
+                    save cur-depth, add(cur-depth, 1)
+
+      case is-equal(mode, 1)
+        fork
+          case is-equal(stack.length, 0)
+            save finished, true
+          miss
+            firm top-index, subtract(stack.length, 1)
+            firm frame, stack.get(top-index)
 
             fork
-              case is-above(validator.item-schema.length, 0)
-                firm elem-schema, get(validator.item-schema, 0)
-                firm child-path, path.copy()
+              case is-equal(frame.kind-tag, 0)
+                frame.list-out-items.push(cur-result)
+                firm next-index, add(frame.cursor, 1)
+                save frame.cursor, next-index
 
-                child-path.push('{index}')
-                validated-items.push
-                  validate-schema-node
-                    bind validator, elem-schema
-                    bind input, item
-                    bind path, child-path
-                    bind collector, collector
-                    bind depth, add(depth, 1)
+                fork
+                  case is-below(next-index, frame.list-source-items.length)
+                    firm next-path, frame.parent-path.copy()
+                    next-path.push('{next-index}')
+
+                    save cur-validator, frame.list-elem-schema
+                    save cur-input, frame.list-source-items.get(next-index)
+                    save cur-path, next-path
+                    save cur-collector, frame.parent-collector
+                    save cur-depth, add(frame.parent-depth, 1)
+                    save mode, 0
+                  miss
+                    stack.pop()
+                    save cur-result
+                      make data.array
+                        bind list, frame.list-out-items
+
+              case is-equal(frame.kind-tag, 1)
+                frame.object-out-entries.push
+                  make data-entry
+                    bind name, frame.active-field-key
+                    bind base, cur-result
+                save mode, 2
+
               miss
-                validated-items.push(item)
+                fork
+                  case is-equal(frame.probe-collector.issues.length, 0)
+                    stack.pop()
+                  miss
+                    firm next-variant, add(frame.cursor, 1)
+                    save frame.cursor, next-variant
 
-            save index, add(index, 1)
+                    fork
+                      case is-below(next-variant, frame.union-variants.length)
+                        firm next-probe
+                          make validation-collector
+                            bind issues, make list
+                        save frame.probe-collector, next-probe
+                        save cur-validator, frame.union-variants.get(next-variant)
+                        save cur-input, frame.union-input
+                        save cur-path, frame.parent-path
+                        save cur-collector, next-probe
+                        save cur-depth, add(frame.parent-depth, 1)
+                        save mode, 0
+                      miss
+                        push-issue
+                          bind collector, frame.parent-collector
+                          bind path, frame.parent-path
+                          bind code, 'invalid_union'
+                          bind message, 'input did not match any union variant'
+                        stack.pop()
+                        save cur-result, frame.union-input
 
-          back make data.array, bind list, validated-items
-        miss
-          push-issue(collector, path, 'invalid_type', 'expected list')
-          back input
+      miss
+        firm top-index, subtract(stack.length, 1)
+        firm frame, stack.get(top-index)
 
-    case kind-object
-      sift input
-        case hash
-          take entries
-          flex validated-entries, like list, like data-entry
-            make list
-
-          walk keys(validator.object-fields)
-            take field-key
-            firm field-validator, validator.object-fields.get(field-key)
-            firm child-path, path.copy()
+        fork
+          case is-minimum(frame.cursor, frame.object-keys.length)
+            stack.pop()
+            save cur-result
+              make data.hash
+                bind list, frame.object-out-entries
+            save mode, 1
+          miss
+            firm field-key, frame.object-keys.get(frame.cursor)
+            save frame.cursor, add(frame.cursor, 1)
+            firm field-validator, frame.object-validator.object-fields.get(field-key)
+            firm child-path, frame.parent-path.copy()
 
             child-path.push(field-key)
 
-            sift find-data-entry(entries, field-key)
+            sift find-data-entry(frame.object-source-entries, field-key)
               case some
                 take field-value
-                firm checked
-                  validate-schema-node
-                    bind validator, field-validator
-                    bind input, field-value
-                    bind path, child-path
-                    bind collector, collector
-                    bind depth, add(depth, 1)
-
-                validated-entries.push
-                  make data-entry
-                    bind name, field-key
-                    bind base, checked
+                save frame.active-field-key, field-key
+                save cur-validator, field-validator
+                save cur-input, field-value
+                save cur-path, child-path
+                save cur-collector, frame.parent-collector
+                save cur-depth, add(frame.parent-depth, 1)
+                save mode, 0
               case none
                 sift field-validator.kind
                   case kind-optional
-                    validated-entries.push
+                    frame.object-out-entries.push
                       make data-entry
                         bind name, field-key
                         bind base, make data.blank
                   miss
-                    push-issue collector, child-path, 'required'
-                      'missing required field `{field-key}`'
+                    push-issue
+                      bind collector, frame.parent-collector
+                      bind path, child-path
+                      bind code, 'required'
+                      bind message, 'missing required field `{field-key}`'
 
-          back make data.hash, bind list, validated-entries
-        miss
-          push-issue(collector, path, 'invalid_type', 'expected object')
-          back input
+  case not(finished)
+    push-issue
+      bind collector, collector
+      bind path, path
+      bind code, 'max_steps_exceeded'
+      bind message, 'schema validation exceeded maximum iteration budget'
+    back input
 
-    case kind-optional
-      sift input
-        case blank
-          back input
-        miss
-          case is-above(validator.item-schema.length, 0)
-            firm inner-schema, get(validator.item-schema, 0)
-            back
-              validate-schema-node
-                bind validator, inner-schema
-                bind input, input
-                bind path, path
-                bind collector, collector
-                bind depth, add(depth, 1)
-
-          back input
-
-    case kind-union
-      walk validator.union-variants
-        take candidate
-        firm probe-collector, make validation-collector, bind issues, make list
-        firm probe-result
-          validate-schema-node
-            bind validator, candidate
-            bind input, input
-            bind path, path
-            bind collector, probe-collector
-            bind depth, add(depth, 1)
-
-        case is-equal(probe-collector.issues.length, 0)
-          back probe-result
-
-      push-issue(collector, path, 'invalid_union', 'input did not match any union variant')
-      back input
+  back cur-result
 
 # Format validation issues into a concise human-readable line.
 task format-validation-issues

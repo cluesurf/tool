@@ -1,0 +1,555 @@
+# Paired positive and negative-control contract tests for:
+# - `@tool/cluster/job-queue` CSPRNG random IDs from `@fate/base/cryptography/random`
+# - `@tool/cluster/lease` async `mask lease-store` (`memory-lease-store`)
+# - `@tool/cluster/queue-store` async `mask queue-store` (`memory-queue-store`)
+# - `@tool/cluster/database-drivers` persistent SQL `database-lease-store`
+#   and `database-queue-store` over SQLite (fencing monotonicity, stale
+#   worker refusal, expiry reclaim, dead-letter transition, SQL prefix guard)
+# - `@tool/messaging/smtp` raw SMTP-over-TCP + STARTTLS endpoint/TLS
+#   validation, multi-line reply parser, and fail-closed STARTTLS guard
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+  find starts-with
+
+load @tool/database/sqlite/base
+  find open-sqlite-database
+
+load @tool/cluster/job-queue
+  find enqueue-job
+  find job-enqueue-request
+  find make-job-queue
+
+load @tool/cluster/retry
+  find default-retry-policy
+
+load @tool/cluster/lease
+  find cluster-error
+  find lease-acquire-result
+  find lease-check-result
+  find open-memory-lease-store
+
+load @tool/cluster/queue-store
+  find default-enqueue-options
+  find enqueue-options
+  find open-memory-queue-store
+  find queued-job-status-name
+
+load @tool/cluster/database-drivers
+  find open-sqlite-lease-store
+  find open-sqlite-queue-store
+
+load @tool/messaging/smtp
+  find mime-email-message
+  find parse-smtp-response-block
+  find send-smtp-email
+  find smtp-configuration
+  find smtp-response-supports-extension
+  find validate-smtp-target-endpoint
+
+test 'cluster job-queue: generates distinct CSPRNG job identifiers without http/session dependency'
+  firm queue, make-job-queue()
+  firm request
+    make job-enqueue-request
+      bind workspace-identifier, 'ws-alpha'
+      bind job-kind, 'invoice.render'
+      bind payload-version, 1
+      bind payload-json, '\{"invoice":100\}'
+      bind business-intent-key, 'inv-100'
+      bind run-at-seconds, 100
+      bind priority, 5
+      bind is-idempotent, true
+      bind retry-policy, default-retry-policy()
+
+  firm first
+    enqueue-job
+      bind queue, queue
+      bind request, request
+      bind now-seconds, 100
+  firm second
+    enqueue-job
+      bind queue, queue
+      bind request, request
+      bind now-seconds, 100
+
+  want, starts-with(first.job-identifier, 'job-')
+  want, starts-with(second.job-identifier, 'job-')
+  want, is-unequal(first.job-identifier, second.job-identifier)
+
+test 'cluster lease-store & queue-store: memory drivers enforce monotonic fencing and reject stale workers'
+  firm leases, open-memory-lease-store()
+
+  # Worker A acquires generation 1.
+  sift
+    leases.acquire
+      bind resource-key, 'ledger:partition-0'
+      bind holder-identifier, 'worker-a'
+      bind duration-seconds, 30
+      bind now-seconds, 1000
+      wait true
+    case okay
+      take outcome
+      sift outcome
+        case lease-acquired
+          take record
+          want, is-equal(record.fencing-generation, 1)
+        case lease-busy
+          take holder
+          take generation
+          take expires
+          read holder
+          read generation
+          read expires
+          want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Negative control: Worker B sees lease-busy before expiry.
+  sift
+    leases.acquire
+      bind resource-key, 'ledger:partition-0'
+      bind holder-identifier, 'worker-b'
+      bind duration-seconds, 30
+      bind now-seconds, 1010
+      wait true
+    case okay
+      take outcome
+      sift outcome
+        case lease-busy
+          take current-holder
+          take current-generation
+          take expires-at-seconds
+          read expires-at-seconds
+          want, is-equal(current-holder, 'worker-a')
+          want, is-equal(current-generation, 1)
+        case lease-acquired
+          take record
+          read record
+          want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+  # After expiry, Worker B reclaims generation 2; stale Worker A is fenced out.
+  sift
+    leases.acquire
+      bind resource-key, 'ledger:partition-0'
+      bind holder-identifier, 'worker-b'
+      bind duration-seconds, 30
+      bind now-seconds, 1040
+      wait true
+    case okay
+      take outcome
+      sift outcome
+        case lease-acquired
+          take record
+          want, is-equal(record.fencing-generation, 2)
+        case lease-busy
+          take holder
+          take generation
+          take expires
+          read holder
+          read generation
+          read expires
+          want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+  sift
+    leases.release
+      bind resource-key, 'ledger:partition-0'
+      bind holder-identifier, 'worker-a'
+      bind fencing-generation, 1
+      bind now-seconds, 1045
+      wait true
+    case okay
+      take checked
+      sift checked
+        case lease-stale
+          take expected-generation
+          take given-generation
+          take reason
+          want, is-equal(expected-generation, 2)
+          want, is-equal(given-generation, 1)
+          want, is-equal(reason, 'stale-fencing-generation')
+        case lease-current
+          take lease
+          read lease
+          want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Memory queue-store priority ordering + stale worker refusal.
+  firm queue, open-memory-queue-store()
+  firm low-options
+    make enqueue-options
+      bind priority, 1
+      bind delay-seconds, 0
+      bind maximum-attempts, 2
+      bind now-seconds, 200
+  firm high-options
+    make enqueue-options
+      bind priority, 10
+      bind delay-seconds, 0
+      bind maximum-attempts, 2
+      bind now-seconds, 200
+
+  queue.enqueue
+    bind queue-name, 'emails'
+    bind payload, 'low'
+    bind options, low-options
+    wait true
+  queue.enqueue
+    bind queue-name, 'emails'
+    bind payload, 'high'
+    bind options, high-options
+    wait true
+
+  sift
+    queue.claim
+      bind queue-name, 'emails'
+      bind worker-identifier, 'worker-1'
+      bind lease-duration-seconds, 20
+      bind now-seconds, 200
+      wait true
+    case okay
+      take claimed-maybe
+      sift claimed-maybe
+        case none
+          want, false
+        case some
+          take claimed
+          want, is-equal(claimed.job.payload, 'high')
+          want, is-equal(claimed.fencing-generation, 1)
+
+          # Negative control: wrong fencing generation rejected on complete.
+          sift
+            queue.complete
+              bind job-identifier, claimed.job.job-identifier
+              bind worker-identifier, 'worker-1'
+              bind fencing-generation, 99
+              bind now-seconds, 205
+              wait true
+            case okay
+              take ignored
+              read ignored
+              want, false
+            case error
+              take problem
+              sift problem
+                case fenced-out
+                  take expected-generation
+                  take given-generation
+                  take reason
+                  read reason
+                  want, is-equal(expected-generation, 1)
+                  want, is-equal(given-generation, 99)
+                miss
+                  want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+test 'cluster database-drivers: persistent SQLite lease-store and queue-store end-to-end'
+  sift open-sqlite-database(':memory:', wait true)
+    case error
+      take problem
+      read problem
+      want, false
+    case okay
+      take database
+
+      # Negative control: SQL injection table prefix refused cleanly.
+      sift
+        open-sqlite-queue-store
+          bind database, database
+          bind table-prefix, 'bad; DROP TABLE x'
+          wait true
+        case okay
+          take ignored
+          read ignored
+          want, false
+        case error
+          take problem
+          sift problem
+            case invalid-input
+              take reason
+              want, is-present(reason)
+            miss
+              want, false
+
+      # Persistent SQLite lease-store fencing monotonicity.
+      sift
+        open-sqlite-lease-store
+          bind database, database
+          bind table-prefix, 'prod'
+          wait true
+        case error
+          take problem
+          read problem
+          want, false
+        case okay
+          take lease-store
+          sift
+            lease-store.acquire
+              bind resource-key, 'cron:nightly'
+              bind holder-identifier, 'node-a'
+              bind duration-seconds, 60
+              bind now-seconds, 500
+              wait true
+            case okay
+              take outcome
+              sift outcome
+                case lease-acquired
+                  take record
+                  want, is-equal(record.fencing-generation, 1)
+                case lease-busy
+                  take holder
+                  take generation
+                  take expires
+                  read holder
+                  read generation
+                  read expires
+                  want, false
+            case error
+              take problem
+              read problem
+              want, false
+
+          sift
+            lease-store.acquire
+              bind resource-key, 'cron:nightly'
+              bind holder-identifier, 'node-b'
+              bind duration-seconds, 60
+              bind now-seconds, 565
+              wait true
+            case okay
+              take outcome
+              sift outcome
+                case lease-acquired
+                  take record
+                  want, is-equal(record.fencing-generation, 2)
+                case lease-busy
+                  take holder
+                  take generation
+                  take expires
+                  read holder
+                  read generation
+                  read expires
+                  want, false
+            case error
+              take problem
+              read problem
+              want, false
+
+      # Persistent SQLite queue-store enqueue -> claim -> fail -> reclaim -> complete.
+      sift
+        open-sqlite-queue-store
+          bind database, database
+          bind table-prefix, 'prod'
+          wait true
+        case error
+          take problem
+          read problem
+          want, false
+        case okay
+          take queue-store
+          firm options
+            make enqueue-options
+              bind priority, 3
+              bind delay-seconds, 0
+              bind maximum-attempts, 2
+              bind now-seconds, 100
+
+          sift
+            queue-store.enqueue
+              bind queue-name, 'webhooks'
+              bind payload, '\{"event":"paid"\}'
+              bind options, options
+              wait true
+            case error
+              take problem
+              read problem
+              want, false
+            case okay
+              take enqueued
+              want, is-equal(queued-job-status-name(enqueued.status), 'ready')
+
+          sift
+            queue-store.claim
+              bind queue-name, 'webhooks'
+              bind worker-identifier, 'worker-alpha'
+              bind lease-duration-seconds, 30
+              bind now-seconds, 100
+              wait true
+            case error
+              take problem
+              read problem
+              want, false
+            case okay
+              take first-claim-maybe
+              sift first-claim-maybe
+                case none
+                  want, false
+                case some
+                  take first-claim
+                  want, is-equal(first-claim.fencing-generation, 1)
+
+                  # Transient failure reschedules after 10s delay.
+                  sift
+                    queue-store.fail
+                      bind job-identifier, first-claim.job.job-identifier
+                      bind worker-identifier, 'worker-alpha'
+                      bind fencing-generation, 1
+                      bind error-message, 'upstream-503'
+                      bind retry-delay-seconds, 10
+                      bind now-seconds, 105
+                      wait true
+                    case error
+                      take problem
+                      read problem
+                      want, false
+                    case okay
+                      take retried
+                      want, is-equal(queued-job-status-name(retried.status), 'ready')
+
+                  # Second claim gets generation 2 and completes cleanly.
+                  sift
+                    queue-store.claim
+                      bind queue-name, 'webhooks'
+                      bind worker-identifier, 'worker-beta'
+                      bind lease-duration-seconds, 30
+                      bind now-seconds, 120
+                      wait true
+                    case error
+                      take problem
+                      read problem
+                      want, false
+                    case okay
+                      take second-claim-maybe
+                      sift second-claim-maybe
+                        case none
+                          want, false
+                        case some
+                          take second-claim
+                          want, is-equal(second-claim.fencing-generation, 2)
+
+                          sift
+                            queue-store.complete
+                              bind job-identifier, second-claim.job.job-identifier
+                              bind worker-identifier, 'worker-beta'
+                              bind fencing-generation, 2
+                              bind now-seconds, 125
+                              wait true
+                            case error
+                              take problem
+                              read problem
+                              want, false
+                            case okay
+                              take done
+                              want, is-equal(queued-job-status-name(done.status), 'completed')
+
+      database.close(wait true)
+
+test 'messaging smtp: endpoint SSRF guard, multi-line EHLO parser, and fail-closed STARTTLS before AUTH'
+  # Positive control: public SMTP endpoint validates into typed endpoint.
+  firm public-configuration
+    make smtp-configuration
+      bind host, 'smtp.example.com'
+      bind port, 587
+      bind require-starttls, true
+
+  sift validate-smtp-target-endpoint(public-configuration)
+    case okay
+      take target
+      want, is-equal(target.host, 'smtp.example.com')
+      want, is-equal(target.port, 587)
+    case error
+      take reason
+      read reason
+      want, false
+
+  # Negative control: private loopback SMTP host blocked by SSRF guard by default.
+  firm private-configuration
+    make smtp-configuration
+      bind host, '127.0.0.1'
+      bind port, 2525
+      bind require-starttls, false
+
+  sift validate-smtp-target-endpoint(private-configuration)
+    case okay
+      take ignored
+      read ignored
+      want, false
+    case error
+      take reason
+      want, contains(reason, 'SSRF')
+
+  # Positive control: multi-line EHLO reply parser detects STARTTLS capability.
+  sift parse-smtp-response-block('250-smtp.example.com\r\n250-SIZE 35882577\r\n250-STARTTLS\r\n250 AUTH PLAIN\r\n')
+    case error
+      take reason
+      read reason
+      want, false
+    case okay
+      take maybe-block
+      sift maybe-block
+        case none
+          want, false
+        case some
+          take block
+          want, is-equal(block.status-code, 250)
+          want, is-equal(smtp-response-supports-extension(block, 'STARTTLS'), true)
+          want, is-equal(smtp-response-supports-extension(block, 'AUTH'), true)
+          want, is-equal(smtp-response-supports-extension(block, 'CHUNKING'), false)
+
+  # Negative control: mismatched multiline status code fails parsing cleanly.
+  sift parse-smtp-response-block('250-hello\r\n500 bad\r\n')
+    case okay
+      take ignored
+      read ignored
+      want, false
+    case error
+      take reason
+      want, contains(reason, 'inconsistent')
+
+  # Negative control: send-smtp-email with require-starttls=true on port 587
+  # fails closed BEFORE connecting or sending credentials in plaintext.
+  flex recipients, like list, like text
+    make list
+  recipients.push('user@example.com')
+  firm message
+    make mime-email-message
+      bind message-identifier, 'msg-starttls-check@example.com'
+      bind from-address, 'sender@example.com'
+      bind to-addresses, recipients
+      bind subject, 'Security check'
+      bind text-body
+        make some
+          bind value, 'Plain body'
+
+  sift
+    send-smtp-email
+      bind configuration, public-configuration
+      bind message, message
+      bind boundary-seed, ''
+      wait true
+    case mail-failed
+      take reason
+      want, contains(reason, 'smtp-starttls-upgrade-unavailable')
+    miss
+      want, false

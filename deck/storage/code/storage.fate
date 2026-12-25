@@ -7,8 +7,15 @@ mark unstable
 load @fate/base/maybe
   find maybe
 
+load @fate/base/result
+  find result
+
 load @fate/base/list
   find list
+  find sort
+
+load @fate/base/ordering
+  find from-texts
 
 load @fate/base/hash
   find hash
@@ -18,6 +25,9 @@ load @fate/base/bytes
   find from-text
   find length, name bytes-length
   find to-hex
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
 
 load @fate/base/cryptography/hmac
   find sha256
@@ -116,7 +126,7 @@ form put-object-input
 # contract (explicitly in-memory; use `s3-client` or
 # `disk-object-store` in `sigv4.term` for durable S3/R2/GCS or
 # local filesystem storage).
-form object-store, mark shared
+form bucket-object-store, mark shared
   link policy, like storage-bucket-policy
   link objects
     like hash
@@ -181,14 +191,14 @@ form object-store, mark shared
 # and local development; never masquerades as S3/R2).
 task make-memory-object-store
   take policy, like storage-bucket-policy
-  like object-store
+  like bucket-object-store
 
   back make-object-store(policy)
 
-# Create an `object-store` configured with `policy`.
+# Create a `bucket-object-store` configured with `policy`.
 task make-object-store
   take policy, like storage-bucket-policy
-  like object-store
+  like bucket-object-store
 
   case is-absent(policy.bucket-name)
     halt defect
@@ -211,7 +221,7 @@ task make-object-store
     make hash
 
   back
-    make object-store
+    make bucket-object-store
       bind policy, policy
       bind objects, objects
       bind versions, versions
@@ -326,7 +336,7 @@ task is-content-type-allowed
 # normalization, SHA-256 digest computation, and conditional
 # write verification.
 task put-object
-  take store, like object-store
+  take store, like bucket-object-store
   take workspace-identifier, like text
   take raw-key, like text
   take content-type, like text
@@ -414,7 +424,7 @@ task put-object
 
 # Read a stored object by normalized key, if present.
 task get-object
-  take store, like object-store
+  take store, like bucket-object-store
   take raw-key, like text
   like maybe, like stored-object
 
@@ -434,7 +444,7 @@ task get-object
 # Delete an object by key if present, returning `true` when
 # deleted.
 task delete-object
-  take store, like object-store
+  take store, like bucket-object-store
   take raw-key, like text
   like boolean
 
@@ -453,7 +463,7 @@ task delete-object
 
 # List all stored object keys currently present in `store`.
 task list-object-keys
-  take store, like object-store
+  take store, like bucket-object-store
   like list, like text
 
   back keys(store.objects)
@@ -461,7 +471,7 @@ task list-object-keys
 # Generate an expiring HMAC-SHA256 signed download URL for
 # `raw-key`.
 task sign-object-url, mark async
-  take store, like object-store
+  take store, like bucket-object-store
   take raw-key, like text
   take signing-secret, like text
   take lifetime-seconds, like number
@@ -496,7 +506,7 @@ task sign-object-url, mark async
 # Verify an expiring HMAC-SHA256 signed download URL in constant
 # time.
 task verify-signed-object-url, mark async
-  take store, like object-store
+  take store, like bucket-object-store
   take raw-key, like text
   take expires-at-seconds, like number
   take signature, like text
@@ -519,3 +529,398 @@ task verify-signed-object-url, mark async
       firm expected-sig, to-hex(mac)
 
       back constant-time-match(expected-sig, signature)
+
+# ---- Unified Async `mask object-store` Contract ----
+
+# Typed error union shared by `mask object-store` and
+# `mask key-value-store` drivers across all 6 targets.
+form storage-error
+  case invalid-key
+    link reason, like text
+  case not-found
+    link key, like text
+  case unsupported
+    link reason, like text
+  case permission-denied
+    link reason, like text
+  case quota-exceeded
+    link reason, like text
+  case backend-failure
+    link message, like text
+
+# Optional HTTP and custom metadata supplied to `object-store.set`.
+form object-put-options
+  link content-type, like maybe, like text
+    fall make none
+  link cache-control, like maybe, like text
+    fall make none
+  link metadata
+    like hash
+      like text
+      like text
+    fall make hash
+
+# Construct default empty `object-put-options`.
+task default-object-put-options
+  like object-put-options
+
+  firm no-content-type, like maybe, like text
+    make none
+  firm no-cache-control, like maybe, like text
+    make none
+  flex empty-metadata
+    like hash
+      like text
+      like text
+    make hash
+
+  back
+    make object-put-options
+      bind content-type, no-content-type
+      bind cache-control, no-cache-control
+      bind metadata, empty-metadata
+
+# Summary metadata for one object returned by `set` and `list`.
+form object-metadata
+  link key, like text
+  link size, like number
+  link etag, like text
+  link content-type, like maybe, like text
+
+# Full object payload and metadata returned by `object-store.get`.
+form object-entry
+  link key, like text
+  link body, like bytes
+  link size, like number
+  link etag, like text
+  link content-type, like maybe, like text
+
+# Pagination and prefix filter options for `object-store.list`.
+form object-list-options
+  link prefix, like text
+    fall ''
+  link limit, like number
+    fall 1000
+  link cursor, like maybe, like text
+    fall make none
+
+# Construct default `object-list-options` (`prefix = ''`, `limit = 1000`).
+task default-object-list-options
+  like object-list-options
+
+  firm no-cursor, like maybe, like text
+    make none
+
+  back
+    make object-list-options
+      bind prefix, ''
+      bind limit, 1000
+      bind cursor, no-cursor
+
+# Paginated listing result returned by `object-store.list`.
+form object-list-page
+  link items, like list, like object-metadata
+  link cursor, like maybe, like text
+  link truncated, like boolean
+
+# Canonical TJ-minimal async object-storage mask implemented uniformly
+# by `memory-store`, `disk-store`, `s3-object-store`, and `r2-object-store`.
+mask object-store
+  task get, mark async
+    take self
+    take key, like text
+    like result
+      like maybe, like object-entry
+      like storage-error
+
+  task set, mark async
+    take self
+    take key, like text
+    take body, like bytes
+    take options, like object-put-options
+      fall default-object-put-options()
+    like result
+      like object-metadata
+      like storage-error
+
+  task has, mark async
+    take self
+    take key, like text
+    like result
+      like boolean
+      like storage-error
+
+  task remove, mark async
+    take self
+    take key, like text
+    like result
+      like boolean
+      like storage-error
+
+  task list, mark async
+    take self
+    take options, like object-list-options
+      fall default-object-list-options()
+    like result
+      like object-list-page
+      like storage-error
+
+  task copy, mark async
+    take self
+    take source-key, like text
+    take destination-key, like text
+    like result
+      like object-metadata
+      like storage-error
+
+# In-memory driver wearing `mask object-store` for tests and local
+# development across every target.
+form memory-store, mark shared
+  link entries
+    like hash
+      like text
+      like object-entry
+
+  wear object-store
+    task get, mark async
+      take self
+      take key, like text
+      like result
+        like maybe, like object-entry
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          fork
+            case self.entries.has(clean-key)
+              firm found
+                make some
+                  bind value, self.entries.get(clean-key)
+              back
+                make okay
+                  bind value, found
+            miss
+              firm absent, like maybe, like object-entry
+                make none
+              back
+                make okay
+                  bind value, absent
+
+    task set, mark async
+      take self
+      take key, like text
+      take body, like bytes
+      take options, like object-put-options
+        fall default-object-put-options()
+      like result
+        like object-metadata
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          firm size, bytes-length(body)
+          firm etag, digest-sha256-bytes-text(body)
+          firm stored
+            make object-entry
+              bind key, clean-key
+              bind body, body
+              bind size, size
+              bind etag, etag
+              bind content-type, options.content-type
+
+          self.entries.set(clean-key, stored)
+
+          back
+            make okay
+              bind value
+                make object-metadata
+                  bind key, clean-key
+                  bind size, size
+                  bind etag, etag
+                  bind content-type, options.content-type
+
+    task has, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          back
+            make okay
+              bind value, self.entries.has(clean-key)
+
+    task remove, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          case not(self.entries.has(clean-key))
+            back
+              make okay
+                bind value, false
+
+          self.entries.remove(clean-key)
+          back
+            make okay
+              bind value, true
+
+    task list, mark async
+      take self
+      take options, like object-list-options
+        fall default-object-list-options()
+      like result
+        like object-list-page
+        like storage-error
+
+      firm sorted-keys, sort(keys(self.entries), from-texts)
+      flex items, like list, like object-metadata
+        make list
+      flex truncated, false
+      flex next-cursor, like maybe, like text
+        make none
+      flex after-cursor, true
+      flex cursor-text, ''
+
+      sift options.cursor
+        case some
+          take marker
+          save cursor-text, marker
+          save after-cursor, false
+        case none
+          code 0
+
+      walk sorted-keys
+        take entry-key
+
+        fork
+          case not(after-cursor)
+            case is-equal(entry-key, cursor-text)
+              save after-cursor, true
+          miss
+            case or(is-absent(options.prefix), starts-with(entry-key, options.prefix))
+              fork
+                case is-minimum(items.length, options.limit)
+                  save truncated, true
+                miss
+                  firm entry, self.entries.get(entry-key)
+                  firm meta
+                    make object-metadata
+                      bind key, entry.key
+                      bind size, entry.size
+                      bind etag, entry.etag
+                      bind content-type, entry.content-type
+                  items.push(meta)
+                  save next-cursor
+                    make some
+                      bind value, entry.key
+
+      case not(truncated)
+        save next-cursor, make none
+
+      back
+        make okay
+          bind value
+            make object-list-page
+              bind items, items
+              bind cursor, next-cursor
+              bind truncated, truncated
+
+    task copy, mark async
+      take self
+      take source-key, like text
+      take destination-key, like text
+      like result
+        like object-metadata
+        like storage-error
+
+      firm loaded, self.get(source-key, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take found
+          sift found
+            case none
+              back
+                make error
+                  bind value
+                    make storage-error.not-found
+                      bind key, source-key
+            case some
+              take entry
+              firm no-cache, like maybe, like text
+                make none
+              flex empty-metadata
+                like hash
+                  like text
+                  like text
+                make hash
+              firm options
+                make object-put-options
+                  bind content-type, entry.content-type
+                  bind cache-control, no-cache
+                  bind metadata, empty-metadata
+
+              back
+                self.set
+                  bind key, destination-key
+                  bind body, entry.body
+                  bind options, options
+                  wait true
+
+# Create an empty in-memory `memory-store` wearing `mask object-store`.
+task make-memory-store
+  like memory-store
+
+  flex entries
+    like hash
+      like text
+      like object-entry
+    make hash
+
+  back
+    make memory-store
+      bind entries, entries

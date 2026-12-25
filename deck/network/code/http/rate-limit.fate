@@ -89,6 +89,23 @@ task ceil-milliseconds-to-seconds, mark private
 
   back rounded
 
+# Convert a positive floating-point millisecond wait to whole ceiling seconds
+# without inflating exact integer-second boundaries (`1000.0ms -> 1s`).
+task ceil-float-milliseconds-to-seconds, mark private
+  take milliseconds, like float
+  like number
+
+  case is-maximum(milliseconds, 0.0)
+    back 0
+
+  firm truncated, to-number(milliseconds)
+  flex whole-milliseconds, truncated
+
+  case is-above(milliseconds, to-decimal(truncated))
+    save whole-milliseconds, add(whole-milliseconds, 1)
+
+  back ceil-milliseconds-to-seconds(whole-milliseconds)
+
 # ---- Sliding-Window Limiter ----
 
 # Create a bounded sliding-window rate limiter allowing `limit` requests per
@@ -206,40 +223,48 @@ task check-sliding-window
     save limiter.last-seen-milliseconds, now-milliseconds
 
   firm window-length, limiter.window-milliseconds
-  firm aligned-start, multiply(divide(now-milliseconds, window-length), window-length)
-  firm elapsed-in-window, subtract(now-milliseconds, aligned-start)
-  flex remaining-window-milliseconds, subtract(window-length, elapsed-in-window)
+  firm expiration-horizon, multiply(window-length, 2)
 
-  case is-below(remaining-window-milliseconds, 0)
-    save remaining-window-milliseconds, 0
-  case is-above(remaining-window-milliseconds, window-length)
-    save remaining-window-milliseconds, window-length
-
-  flex effective-window-start, aligned-start
+  flex effective-window-start, now-milliseconds
+  flex remaining-window-milliseconds, window-length
   flex previous-count, 0
   flex current-count, 0
 
   case limiter.buckets.has(key)
     firm existing, limiter.buckets.get(key)
-    firm delta, subtract(aligned-start, existing.window-start-milliseconds)
+    firm elapsed-since-start, subtract(now-milliseconds, existing.window-start-milliseconds)
 
     fork
-      case is-below(delta, 0)
+      case is-below(elapsed-since-start, 0)
         # Backward clock skew: preserve active counts conservatively
         # and never reset or move window-start backwards.
         save previous-count, existing.previous-count
         save current-count, existing.current-count
         save effective-window-start, existing.window-start-milliseconds
         save remaining-window-milliseconds, window-length
-      case is-equal(delta, 0)
+      case is-below(elapsed-since-start, window-length)
         save previous-count, existing.previous-count
         save current-count, existing.current-count
-      case is-equal(delta, window-length)
+        save effective-window-start, existing.window-start-milliseconds
+        save remaining-window-milliseconds, subtract(window-length, elapsed-since-start)
+      case is-below(elapsed-since-start, expiration-horizon)
+        firm next-window-start, add(existing.window-start-milliseconds, window-length)
+        firm elapsed-in-next, subtract(now-milliseconds, next-window-start)
+
         save previous-count, existing.current-count
         save current-count, 0
+        save effective-window-start, next-window-start
+        save remaining-window-milliseconds, subtract(window-length, elapsed-in-next)
       miss
         save previous-count, 0
         save current-count, 0
+        save effective-window-start, now-milliseconds
+        save remaining-window-milliseconds, window-length
+
+  case is-below(remaining-window-milliseconds, 0)
+    save remaining-window-milliseconds, 0
+  case is-above(remaining-window-milliseconds, window-length)
+    save remaining-window-milliseconds, window-length
 
   firm reset-seconds, ceil-milliseconds-to-seconds(remaining-window-milliseconds)
 
@@ -465,12 +490,13 @@ task check-token-bucket
 
   case is-below(available, charge-float)
     firm deficit, subtract(charge-float, available)
-    firm wait-milliseconds, to-number(multiply(divide(deficit, limiter.refill-tokens-per-second), 1000.0))
-    firm retry-after-seconds, ceil-milliseconds-to-seconds(add(wait-milliseconds, 1))
+    firm wait-milliseconds-float
+      multiply(divide(deficit, limiter.refill-tokens-per-second), 1000.0)
+    firm retry-after-seconds, ceil-float-milliseconds-to-seconds(wait-milliseconds-float)
     firm full-deficit, subtract(capacity-float, available)
-    firm full-reset-milliseconds
-      to-number(multiply(divide(full-deficit, limiter.refill-tokens-per-second), 1000.0))
-    firm reset-seconds, ceil-milliseconds-to-seconds(add(full-reset-milliseconds, 1))
+    firm full-reset-float
+      multiply(divide(full-deficit, limiter.refill-tokens-per-second), 1000.0)
+    firm reset-seconds, ceil-float-milliseconds-to-seconds(full-reset-float)
 
     back
       make rate-limit-decision
@@ -482,8 +508,9 @@ task check-token-bucket
 
   case not(limiter.buckets.has(key))
     case not(try-acquire-token-slot(limiter, key, effective-now))
-      firm wait-milliseconds, to-number(multiply(divide(charge-float, limiter.refill-tokens-per-second), 1000.0))
-      firm retry-after-seconds, ceil-milliseconds-to-seconds(add(wait-milliseconds, 1))
+      firm wait-milliseconds-float
+        multiply(divide(charge-float, limiter.refill-tokens-per-second), 1000.0)
+      firm retry-after-seconds, ceil-float-milliseconds-to-seconds(wait-milliseconds-float)
 
       back
         make rate-limit-decision

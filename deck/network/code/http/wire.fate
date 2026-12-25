@@ -1,0 +1,700 @@
+# Canonical bridge between `@fate/base/network` wire types
+# (`http-response`, `http-method`, `server/request`, `server/response`)
+# and `@tool/network/http` server/router types (`request`, `response`).
+#
+# Platform-agnostic pure Fate so every target (Node, Rust, Swift
+# Hummingbird, Kotlin Ktor, Cloudflare Workers, Browser tests) shares
+# one single answer classification, body-limit enforcement, redirect
+# validation, and request-scope dispatch path.
+mark stable
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-text, name bytes-to-text
+  find length, name bytes-length
+  find from-base64
+  find from-byte-list
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/log/event
+  find no-log-error
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/network/http
+  find http-method
+  find method-name
+
+load @fate/base/network/response
+  find http-response
+
+load @fate/base/network/server/request
+  find request, name base-server-request
+
+load @fate/base/network/server/response
+  find header, name base-header
+  find response, name base-server-response
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find to-lower-case
+  find to-upper-case
+  find trim
+
+load @tool/network/http/http
+  find server
+  find request
+  find response
+  find header-pair
+  find dispatch-route
+  find parse-query-pairs
+  find pairs-to-hash
+  find resolve-body-limits
+
+load @tool/network/http/logging
+  find begin-http-request-scope
+  find end-http-request-scope
+  find make-http-log-error
+
+load @tool/network/http/native/answer-kind
+  find answer-path-extension
+  find answer-is-tree-code
+  find answer-is-html
+  find answer-has-type
+  find answer-given-type
+  find answer-is-redirect
+  find asset-type
+  find asset-is-binary
+
+load @tool/network/http/native/security
+  find is-safe-redirect-location
+
+# Uniform listener options shared across all five server targets.
+form server-options
+  link host, like text
+    fall text '127.0.0.1'
+  link port, like u16
+    fall 3000
+  link idle-timeout-milliseconds, like number
+    fall 30000
+  link maximum-body-bytes, like number
+    fall 10485760
+
+# Return default production-safe `server-options` bound to loopback.
+task default-server-options
+  like server-options
+
+  back
+    make server-options
+
+# Parse an HTTP method string into `@fate/base/network/http`'s
+# canonical `http-method` enum, returning `none` for unknown verbs.
+task parse-http-method
+  take value, like text
+  like maybe, like http-method
+
+  firm normalized, to-upper-case(trim(value))
+
+  sift normalized
+    case 'GET'
+      back
+        make some
+          bind value
+            make http-method.get
+    case 'POST'
+      back
+        make some
+          bind value
+            make http-method.post
+    case 'PUT'
+      back
+        make some
+          bind value
+            make http-method.put
+    case 'PATCH'
+      back
+        make some
+          bind value
+            make http-method.patch
+    case 'DELETE'
+      back
+        make some
+          bind value
+            make http-method.delete
+    case 'HEAD'
+      back
+        make some
+          bind value
+            make http-method.head
+    case 'OPTIONS'
+      back
+        make some
+          bind value
+            make http-method.options
+    miss
+      back
+        make none
+
+# Format `@fate/base/network/http` `http-method` as its uppercase verb.
+task format-http-method
+  take method, like http-method
+  like text
+
+  back method-name(method)
+
+# Convert a `@fate/base/network/response` `http-response` (client wire
+# form) into a `@tool/network/http` `response` without mutating the input.
+task from-base-http-response
+  take wire, like http-response
+  like response
+
+  flex status-code, wire.status
+
+  case is-below(status-code, 0)
+    save status-code, 0
+  case is-above(status-code, 65535)
+    save status-code, 65535
+
+  flex copied-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  walk keys(wire.headers)
+    take header-name
+
+    copied-headers.set(header-name, wire.headers.get-or(header-name, ''))
+
+  back
+    make response
+      bind status, status-code
+      bind body, wire.body
+      bind headers, copied-headers
+
+# Convert a `@tool/network/http` `response` into a
+# `@fate/base/network/response` `http-response`, lowercasing header
+# names, joining repeated headers with `", "`, and sorting names in
+# code point order to match `@fate/base/network/http`.
+task to-base-http-response
+  take answer, like response
+  like http-response
+
+  flex seen
+    like hash
+      like text
+      like text
+    make hash
+
+  flex names, like list, like text
+    make list
+
+  walk keys(answer.headers)
+    take raw-name
+
+    firm lower-name, to-lower-case(raw-name)
+    firm header-value, answer.headers.get-or(raw-name, '')
+
+    fork
+      case seen.has(lower-name)
+        firm prior, seen.get-or(lower-name, '')
+        seen.set(lower-name, '{prior}, {header-value}')
+      miss
+        seen.set(lower-name, header-value)
+        names.push(lower-name)
+
+  walk answer.extra-headers
+    take pair
+
+    firm lower-name, to-lower-case(pair.name)
+
+    fork
+      case seen.has(lower-name)
+        firm prior, seen.get-or(lower-name, '')
+        seen.set(lower-name, '{prior}, {pair.value}')
+      miss
+        seen.set(lower-name, pair.value)
+        names.push(lower-name)
+
+  flex sorted-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  walk sort(names, from-texts)
+    take sorted-name
+
+    sorted-headers.set(sorted-name, seen.get-or(sorted-name, ''))
+
+  flex resolved-body, answer.body
+
+  case is-absent(resolved-body)
+    sift answer.body-bytes
+      case some
+        take raw-bytes
+        save resolved-body, bytes-to-text(raw-bytes)
+      case none
+        code 0
+
+  back
+    make http-response
+      bind status, answer.status
+      bind body, resolved-body
+      bind headers, sorted-headers
+
+# Convert a `@fate/base/network/server/request` `request` (delivered by
+# Swift Hummingbird, Kotlin Ktor, Rust hyper, or Node http) into a
+# `@tool/network/http` `request`.
+task from-base-server-request
+  take incoming, like base-server-request
+  like request
+
+  flex normalized-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  walk keys(incoming.headers)
+    take raw-name
+
+    firm lower-name, to-lower-case(raw-name)
+    firm header-value, incoming.headers.get-or(raw-name, '')
+
+    fork
+      case normalized-headers.has(lower-name)
+        firm prior, normalized-headers.get-or(lower-name, '')
+        normalized-headers.set(lower-name, '{prior}, {header-value}')
+      miss
+        normalized-headers.set(lower-name, header-value)
+
+  firm query-pairs, parse-query-pairs(incoming.query)
+  firm query-map, pairs-to-hash(query-pairs)
+  firm raw-body-bytes, bytes-from-text(incoming.body)
+
+  flex resolved-method, to-upper-case(trim(incoming.method))
+
+  case is-absent(resolved-method)
+    save resolved-method, 'GET'
+
+  flex resolved-path, incoming.path
+
+  case is-absent(resolved-path)
+    save resolved-path, '/'
+
+  flex resolved-url, incoming.url
+
+  case is-absent(resolved-url)
+    save resolved-url, resolved-path
+
+  back
+    make request
+      bind method, resolved-method
+      bind path, resolved-path
+      bind body, incoming.body
+      bind headers, normalized-headers
+      bind query, query-map
+      bind query-pairs, query-pairs
+      bind body-bytes, raw-body-bytes
+      bind raw-url, resolved-url
+
+# Merge `overlay` headers over `baseline` headers without mutating either map.
+task merge-header-maps, mark private
+  take baseline
+    like hash
+      like text
+      like text
+  take overlay
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex merged
+    like hash
+      like text
+      like text
+    make hash
+
+  walk keys(baseline)
+    take header-name
+
+    merged.set(header-name, baseline.get-or(header-name, ''))
+
+  walk keys(overlay)
+    take header-name
+
+    merged.set(header-name, overlay.get-or(header-name, ''))
+
+  back merged
+
+# Construct a single-entry header map.
+task single-header-map, mark private
+  take header-name, like text
+  take header-value, like text
+  like hash
+    like text
+    like text
+
+  flex headers
+    like hash
+      like text
+      like text
+    make hash
+
+  headers.set(header-name, header-value)
+  back headers
+
+# Flatten a header map plus ordered `extra-headers` into `@fate/base/network/server/response`
+# `header` pairs, preserving repeated headers like `Set-Cookie`.
+task flatten-base-headers, mark private
+  take primary
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  like list, like base-header
+
+  flex collected, like list, like base-header
+    make list
+
+  walk keys(primary)
+    take header-name
+
+    firm header-value, primary.get-or(header-name, '')
+    firm item
+      make base-header
+        bind name, header-name
+        bind value, header-value
+
+    collected.push(item)
+
+  walk extra
+    take pair
+
+    firm item
+      make base-header
+        bind name, pair.name
+        bind value, pair.value
+
+    collected.push(item)
+
+  back collected
+
+# Return an empty byte buffer without raising on any target.
+task empty-wire-bytes, mark private
+  like bytes
+
+  flex empty-list, like list, like number
+    make list
+
+  back from-byte-list(empty-list)
+
+# Build a `@fate/base/network/server/response` with text body,
+# suppressing the body on `HEAD` requests.
+task make-text-wire-response, mark private
+  take status-code, like number
+  take headers, like list, like base-header
+  take body-text, like text
+  take is-head, like boolean
+  like base-server-response
+
+  flex wire-body, body-text
+
+  case is-head
+    save wire-body, ''
+
+  back
+    make base-server-response
+      bind status, status-code
+      bind headers, headers
+      bind body, wire-body
+      bind data, empty-wire-bytes()
+
+# Build a `@fate/base/network/server/response` with binary byte body,
+# suppressing the bytes on `HEAD` requests.
+task make-binary-wire-response, mark private
+  take status-code, like number
+  take headers, like list, like base-header
+  take raw-bytes, like bytes
+  take is-head, like boolean
+  like base-server-response
+
+  flex wire-data, raw-bytes
+
+  case is-head
+    save wire-data, empty-wire-bytes()
+
+  back
+    make base-server-response
+      bind status, status-code
+      bind headers, headers
+      bind body, ''
+      bind data, wire-data
+
+# Convert a `@tool/network/http` `response` into a
+# `@fate/base/network/server/response` matching the exact
+# `answer-kind`, `is-safe-redirect-location`, `HEAD` suppression,
+# `body-bytes`, and multi-value `extra-headers` contract of Node,
+# Rust, and Cloudflare transports.
+task to-base-server-response
+  take method, like text
+  take path, like text
+  take answer, like response
+  like base-server-response
+
+  firm output-body, answer.body
+  firm status-code, answer.status
+  firm given-headers, answer.headers
+  firm extra-headers, answer.extra-headers
+  firm is-head, is-equal(to-upper-case(trim(method)), 'HEAD')
+
+  # Pre-encoded raw wire bytes (for example compressed payloads).
+  sift answer.body-bytes
+    case some
+      take raw-bytes
+
+      firm wire-headers, flatten-base-headers(given-headers, extra-headers)
+
+      back
+        call make-binary-wire-response
+          bind status-code, status-code
+          bind headers, wire-headers
+          bind raw-bytes, raw-bytes
+          bind is-head, is-head
+    case none
+      code 0
+
+  firm is-redirect, answer-is-redirect(status-code)
+  firm extension, answer-path-extension(path)
+  firm asset-content-type, asset-type(extension)
+
+  # Tree/code binary wire body.
+  firm is-tree-code-payload
+    and
+      answer-is-tree-code(answer-given-type(given-headers))
+      not(is-redirect)
+
+  case is-tree-code-payload
+    firm sent-headers
+      merge-header-maps(given-headers, single-header-map('Vary', 'Accept-Encoding'))
+    firm wire-headers, flatten-base-headers(sent-headers, extra-headers)
+    firm decoded-bytes, from-base64(output-body)
+
+    back
+      call make-binary-wire-response
+        bind status-code, status-code
+        bind headers, wire-headers
+        bind raw-bytes, decoded-bytes
+        bind is-head, is-head
+
+  # Explicit Content-Type set by the handler.
+  firm has-explicit-content-type
+    and
+      answer-has-type(given-headers)
+      not(and(is-redirect, is-present(output-body)))
+
+  case has-explicit-content-type
+    firm wire-headers, flatten-base-headers(given-headers, extra-headers)
+
+    back
+      call make-text-wire-response
+        bind status-code, status-code
+        bind headers, wire-headers
+        bind body-text, output-body
+        bind is-head, is-head
+
+  # 3xx redirect with target URL in `body`, fail-closed on unsafe locations.
+  case and(is-redirect, is-present(output-body))
+    case not(is-safe-redirect-location(output-body))
+      firm error-headers
+        flatten-base-headers
+          single-header-map('Content-Type', 'text/plain; charset=utf-8')
+          extra-headers
+
+      back
+        call make-text-wire-response
+          bind status-code, 400
+          bind headers, error-headers
+          bind body-text, 'invalid redirect location'
+          bind is-head, is-head
+
+    firm redirect-headers
+      merge-header-maps(given-headers, single-header-map('Location', output-body))
+    firm wire-headers, flatten-base-headers(redirect-headers, extra-headers)
+
+    back
+      call make-text-wire-response
+        bind status-code, status-code
+        bind headers, wire-headers
+        bind body-text, ''
+        bind is-head, true
+
+  # Static asset inferred by path extension (2xx only).
+  firm is-success-asset
+    and
+      is-present(asset-content-type)
+      is-minimum(status-code, 200)
+      is-below(status-code, 300)
+
+  case is-success-asset
+    firm asset-headers
+      merge-header-maps(single-header-map('Content-Type', asset-content-type), given-headers)
+    firm wire-headers, flatten-base-headers(asset-headers, extra-headers)
+
+    fork
+      case asset-is-binary(extension)
+        firm decoded-bytes, from-base64(output-body)
+
+        back
+          call make-binary-wire-response
+            bind status-code, status-code
+            bind headers, wire-headers
+            bind raw-bytes, decoded-bytes
+            bind is-head, is-head
+      miss
+        back
+          call make-text-wire-response
+            bind status-code, status-code
+            bind headers, wire-headers
+            bind body-text, output-body
+            bind is-head, is-head
+
+  # HTML body auto-detection.
+  case answer-is-html(output-body)
+    firm html-headers
+      merge-header-maps(single-header-map('Content-Type', 'text/html; charset=UTF-8'), given-headers)
+    firm wire-headers, flatten-base-headers(html-headers, extra-headers)
+
+    back
+      call make-text-wire-response
+        bind status-code, status-code
+        bind headers, wire-headers
+        bind body-text, output-body
+        bind is-head, is-head
+
+  # Plain text or custom fallback body.
+  firm fallback-headers, flatten-base-headers(given-headers, extra-headers)
+
+  back
+    call make-text-wire-response
+      bind status-code, status-code
+      bind headers, fallback-headers
+      bind body-text, output-body
+      bind is-head, is-head
+
+# Build a standard `503 Service Unavailable` response emitted when a
+# managed server is gracefully draining new connections.
+task make-draining-base-response
+  like base-server-response
+
+  flex headers, like list, like base-header
+    make list
+
+  headers.push
+    make base-header
+      bind name, 'content-type'
+      bind value, 'text/plain; charset=utf-8'
+  headers.push
+    make base-header
+      bind name, 'connection'
+      bind value, 'close'
+
+  back
+    make base-server-response
+      bind status, 503
+      bind headers, headers
+      bind body, 'service draining'
+      bind data, empty-wire-bytes()
+
+# Dispatch a `@fate/base/network/server/request` through `@tool/network/http`'s
+# uniform radix router with body-limit (`413`), request-logging scope,
+# exception guard (`500`), and wire-response conversion. Used directly by
+# `native/swift/serve` (Hummingbird) and `native/kotlin/serve` (Ktor).
+task dispatch-base-server-request
+  take target, like server
+  take incoming, like base-server-request
+  like base-server-response
+
+  firm adapted, from-base-server-request(incoming)
+  firm limits
+    call resolve-body-limits
+      bind target, target
+      bind method, adapted.method
+      bind path, adapted.path
+  firm body-size, bytes-length(adapted.body-bytes)
+  firm is-body-method
+    and
+      is-unequal(adapted.method, 'GET')
+      is-unequal(adapted.method, 'HEAD')
+
+  case and(is-body-method, is-above(body-size, limits.maximum-wire-bytes))
+    flex too-large-headers, like list, like base-header
+      make list
+
+    too-large-headers.push
+      make base-header
+        bind name, 'content-type'
+        bind value, 'text/plain; charset=utf-8'
+
+    back
+      make base-server-response
+        bind status, 413
+        bind headers, too-large-headers
+        bind body, 'payload too large'
+        bind data, empty-wire-bytes()
+
+  firm request-scope, begin-http-request-scope(adapted.headers)
+
+  flex answer
+    make response
+      bind status, 500
+      bind body, 'internal error'
+
+  flex failure, no-log-error()
+
+  fork
+    mark unsafe
+    save answer, dispatch-route(target, adapted)
+
+  halt take
+    take problem
+
+    firm logged-error
+      call make-http-log-error
+        bind kind, problem.form
+        bind code-text, problem.code
+        bind message, problem.note
+
+    save failure
+      make some
+        bind value, logged-error
+
+  firm wire
+    call to-base-server-response
+      bind method, adapted.method
+      bind path, adapted.path
+      bind answer, answer
+
+  call end-http-request-scope
+    bind scope-state, request-scope
+    bind method, adapted.method
+    bind path, adapted.path
+    bind status, wire.status
+    bind headers, adapted.headers
+    bind failure, failure
+
+  back wire

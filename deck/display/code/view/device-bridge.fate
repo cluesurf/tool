@@ -1,0 +1,302 @@
+# Device capability delegation boundary between `@tool/display/view/*`
+# (`choice` / `authentication` / `permission-grant` / `native-problem`)
+# and `@fate/device`'s canonical `result<T, device-error>` contract.
+#
+# Allows callers migrating from `@tool/display/view/*` to
+# `@fate/device/*` to preserve 100% identical error classification,
+# cancellation semantics, and permission states across Browser, Rust,
+# Swift, and Kotlin.
+mark stable
+
+load @fate/base/device
+  find authentication
+  find choice
+  find native-problem
+  find permission-grant
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find starts-with
+  find trim
+
+load @fate/device/error
+  find device-error
+
+load @fate/device/provider
+  find permission-status
+
+# Map a `@tool/display/view/*` `native-problem` into `@fate/device`'s
+# canonical `device-error` algebra.
+task to-device-error
+  take problem, like native-problem
+  like device-error
+
+  sift problem
+    case unavailable
+      take operation
+      read operation
+      back make device-error.unavailable
+    case denied
+      take permission
+      read permission
+      back make device-error.permission-denied
+    case restricted
+      take reason
+      read reason
+      back make device-error.permission-denied
+    case busy
+      back make device-error.busy
+    case interrupted
+      back make device-error.cancelled
+    case failed
+      take code
+      take message
+
+      case and(is-present(code), is-present(message))
+        back
+          make device-error.failed
+            bind message, '{code}: {message}'
+
+      case is-present(message)
+        back
+          make device-error.failed
+            bind message, message
+
+      case is-present(code)
+        back
+          make device-error.failed
+            bind message, code
+
+      back
+        make device-error.failed
+          bind message, 'device operation failed'
+
+# Reverse-map a `@fate/device` `device-error` into `@fate/base/device`'s
+# `native-problem` for legacy `@tool/display/view/*` callers.
+task to-native-problem
+  take problem, like device-error
+  take operation, like text
+  like native-problem
+
+  sift problem
+    case unavailable
+      back
+        make native-problem.unavailable
+          bind operation, operation
+    case unsupported
+      back
+        make native-problem.unavailable
+          bind operation, operation
+    case permission-denied
+      back
+        make native-problem.denied
+          bind permission, operation
+    case cancelled
+      back make native-problem.interrupted
+    case busy
+      back make native-problem.busy
+    case failed
+      take message
+      back
+        make native-problem.failed
+          bind code, operation
+          bind message, message
+
+# Convert a `@tool/display/view/*` `result<item, native-problem>`
+# directly into `@fate/device`'s `result<item, device-error>`.
+task to-device-result
+  suit item
+  take outcome
+    like result
+      like item
+      like native-problem
+  like result
+    like item
+    like device-error
+
+  sift outcome
+    case okay
+      take value, name resolved
+      back
+        make okay
+          bind value, resolved
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, to-device-error(problem)
+
+# Convert a user-selection outcome `result<choice<item>, native-problem>`
+# (such as `pick-file`) into `@fate/device`'s `result<item, device-error>`,
+# mapping `cancelled` cleanly to `error(device-error.cancelled)`.
+task to-device-choice-result
+  suit item
+  take outcome
+    like result
+      like choice, like item
+      like native-problem
+  like result
+    like item
+    like device-error
+
+  sift outcome
+    case okay
+      take value, name selection
+
+      sift selection
+        case picked
+          take value, name chosen
+          back
+            make okay
+              bind value, chosen
+        case cancelled
+          back
+            make error
+              bind value, make device-error.cancelled
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, to-device-error(problem)
+
+# Convert a biometric `result<authentication, native-problem>` into
+# `@fate/device/biometrics`'s `result<boolean, device-error>`.
+task to-device-authentication-result
+  take outcome
+    like result
+      like authentication
+      like native-problem
+  like result
+    like boolean
+    like device-error
+
+  sift outcome
+    case okay
+      take value, name status
+
+      sift status
+        case confirmed
+          take method
+          read method
+          back
+            make okay
+              bind value, true
+        case cancelled
+          back
+            make error
+              bind value, make device-error.cancelled
+        case not-enrolled
+          back
+            make error
+              bind value, make device-error.unavailable
+    case error
+      take value, name problem
+      back
+        make error
+          bind value, to-device-error(problem)
+
+# Map `@fate/base/device` `permission-grant` into `@fate/device`
+# `permission-status`.
+task to-device-permission-status
+  take grant, like permission-grant
+  like permission-status
+
+  sift grant
+    case granted
+      back make permission-status.granted
+    case limited
+      back make permission-status.granted
+    case denied
+      back make permission-status.denied
+    case not-determined
+      back make permission-status.undetermined
+    case restricted
+      back make permission-status.restricted
+    case unavailable
+      back make permission-status.unavailable
+
+# Convert a legacy `@tool/display/view/clipboard` write wire status
+# (`written`, `denied`, `unavailable`, `failed`) into
+# `@fate/device/clipboard`'s `result<void, device-error>`.
+task clipboard-write-wire-to-device
+  take wire, like text
+  like result
+    like void
+    like device-error
+
+  firm normalized, trim(wire)
+
+  sift normalized
+    case 'written'
+      back
+        make okay
+          bind value, void
+    case 'denied'
+      back
+        make error
+          bind value, make device-error.permission-denied
+    case 'unavailable'
+      back
+        make error
+          bind value, make device-error.unavailable
+    miss
+      back
+        make error
+          bind value
+            make device-error.failed
+              bind message, 'clipboard write failed: {normalized}'
+
+# Classify a legacy `@tool/display/view/*` text wire token
+# (`denied`, `not-determined`, `unavailable`, `cancelled`, `busy`,
+# `failed`) into `maybe<device-error>`.
+task classify-view-wire-error
+  take wire, like text
+  take operation, like text
+  like maybe, like device-error
+
+  firm normalized, trim(wire)
+
+  sift normalized
+    case 'denied'
+      back
+        make some
+          bind value, make device-error.permission-denied
+    case 'not-determined'
+      back
+        make some
+          bind value, make device-error.permission-denied
+    case 'unavailable'
+      back
+        make some
+          bind value, make device-error.unavailable
+    case 'cancelled'
+      back
+        make some
+          bind value, make device-error.cancelled
+    case 'busy'
+      back
+        make some
+          bind value, make device-error.busy
+    case 'failed'
+      back
+        make some
+          bind value
+            make device-error.failed
+              bind message, '{operation} failed'
+    miss
+      case starts-with(normalized, 'failed:')
+        back
+          make some
+            bind value
+              make device-error.failed
+                bind message, normalized
+
+      firm no-error, like maybe, like device-error
+        make none
+
+      back no-error

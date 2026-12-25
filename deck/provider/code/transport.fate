@@ -57,6 +57,12 @@ load @fate/base/text/unicode
 load @fate/base/text-builder
   find make-text-builder
 
+load @tool/intelligence/base/network-guard
+  find extract-canonical-host
+  find has-control-character
+  find is-private-or-local-host
+  find validate-https-endpoint-url
+
 load ./intelligence/base
   find backoff-milliseconds
   find classify-status
@@ -83,6 +89,8 @@ form service-call
     fall 30000
   link maximum-retries, like number
     fall 2
+  link allow-loopback, like boolean
+    fall false
 
 # Successful 2xx HTTP response returned by `send-service-call`.
 form service-reply
@@ -130,6 +138,9 @@ form api-credentials
 
   link maximum-retries, like number
     fall 2
+
+  link allow-loopback, like boolean
+    fall false
 
 # Runtime parameter values supplied when executing a declarative
 # `api-request` mold.
@@ -410,6 +421,191 @@ task perform-single-http-call
             bind message, problem.note
             bind retryable, true
 
+# Build a non-retryable `provider-error` for rejected provider
+# URLs or custom `base-url` targets.
+task url-validation-error, mark private
+  take message, like text
+  like provider-error
+
+  back
+    make provider-error
+      bind kind, make error-kind.bad-request
+      bind status-code, 0
+      bind message, message
+      bind retryable, false
+
+# True only for canonical loopback hosts (`localhost`,
+# `127.0.0.1`, or `::1`) permitted under explicit opt-in
+# `allow-loopback`.
+task is-loopback-host, mark private
+  take canonical-host, like text
+  like boolean
+
+  back
+    or
+      is-equal(canonical-host, 'localhost')
+      is-equal(canonical-host, '127.0.0.1')
+      is-equal(canonical-host, '::1')
+
+# Extract the authority segment before the first `/`, `?`, or `#`.
+task extract-url-authority, mark private
+  take after-scheme, like text
+  like text
+
+  firm slash-at, index-of(after-scheme, '/')
+  firm query-at, index-of(after-scheme, '?')
+  firm hash-at, index-of(after-scheme, '#')
+  flex authority-end, rune-count(after-scheme)
+
+  case and(is-minimum(slash-at, 0), is-below(slash-at, authority-end))
+    save authority-end, slash-at
+  case and(is-minimum(query-at, 0), is-below(query-at, authority-end))
+    save authority-end, query-at
+  case and(is-minimum(hash-at, 0), is-below(hash-at, authority-end))
+    save authority-end, hash-at
+
+  back
+    substring
+      bind value, after-scheme
+      bind start-index, 0
+      bind end-index, authority-end
+
+# Validate an outbound provider URL or caller-supplied `base-url`
+# against non-HTTPS schemes, embedded credentials, control
+# characters, backslashes, and SSRF hosts/IPs (loopback, RFC 1918,
+# link-local, CGNAT, ULA, cloud metadata, IPv4-mapped IPv6, and
+# non-canonical numeric IPs). Setting `allow-loopback` to `true`
+# opts in solely for canonical loopback harnesses (`localhost`,
+# `127.0.0.1`, `[::1]`) while keeping private, metadata,
+# credential, and public-HTTP rejections enforced fail-closed.
+task validate-provider-url
+  take raw-url, like text
+  take allow-loopback, like boolean
+    fall false
+  like result
+    like text
+    like provider-error
+
+  firm trimmed, trim(raw-url)
+
+  case is-absent(trimmed)
+    back
+      make error
+        bind value, url-validation-error('endpoint URL must not be empty')
+
+  case
+    or
+      has-control-character(trimmed)
+      contains(trimmed, ' ')
+      contains(trimmed, '\\')
+
+    back
+      make error
+        bind value
+          url-validation-error
+            'endpoint URL must not contain whitespace, control characters, or backslashes'
+
+  case not(allow-loopback)
+    firm checked, validate-https-endpoint-url(trimmed)
+
+    sift checked
+      case error
+        take value, name reason
+        back
+          make error
+            bind value, url-validation-error(reason)
+      case okay
+        take value, name validated
+        firm after-https, substring(validated, 8)
+        firm https-authority, extract-url-authority(after-https)
+        firm https-host, extract-canonical-host(https-authority)
+
+        case
+          and
+            contains(https-host, ':')
+            not(starts-with(https-authority, '['))
+
+          back
+            make error
+              bind value
+                url-validation-error('endpoint URL IPv6 literal must be enclosed in brackets')
+
+        back
+          make okay
+            bind value, validated
+
+  firm lowered, lower(trimmed)
+  firm is-https, starts-with(lowered, 'https://')
+  firm is-http, starts-with(lowered, 'http://')
+
+  case not(or(is-https, is-http))
+    back
+      make error
+        bind value, url-validation-error('endpoint URL must use https:// scheme')
+
+  firm scheme-length
+    fork
+      case is-https
+        8
+      miss
+        7
+
+  firm after-scheme, substring(trimmed, scheme-length)
+  firm authority, extract-url-authority(after-scheme)
+
+  case is-absent(authority)
+    back
+      make error
+        bind value, url-validation-error('endpoint URL missing host authority')
+
+  case contains(authority, '@')
+    back
+      make error
+        bind value, url-validation-error('endpoint URL must not contain userinfo')
+
+  firm canonical-host, extract-canonical-host(authority)
+
+  case is-absent(canonical-host)
+    back
+      make error
+        bind value, url-validation-error('endpoint URL has invalid host or port')
+
+  case
+    and
+      contains(canonical-host, ':')
+      not(starts-with(authority, '['))
+
+    back
+      make error
+        bind value
+          url-validation-error('endpoint URL IPv6 literal must be enclosed in brackets')
+
+  firm loopback-target, is-loopback-host(canonical-host)
+
+  case is-http
+    case not(loopback-target)
+      back
+        make error
+          bind value, url-validation-error('endpoint URL must use https:// scheme')
+
+    back
+      make okay
+        bind value, trimmed
+
+  case
+    and
+      is-private-or-local-host(canonical-host)
+      not(loopback-target)
+
+    back
+      make error
+        bind value
+          url-validation-error('endpoint URL blocked by SSRF guard: {canonical-host}')
+
+  back
+    make okay
+      bind value, trimmed
+
 # Execute a live HTTP call with unified `provider-error`
 # classification, `halt take` transport-exception resilience,
 # `Retry-After` handling on 429/503, and exponential retry
@@ -419,6 +615,17 @@ task send-service-call, mark async
   like result
     like service-reply
     like provider-error
+
+  firm checked-url, validate-provider-url(call.url, call.allow-loopback)
+
+  sift checked-url
+    case error
+      take value, name failure
+      back
+        make error
+          bind value, failure
+    case okay
+      void
 
   firm max-attempts, add(call.maximum-retries, 1)
 
@@ -632,6 +839,7 @@ task build-api-call
       bind headers, headers
       bind timeout-milliseconds, credentials.timeout-milliseconds
       bind maximum-retries, credentials.maximum-retries
+      bind allow-loopback, credentials.allow-loopback
 
 # Execute any declarative `api-request` mold through the shared
 # retryable HTTP transport.
@@ -648,7 +856,24 @@ task execute-api-request, mark async
     like service-reply
     like provider-error
 
-  firm call, build-api-call(request, credentials, input)
+  firm checked-base
+    validate-provider-url(credentials.base-url, credentials.allow-loopback)
+
+  sift checked-base
+    case error
+      take value, name failure
+      back
+        make error
+          bind value, failure
+    case okay
+      void
+
+  firm call
+    build-api-call
+      bind request, request
+      bind credentials, credentials
+      bind input, input
+
   back send-service-call(call)
 
 # Extract the `rel="next"` target URL from an RFC 8288 `Link`
@@ -743,6 +968,7 @@ task collect-paginated-pages, mark async
                 bind headers, current-call.headers
                 bind timeout-milliseconds, current-call.timeout-milliseconds
                 bind maximum-retries, current-call.maximum-retries
+                bind allow-loopback, current-call.allow-loopback
 
   back make okay, bind value, pages
 
