@@ -297,7 +297,8 @@ fn build_manifest_terrain(
     let grid_res = tr.grid_resolution.max(64);
     let half_extent = tr.half_extent;
     let uv_repeat = tr.uv_repeat;
-    let pbr_dir = Path::new(&tr.pbr_directory);
+    let pbr_dir_buf = resolve_asset_path(&tr.pbr_directory)?;
+    let pbr_dir = pbr_dir_buf.as_path();
 
     let stem = pbr_dir
         .file_name()
@@ -649,12 +650,14 @@ fn build_manifest_massif(
 
     let mut owned_textures = Vec::new();
     let ortho_tex = if !massif.ortho_path.is_empty() {
-        Some(load_texture_from_path(device, queue, Path::new(&massif.ortho_path), true, false)?)
+        let resolved_ortho = resolve_asset_path(&massif.ortho_path)?;
+        Some(load_texture_from_path(device, queue, &resolved_ortho, true, false)?)
     } else {
         None
     };
     let normal_tex = if !massif.normal_path.is_empty() {
-        Some(load_texture_from_path(device, queue, Path::new(&massif.normal_path), false, true)?)
+        let resolved_normal = resolve_asset_path(&massif.normal_path)?;
+        Some(load_texture_from_path(device, queue, &resolved_normal, false, true)?)
     } else {
         None
     };

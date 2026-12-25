@@ -132,11 +132,49 @@ pub fn resolve_land_uri(
 }
 
 /// Convenience helper resolving either a `land://...` URI or local path to a `PathBuf`.
+/// When a manifest contains absolute paths from another workstation and `CLUESURF_SHASTA_ASSET_DIR`
+/// (or `$HOME/Desktop/term/shasta-assets`) exists, maps known asset prefixes cleanly so the exact
+/// same `WorldManifest` renders identically on any build Mac.
 pub fn resolve_asset_path(raw: &str) -> Result<PathBuf> {
     if raw.starts_with("land://") {
         let cfg = LandResolverConfig::default();
-        Ok(resolve_land_uri(&cfg, raw, None)?.path)
-    } else {
-        Ok(Path::new(raw).to_path_buf())
+        return Ok(resolve_land_uri(&cfg, raw, None)?.path);
     }
+    let direct = Path::new(raw);
+    if direct.exists() {
+        return Ok(direct.to_path_buf());
+    }
+    let asset_root = std::env::var("CLUESURF_SHASTA_ASSET_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join("Desktop/term/shasta-assets"))
+                .filter(|p| p.exists())
+        });
+    if let Some(root) = asset_root {
+        let suffixes = [
+            "/base/land/asset/",
+            "/Volumes/Data/datasets/",
+            "/mesh/base/site/public/",
+        ];
+        for marker in suffixes {
+            if let Some(idx) = raw.find(marker) {
+                let rel = &raw[idx + marker.len()..];
+                let mapped = root.join(rel);
+                if mapped.exists() {
+                    return Ok(mapped);
+                }
+            }
+        }
+        if let Some(fname) = direct.file_name() {
+            let mapped = root.join(fname);
+            if mapped.exists() {
+                return Ok(mapped);
+            }
+        }
+    }
+    Ok(direct.to_path_buf())
 }

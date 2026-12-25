@@ -70,6 +70,19 @@ fn emit_slang_from_pure_term(graphics_deck_root: &Path, slang_out_directory: &Pa
                 }
             }
         }
+        // Fallback for clean checkouts/build Macs without root `link/`: link sibling decks directly
+        let tool_scope = local_link.join("@tool");
+        if !tool_scope.join("grammar").exists() {
+            let _ = fs::create_dir_all(&tool_scope);
+            for sibling in ["grammar", "display", "storage"] {
+                let src = tool_root.join("deck").join(sibling);
+                let dst = tool_scope.join(sibling);
+                if src.is_dir() && !dst.exists() {
+                    #[cfg(unix)]
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                }
+            }
+        }
     }
 
     let (run_dir, emit_target) = (graphics_deck_root.to_path_buf(), "code/shader/engine/emit.fate");

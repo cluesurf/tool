@@ -13,6 +13,7 @@ mod renderer_2d;
 mod renderer_3d;
 mod video;
 mod world;
+mod world_path_tracer;
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -36,6 +37,7 @@ use world::{WorldManifest, WorldScene};
 struct CliOptions {
     world_manifest_path: PathBuf,
     audit_directory: Option<PathBuf>,
+    pathtrace_world_directory: Option<PathBuf>,
     record_video_path: Option<PathBuf>,
     reference_lab_directory: Option<PathBuf>,
     render_scene_path: Option<PathBuf>,
@@ -59,6 +61,7 @@ fn parse_cli_options() -> CliOptions {
     let mut options = CliOptions {
         world_manifest_path: PathBuf::from("tmp/mount-shasta-world.json"),
         audit_directory: None,
+        pathtrace_world_directory: None,
         record_video_path: None,
         reference_lab_directory: None,
         render_scene_path: None,
@@ -88,6 +91,10 @@ fn parse_cli_options() -> CliOptions {
             }
             "--audit" if i + 1 < args.len() => {
                 options.audit_directory = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--pathtrace-world" if i + 1 < args.len() => {
+                options.pathtrace_world_directory = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--record-video" if i + 1 < args.len() => {
@@ -183,6 +190,8 @@ fn create_headless_device() -> Result<(wgpu::Device, wgpu::Queue)> {
     let required_limits = wgpu::Limits {
         max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
         max_buffer_size: adapter_limits.max_buffer_size,
+        max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
+        max_texture_array_layers: adapter_limits.max_texture_array_layers,
         ..wgpu::Limits::default()
     };
 
@@ -298,14 +307,11 @@ impl InteractiveApp {
 
         let targets = RenderGraphTargets::new(&device, surface_config.width, surface_config.height);
         let renderer_3d = Renderer3d::new(&device, format);
-        let renderer_2d =
-            VelloOverlayRenderer::new(&device, std::path::Path::new(&self.manifest.crowmark_font_path))?;
+        let font_path = land_resolver::resolve_asset_path(&self.manifest.crowmark_font_path)?;
+        let hdri_path = land_resolver::resolve_asset_path(&self.manifest.lighting.hdri_path)?;
+        let renderer_2d = VelloOverlayRenderer::new(&device, &font_path)?;
         let defaults = DefaultTextures::new(&device, &queue);
-        let ibl = build_ibl_from_hdri(
-            &device,
-            &queue,
-            std::path::Path::new(&self.manifest.lighting.hdri_path),
-        )?;
+        let ibl = build_ibl_from_hdri(&device, &queue, &hdri_path)?;
         let scene = WorldScene::from_manifest(
             &device,
             &queue,
@@ -594,17 +600,39 @@ fn main() -> Result<()> {
     let presets = manifest.camera_presets();
     let keyframes = manifest.camera_keyframes();
 
+    if let Some(ref pt_dir) = options.pathtrace_world_directory {
+        let (device, queue) = create_headless_device()?;
+        let width = if options.width_explicit {
+            options.width
+        } else {
+            960
+        };
+        let height = if options.height_explicit {
+            options.height
+        } else {
+            540
+        };
+        return world_path_tracer::run_world_pathtrace_suite(
+            &device,
+            &queue,
+            &manifest,
+            &presets,
+            &keyframes,
+            pt_dir,
+            width,
+            height,
+            options.samples,
+        );
+    }
+
     if options.audit_directory.is_some() || options.record_video_path.is_some() {
         let (device, queue) = create_headless_device()?;
         let renderer_3d = Renderer3d::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let mut renderer_2d =
-            VelloOverlayRenderer::new(&device, std::path::Path::new(&manifest.crowmark_font_path))?;
+        let font_path = land_resolver::resolve_asset_path(&manifest.crowmark_font_path)?;
+        let hdri_path = land_resolver::resolve_asset_path(&manifest.lighting.hdri_path)?;
+        let mut renderer_2d = VelloOverlayRenderer::new(&device, &font_path)?;
         let defaults = DefaultTextures::new(&device, &queue);
-        let ibl = build_ibl_from_hdri(
-            &device,
-            &queue,
-            std::path::Path::new(&manifest.lighting.hdri_path),
-        )?;
+        let ibl = build_ibl_from_hdri(&device, &queue, &hdri_path)?;
         let scene = WorldScene::from_manifest(
             &device,
             &queue,

@@ -53,7 +53,7 @@ fn f32_to_f16_bits(value: f32) -> u16 {
     }
 }
 
-fn load_hdr_equirect(path: &Path) -> Result<(u32, u32, Vec<u16>, Vec3, Vec3, Vec3)> {
+pub(crate) fn load_hdr_equirect(path: &Path) -> Result<(u32, u32, Vec<u16>, Vec3, Vec3, Vec3)> {
     let file =
         File::open(path).with_context(|| format!("Opening HDRI file {}", path.display()))?;
     let decoder = HdrDecoder::new(BufReader::new(file))

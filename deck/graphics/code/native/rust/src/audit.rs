@@ -65,6 +65,30 @@ pub fn run_visual_audit(
         2.5,
         false,
     ));
+    shots.push((
+        "08-f05s-campfire.png".to_string(),
+        InteractiveCamera::evaluate_keyframes(keyframes, 5.0 / 72.0),
+        5.0,
+        false,
+    ));
+    shots.push((
+        "09-f25s-wildflowers.png".to_string(),
+        InteractiveCamera::evaluate_keyframes(keyframes, 25.0 / 72.0),
+        25.0,
+        false,
+    ));
+    shots.push((
+        "10-f45s-creek-boulders.png".to_string(),
+        InteractiveCamera::evaluate_keyframes(keyframes, 45.0 / 72.0),
+        45.0,
+        false,
+    ));
+    shots.push((
+        "11-f65s-milkyway-shasta.png".to_string(),
+        InteractiveCamera::evaluate_keyframes(keyframes, 65.0 / 72.0),
+        65.0,
+        false,
+    ));
 
     // Warm up Metal shader compilation (frame 0) then measure steady-state GPU time (frame 1)
     let mut last_gpu_ms = 16.6f32;
