@@ -1,12 +1,30 @@
 # Typed cryptographic, JWT verification, password hashing, and
-# HTML sanitization primitives backed by audited platform
-# libraries in `./native`.
+# HTML sanitization primitives delegating canonical symmetric,
+# CSPRNG, constant-time, and PBKDF2 operations to
+# `@fate/base/cryptography/*`, with `./native` retained strictly
+# for scrypt, PEM/RS256/EdDSA JWT verification, and HTML5
+# allowlist sanitization.
 mark stable
 
 load @fate/base/bytes
   find byte-at-or
   find from-text, name bytes-from-text
   find length, name bytes-length
+  find to-hex, name bytes-to-hex
+
+load @fate/base/cryptography/derive
+  find pbkdf2, name base-pbkdf2
+  find pbkdf2-algorithm
+  find pbkdf2-with-algorithm
+
+load @fate/base/cryptography/hmac
+  find hmac-algorithm
+  find hmac-sync, name base-hmac-sync
+  find is-equal-secret, name base-is-equal-secret
+  find sha256, name base-hmac-sha256
+
+load @fate/base/cryptography/random
+  find fill-bytes, name base-random-bytes
 
 load @fate/base/json
   find as-boolean
@@ -16,15 +34,9 @@ load @fate/base/json
 
 load ./native
   find host-default-password-algorithm
-  find host-hash-password-pbkdf2
-  find host-hash-password-pbkdf2-async
   find host-hash-password-scrypt
   find host-hash-password-scrypt-legacy
-  find host-hmac-sha256-hex
-  find host-hmac-sha256-hex-async
-  find host-random-bytes-hex
   find host-sanitize-html
-  find host-timing-safe-equal
   find host-verify-jwt-eddsa-pem
   find host-verify-jwt-eddsa-pem-async
   find host-verify-jwt-hs256
@@ -45,23 +57,28 @@ form jwt-verification-result
   link payload-json, like text
   link error-reason, like text
 
-# Compare two secret strings in constant time to prevent timing
+# Compare two secret strings in constant time via
+# `@fate/base/cryptography/hmac/is-equal-secret` to prevent timing
 # side-channel attacks.
 task constant-time-equal
   take left, like text
   take right, like text
   like boolean
 
-  back host-timing-safe-equal(left, right)
+  back base-is-equal-secret(bytes-from-text(left), bytes-from-text(right))
 
 # Generate a cryptographically secure random hex token of
-# `byte-length` bytes (defaults to 32 bytes / 256 bits).
+# `byte-length` bytes (defaults to 32 bytes / 256 bits) via
+# `@fate/base/cryptography/random`.
 task generate-secure-token
   take byte-length, like number
     fall 32
   like text
 
-  back host-random-bytes-hex(byte-length)
+  case is-maximum(byte-length, 0)
+    back ''
+
+  back bytes-to-hex(base-random-bytes(byte-length))
 
 # Return `true` iff `value` is a 64-character lowercase hex
 # SHA-256 / 256-bit digest string (`[0-9a-f]{64}`).
@@ -77,7 +94,11 @@ task is-valid-sha256-hex, mark private
   flex index, 0
 
   walk case, is-below(index, 64)
-    firm code, byte-at-or(raw-bytes, index, 0)
+    firm code
+      byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, 0
     firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
     firm is-lower-hex, and(is-minimum(code, 97), is-maximum(code, 102))
 
@@ -89,28 +110,36 @@ task is-valid-sha256-hex, mark private
   back true
 
 # Compute a lowercase hex HMAC-SHA256 authentication tag over
-# `payload` with `secret`.
+# `payload` with `secret` via `@fate/base/cryptography/hmac`.
 task sign-hmac-sha256
   take secret, like text
   take payload, like text
   like text
 
-  back host-hmac-sha256-hex(secret, payload)
+  firm digest-bytes
+    base-hmac-sync
+      bind key, bytes-from-text(secret)
+      bind data, bytes-from-text(payload)
+      bind algorithm, make hmac-algorithm.sha-256
+
+  back bytes-to-hex(digest-bytes)
 
 # Compute a lowercase hex HMAC-SHA256 authentication tag
-# asynchronously using Web Crypto (`crypto.subtle`) on Browser,
-# Cloudflare Workers, and Node, and platform crypto on Rust,
-# Swift, and Kotlin.
+# asynchronously via `@fate/base/cryptography/hmac` using Web
+# Crypto (`crypto.subtle`) on Browser, Cloudflare Workers, and
+# Node, and platform crypto on Rust, Swift, and Kotlin.
 task sign-hmac-sha256-async, mark async
   take secret, like text
   take payload, like text
   like text
 
-  back
-    host-hmac-sha256-hex-async
-      bind secret, secret
-      bind payload, payload
+  firm digest-bytes
+    base-hmac-sha256
+      bind key, bytes-from-text(secret)
+      bind data, bytes-from-text(payload)
       wait true
+
+  back bytes-to-hex(digest-bytes)
 
 # Verify a hex HMAC-SHA256 authentication tag in constant time.
 # Fails closed on empty secrets or empty / non-64-hex digests.
@@ -127,7 +156,7 @@ task verify-hmac-sha256
 
     back false
 
-  firm expected, host-hmac-sha256-hex(secret, payload)
+  firm expected, sign-hmac-sha256(secret, payload)
 
   case not(is-valid-sha256-hex(expected))
     back false
@@ -151,7 +180,7 @@ task verify-hmac-sha256-async, mark async
     back false
 
   firm expected
-    host-hmac-sha256-hex-async
+    sign-hmac-sha256-async
       bind secret, secret
       bind payload, payload
       wait true
@@ -161,15 +190,53 @@ task verify-hmac-sha256-async, mark async
 
   back constant-time-equal(expected, signature-hex)
 
+task derive-pbkdf2-sha256-hex, mark private
+  take password, like text
+  take salt-hex, like text
+  like text
+
+  firm outcome
+    pbkdf2-with-algorithm
+      bind password, bytes-from-text(password)
+      bind salt, bytes-from-text(salt-hex)
+      bind iterations, 210000
+      bind length, 32
+      bind algorithm, make pbkdf2-algorithm.sha-256
+
+  sift outcome
+    case okay
+      take value, name derived
+      back bytes-to-hex(derived)
+    case error
+      back ''
+
+task derive-pbkdf2-sha256-hex-async
+  mark private
+  mark async
+  take password, like text
+  take salt-hex, like text
+  like text
+
+  firm derived
+    base-pbkdf2
+      bind password, bytes-from-text(password)
+      bind salt, bytes-from-text(salt-hex)
+      bind iterations, 210000
+      bind length, 32
+      wait true
+
+  back bytes-to-hex(derived)
+
 # Hash a password using portable PBKDF2-HMAC-SHA256 (210,000
-# iterations, RFC 2898) and a fresh 16-byte CSPRNG salt.
+# iterations, RFC 2898) and a fresh 16-byte CSPRNG salt via
+# `@fate/base/cryptography/{random,derive}`.
 # Synchronous variant for Node, Rust, Swift, and Kotlin.
 task hash-password-pbkdf2
   take password, like text
   like password-hash-record
 
-  firm salt-hex, host-random-bytes-hex(16)
-  firm hash-hex, host-hash-password-pbkdf2(password, salt-hex)
+  firm salt-hex, generate-secure-token(16)
+  firm hash-hex, derive-pbkdf2-sha256-hex(password, salt-hex)
 
   back
     make password-hash-record
@@ -179,15 +246,16 @@ task hash-password-pbkdf2
 
 # Hash a password asynchronously using native Web Crypto
 # (`crypto.subtle.deriveBits`) PBKDF2-HMAC-SHA256 (210,000
-# iterations, RFC 2898) on Browser, Cloudflare Workers, and Node,
-# and platform crypto on Rust, Swift, and Kotlin.
+# iterations, RFC 2898) via `@fate/base/cryptography/{random,derive}`
+# on Browser, Cloudflare Workers, and Node, and platform crypto on
+# Rust, Swift, and Kotlin.
 task hash-password-pbkdf2-async, mark async
   take password, like text
   like password-hash-record
 
-  firm salt-hex, host-random-bytes-hex(16)
+  firm salt-hex, generate-secure-token(16)
   firm hash-hex
-    host-hash-password-pbkdf2-async
+    derive-pbkdf2-sha256-hex-async
       bind password, password
       bind salt-hex, salt-hex
       wait true
@@ -208,8 +276,8 @@ task hash-password
 
   firm algorithm, host-default-password-algorithm()
 
-  case is-equal(algorithm, 'scrypt-n32768-r8-p1')
-    firm salt-hex, host-random-bytes-hex(16)
+  case is-same(algorithm, 'scrypt-n32768-r8-p1')
+    firm salt-hex, generate-secure-token(16)
     firm hash-hex, host-hash-password-scrypt(password, salt-hex)
 
     back
@@ -230,8 +298,8 @@ task hash-password-async, mark async
 
   firm algorithm, host-default-password-algorithm()
 
-  case is-equal(algorithm, 'scrypt-n32768-r8-p1')
-    firm salt-hex, host-random-bytes-hex(16)
+  case is-same(algorithm, 'scrypt-n32768-r8-p1')
+    firm salt-hex, generate-secure-token(16)
     firm hash-hex, host-hash-password-scrypt(password, salt-hex)
 
     back
@@ -275,7 +343,7 @@ task verify-password
 
       back constant-time-equal(derived, record.hash-hex)
     case 'pbkdf2-sha256-210000'
-      firm derived, host-hash-password-pbkdf2(password, record.salt-hex)
+      firm derived, derive-pbkdf2-sha256-hex(password, record.salt-hex)
 
       case not(is-valid-sha256-hex(derived))
         back false
@@ -316,7 +384,7 @@ task verify-password-async, mark async
       back constant-time-equal(derived, record.hash-hex)
     case 'pbkdf2-sha256-210000'
       firm derived
-        host-hash-password-pbkdf2-async
+        derive-pbkdf2-sha256-hex-async
           bind password, password
           bind salt-hex, record.salt-hex
           wait true
@@ -331,6 +399,7 @@ task verify-password-async, mark async
 # into a typed `jwt-verification-result`.
 task parse-jwt-verification-json
   mark private
+  # roam-reason: calls `@fate/base/json` `parse` which propagates roam across JSON decoding
   mark roam
   take raw-json, like text
   like jwt-verification-result
@@ -357,7 +426,9 @@ task parse-jwt-verification-json
 
 # Verify a compact HS256 JWT with strict algorithm pinning,
 # constant-time signature verification, and `exp`/`nbf` bounds.
-task verify-jwt-hs256, mark roam
+task verify-jwt-hs256
+  # roam-reason: delegates to `parse-jwt-verification-json` which parses the native verifier envelope
+  mark roam
   take token, like text
   take secret, like text
   take now-seconds, like number
@@ -374,7 +445,9 @@ task verify-jwt-hs256, mark roam
 # Verify a compact RS256 JWT against a PEM RSA public key,
 # rejecting `alg: none` and RS256-to-HS256 key-confusion
 # attacks.
-task verify-jwt-rs256, mark roam
+task verify-jwt-rs256
+  # roam-reason: delegates to `parse-jwt-verification-json` which parses the native verifier envelope
+  mark roam
   take token, like text
   take public-key-pem, like text
   take now-seconds, like number
@@ -389,7 +462,9 @@ task verify-jwt-rs256, mark roam
   back parse-jwt-verification-json(raw)
 
 # Verify a compact EdDSA (Ed25519) JWT against a PEM public key.
-task verify-jwt-eddsa, mark roam
+task verify-jwt-eddsa
+  # roam-reason: delegates to `parse-jwt-verification-json` which parses the native verifier envelope
+  mark roam
   take token, like text
   take public-key-pem, like text
   take now-seconds, like number
@@ -408,6 +483,7 @@ task verify-jwt-eddsa, mark roam
 # and platform crypto on Rust, Swift, and Kotlin.
 task verify-jwt-hs256-async
   mark async
+  # roam-reason: delegates to `parse-jwt-verification-json` which parses the native verifier envelope
   mark roam
   take token, like text
   take secret, like text
@@ -429,6 +505,7 @@ task verify-jwt-hs256-async
 # Swift, and Kotlin.
 task verify-jwt-rs256-async
   mark async
+  # roam-reason: delegates to `parse-jwt-verification-json` which parses the native verifier envelope
   mark roam
   take token, like text
   take public-key-pem, like text
@@ -450,6 +527,7 @@ task verify-jwt-rs256-async
 # Rust, Swift, and Kotlin.
 task verify-jwt-eddsa-async
   mark async
+  # roam-reason: delegates to `parse-jwt-verification-json` which parses the native verifier envelope
   mark roam
   take token, like text
   take public-key-pem, like text
@@ -494,7 +572,7 @@ form security-token-entropy-contract
 task make-security-token-entropy-contract
   take token-bytes, like number
     fall 32
-  have is-minimum(token-bytes, 32)
+  lead is-minimum(token-bytes, 32)
   like security-token-entropy-contract
 
   back
@@ -516,9 +594,9 @@ task is-valid-secret-entropy-bytes
 # of a high-entropy token (`token-bytes >= 32`).
 task token-hex-length
   take token-bytes, like number
-  have is-minimum(token-bytes, 32)
-  must is-minimum(back, 64)
-  must is-equal(back, multiply(token-bytes, 2))
+  lead is-minimum(token-bytes, 32)
+  land is-minimum(back, 64)
+  land is-equal(back, multiply(token-bytes, 2))
   like number
 
   back multiply(token-bytes, 2)
@@ -529,11 +607,11 @@ task token-hex-length
 task constant-time-comparable-length
   take left-length, like number
   take right-length, like number
-  have is-minimum(left-length, 0)
-  have is-minimum(right-length, 0)
-  must is-minimum(back, 0)
-  must is-maximum(back, left-length)
-  must is-maximum(back, right-length)
+  lead is-minimum(left-length, 0)
+  lead is-minimum(right-length, 0)
+  land is-minimum(back, 0)
+  land is-maximum(back, left-length)
+  land is-maximum(back, right-length)
   like number
 
   case is-below(left-length, right-length)
@@ -557,31 +635,31 @@ task is-constant-time-token-length-safe
 # Theorem: any secret or token with `token-bytes >= 32` carries
 # at least 256 bits of entropy (`token-bytes * 8 >= 256`).
 rule security-token-minimum-256-bits
-  seat token-bytes, like integer
-  have minimum-bytes, is-minimum token-bytes, 32
-  show hold, is-minimum multiply(token-bytes, 8), 256
+  take token-bytes, like integer
+  lead is-minimum(token-bytes, 32)
+  hold is-minimum(multiply(token-bytes, 8), 256)
 
 # Theorem: hex encoding a token of at least 32 bytes produces at
 # least 64 hex characters (`token-bytes * 2 >= 64`).
 rule security-token-hex-minimum-64-chars
-  seat token-bytes, like integer
-  have minimum-bytes, is-minimum token-bytes, 32
-  show hold, is-minimum multiply(token-bytes, 2), 64
+  take token-bytes, like integer
+  lead is-minimum(token-bytes, 32)
+  hold is-minimum(multiply(token-bytes, 2), 64)
 
 # Theorem: constant-time token comparison length symmetry — equal
 # lengths have zero byte-length discrepancy (`left - right == 0`).
 rule constant-time-equal-length-zero-delta
-  seat left-length, like integer
-  seat right-length, like integer
-  have non-negative-left, is-minimum left-length, 0
-  have equal-lengths, is-equal left-length, right-length
-  show hold, is-equal subtract(left-length, right-length), 0
+  take left-length, like integer
+  take right-length, like integer
+  lead is-minimum(left-length, 0)
+  lead is-equal(left-length, right-length)
+  hold is-equal(subtract(left-length, right-length), 0)
 
 # Theorem: constant-time length mismatch — whenever `left-length`
 # exceeds `right-length`, the discrepancy is at least 1 byte so
 # length-checked comparison must reject.
 rule constant-time-mismatch-strict-delta
-  seat left-length, like integer
-  seat right-length, like integer
-  have strictly-longer, is-above left-length, right-length
-  show hold, is-minimum subtract(left-length, right-length), 1
+  take left-length, like integer
+  take right-length, like integer
+  lead is-above(left-length, right-length)
+  hold is-minimum(subtract(left-length, right-length), 1)

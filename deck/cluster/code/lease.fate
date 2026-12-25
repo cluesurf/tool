@@ -11,6 +11,9 @@ mark unstable
 load @fate/base/maybe
   find maybe
 
+load @fate/base/result
+  find result
+
 load @fate/base/hash
   find hash
 
@@ -45,8 +48,8 @@ form lease-check-result
     link given-generation, like number
     link reason, like text
 
-# Shared in-memory fenced lease store indexed by `resource-key`.
-form lease-store, mark shared
+# Shared synchronous in-memory fenced lease store indexed by `resource-key`.
+form local-lease-store, mark shared
   link leases
     like hash
       like text
@@ -125,9 +128,9 @@ form lease-store, mark shared
 
     back read-lease(self, resource-key)
 
-# Create an empty `lease-store`.
+# Create an empty synchronous `local-lease-store`.
 task make-lease-store
-  like lease-store
+  like local-lease-store
 
   flex leases
     like hash
@@ -141,7 +144,7 @@ task make-lease-store
     make hash
 
   back
-    make lease-store
+    make local-lease-store
       bind leases, leases
       bind high-water-generations, high-water-generations
 
@@ -170,7 +173,7 @@ task validate-lease-inputs, mark private
 # exists, advancing `fencing-generation` monotonically so any
 # prior holder is permanently fenced out.
 task acquire-lease
-  take store, like lease-store
+  take store, like local-lease-store
   take resource-key, like text
   take holder-identifier, like text
   take duration-seconds, like number
@@ -211,7 +214,7 @@ task acquire-lease
 # Verify that `(holder-identifier, fencing-generation)` still
 # owns an active, unexpired lease on `resource-key`.
 task validate-fencing-token
-  take store, like lease-store
+  take store, like local-lease-store
   take resource-key, like text
   take holder-identifier, like text
   take fencing-generation, like number
@@ -259,7 +262,7 @@ task validate-fencing-token
 # Rejects expired or superseded workers without mutating the
 # store.
 task renew-lease
-  take store, like lease-store
+  take store, like local-lease-store
   take resource-key, like text
   take holder-identifier, like text
   take fencing-generation, like number
@@ -308,7 +311,7 @@ task renew-lease
 # `(holder-identifier, fencing-generation)` is still current. A
 # stale worker cannot release a newer worker's lease.
 task release-lease
-  take store, like lease-store
+  take store, like local-lease-store
   take resource-key, like text
   take holder-identifier, like text
   take fencing-generation, like number
@@ -349,7 +352,7 @@ task release-lease
 
 # Inspect the latest lease record for `resource-key`, if any.
 task read-lease
-  take store, like lease-store
+  take store, like local-lease-store
   take resource-key, like text
   like maybe, like lease-record
 
@@ -362,7 +365,7 @@ task read-lease
 # Return the highest fencing generation ever issued for
 # `resource-key` (0 if never leased).
 task current-fencing-generation
-  take store, like lease-store
+  take store, like local-lease-store
   take resource-key, like text
   like number
 
@@ -394,8 +397,8 @@ task make-lease-fencing-contract
   take previous-generation, like number
   take acquired-at-seconds, like number
   take duration-seconds, like number
-  have is-minimum(previous-generation, 0)
-  have is-above(duration-seconds, 0)
+  lead is-minimum(previous-generation, 0)
+  lead is-above(duration-seconds, 0)
   like lease-fencing-contract
 
   back
@@ -409,9 +412,9 @@ task make-lease-fencing-contract
 # `previous-generation` and at least 1.
 task next-fencing-generation
   take previous-generation, like number
-  have is-minimum(previous-generation, 0)
-  must is-above(back, previous-generation)
-  must is-minimum(back, 1)
+  lead is-minimum(previous-generation, 0)
+  land is-above(back, previous-generation)
+  land is-minimum(back, 1)
   like number
 
   back add(previous-generation, 1)
@@ -421,8 +424,8 @@ task next-fencing-generation
 task compute-lease-expiry
   take acquired-at-seconds, like number
   take ttl-seconds, like number
-  have is-above(ttl-seconds, 0)
-  must is-above(back, acquired-at-seconds)
+  lead is-above(ttl-seconds, 0)
+  land is-above(back, acquired-at-seconds)
   like number
 
   back add(acquired-at-seconds, ttl-seconds)
@@ -516,3 +519,197 @@ rule lease-renewal-extends-strictly-beyond-now
   seat extension-seconds, like integer
   have positive-extension, is-above extension-seconds, 0
   show hold, is-above add(now-seconds, extension-seconds), now-seconds
+
+# ---- Unified Async `mask lease-store` Contract ----
+
+# Typed error union shared by async `@tool/cluster` lease and queue
+# store drivers (memory, SQL/database, and Cloudflare Queues).
+form cluster-error
+  case invalid-input
+    link reason, like text
+  case not-found
+    link identifier, like text
+  case fenced-out
+    link expected-generation, like number
+    link given-generation, like number
+    link reason, like text
+  case unsupported
+    link reason, like text
+  case backend-failure
+    link message, like text
+
+# Canonical TJ-minimal async fenced lease store mask implemented
+# uniformly by `memory-lease-store` and `database-lease-store`.
+mask lease-store
+  task acquire, mark async
+    take self
+    take resource-key, like text
+    take holder-identifier, like text
+    take duration-seconds, like number
+    take now-seconds, like number
+    like result
+      like lease-acquire-result
+      like cluster-error
+
+  task validate, mark async
+    take self
+    take resource-key, like text
+    take holder-identifier, like text
+    take fencing-generation, like number
+    take now-seconds, like number
+    like result
+      like lease-check-result
+      like cluster-error
+
+  task renew, mark async
+    take self
+    take resource-key, like text
+    take holder-identifier, like text
+    take fencing-generation, like number
+    take extension-seconds, like number
+    take now-seconds, like number
+    like result
+      like lease-check-result
+      like cluster-error
+
+  task release, mark async
+    take self
+    take resource-key, like text
+    take holder-identifier, like text
+    take fencing-generation, like number
+    take now-seconds, like number
+    like result
+      like lease-check-result
+      like cluster-error
+
+  task get, mark async
+    take self
+    take resource-key, like text
+    like result
+      like maybe, like lease-record
+      like cluster-error
+
+# Deterministic in-memory async lease store wearing `mask lease-store`.
+form memory-lease-store, mark shared
+  link backing, like local-lease-store
+
+  wear lease-store
+    task acquire, mark async
+      take self
+      take resource-key, like text
+      take holder-identifier, like text
+      take duration-seconds, like number
+      take now-seconds, like number
+      like result
+        like lease-acquire-result
+        like cluster-error
+
+      case or(is-absent(resource-key), is-absent(holder-identifier), is-maximum(duration-seconds, 0))
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'resource-key, holder-identifier, and positive duration-seconds are required'
+
+      firm outcome
+        acquire-lease
+          bind store, self.backing
+          bind resource-key, resource-key
+          bind holder-identifier, holder-identifier
+          bind duration-seconds, duration-seconds
+          bind now-seconds, now-seconds
+      back
+        make okay
+          bind value, outcome
+
+    task validate, mark async
+      take self
+      take resource-key, like text
+      take holder-identifier, like text
+      take fencing-generation, like number
+      take now-seconds, like number
+      like result
+        like lease-check-result
+        like cluster-error
+
+      firm checked
+        validate-fencing-token
+          bind store, self.backing
+          bind resource-key, resource-key
+          bind holder-identifier, holder-identifier
+          bind fencing-generation, fencing-generation
+          bind now-seconds, now-seconds
+      back
+        make okay
+          bind value, checked
+
+    task renew, mark async
+      take self
+      take resource-key, like text
+      take holder-identifier, like text
+      take fencing-generation, like number
+      take extension-seconds, like number
+      take now-seconds, like number
+      like result
+        like lease-check-result
+        like cluster-error
+
+      case is-maximum(extension-seconds, 0)
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'extension-seconds must be positive'
+
+      firm renewed
+        renew-lease
+          bind store, self.backing
+          bind resource-key, resource-key
+          bind holder-identifier, holder-identifier
+          bind fencing-generation, fencing-generation
+          bind extension-seconds, extension-seconds
+          bind now-seconds, now-seconds
+      back
+        make okay
+          bind value, renewed
+
+    task release, mark async
+      take self
+      take resource-key, like text
+      take holder-identifier, like text
+      take fencing-generation, like number
+      take now-seconds, like number
+      like result
+        like lease-check-result
+        like cluster-error
+
+      firm released
+        release-lease
+          bind store, self.backing
+          bind resource-key, resource-key
+          bind holder-identifier, holder-identifier
+          bind fencing-generation, fencing-generation
+          bind now-seconds, now-seconds
+      back
+        make okay
+          bind value, released
+
+    task get, mark async
+      take self
+      take resource-key, like text
+      like result
+        like maybe, like lease-record
+        like cluster-error
+
+      back
+        make okay
+          bind value, read-lease(self.backing, resource-key)
+
+# Open a deterministic in-memory `memory-lease-store` wearing
+# `mask lease-store`.
+task open-memory-lease-store
+  like memory-lease-store
+
+  back
+    make memory-lease-store
+      bind backing, make-lease-store()

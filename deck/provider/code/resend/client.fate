@@ -77,30 +77,17 @@ task parse-failure, mark private
       bind message, message
       bind retryable, false
 
-# Safely read a JSON text field with an empty-text fallback.
-task read-text, mark private
-  take object, like dynamic
-  take field-name, like text
-  like text
-
-  case not(is-object(object))
-    back ''
-
-  firm raw, get-field(object, field-name)
-
-  case is-text(raw)
-    back as-text(raw)
-
-  back ''
-
-# Encode a `resend-email-input` into its Resend JSON object.
-task encode-email-object, mark private
+# Encode a `resend-email-input` into its Resend JSON text payload.
+task encode-email-json, mark private
   take input, like resend-email-input
-  like dynamic
+  like text
 
   firm payload, make-object()
 
-  set-field(payload, 'from', from-text(input.sender))
+  set-field
+    bind value, payload
+    bind key, 'from'
+    bind field, from-text(input.sender)
 
   firm recipients-array, make-array()
   firm count, input.recipients.length
@@ -111,19 +98,34 @@ task encode-email-object, mark private
 
     save index, add(index, 1)
 
-  set-field(payload, 'to', recipients-array)
-  set-field(payload, 'subject', from-text(input.subject))
+  set-field
+    bind value, payload
+    bind key, 'to'
+    bind field, recipients-array
+  set-field
+    bind value, payload
+    bind key, 'subject'
+    bind field, from-text(input.subject)
 
   case is-unequal(trim(input.html), '')
-    set-field(payload, 'html', from-text(input.html))
+    set-field
+      bind value, payload
+      bind key, 'html'
+      bind field, from-text(input.html)
 
   case is-unequal(trim(input.text-body), '')
-    set-field(payload, 'text', from-text(input.text-body))
+    set-field
+      bind value, payload
+      bind key, 'text'
+      bind field, from-text(input.text-body)
 
   case is-unequal(trim(input.reply-to), '')
-    set-field(payload, 'reply_to', from-text(input.reply-to))
+    set-field
+      bind value, payload
+      bind key, 'reply_to'
+      bind field, from-text(input.reply-to)
 
-  back payload
+  back json-format(payload)
 
 # Build default production Resend credentials from an API key.
 task mail-endpoint
@@ -154,7 +156,7 @@ task send-email, mark async
       make service-call
         bind method, 'POST'
         bind url, join-url(credentials.base-url, '/emails')
-        bind body, json-format(encode-email-object(input))
+        bind body, encode-email-json(input)
         bind headers, headers
         bind timeout-milliseconds, 30000
         bind maximum-retries, 2
@@ -163,7 +165,9 @@ task send-email, mark async
   sift reply-result
     case error
       take value, name failure
-      back make error, bind value, failure
+      back
+        make error
+          bind value, failure
 
     case okay
       take value, name reply
@@ -174,9 +178,17 @@ task send-email, mark async
           make error
             bind value, parse-failure('resend email response is not a JSON object')
 
+      flex email-identifier, ''
+      firm id-raw, get-field(parsed, 'id')
+
+      case is-text(id-raw)
+        save email-identifier, as-text(id-raw)
+
       back
         make okay
-          bind value, make resend-email-reply, bind identifier, read-text(parsed, 'id')
+          bind value
+            make resend-email-reply
+              bind identifier, email-identifier
 
 # Send a batch of transactional emails via `POST /emails/batch`.
 task send-email-batch, mark async
@@ -191,16 +203,19 @@ task send-email-batch, mark async
   flex index, 0
 
   walk case, is-below(index, email-count)
-    push-item(batch-array, encode-email-object(get(emails, index)))
+    firm email-json, encode-email-json(get(emails, index))
+
+    push-item(batch-array, json-parse(email-json))
 
     save index, add(index, 1)
 
+  firm batch-body, json-format(batch-array)
   firm reply-result
     send-service-call
       make service-call
         bind method, 'POST'
         bind url, join-url(credentials.base-url, '/emails/batch')
-        bind body, json-format(batch-array)
+        bind body, batch-body
         bind headers, make-bearer-headers(credentials.api-key, 'application/json')
         bind timeout-milliseconds, 30000
         bind maximum-retries, 2
@@ -209,7 +224,9 @@ task send-email-batch, mark async
   sift reply-result
     case error
       take value, name failure
-      back make error, bind value, failure
+      back
+        make error
+          bind value, failure
 
     case okay
       take value, name reply
@@ -233,9 +250,18 @@ task send-email-batch, mark async
 
       walk case, is-below(item-index, count)
         firm entry, array-item(data-items, item-index)
+        flex entry-id, ''
 
-        identifiers.push(read-text(entry, 'id'))
+        case is-object(entry)
+          firm entry-id-raw, get-field(entry, 'id')
+
+          case is-text(entry-id-raw)
+            save entry-id, as-text(entry-id-raw)
+
+        identifiers.push(entry-id)
 
         save item-index, add(item-index, 1)
 
-      back make okay, bind value, identifiers
+      back
+        make okay
+          bind value, identifiers

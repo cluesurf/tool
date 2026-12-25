@@ -1,0 +1,520 @@
+# Canonical TJ-minimal async `mask queue-store` (`enqueue`, `claim`,
+# `complete`, `fail`, `get`) with monotonic fencing-generation leases
+# and a deterministic in-memory driver (`memory-queue-store`).
+#
+# Persistent and edge drivers wearing `mask queue-store`:
+# - `@tool/cluster/database-drivers` (`database-queue-store` over `@tool/database`)
+# - `@tool/cluster/cloudflare-queue` (`cloudflare-queue-store` over Cloudflare Queues)
+mark stable
+
+load @fate/base/bytes
+  find to-hex
+
+load @fate/base/cryptography/random
+  find fill-bytes
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find trim
+
+load ./lease
+  find cluster-error
+
+# Lifecycle state of one queued background job.
+form queued-job-status
+  case queued-ready
+  case queued-claimed
+  case queued-completed
+  case queued-dead
+
+# One durable job record managed by a `mask queue-store`.
+form queued-job
+  link job-identifier, like text
+  link queue-name, like text
+  link payload, like text
+  link status, like queued-job-status
+  link priority, like number
+  link available-at-seconds, like number
+  link attempts, like number
+  link maximum-attempts, like number
+  link active-worker, like text
+  link fencing-generation, like number
+  link lease-expires-at-seconds, like number
+  link last-error, like text
+  link created-at-seconds, like number
+  link updated-at-seconds, like number
+
+# Claimed job lease handed to a worker together with its monotonic
+# fencing generation.
+form claimed-job
+  link job, like queued-job
+  link worker-identifier, like text
+  link fencing-generation, like number
+  link lease-expires-at-seconds, like number
+
+# Optional scheduling and retry settings passed to `queue-store.enqueue`.
+form enqueue-options
+  link priority, like number
+    fall 0
+  link delay-seconds, like number
+    fall 0
+  link maximum-attempts, like number
+    fall 3
+  link now-seconds, like number
+    fall 0
+
+# Construct default `enqueue-options` (priority 0, no delay, 3 attempts).
+task default-enqueue-options
+  like enqueue-options
+
+  back
+    make enqueue-options
+      bind priority, 0
+      bind delay-seconds, 0
+      bind maximum-attempts, 3
+      bind now-seconds, 0
+
+# Canonical TJ-minimal async job-queue storage mask implemented
+# uniformly by `memory-queue-store`, `database-queue-store`, and
+# `cloudflare-queue-store`.
+mask queue-store
+  task enqueue, mark async
+    take self
+    take queue-name, like text
+    take payload, like text
+    take options, like enqueue-options
+      fall default-enqueue-options()
+    like result
+      like queued-job
+      like cluster-error
+
+  task claim, mark async
+    take self
+    take queue-name, like text
+    take worker-identifier, like text
+    take lease-duration-seconds, like number
+    take now-seconds, like number
+    like result
+      like maybe, like claimed-job
+      like cluster-error
+
+  task complete, mark async
+    take self
+    take job-identifier, like text
+    take worker-identifier, like text
+    take fencing-generation, like number
+    take now-seconds, like number
+    like result
+      like queued-job
+      like cluster-error
+
+  task fail, mark async
+    take self
+    take job-identifier, like text
+    take worker-identifier, like text
+    take fencing-generation, like number
+    take error-message, like text
+    take retry-delay-seconds, like number
+    take now-seconds, like number
+    like result
+      like queued-job
+      like cluster-error
+
+  task get, mark async
+    take self
+    take job-identifier, like text
+    like result
+      like maybe, like queued-job
+      like cluster-error
+
+# Format a `queued-job-status` into its canonical lowercase name.
+task queued-job-status-name
+  take status, like queued-job-status
+  like text
+
+  sift status
+    case queued-ready
+      back 'ready'
+    case queued-claimed
+      back 'claimed'
+    case queued-completed
+      back 'completed'
+    case queued-dead
+      back 'dead'
+
+# Parse a canonical lowercase status string into `queued-job-status`.
+task parse-queued-job-status
+  take raw, like text
+  like queued-job-status
+
+  sift raw
+    case 'claimed'
+      back make queued-job-status.queued-claimed
+    case 'completed'
+      back make queued-job-status.queued-completed
+    case 'dead'
+      back make queued-job-status.queued-dead
+    miss
+      back make queued-job-status.queued-ready
+
+# Determine whether a job in `memory-queue-store` is eligible to be
+# claimed at `now-seconds` (either ready and due, or claimed with an
+# expired lease).
+task is-job-claimable, mark private
+  take job, like queued-job
+  take now-seconds, like number
+  like boolean
+
+  sift job.status
+    case queued-ready
+      back is-minimum(now-seconds, job.available-at-seconds)
+    case queued-claimed
+      back is-minimum(now-seconds, job.lease-expires-at-seconds)
+    case queued-completed
+      back false
+    case queued-dead
+      back false
+
+# Deterministic in-memory queue store wearing `mask queue-store`.
+form memory-queue-store, mark shared
+  link jobs
+    like hash
+      like text
+      like queued-job
+  link insertion-order, like list, like text
+
+  wear queue-store
+    task enqueue, mark async
+      take self
+      take queue-name, like text
+      take payload, like text
+      take options, like enqueue-options
+        fall default-enqueue-options()
+      like result
+        like queued-job
+        like cluster-error
+
+      firm clean-queue, trim(queue-name)
+
+      case is-absent(clean-queue)
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'queue-name must not be empty'
+
+      case is-below(options.delay-seconds, 0)
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'delay-seconds must be non-negative'
+
+      case is-maximum(options.maximum-attempts, 0)
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'maximum-attempts must be positive'
+
+      firm identifier, 'job-{to-hex(fill-bytes(8))}'
+      firm record
+        make queued-job
+          bind job-identifier, identifier
+          bind queue-name, clean-queue
+          bind payload, payload
+          bind status, make queued-job-status.queued-ready
+          bind priority, options.priority
+          bind available-at-seconds, add(options.now-seconds, options.delay-seconds)
+          bind attempts, 0
+          bind maximum-attempts, options.maximum-attempts
+          bind active-worker, ''
+          bind fencing-generation, 0
+          bind lease-expires-at-seconds, 0
+          bind last-error, ''
+          bind created-at-seconds, options.now-seconds
+          bind updated-at-seconds, options.now-seconds
+
+      self.jobs.set(identifier, record)
+      self.insertion-order.push(identifier)
+
+      back
+        make okay
+          bind value, record
+
+    task claim, mark async
+      take self
+      take queue-name, like text
+      take worker-identifier, like text
+      take lease-duration-seconds, like number
+      take now-seconds, like number
+      like result
+        like maybe, like claimed-job
+        like cluster-error
+
+      firm clean-queue, trim(queue-name)
+      firm clean-worker, trim(worker-identifier)
+
+      case or(is-absent(clean-queue), is-absent(clean-worker), is-maximum(lease-duration-seconds, 0))
+        back
+          make error
+            bind value
+              make cluster-error.invalid-input
+                bind reason, 'queue-name, worker-identifier, and positive lease-duration-seconds are required'
+
+      flex best-identifier, ''
+      flex has-best, false
+      flex best-priority, 0
+
+      walk self.insertion-order
+        take candidate-identifier
+        case self.jobs.has(candidate-identifier)
+          firm job, self.jobs.get(candidate-identifier)
+          case and(is-equal(job.queue-name, clean-queue), is-job-claimable(job, now-seconds))
+            fork
+              case not(has-best)
+                save has-best, true
+                save best-identifier, candidate-identifier
+                save best-priority, job.priority
+              miss
+                case is-above(job.priority, best-priority)
+                  save best-identifier, candidate-identifier
+                  save best-priority, job.priority
+
+      case not(has-best)
+        firm absent, like maybe, like claimed-job
+          make none
+        back
+          make okay
+            bind value, absent
+
+      firm selected, self.jobs.get(best-identifier)
+      firm next-generation, add(selected.fencing-generation, 1)
+      firm expires-at, add(now-seconds, lease-duration-seconds)
+      firm updated
+        make queued-job
+          bind job-identifier, selected.job-identifier
+          bind queue-name, selected.queue-name
+          bind payload, selected.payload
+          bind status, make queued-job-status.queued-claimed
+          bind priority, selected.priority
+          bind available-at-seconds, selected.available-at-seconds
+          bind attempts, add(selected.attempts, 1)
+          bind maximum-attempts, selected.maximum-attempts
+          bind active-worker, clean-worker
+          bind fencing-generation, next-generation
+          bind lease-expires-at-seconds, expires-at
+          bind last-error, selected.last-error
+          bind created-at-seconds, selected.created-at-seconds
+          bind updated-at-seconds, now-seconds
+
+      self.jobs.set(best-identifier, updated)
+
+      firm claimed
+        make claimed-job
+          bind job, updated
+          bind worker-identifier, clean-worker
+          bind fencing-generation, next-generation
+          bind lease-expires-at-seconds, expires-at
+      firm found
+        make some
+          bind value, claimed
+      back
+        make okay
+          bind value, found
+
+    task complete, mark async
+      take self
+      take job-identifier, like text
+      take worker-identifier, like text
+      take fencing-generation, like number
+      take now-seconds, like number
+      like result
+        like queued-job
+        like cluster-error
+
+      case not(self.jobs.has(job-identifier))
+        back
+          make error
+            bind value
+              make cluster-error.not-found
+                bind identifier, job-identifier
+
+      firm existing, self.jobs.get(job-identifier)
+
+      case is-unequal(existing.fencing-generation, fencing-generation)
+        back
+          make error
+            bind value
+              make cluster-error.fenced-out
+                bind expected-generation, existing.fencing-generation
+                bind given-generation, fencing-generation
+                bind reason, 'stale-fencing-generation'
+
+      case is-unequal(existing.active-worker, worker-identifier)
+        back
+          make error
+            bind value
+              make cluster-error.fenced-out
+                bind expected-generation, existing.fencing-generation
+                bind given-generation, fencing-generation
+                bind reason, 'worker-mismatch'
+
+      case is-minimum(now-seconds, existing.lease-expires-at-seconds)
+        back
+          make error
+            bind value
+              make cluster-error.fenced-out
+                bind expected-generation, existing.fencing-generation
+                bind given-generation, fencing-generation
+                bind reason, 'lease-expired'
+
+      firm completed
+        make queued-job
+          bind job-identifier, existing.job-identifier
+          bind queue-name, existing.queue-name
+          bind payload, existing.payload
+          bind status, make queued-job-status.queued-completed
+          bind priority, existing.priority
+          bind available-at-seconds, existing.available-at-seconds
+          bind attempts, existing.attempts
+          bind maximum-attempts, existing.maximum-attempts
+          bind active-worker, existing.active-worker
+          bind fencing-generation, existing.fencing-generation
+          bind lease-expires-at-seconds, existing.lease-expires-at-seconds
+          bind last-error, ''
+          bind created-at-seconds, existing.created-at-seconds
+          bind updated-at-seconds, now-seconds
+
+      self.jobs.set(job-identifier, completed)
+      back
+        make okay
+          bind value, completed
+
+    task fail, mark async
+      take self
+      take job-identifier, like text
+      take worker-identifier, like text
+      take fencing-generation, like number
+      take error-message, like text
+      take retry-delay-seconds, like number
+      take now-seconds, like number
+      like result
+        like queued-job
+        like cluster-error
+
+      case not(self.jobs.has(job-identifier))
+        back
+          make error
+            bind value
+              make cluster-error.not-found
+                bind identifier, job-identifier
+
+      firm existing, self.jobs.get(job-identifier)
+
+      case is-unequal(existing.fencing-generation, fencing-generation)
+        back
+          make error
+            bind value
+              make cluster-error.fenced-out
+                bind expected-generation, existing.fencing-generation
+                bind given-generation, fencing-generation
+                bind reason, 'stale-fencing-generation'
+
+      case is-unequal(existing.active-worker, worker-identifier)
+        back
+          make error
+            bind value
+              make cluster-error.fenced-out
+                bind expected-generation, existing.fencing-generation
+                bind given-generation, fencing-generation
+                bind reason, 'worker-mismatch'
+
+      case is-minimum(now-seconds, existing.lease-expires-at-seconds)
+        back
+          make error
+            bind value
+              make cluster-error.fenced-out
+                bind expected-generation, existing.fencing-generation
+                bind given-generation, fencing-generation
+                bind reason, 'lease-expired'
+
+      flex next-status, make queued-job-status.queued-ready
+      flex next-available, add(now-seconds, retry-delay-seconds)
+
+      case is-minimum(existing.attempts, existing.maximum-attempts)
+        save next-status, make queued-job-status.queued-dead
+        save next-available, existing.available-at-seconds
+
+      firm failed
+        make queued-job
+          bind job-identifier, existing.job-identifier
+          bind queue-name, existing.queue-name
+          bind payload, existing.payload
+          bind status, next-status
+          bind priority, existing.priority
+          bind available-at-seconds, next-available
+          bind attempts, existing.attempts
+          bind maximum-attempts, existing.maximum-attempts
+          bind active-worker, ''
+          bind fencing-generation, existing.fencing-generation
+          bind lease-expires-at-seconds, 0
+          bind last-error, error-message
+          bind created-at-seconds, existing.created-at-seconds
+          bind updated-at-seconds, now-seconds
+
+      self.jobs.set(job-identifier, failed)
+      back
+        make okay
+          bind value, failed
+
+    task get, mark async
+      take self
+      take job-identifier, like text
+      like result
+        like maybe, like queued-job
+        like cluster-error
+
+      fork
+        case self.jobs.has(job-identifier)
+          firm found
+            make some
+              bind value, self.jobs.get(job-identifier)
+          back
+            make okay
+              bind value, found
+        miss
+          firm absent, like maybe, like queued-job
+            make none
+          back
+            make okay
+              bind value, absent
+
+# Open an empty deterministic in-memory `memory-queue-store` wearing
+# `mask queue-store`.
+task open-memory-queue-store
+  like memory-queue-store
+
+  flex jobs
+    like hash
+      like text
+      like queued-job
+    make hash
+  flex insertion-order, like list, like text
+    make list
+
+  back
+    make memory-queue-store
+      bind jobs, jobs
+      bind insertion-order, insertion-order

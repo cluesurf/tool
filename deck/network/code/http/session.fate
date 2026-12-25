@@ -42,9 +42,14 @@ load @fate/base/cryptography/hmac
 
 load @fate/base/cryptography/random
   find fill-bytes
+  find constant-time-equal
+
+load @fate/base/uuid
+  find version4
 
 load @fate/base/text
   find split
+  find index-of
   find rune-count
   find starts-with
   find substring
@@ -63,11 +68,11 @@ load ./cookie
   find cookie-options
   find with-cookie
   find read-cookie
+  find clear-cookie
 
 load ./native/security
   find host-to-base64url
   find host-from-base64url
-  find host-constant-time-equal
 
 # ---- Production Platform-Wrapped Signed Session API ----
 # Sign `payload` with `secret` and an expiry of
@@ -135,7 +140,7 @@ task verify-session, mark async
   firm expected-digest, sha256(from-text(secret), from-text(body), wait true)
   firm expected-sig, to-hex(expected-digest)
 
-  case not(host-constant-time-equal(expected-sig, given-sig))
+  case not(constant-time-match(expected-sig, given-sig))
     back make none
 
   flex exp-ok, false
@@ -254,15 +259,14 @@ task hash-session-token
   back digest-sha256-text(raw-token)
 
 # Constant-time equality comparison for digests, tokens, and
-# secrets, delegating to the platform's timing-safe comparator
-# (`node:crypto.timingSafeEqual`, `subtle::ConstantTimeEq`,
-# `MessageDigest.isEqual`).
+# secrets, delegating directly to `@fate/base/cryptography/random`
+# (`constant-time-equal`) so every target uses one audited primitive.
 task constant-time-match
   take left, like text
   take right, like text
   like boolean
 
-  back host-constant-time-equal(left, right)
+  back constant-time-equal(from-text(left), from-text(right))
 
 # Encode UTF-8 text into unpadded URL-safe Base64 (RFC 4648
 # section 5) using the platform encoder.
@@ -306,3 +310,126 @@ task random-secret-base64url
   like text
 
   back encode-base64url-text(random-secret-hex(byte-count))
+
+# ---- Canonical Server-Backed Session Token and Cookie Bridge ----
+
+# Fresh CSPRNG session identifier, raw bearer token, and SHA-256
+# token digest generated from `@fate/base/cryptography/random` so
+# HTTP cookies and `@tool/identity/session/session-store` share one
+# token generator and hash contract.
+form session-token-pair
+  link session-identifier, like text
+  link raw-token, like text
+  link token-hash, like text
+
+# Decoded `(session-identifier, raw-token)` payload carried inside a
+# signed session cookie envelope.
+form session-envelope
+  link session-identifier, like text
+  link raw-token, like text
+
+# Generate a UUIDv4 session identifier, a CSPRNG hex bearer token
+# (`byte-count` bytes, default 32 = 256 bits), and its SHA-256 digest.
+task generate-session-token
+  take byte-count, like number
+    fall 32
+  like session-token-pair
+
+  firm session-identifier, version4()
+  firm raw-token, random-secret-hex(byte-count)
+  firm token-hash, hash-session-token(raw-token)
+
+  back
+    make session-token-pair
+      bind session-identifier, session-identifier
+      bind raw-token, raw-token
+      bind token-hash, token-hash
+
+# Encode `(session-identifier, raw-token)` into the canonical
+# `{session-identifier}:{raw-token}` signed-cookie payload.
+task format-session-envelope
+  take session-identifier, like text
+  take raw-token, like text
+  like text
+
+  case is-absent(session-identifier)
+    halt defect
+      bind thing, 'session-identifier'
+      bind expected, 'non-empty session identifier'
+  case is-minimum(index-of(session-identifier, ':'), 0)
+    halt defect
+      bind thing, 'session-identifier'
+      bind expected, 'session identifier without colon delimiter'
+  case is-absent(raw-token)
+    halt defect
+      bind thing, 'raw-token'
+      bind expected, 'non-empty raw session token'
+
+  back '{session-identifier}:{raw-token}'
+
+# Parse a verified `{session-identifier}:{raw-token}` envelope payload.
+task parse-session-envelope
+  take payload, like text
+  like maybe, like session-envelope
+
+  firm separator, index-of(payload, ':')
+
+  case is-below(separator, 1)
+    back
+      make none
+
+  firm session-identifier
+    call substring
+      bind value, payload
+      bind start-index, 0
+      bind end-index, separator
+  firm raw-token, substring(payload, add(separator, 1))
+
+  case or(is-absent(session-identifier), is-absent(raw-token))
+    back
+      make none
+
+  back
+    make some
+      bind value
+        make session-envelope
+          bind session-identifier, session-identifier
+          bind raw-token, raw-token
+
+# Attach an already-signed session cookie value onto `target` via
+# `Set-Cookie`.
+task attach-signed-session-cookie
+  take target, like response
+  take cookie-name, like text
+  take signed-value, like text
+  take options, like cookie-options
+  like response
+
+  back
+    call with-cookie
+      bind res, target
+      bind name, cookie-name
+      bind value, signed-value
+      bind options, options
+
+# Read the raw signed session cookie string from `incoming` without
+# verifying signatures (for hand-off into a server-backed store).
+task read-raw-session-cookie
+  take incoming, like request
+  take cookie-name, like text
+  like maybe, like text
+
+  back read-cookie(incoming, cookie-name)
+
+# Append an expired `Set-Cookie` header clearing `cookie-name`.
+task clear-session-cookie
+  take target, like response
+  take cookie-name, like text
+  take options, like cookie-options
+  like response
+
+  back
+    call clear-cookie
+      bind res, target
+      bind name, cookie-name
+      bind options, options

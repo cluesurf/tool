@@ -60,6 +60,18 @@ load @fate/base/json
 load @fate/base/network/http
   find request
 
+load @fate/base/network/address
+  find endpoint
+  find make-endpoint
+
+load @fate/base/network/tcp
+  find connect
+  find connection
+
+load @fate/base/network/tls
+  find default-tls-options
+  find tls-options
+
 load @fate/base/exception
   find defect
 
@@ -107,7 +119,7 @@ form smtp-reply
   link is-multiline, like boolean
   link text, like text
 
-# SMTP client connection and authentication configuration.
+# SMTP client connection, TLS, and authentication configuration.
 form smtp-configuration
   link host, like text
   link port, like number
@@ -120,6 +132,14 @@ form smtp-configuration
     fall make none
   link require-starttls, like boolean
     fall true
+  link use-implicit-tls, like boolean
+    fall false
+  link allow-private-hosts, like boolean
+    fall false
+  link tls-options, like tls-options
+    fall default-tls-options()
+  link timeout-milliseconds, like number
+    fall 15000
 
 # Prepared HTTP API request for external transactional email
 # providers (Resend, AWS SES v2).
@@ -1044,3 +1064,633 @@ task envelope-to-mime-message
       bind html-body, make some, bind value, envelope.html-body
       bind attachments, empty-attachments
       bind custom-headers, envelope.headers
+
+# ---- Raw SMTP-over-TCP + STARTTLS Client Transport ----
+
+# Aggregated RFC 5321 multi-line SMTP server response (final status
+# code plus all collected response lines).
+form smtp-response-block
+  link status-code, like number
+  link lines, like list, like text
+  link final-text, like text
+
+# Validate an `smtp-configuration` target host and port and return a
+# typed `@fate/base/network/address` `endpoint`. Blocks control bytes,
+# out-of-range ports, and private/local SSRF hosts unless
+# `allow-private-hosts` is explicitly set.
+task validate-smtp-target-endpoint
+  take configuration, like smtp-configuration
+  like result
+    like endpoint
+    like text
+
+  case has-control-character(configuration.host)
+    back
+      make error
+        bind value, 'SMTP host must not contain control characters'
+
+  firm trimmed-host, trim(configuration.host)
+
+  case
+    or
+      is-absent(trimmed-host)
+      contains(trimmed-host, ' ')
+      contains(trimmed-host, '/')
+      contains(trimmed-host, '@')
+
+    back
+      make error
+        bind value, 'SMTP host is empty or contains illegal characters'
+
+  case or(is-below(configuration.port, 1), is-above(configuration.port, 65535))
+    back
+      make error
+        bind value, 'SMTP port must be between 1 and 65535'
+
+  case and(not(configuration.allow-private-hosts), is-private-or-local-host(to-lower-case(trimmed-host)))
+    back
+      make error
+        bind value, 'SMTP host blocked by SSRF guard: {trimmed-host}'
+
+  back
+    make okay
+      bind value, make-endpoint(trimmed-host, configuration.port)
+
+# Parse an accumulated RFC 5321 SMTP server response block (which may
+# contain multiple `NNN-...` continuation lines followed by a final
+# `NNN ...` line). Returns `okay(some(block))` when complete,
+# `okay(none)` when more bytes are needed, or `error(reason)` on a
+# malformed response.
+task parse-smtp-response-block
+  take buffer, like text
+  like result
+    like maybe, like smtp-response-block
+    like text
+
+  firm normalized
+    replace-all
+      bind value, buffer
+      bind search, '\r\n'
+      bind replacement, '\n'
+  firm raw-lines, split(normalized, '\n')
+
+  case is-below(raw-lines.length, 2)
+    firm incomplete, like maybe, like smtp-response-block
+      make none
+    back
+      make okay
+        bind value, incomplete
+
+  flex collected, like list, like text
+    make list
+  flex expected-code, 0
+  flex line-index, 0
+  firm complete-count, subtract(raw-lines.length, 1)
+
+  walk case, is-below(line-index, complete-count)
+    firm line, raw-lines.get(line-index)
+
+    case is-present(trim(line))
+      sift parse-smtp-reply(line)
+        case error
+          take reason
+          back
+            make error
+              bind value, reason
+        case okay
+          take parsed
+          fork
+            case is-equal(expected-code, 0)
+              save expected-code, parsed.status-code
+            miss
+              case is-unequal(parsed.status-code, expected-code)
+                back
+                  make error
+                    bind value, 'inconsistent multiline SMTP status code'
+
+          collected.push(parsed.text)
+
+          case not(parsed.is-multiline)
+            firm built
+              make smtp-response-block
+                bind status-code, parsed.status-code
+                bind lines, collected
+                bind final-text, parsed.text
+            firm found
+              make some
+                bind value, built
+            back
+              make okay
+                bind value, found
+
+    save line-index, add(line-index, 1)
+
+  firm still-incomplete, like maybe, like smtp-response-block
+    make none
+  back
+    make okay
+      bind value, still-incomplete
+
+# Return `true` when an `EHLO` response block advertises the named
+# ESMTP extension token (such as `STARTTLS` or `AUTH`).
+task smtp-response-supports-extension
+  take response, like smtp-response-block
+  take extension-name, like text
+  like boolean
+
+  firm target, to-lower-case(trim(extension-name))
+
+  walk response.lines
+    take capability-line
+    firm lowered, to-lower-case(trim(capability-line))
+
+    case or(is-equal(lowered, target), starts-with(lowered, '{target} '))
+      back true
+
+  back false
+
+# Read one complete RFC 5321 response block from a live TCP `connection`.
+task read-smtp-connection-response, mark private
+  mark async
+  take stream, like connection
+  like result
+    like smtp-response-block
+    like text
+
+  flex chunks, like list, like text
+    make list
+  flex reads-remaining, 128
+
+  walk case, is-above(reads-remaining, 0)
+    firm joined, chunks.join('')
+    firm parsed, parse-smtp-response-block(joined)
+
+    sift parsed
+      case error
+        take reason
+        back
+          make error
+            bind value, reason
+      case okay
+        take maybe-block
+        sift maybe-block
+          case some
+            take block
+            back
+              make okay
+                bind value, block
+          case none
+            firm chunk, stream.read(wait true)
+
+            case is-absent(chunk)
+              back
+                make error
+                  bind value, 'SMTP server closed connection before completing response'
+
+            chunks.push(chunk)
+
+    save reads-remaining, subtract(reads-remaining, 1)
+
+  back
+    make error
+      bind value, 'SMTP response exceeded chunk limit'
+
+# Write one SMTP command line and assert the server responds with an
+# accepted status code (`expected-minimum .. expected-maximum`).
+task send-smtp-command, mark private
+  mark async
+  take stream, like connection
+  take command, like text
+  take expected-minimum, like number
+  take expected-maximum, like number
+  like result
+    like smtp-response-block
+    like text
+
+  stream.write(command, wait true)
+  firm response, read-smtp-connection-response(stream, wait true)
+
+  sift response
+    case error
+      take reason
+      back
+        make error
+          bind value, reason
+    case okay
+      take block
+      case or(is-below(block.status-code, expected-minimum), is-above(block.status-code, expected-maximum))
+        back
+          make error
+            bind value, 'SMTP rejected command with {block.status-code}: {block.final-text}'
+
+      back
+        make okay
+          bind value, block
+
+# Send `message` over raw SMTP TCP/TLS (`@fate/base/network/tcp`)
+# with optional STARTTLS upgrade hook.
+#
+# Transport security rules (fail-closed):
+# - Implicit TLS (`port == 465` or `use-implicit-tls == true`) opens
+#   an encrypted TLS socket immediately via `tcp.connect(..., secure: true)`.
+# - Explicit STARTTLS (`require-starttls == true` on plaintext port 587)
+#   sends `EHLO`, verifies server advertises `STARTTLS`, sends `STARTTLS`,
+#   verifies `220`, invokes `upgrade-to-tls` to wrap the socket in TLS,
+#   and re-issues `EHLO` before ever transmitting `AUTH PLAIN` or mail data.
+#   If `upgrade-to-tls` is `none`, it fails closed without transmitting
+#   credentials or message content in plaintext.
+task send-smtp-email-with-starttls, mark async
+  take configuration, like smtp-configuration
+  take message, like mime-email-message
+  take upgrade-to-tls
+    like maybe
+      like task
+        mark async
+        take plain-stream, like connection
+        take target-endpoint, like endpoint
+        take options, like tls-options
+        like result
+          like connection
+          like text
+    fall make none
+  take boundary-seed, like text
+    fall text ''
+  like mail-delivery-status
+
+  sift validate-smtp-target-endpoint(configuration)
+    case error
+      take reason
+      back
+        make mail-failed
+          bind reason, reason
+    case okay
+      take target-endpoint
+
+      flex safe-domain, ''
+      flex safe-from, ''
+      flex safe-recipients, like list, like text
+        make list
+      flex mime-payload, ''
+      flex auth-command, ''
+      flex validation-error, ''
+
+      fork
+        mark unsafe
+        save safe-domain, assert-valid-smtp-domain(configuration.client-domain)
+        save safe-from, assert-valid-envelope-address('from-address', message.from-address)
+
+        case is-equal(message.to-addresses.length, 0)
+          halt defect
+            bind thing, 'to-addresses'
+            bind expected, 'at least one valid RFC 5321 recipient'
+
+        walk message.to-addresses
+          take recipient
+          safe-recipients.push(assert-valid-envelope-address('to-addresses', recipient))
+
+        sift configuration.username
+          case some
+            take user
+            sift configuration.password
+              case some
+                take pass
+                case or(has-control-character(user), has-control-character(pass))
+                  halt defect
+                    bind thing, 'smtp-credentials'
+                    bind expected, 'SMTP AUTH PLAIN username and password without NUL or CR/LF'
+
+                firm auth-raw, '\0{user}\0{pass}'
+                firm auth-b64, to-base64(from-text(auth-raw))
+                save auth-command, 'AUTH PLAIN {auth-b64}\r\n'
+              case none
+                code 0
+          case none
+            code 0
+
+        save mime-payload, smtp-dot-stuff(build-mime-message(message, boundary-seed))
+
+      halt take
+        take problem
+        save validation-error, problem.note
+
+      case is-present(validation-error)
+        back
+          make mail-failed
+            bind reason, validation-error
+
+      firm implicit-tls, or(configuration.use-implicit-tls, is-equal(target-endpoint.port, 465))
+
+      # Fail closed BEFORE opening a plaintext socket if STARTTLS is
+      # required and no TLS upgrade hook is available.
+      case and(configuration.require-starttls, not(implicit-tls))
+        sift upgrade-to-tls
+          case none
+            back
+              make mail-failed
+                bind reason, 'smtp-starttls-upgrade-unavailable: use implicit TLS (port 465 / use-implicit-tls=true) or supply a STARTTLS upgrade hook'
+          case some
+            take ignored-upgrader
+            read ignored-upgrader
+
+      flex delivery-status
+        make mail-failed
+          bind reason, 'smtp-session-incomplete'
+
+      fork
+        mark unsafe
+        flex active-stream
+          connect
+            bind host, target-endpoint.host
+            bind port, target-endpoint.port
+            bind secure, implicit-tls
+            wait true
+        flex aborted, false
+
+        # 1. Server 220 greeting
+        sift read-smtp-connection-response(active-stream, wait true)
+          case error
+            take reason
+            save delivery-status
+              make mail-failed
+                bind reason, reason
+            save aborted, true
+          case okay
+            take greeting
+            case is-unequal(greeting.status-code, 220)
+              save delivery-status
+                make mail-failed
+                  bind reason, 'SMTP greeting expected 220, got {greeting.status-code}: {greeting.final-text}'
+              save aborted, true
+
+        # 2. Initial EHLO
+        flex ehlo-block
+          make smtp-response-block
+            bind status-code, 0
+            bind lines, make list
+            bind final-text, ''
+
+        case not(aborted)
+          firm ehlo-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, 'EHLO {safe-domain}\r\n'
+              bind expected-minimum, 250
+              bind expected-maximum, 250
+              wait true
+
+          sift ehlo-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take block
+              save ehlo-block, block
+
+        # 3. Optional STARTTLS negotiation & TLS upgrade
+        case and(not(aborted), configuration.require-starttls, not(implicit-tls))
+          case not(smtp-response-supports-extension(ehlo-block, 'STARTTLS'))
+            save delivery-status
+              make mail-failed
+                bind reason, 'SMTP server does not advertise STARTTLS'
+            save aborted, true
+
+          case not(aborted)
+            firm starttls-result
+              send-smtp-command
+                bind stream, active-stream
+                bind command, 'STARTTLS\r\n'
+                bind expected-minimum, 220
+                bind expected-maximum, 220
+                wait true
+
+            sift starttls-result
+              case error
+                take reason
+                save delivery-status
+                  make mail-failed
+                    bind reason, reason
+                save aborted, true
+              case okay
+                take starttls-ok
+                read starttls-ok
+
+                sift upgrade-to-tls
+                  case none
+                    save delivery-status
+                      make mail-failed
+                        bind reason, 'smtp-starttls-upgrade-unavailable'
+                    save aborted, true
+                  case some
+                    take upgrader
+                    firm upgraded
+                      call upgrader
+                        bind plain-stream, active-stream
+                        bind target-endpoint, target-endpoint
+                        bind options, configuration.tls-options
+                        wait true
+
+                    sift upgraded
+                      case error
+                        take reason
+                        save delivery-status
+                          make mail-failed
+                            bind reason, 'SMTP STARTTLS handshake failed: {reason}'
+                        save aborted, true
+                      case okay
+                        take secure-stream
+                        save active-stream, secure-stream
+                        firm post-tls-ehlo
+                          send-smtp-command
+                            bind stream, active-stream
+                            bind command, 'EHLO {safe-domain}\r\n'
+                            bind expected-minimum, 250
+                            bind expected-maximum, 250
+                            wait true
+
+                        sift post-tls-ehlo
+                          case error
+                            take reason
+                            save delivery-status
+                              make mail-failed
+                                bind reason, reason
+                            save aborted, true
+                          case okay
+                            take block
+                            save ehlo-block, block
+
+        # 4. Optional AUTH PLAIN (only ever sent after TLS when required)
+        case and(not(aborted), is-present(auth-command))
+          firm auth-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, auth-command
+              bind expected-minimum, 235
+              bind expected-maximum, 235
+              wait true
+
+          sift auth-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take auth-ok
+              read auth-ok
+
+        # 5. MAIL FROM
+        case not(aborted)
+          firm from-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, 'MAIL FROM:<{safe-from}>\r\n'
+              bind expected-minimum, 250
+              bind expected-maximum, 250
+              wait true
+
+          sift from-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take from-ok
+              read from-ok
+
+        # 6. RCPT TO (one per recipient)
+        case not(aborted)
+          walk safe-recipients
+            take recipient
+            case not(aborted)
+              firm rcpt-result
+                send-smtp-command
+                  bind stream, active-stream
+                  bind command, 'RCPT TO:<{recipient}>\r\n'
+                  bind expected-minimum, 250
+                  bind expected-maximum, 251
+                  wait true
+
+              sift rcpt-result
+                case error
+                  take reason
+                  save delivery-status
+                    make mail-failed
+                      bind reason, reason
+                  save aborted, true
+                case okay
+                  take rcpt-ok
+                  read rcpt-ok
+
+        # 7. DATA + dot-stuffed MIME payload
+        case not(aborted)
+          firm data-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, 'DATA\r\n'
+              bind expected-minimum, 354
+              bind expected-maximum, 354
+              wait true
+
+          sift data-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take data-ok
+              read data-ok
+
+        case not(aborted)
+          firm body-result
+            send-smtp-command
+              bind stream, active-stream
+              bind command, mime-payload
+              bind expected-minimum, 250
+              bind expected-maximum, 250
+              wait true
+
+          sift body-result
+            case error
+              take reason
+              save delivery-status
+                make mail-failed
+                  bind reason, reason
+              save aborted, true
+            case okay
+              take accepted
+              save delivery-status
+                make mail-delivered
+                  bind provider-message-identifier, 'smtp:{target-endpoint.host}:{accepted.status-code}:{message.message-identifier}'
+
+        # 8. Best-effort QUIT + socket close
+        fork
+          mark unsafe
+          active-stream.write('QUIT\r\n', wait true)
+
+        halt take
+          take quit-problem
+          read quit-problem
+
+        active-stream.close(wait true)
+
+      halt take
+        take problem
+        save delivery-status
+          make mail-failed
+            bind reason, problem.note
+
+      back delivery-status
+
+# Send `message` over raw SMTP TCP or implicit TLS (`port 465` /
+# `use-implicit-tls == true`) using `@fate/base/network/tcp`. Fails
+# closed when `require-starttls` is true on a plaintext port without
+# an explicit STARTTLS upgrader.
+task send-smtp-email, mark async
+  take configuration, like smtp-configuration
+  take message, like mime-email-message
+  take boundary-seed, like text
+    fall text ''
+  like mail-delivery-status
+
+  firm no-upgrader
+    like maybe
+      like task
+        mark async
+        take plain-stream, like connection
+        take target-endpoint, like endpoint
+        take options, like tls-options
+        like result
+          like connection
+          like text
+    make none
+
+  back
+    send-smtp-email-with-starttls
+      bind configuration, configuration
+      bind message, message
+      bind upgrade-to-tls, no-upgrader
+      bind boundary-seed, boundary-seed
+      wait true
+
+# Deliver a `mail-envelope` directly over raw SMTP TCP/TLS using
+# `configuration`.
+task deliver-envelope-over-smtp, mark async
+  take configuration, like smtp-configuration
+  take envelope, like mail-envelope
+  like mail-delivery-status
+
+  firm message, envelope-to-mime-message(envelope)
+  back
+    send-smtp-email
+      bind configuration, configuration
+      bind message, message
+      bind boundary-seed, ''
+      wait true

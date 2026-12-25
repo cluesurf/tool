@@ -1,0 +1,453 @@
+# Paired positive and negative-control contract tests for unified
+# `@tool/storage` (`mask object-store` + `mask key-value-store`) across:
+# - `memory-store` (`get`, `set`, `has`, `remove`, `list`, `copy`)
+# - `disk-store` (confined-directory safety & traversal rejection)
+# - `s3-object-store` (SSRF endpoint validation refusal)
+# - `memory-kv` (TTL expiration, prefix/cursor listing, key validation)
+# - `sqlite-kv-store` (real SQL persistence, TTL expiration, SQL table guard)
+
+load @fate/base/bytes
+  find from-text
+  find to-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find contains
+
+load @tool/database/sqlite/base
+  find open-sqlite-database
+
+load @tool/storage/storage
+  find default-object-list-options
+  find default-object-put-options
+  find make-memory-store
+  find object-list-options
+  find storage-error
+
+load @tool/storage/sigv4
+  find open-disk-store
+  find open-s3-store
+  find sigv4-configuration
+
+load @tool/storage/kv
+  find default-key-value-list-options
+  find default-key-value-set-options
+  find key-value-list-options
+  find key-value-set-options
+  find make-memory-kv
+
+load @tool/storage/sqlite-kv
+  find open-sqlite-kv
+
+test 'storage object-store: memory-store CRUD, copy, prefix pagination, and invalid-key negative controls'
+  firm store, make-memory-store()
+  firm payload, from-text('hello unified object store')
+
+  # Positive control: set, has, get, copy, list, remove.
+  sift
+    store.set
+      bind key, 'docs/guide.txt'
+      bind body, payload
+      bind options, default-object-put-options()
+      wait true
+    case okay
+      take metadata
+      want, is-equal(metadata.key, 'docs/guide.txt')
+      want, is-equal(metadata.size, 26)
+      want, is-present(metadata.etag)
+    case error
+      take problem
+      read problem
+      want, false
+
+  sift store.has('docs/guide.txt', wait true)
+    case okay
+      take present
+      want, is-equal(present, true)
+    case error
+      take problem
+      read problem
+      want, false
+
+  sift store.copy('docs/guide.txt', 'docs/guide-copy.txt', wait true)
+    case okay
+      take copied
+      want, is-equal(copied.key, 'docs/guide-copy.txt')
+    case error
+      take problem
+      read problem
+      want, false
+
+  firm page-options
+    make object-list-options
+      bind prefix, 'docs/'
+      bind limit, 1
+      bind cursor, make none
+
+  sift store.list(page-options, wait true)
+    case okay
+      take page
+      want, is-equal(page.items.length, 1)
+      want, is-equal(page.truncated, true)
+    case error
+      take problem
+      read problem
+      want, false
+
+  sift store.get('docs/guide-copy.txt', wait true)
+    case okay
+      take found
+      sift found
+        case some
+          take entry
+          want, is-equal(to-text(entry.body), 'hello unified object store')
+        case none
+          want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Negative controls: path traversal key and copy from missing key fail closed.
+  sift store.get('../secret.txt', wait true)
+    case okay
+      take found
+      read found
+      want, false
+    case error
+      take problem
+      sift problem
+        case invalid-key
+          take reason
+          want, is-present(reason)
+        miss
+          want, false
+
+  sift store.copy('docs/missing.txt', 'docs/target.txt', wait true)
+    case okay
+      take copied
+      read copied
+      want, false
+    case error
+      take problem
+      sift problem
+        case not-found
+          take key
+          want, is-equal(key, 'docs/missing.txt')
+        miss
+          want, false
+
+  sift store.remove('docs/guide.txt', wait true)
+    case okay
+      take removed
+      want, is-equal(removed, true)
+    case error
+      take problem
+      read problem
+      want, false
+
+test 'storage object-store: s3-object-store SSRF refusal and disk-store key confinement'
+  firm credentials
+    make sigv4-configuration
+      bind access-key-identifier, 'AKIAEXAMPLE'
+      bind secret-access-key, 'secret-example'
+      bind region, 'us-east-1'
+
+  # Negative control: S3 store refuses loopback SSRF endpoint fail-closed.
+  sift
+    open-s3-store
+      bind endpoint-url, 'https://127.0.0.1:9000'
+      bind bucket-name, 'uploads'
+      bind credentials, credentials
+      bind path-style, true
+      bind timeout-milliseconds, 5000
+    case okay
+      take store
+      read store
+      want, false
+    case error
+      take problem
+      sift problem
+        case backend-failure
+          take message
+          want, is-present(message)
+        miss
+          want, false
+
+  # Positive control: valid public HTTPS S3 store constructs cleanly.
+  sift
+    open-s3-store
+      bind endpoint-url, 'https://s3.us-east-1.amazonaws.com'
+      bind bucket-name, 'uploads'
+      bind credentials, credentials
+      bind path-style, true
+      bind timeout-milliseconds, 5000
+    case okay
+      take s3-store
+      # Negative control: traversal key rejected before any network call.
+      sift s3-store.get('../../etc/passwd', wait true)
+        case okay
+          take found
+          read found
+          want, false
+        case error
+          take problem
+          sift problem
+            case invalid-key
+              take reason
+              want, is-present(reason)
+            miss
+              want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Negative control: disk-store rejects empty directory path.
+  sift open-disk-store('   ')
+    case okay
+      take disk
+      read disk
+      want, false
+    case error
+      take problem
+      sift problem
+        case invalid-key
+          take reason
+          want, is-present(reason)
+        miss
+          want, false
+
+test 'storage key-value-store: memory-kv TTL expiration, prefix pagination, and invalid-key refusal'
+  firm kv, make-memory-kv()
+  kv.set-clock-seconds(1000)
+
+  firm short-ttl
+    make key-value-set-options
+      bind ttl-seconds
+        make some
+          bind value, 30
+
+  sift
+    kv.set
+      bind key, 'session:one'
+      bind value, 'active-token'
+      bind options, short-ttl
+      wait true
+    case okay
+      take saved
+      want, is-equal(saved, true)
+    case error
+      take problem
+      read problem
+      want, false
+
+  sift
+    kv.set
+      bind key, 'session:two'
+      bind value, 'permanent-token'
+      bind options, default-key-value-set-options()
+      wait true
+    case okay
+      take saved
+      want, is-equal(saved, true)
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Advance deterministic clock past TTL: session:one expires while session:two stays.
+  kv.set-clock-seconds(1031)
+
+  sift kv.get('session:one', wait true)
+    case okay
+      take found
+      sift found
+        case none
+          want, true
+        case some
+          take stale
+          read stale
+          want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+  sift kv.get('session:two', wait true)
+    case okay
+      take found
+      sift found
+        case some
+          take value
+          want, is-equal(value, 'permanent-token')
+        case none
+          want, false
+    case error
+      take problem
+      read problem
+      want, false
+
+  # Negative controls: empty key and non-positive TTL rejected cleanly.
+  sift kv.get('   ', wait true)
+    case okay
+      take found
+      read found
+      want, false
+    case error
+      take problem
+      sift problem
+        case invalid-key
+          take reason
+          want, is-present(reason)
+        miss
+          want, false
+
+  firm zero-ttl
+    make key-value-set-options
+      bind ttl-seconds
+        make some
+          bind value, 0
+
+  sift
+    kv.set
+      bind key, 'session:bad'
+      bind value, 'nope'
+      bind options, zero-ttl
+      wait true
+    case okay
+      take saved
+      read saved
+      want, false
+    case error
+      take problem
+      sift problem
+        case invalid-key
+          take reason
+          want, contains(reason, 'ttl-seconds')
+        miss
+          want, false
+
+test 'storage key-value-store: sqlite-kv persistent SQL CRUD, TTL expiration, and SQL table guard'
+  sift open-sqlite-database(':memory:', wait true)
+    case error
+      take problem
+      read problem
+      want, false
+    case okay
+      take database
+      # Negative control: SQL-injection table name rejected before DDL.
+      sift
+        open-sqlite-kv
+          bind database, database
+          bind table-name, 'kv; DROP TABLE users;--'
+          wait true
+        case okay
+          take ignored
+          read ignored
+          want, false
+        case error
+          take problem
+          sift problem
+            case invalid-key
+              take reason
+              want, is-present(reason)
+            miss
+              want, false
+
+      sift
+        open-sqlite-kv
+          bind database, database
+          bind table-name, 'app_kv'
+          wait true
+        case error
+          take problem
+          read problem
+          want, false
+        case okay
+          take kv
+          kv.set-clock-seconds(500)
+
+          sift
+            kv.set
+              bind key, 'config:theme'
+              bind value, 'dark'
+              bind options, default-key-value-set-options()
+              wait true
+            case okay
+              take saved
+              want, is-equal(saved, true)
+            case error
+              take problem
+              read problem
+              want, false
+
+          firm expiring
+            make key-value-set-options
+              bind ttl-seconds
+                make some
+                  bind value, 10
+
+          sift
+            kv.set
+              bind key, 'config:ephemeral'
+              bind value, 'temp'
+              bind options, expiring
+              wait true
+            case okay
+              take saved
+              want, is-equal(saved, true)
+            case error
+              take problem
+              read problem
+              want, false
+
+          kv.set-clock-seconds(515)
+
+          sift kv.get('config:ephemeral', wait true)
+            case okay
+              take found
+              sift found
+                case none
+                  want, true
+                case some
+                  take value
+                  read value
+                  want, false
+            case error
+              take problem
+              read problem
+              want, false
+
+          firm list-options
+            make key-value-list-options
+              bind prefix, 'config:'
+              bind limit, 10
+              bind cursor, make none
+
+          sift kv.list(list-options, wait true)
+            case okay
+              take page
+              want, is-equal(page.keys.length, 1)
+              want, is-equal(page.keys.get(0), 'config:theme')
+              want, is-equal(page.complete, true)
+            case error
+              take problem
+              read problem
+              want, false
+
+          sift kv.remove('config:theme', wait true)
+            case okay
+              take removed
+              want, is-equal(removed, true)
+            case error
+              take problem
+              read problem
+              want, false
+
+      database.close(wait true)

@@ -1,4 +1,4 @@
-// Rust MySQL native runtime shim wrapping `sqlx::MySqlPool`.
+// minimal-shim-ok: Rust MySQL native runtime shim wrapping `sqlx::MySqlPool` with `field_keys` for unified `sql-row` decoding.
 // Prepended via `bind mysql, name 'global:mysql'`.
 mod mysql {
     use std::any::Any;
@@ -310,6 +310,14 @@ mod mysql {
     pub fn has_field(row: Rc<dyn Any>, name: impl AsRef<str>) -> bool {
         row.downcast_ref::<MysqlRowMap>()
             .is_some_and(|m| m.get(name.as_ref()).is_some_and(|v| v.is_some()))
+    }
+
+    pub fn field_keys(row: Rc<dyn Any>) -> Rc<RefCell<Vec<String>>> {
+        let keys: Vec<String> = row
+            .downcast_ref::<MysqlRowMap>()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        Rc::new(RefCell::new(keys))
     }
 
     pub fn field(row: Rc<dyn Any>, name: impl AsRef<str>) -> String {

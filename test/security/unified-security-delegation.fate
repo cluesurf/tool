@@ -1,0 +1,242 @@
+# Paired positive and negative-control tests for canonical redaction
+# delegation (`@tool/security/redact` + `@tool/secret/guard/redact`
+# aligned with `@fate/base/log/redact`) and `@tool/security/crypto`
+# delegation to `@fate/base/cryptography/*`.
+
+load @fate/base/bytes
+  find from-text, name bytes-from-text
+  find to-hex, name bytes-to-hex
+
+load @fate/base/cryptography/hmac
+  find hmac-algorithm
+  find hmac-sync
+  find is-equal-secret
+  find sha256, name base-hmac-sha256
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/log/redact
+  find is-sensitive-key, name base-is-sensitive-key
+
+load @fate/base/text
+  find contains
+  find rune-count
+
+load ../../deck/security/code/redact
+  find default-redaction-policy
+  find is-sensitive-field-key
+  find redact-log-text
+  find redact-record
+  find redact-text, name security-redact-text
+
+load ../../deck/secret/code/guard/redact
+  find has-secret-leak
+  find sanitize-log
+  find scan-text
+
+load ../../deck/security/code/crypto
+  find constant-time-equal
+  find generate-secure-token
+  find hash-password-pbkdf2
+  find hash-password-pbkdf2-async
+  find password-hash-record
+  find sign-hmac-sha256
+  find sign-hmac-sha256-async
+  find verify-hmac-sha256
+  find verify-hmac-sha256-async
+  find verify-password
+  find verify-password-async
+
+test 'canonical redaction parity across Bearer, Basic, JWT, PEM, and API keys'
+  firm policy, default-redaction-policy()
+  firm jwt-sample, 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTQifQ.sig987654321'
+  firm sample
+    text
+      auth Bearer secret_bearer_token_42
+      basic Basic dXNlcjpzZWNyZXRwYXNz
+      jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTQifQ.sig987654321
+      gho gho_1234567890abcdefghijklmnop
+      stripe sk_test_1234567890abcdef1234
+      slack xoxb-1234567890-abcdef123456
+      token=my_inline_token_99
+      -----BEGIN PRIVATE KEY-----
+      MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
+      -----END PRIVATE KEY-----
+
+  firm sec-out, security-redact-text(sample, policy)
+
+  want not(contains(sec-out.text, 'secret_bearer_token_42'))
+  want not(contains(sec-out.text, 'dXNlcjpzZWNyZXRwYXNz'))
+  want not(contains(sec-out.text, jwt-sample))
+  want not(contains(sec-out.text, 'gho_1234567890'))
+  want not(contains(sec-out.text, 'sk_test_1234567890'))
+  want not(contains(sec-out.text, 'xoxb-1234567890'))
+  want not(contains(sec-out.text, 'my_inline_token_99'))
+  want not(contains(sec-out.text, 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC'))
+  want contains(sec-out.text, '[REDACTED:secret-jwt]')
+  want contains(sec-out.text, '[REDACTED:secret-github-token]')
+  want contains(sec-out.text, '[REDACTED:secret-stripe-key]')
+  want contains(sec-out.text, '[REDACTED:secret-private-key]')
+  want contains(sec-out.text, '[REDACTED:secret-credential]')
+
+  # `@tool/secret/guard/redact` shares the exact same canonical secret detector.
+  want has-secret-leak('Authorization: Bearer secret_bearer_token_42')
+  want has-secret-leak('Authorization: Basic dXNlcjpzZWNyZXRwYXNz')
+  want has-secret-leak('jwt={jwt-sample}')
+  want has-secret-leak('slack=xoxb-1234567890-abcdef123456')
+  want has-secret-leak('stripe=sk_test_1234567890abcdef1234')
+  want has-secret-leak('gh=gho_1234567890abcdefghijklmnop')
+  want has-secret-leak('-----BEGIN PRIVATE KEY-----')
+
+  firm findings, scan-text('jwt={jwt-sample}\nslack=xoxb-1234567890-abcdef123456')
+
+  want is-same(findings.length, 2)
+  want is-same(findings.get(0).kind, 'jwt-token')
+  want is-same(findings.get(1).kind, 'slack-token')
+
+  flex no-known, like list, like text
+    make list
+  firm scrubbed, sanitize-log('safe line\nBearer tok_super_secret_88\njwt={jwt-sample}', no-known)
+
+  want contains(scrubbed, 'safe line')
+  want not(contains(scrubbed, 'tok_super_secret_88'))
+  want not(contains(scrubbed, jwt-sample))
+
+  # `redact-log-text` composes `@fate/base/log/redact` + `@tool/security/redact`.
+  firm log-clean, redact-log-text('req Bearer tok_alpha_1234 and jwt={jwt-sample}')
+
+  want not(contains(log-clean, 'tok_alpha_1234'))
+  want not(contains(log-clean, jwt-sample))
+
+  # Negative control: clean non-sensitive text produces zero findings.
+  want not(has-secret-leak('server started on port 4069 with 4 workers'))
+
+  # Key sensitivity delegates directly to `@fate/base/log/redact/is-sensitive-key`.
+  want is-same(is-sensitive-field-key('Authorization'), base-is-sensitive-key('Authorization'))
+  want is-same(is-sensitive-field-key('api-key'), base-is-sensitive-key('api-key'))
+  want is-same(is-sensitive-field-key('set-cookie'), base-is-sensitive-key('set-cookie'))
+  want is-same(is-sensitive-field-key('session_id'), base-is-sensitive-key('session_id'))
+  want not(is-sensitive-field-key('request_path'))
+
+  flex fields
+    like hash
+      like text
+      like text
+    make hash
+
+  fields.set('Authorization', 'Bearer raw_secret_999')
+  fields.set('session_id', 'sid_secret_12345')
+  fields.set('request_path', '/v1/health')
+
+  firm clean-fields, redact-record(fields, policy)
+
+  want is-same(clean-fields.get('Authorization'), '[REDACTED:secret-credential]')
+  want is-same(clean-fields.get('session_id'), '[REDACTED:secret-credential]')
+  want is-same(clean-fields.get('request_path'), '/v1/health')
+
+test '@tool/security/crypto delegates constant-time, CSPRNG, HMAC, and PBKDF2 to @fate/base/cryptography'
+  # Constant-time equality matches `@fate/base/cryptography/hmac/is-equal-secret`.
+  want constant-time-equal('delegated-secret', 'delegated-secret')
+  want is-equal-secret(bytes-from-text('delegated-secret'), bytes-from-text('delegated-secret'))
+  want not(constant-time-equal('delegated-secret', 'delegated-secreu'))
+  want not(constant-time-equal('short', 'different-length'))
+
+  # CSPRNG token generation produces unique 64-hex (32-byte) tokens and empty on <= 0.
+  firm token-a, generate-secure-token(32)
+  firm token-b, generate-secure-token(32)
+
+  want is-same(rune-count(token-a), 64)
+  want is-same(rune-count(token-b), 64)
+  want not(constant-time-equal(token-a, token-b))
+  want is-same(generate-secure-token(0), '')
+  want is-same(generate-secure-token(-4), '')
+
+  # Sync and async HMAC-SHA256 match `@fate/base/cryptography/hmac` byte-for-byte.
+  firm secret, 'canonical-hmac-key-2026'
+  firm payload, 'canonical-payload-body'
+  firm sync-sig, sign-hmac-sha256(secret, payload)
+  firm async-sig
+    sign-hmac-sha256-async
+      bind secret, secret
+      bind payload, payload
+      wait true
+  firm base-sync-hex
+    bytes-to-hex
+      hmac-sync
+        bind key, bytes-from-text(secret)
+        bind data, bytes-from-text(payload)
+        bind algorithm, make hmac-algorithm.sha-256
+  firm base-async-hex
+    bytes-to-hex
+      base-hmac-sha256
+        bind key, bytes-from-text(secret)
+        bind data, bytes-from-text(payload)
+        wait true
+
+  want is-same(sync-sig, base-sync-hex)
+  want is-same(async-sig, base-async-hex)
+  want is-same(sync-sig, async-sig)
+  want
+    verify-hmac-sha256
+      bind secret, secret
+      bind payload, payload
+      bind signature-hex, sync-sig
+  want
+    verify-hmac-sha256-async
+      bind secret, secret
+      bind payload, payload
+      bind signature-hex, async-sig
+      wait true
+
+  # Negative controls: empty secret, wrong payload, malformed / non-64-hex tag fail closed.
+  want
+    not
+      verify-hmac-sha256
+        bind secret, ''
+        bind payload, payload
+        bind signature-hex, sync-sig
+  want
+    not
+      verify-hmac-sha256-async
+        bind secret, ''
+        bind payload, payload
+        bind signature-hex, async-sig
+        wait true
+  want
+    not
+      verify-hmac-sha256
+        bind secret, secret
+        bind payload, 'tampered'
+        bind signature-hex, sync-sig
+  want
+    not
+      verify-hmac-sha256-async
+        bind secret, secret
+        bind payload, payload
+        bind signature-hex, 'not-64-hex'
+        wait true
+
+  # Sync and async PBKDF2-SHA256-210000 match cross-backend KAT vector and reject wrong passwords.
+  firm kat-vector
+    make password-hash-record
+      bind algorithm, 'pbkdf2-sha256-210000'
+      bind salt-hex, '00112233445566778899aabbccddeeff'
+      bind hash-hex, '29bffbfba3d6ed29b5ff150d542669ee6f6e6c54b011254f4a4c3ced1462a70a'
+
+  want verify-password('cross-platform-secret', kat-vector)
+  want verify-password-async('cross-platform-secret', kat-vector, wait true)
+  want not(verify-password('wrong-secret', kat-vector))
+  want not(verify-password-async('wrong-secret', kat-vector, wait true))
+
+  firm sync-record, hash-password-pbkdf2('delegated-pbkdf2-pass')
+  firm async-record, hash-password-pbkdf2-async('delegated-pbkdf2-pass', wait true)
+
+  want is-same(sync-record.algorithm, 'pbkdf2-sha256-210000')
+  want is-same(async-record.algorithm, 'pbkdf2-sha256-210000')
+  want verify-password-async('delegated-pbkdf2-pass', sync-record, wait true)
+  want verify-password('delegated-pbkdf2-pass', async-record)
+  want not(verify-password('other-pass', async-record))

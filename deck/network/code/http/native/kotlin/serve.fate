@@ -1,0 +1,306 @@
+# Native Kotlin HTTP transport delegating directly to
+# `@fate/base/network/server` (Ktor CIO) and `@tool/network/http/wire`.
+#
+# Zero manual `.kt` runtime shims and zero inline Kotlin code: all
+# route matching stays in `@tool/network/http/http`'s uniform radix
+# router, all wire adaptation and answer classification stay in
+# `@tool/network/http/wire`, and Ktor CIO handles socket I/O.
+mark stable
+
+load @fate/base/clock
+  find now-monotonic
+  find sleep
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/network/server
+  find server, name base-server
+  find start, name base-start
+  find stop, name base-stop
+  find serve, name base-serve
+
+load @fate/base/network/server/request
+  find request, name base-server-request
+
+load @fate/base/network/server/response
+  find response, name base-server-response
+
+load @tool/network/http/http
+  find server
+  find drain, name http-drain
+  find drain-report
+  find running-server
+  find make-managed-running-server
+
+load @tool/network/http/websocket
+  find websocket-handler
+
+load @tool/network/http/wire
+  find dispatch-base-server-request
+  find make-draining-base-response
+
+# Shared holder keeping the live Ktor CIO server handle until stopped.
+form kotlin-managed-holder, mark shared
+  link active, like maybe, like base-server
+  link stopped, like boolean
+
+# Stop the underlying Ktor CIO server at most once.
+task stop-holder-once
+  mark private
+  mark async
+  take holder, like kotlin-managed-holder
+
+  case holder.stopped
+    back
+
+  save holder.stopped, true
+
+  sift holder.active
+    case some
+      take live-server
+
+      fork
+        mark unsafe
+        base-stop(live-server, wait true)
+      halt take
+        take problem
+        read problem
+    case none
+      code 0
+
+# Start the Kotlin Ktor CIO HTTP server on `0.0.0.0:port`.
+task serve
+  take server, like server
+  take port, like u16
+
+  call serve-on
+    bind server, server
+    bind host, '0.0.0.0'
+    bind port, port
+
+# Start the Kotlin Ktor CIO HTTP server bound explicitly to `host:port`.
+task serve-on
+  take server, like server
+  take host, like text
+  take port, like u16
+
+  call base-serve
+    bind port, port
+    bind host, read host
+    bind handler
+      task handle-kotlin-request
+        take incoming, like base-server-request
+        like base-server-response
+
+        back dispatch-base-server-request(server, incoming)
+
+# Alias for `serve-on` matching the Node and Rust transport surface.
+task serve-host
+  take server, like server
+  take host, like text
+  take port, like u16
+
+  call serve-on
+    bind server, server
+    bind host, host
+    bind port, port
+
+# Start the Kotlin Ktor CIO HTTP server on `0.0.0.0:port` with
+# WebSocket route handlers registered alongside HTTP routes.
+task serve-with-websockets
+  take server, like server
+  take port, like u16
+  take websocket-handlers, like list, like websocket-handler
+
+  read websocket-handlers
+
+  call serve-on
+    bind server, server
+    bind host, '0.0.0.0'
+    bind port, port
+
+# Start a managed Kotlin Ktor CIO HTTP server on `host:port` (supporting
+# ephemeral port `0`) returning a `running-server` handle for graceful
+# `drain(running, deadline-milliseconds)` and `stop(running)`.
+task start, mark async
+  take server, like server
+  take host, like text
+    fall text '0.0.0.0'
+  take port, like u16
+    fall 3000
+  like running-server
+
+  firm holder
+    make kotlin-managed-holder
+      bind active, make none
+      bind stopped, false
+
+  firm running
+    call make-managed-running-server
+      bind port, port
+      bind stop-accepting
+        task noop-kotlin-stop
+          like void
+
+          firm skipped, 0
+          read skipped
+      bind wait-idle
+        task noop-kotlin-wait, mark async
+          take deadline-milliseconds, like number
+          like boolean
+
+          read deadline-milliseconds
+          back true
+      bind force-close
+        task noop-kotlin-force
+          like void
+
+          firm skipped, 0
+          read skipped
+
+  firm started
+    call base-start
+      bind port, port
+      bind host, read host
+      bind handler
+        task handle-managed-kotlin-request
+          take incoming, like base-server-request
+          like base-server-response
+
+          case running.draining
+            save running.rejected-during-drain, add(running.rejected-during-drain, 1)
+            back make-draining-base-response()
+
+          save running.in-flight, add(running.in-flight, 1)
+
+          flex answer, make-draining-base-response()
+
+          fork
+            mark unsafe
+            save answer, dispatch-base-server-request(server, incoming)
+          halt take
+            take problem
+            read problem
+
+          case is-above(running.in-flight, 0)
+            save running.in-flight, subtract(running.in-flight, 1)
+
+          case running.draining
+            save running.completed-during-drain, add(running.completed-during-drain, 1)
+
+          back answer
+      wait true
+
+  save holder.active
+    make some
+      bind value, started
+  save running.port, started.port
+
+  save running.stop-accepting
+    task stop-kotlin-accepting
+      like void
+
+      save running.draining, true
+
+  save running.wait-idle
+    task wait-kotlin-idle, mark async
+      take deadline-milliseconds, like number
+      like boolean
+
+      firm started-milliseconds, now-monotonic().to-milliseconds()
+      flex idle, is-equal(running.in-flight, 0)
+
+      walk case, not(idle)
+        firm elapsed, subtract(now-monotonic().to-milliseconds(), started-milliseconds)
+
+        case is-minimum(elapsed, deadline-milliseconds)
+          stop-holder-once(holder, wait true)
+          back is-equal(running.in-flight, 0)
+
+        sleep(10, wait true)
+        save idle, is-equal(running.in-flight, 0)
+
+      stop-holder-once(holder, wait true)
+      back true
+
+  save running.force-close
+    task force-kotlin-close
+      like void
+
+      save running.draining, true
+      save running.closed, true
+
+  back running
+
+# Stop a managed Kotlin Ktor CIO HTTP server cleanly.
+task stop, mark async
+  take running, like running-server
+
+  firm report
+    call drain
+      bind running, running
+      bind deadline-milliseconds, 5000
+      wait true
+  read report
+
+# Start a managed Kotlin Ktor CIO server on `0.0.0.0:port`.
+task serve-managed, mark async
+  take server, like server
+  take port, like u16
+  like running-server
+
+  back
+    call start
+      bind server, server
+      bind host, '0.0.0.0'
+      bind port, port
+      wait true
+
+# Start a managed Kotlin Ktor CIO server bound explicitly to `host:port`.
+task serve-managed-on, mark async
+  take server, like server
+  take host, like text
+  take port, like u16
+  like running-server
+
+  back
+    call start
+      bind server, server
+      bind host, read host
+      bind port, port
+      wait true
+
+# Start a managed Kotlin Ktor CIO server with WebSocket handlers.
+task serve-managed-with-websockets, mark async
+  take server, like server
+  take port, like u16
+  take websocket-handlers, like list, like websocket-handler
+  take host, like text
+    fall text '0.0.0.0'
+  like running-server
+
+  read websocket-handlers
+
+  back
+    call start
+      bind server, server
+      bind host, read host
+      bind port, port
+      wait true
+
+# Gracefully drain a managed Kotlin Ktor CIO HTTP server up to
+# `deadline-milliseconds`.
+task drain, mark async
+  take running, like running-server
+  take deadline-milliseconds, like number
+  like drain-report
+
+  back
+    call http-drain
+      bind running, running
+      bind deadline-milliseconds, deadline-milliseconds
+      wait true

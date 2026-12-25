@@ -46,11 +46,21 @@ load @fate/base/json
 load @fate/base/float
   find to-decimal, name float-from-number
 
+load @fate/data/base
+  find data
+  find data-entry
+
+load @fate/data/json
+  find to-dynamic
+
+load @fate/base/bytes
+  find to-hex
+
+load @fate/base/cryptography/random
+  find fill-bytes
+
 load @fate/base/network/http
   find request
-
-load @tool/network/http/session
-  find random-secret-hex
 
 load @tool/workspace/traffic-control
   find token-bucket-limiter
@@ -204,7 +214,7 @@ form tracer, mark shared
       fall make none
     like trace-span
 
-    flex trace-id, random-secret-hex(16)
+    flex trace-id, generate-non-zero-hex(16)
     flex parent-id, like maybe, like text
       make none
 
@@ -227,7 +237,7 @@ form tracer, mark shared
       make trace-span
         bind name, name
         bind trace-identifier, trace-id
-        bind span-identifier, random-secret-hex(8)
+        bind span-identifier, generate-non-zero-hex(8)
         bind parent-span-identifier, parent-id
         bind start-time-milliseconds, start-milliseconds
         bind end-time-milliseconds, make none
@@ -336,6 +346,28 @@ task make-tracer
       bind service-version, service-version
       bind spans, spans
 
+# Generate `byte-count` cryptographically secure random bytes as
+# lowercase hex guaranteed non-zero per W3C Trace Context rules.
+task generate-non-zero-hex, mark private
+  take byte-count, like number
+  like text
+
+  flex attempt, 0
+
+  walk case, is-below(attempt, 8)
+    firm candidate, to-hex(fill-bytes(byte-count))
+
+    case not(is-all-zeros(candidate))
+      back candidate
+
+    save attempt, add(attempt, 1)
+
+  back
+    call pad-left
+      bind value, '1'
+      bind length, multiply(byte-count, 2)
+      bind fill, '0'
+
 # Whether every rune in `value` is lowercase hex (`0-9`, `a-f`).
 task is-lower-hex-text, mark private
   take value, like text
@@ -438,20 +470,48 @@ task build-otlp-attributes, mark private
     like hash
       like text
       like text
-  like dynamic
+  like data
 
-  flex arr, make-array()
+  flex elements, like list, like data
+    make list
 
   walk keys(attributes)
     take k
-    flex val-obj, make-object()
-    save val-obj, set-field(val-obj, 'stringValue', json-from-text(attributes.get(k)))
-    flex entry, make-object()
-    save entry, set-field(entry, 'key', json-from-text(k))
-    save entry, set-field(entry, 'value', val-obj)
-    save arr, push-item(arr, entry)
 
-  back arr
+    flex val-entries, like list, like data-entry
+      make list
+
+    val-entries.push
+      make data-entry
+        bind name, 'stringValue'
+        bind base
+          make data.text
+            bind value, attributes.get(k)
+
+    flex attr-entries, like list, like data-entry
+      make list
+
+    attr-entries.push
+      make data-entry
+        bind name, 'key'
+        bind base
+          make data.text
+            bind value, k
+
+    attr-entries.push
+      make data-entry
+        bind name, 'value'
+        bind base
+          make data.hash
+            bind list, val-entries
+
+    elements.push
+      make data.hash
+        bind list, attr-entries
+
+  back
+    make data.array
+      bind list, elements
 
 # Serialize a batch of `trace-span` records into an OTLP/HTTP
 # JSON `resourceSpans` document.
@@ -488,7 +548,11 @@ task build-otlp-traces-payload
       case none
         code 0
     save sp-obj, set-field(sp-obj, 'endTimeUnixNano', json-from-text('{end-ms}000000'))
-    save sp-obj, set-field(sp-obj, 'attributes', build-otlp-attributes(span.attributes))
+    save sp-obj
+      set-field
+        bind value, sp-obj
+        bind key, 'attributes'
+        bind field, to-dynamic(build-otlp-attributes(span.attributes), true)
 
     flex status-obj, make-object()
     sift span.status
@@ -508,7 +572,11 @@ task build-otlp-traces-payload
       flex ev-obj, make-object()
       save ev-obj, set-field(ev-obj, 'name', json-from-text(ev.name))
       save ev-obj, set-field(ev-obj, 'timeUnixNano', json-from-text('{ev.timestamp-milliseconds}000000'))
-      save ev-obj, set-field(ev-obj, 'attributes', build-otlp-attributes(ev.attributes))
+      save ev-obj
+        set-field
+          bind value, ev-obj
+          bind key, 'attributes'
+          bind field, to-dynamic(build-otlp-attributes(ev.attributes), true)
       save ev-arr, push-item(ev-arr, ev-obj)
     save sp-obj, set-field(sp-obj, 'events', ev-arr)
     save span-arr, push-item(span-arr, sp-obj)
@@ -531,7 +599,11 @@ task build-otlp-traces-payload
   res-attrs.set('service.version', service-version)
 
   flex resource-obj, make-object()
-  save resource-obj, set-field(resource-obj, 'attributes', build-otlp-attributes(res-attrs))
+  save resource-obj
+    set-field
+      bind value, resource-obj
+      bind key, 'attributes'
+      bind field, to-dynamic(build-otlp-attributes(res-attrs), true)
 
   flex res-span, make-object()
   save res-span, set-field(res-span, 'resource', resource-obj)

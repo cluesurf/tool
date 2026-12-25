@@ -573,12 +573,34 @@ task parse-strict-resp2-integer, mark private
 
   back make some, bind value, total
 
+# Pending RESP2 array frame for bounded iterative decoding (zero recursion).
+form resp2-array-frame, mark shared
+  link remaining, like number
+  link parts, like list, like text
+
+# Serialize one decoded RESP2 element as a JSON array element matching
+# the Node and Rust wire transports.
+task format-resp2-array-element, mark private
+  take elem, like resp2-step
+  like text
+
+  fork
+    case elem.is-null
+      back 'null'
+    case not(elem.ok)
+      firm err-json, escape-resp2-json-text(elem.error-message)
+      back '\{"error":{err-json}\}'
+    case elem.is-json-raw
+      back elem.value
+    miss
+      back escape-resp2-json-text(elem.value)
+
 # Decode one complete RESP2 frame (`+`, `-`, `:`, `$`, `*`) over
-# raw UTF-8 `octets` starting at byte `offset`, enforcing strict
-# line, bulk, array, depth, and element-budget bounds.
+# raw UTF-8 `octets` starting at byte `offset`, using an explicit
+# bounded array frame stack and monotonic step budget (zero recursion)
+# while enforcing strict line, bulk, array, depth, and element limits.
 task decode-resp2-bytes-at
   mark private
-  mark roam
   take octets, like bytes
   take offset, like number
   take depth, like number
@@ -586,210 +608,290 @@ task decode-resp2-bytes-at
   like resp2-step
 
   firm total, byte-length(octets)
+  firm max-steps, add(multiply(resp2-max-elements-budget, 2), 16)
+  firm max-close-steps, add(resp2-max-depth, 2)
 
-  case is-above(depth, resp2-max-depth)
-    back make-resp2-protocol-error('RESP2 nesting depth limit exceeded', total)
+  flex stack, like list, like resp2-array-frame
+    make list
+  flex cursor, offset
+  flex remaining-budget, budget
+  flex completed-step, make-resp2-protocol-error('incomplete RESP2 frame', total)
+  flex finished, false
+  flex steps, 0
 
-  case is-maximum(budget, 0)
-    back make-resp2-protocol-error('RESP2 element budget exceeded', total)
+  walk case, and(not(finished), is-below(steps, max-steps))
+    save steps, add(steps, 1)
 
-  case is-minimum(offset, total)
-    back make-resp2-protocol-error('incomplete RESP2 frame', total)
+    firm current-depth, add(depth, stack.length)
 
-  firm line-end
-    find-crlf-byte-index
-      bind octets, octets
-      bind offset, offset
-      bind total, total
-      bind max-scan, resp2-max-line-bytes
+    case is-above(current-depth, resp2-max-depth)
+      back make-resp2-protocol-error('RESP2 nesting depth limit exceeded', total)
 
-  case is-below(line-end, 0)
-    case is-above(subtract(total, offset), resp2-max-line-bytes)
-      back make-resp2-protocol-error('RESP2 header line exceeds maximum byte limit', total)
+    case is-maximum(remaining-budget, 0)
+      back make-resp2-protocol-error('RESP2 element budget exceeded', total)
 
-    back make-resp2-protocol-error('incomplete RESP2 frame', total)
+    case is-minimum(cursor, total)
+      back make-resp2-protocol-error('incomplete RESP2 frame', total)
 
-  firm prefix-byte, byte-at-or(octets, offset, 0)
-  firm header, bytes-to-text(bytes-slice(octets, add(offset, 1), line-end))
-  firm after-header, add(line-end, 2)
-  firm next-budget, subtract(budget, 1)
+    firm line-end
+      find-crlf-byte-index
+        bind octets, octets
+        bind offset, cursor
+        bind total, total
+        bind max-scan, resp2-max-line-bytes
 
-  sift prefix-byte
-    case 43
-      back
-        make resp2-step
-          bind ok, true
-          bind value, header
-          bind error-message, ''
-          bind is-null, false
-          bind is-json-raw, false
-          bind is-protocol-error, false
-          bind remaining-budget, next-budget
-          bind next-offset, after-header
+    case is-below(line-end, 0)
+      case is-above(subtract(total, cursor), resp2-max-line-bytes)
+        back make-resp2-protocol-error('RESP2 header line exceeds maximum byte limit', total)
 
-    case 58
-      back
-        make resp2-step
-          bind ok, true
-          bind value, header
-          bind error-message, ''
-          bind is-null, false
-          bind is-json-raw, false
-          bind is-protocol-error, false
-          bind remaining-budget, next-budget
-          bind next-offset, after-header
+      back make-resp2-protocol-error('incomplete RESP2 frame', total)
 
-    case 45
-      back
-        make resp2-step
-          bind ok, false
-          bind value, ''
-          bind error-message, header
-          bind is-null, false
-          bind is-json-raw, false
-          bind is-protocol-error, false
-          bind remaining-budget, next-budget
-          bind next-offset, after-header
+    firm prefix-byte
+      byte-at-or
+        bind value, octets
+        bind index, cursor
+        bind fallback, 0
+    firm header-bytes
+      bytes-slice
+        bind value, octets
+        bind start, add(cursor, 1)
+        bind end, line-end
+    firm header, bytes-to-text(header-bytes)
+    firm after-header, add(line-end, 2)
 
-    case 36
-      sift parse-strict-resp2-integer(header)
-        case none
-          back make-resp2-protocol-error('invalid RESP2 bulk length', total)
-        case some
-          take value, name bulk-length
+    save remaining-budget, subtract(remaining-budget, 1)
 
-          case is-equal(bulk-length, -1)
-            back
-              make resp2-step
-                bind ok, true
-                bind value, ''
-                bind error-message, ''
-                bind is-null, true
-                bind is-json-raw, false
-                bind is-protocol-error, false
-                bind remaining-budget, next-budget
-                bind next-offset, after-header
+    flex has-leaf, false
+    flex leaf, make-resp2-protocol-error('incomplete RESP2 frame', total)
 
-          case is-below(bulk-length, -1)
-            back make-resp2-protocol-error('invalid negative RESP2 bulk length', total)
+    sift prefix-byte
+      case 43
+        save cursor, after-header
+        save has-leaf, true
+        save leaf
+          make resp2-step
+            bind ok, true
+            bind value, header
+            bind error-message, ''
+            bind is-null, false
+            bind is-json-raw, false
+            bind is-protocol-error, false
+            bind remaining-budget, remaining-budget
+            bind next-offset, after-header
 
-          case is-above(bulk-length, resp2-max-bulk-bytes)
-            back make-resp2-protocol-error('RESP2 bulk string exceeds maximum byte limit', total)
+      case 58
+        save cursor, after-header
+        save has-leaf, true
+        save leaf
+          make resp2-step
+            bind ok, true
+            bind value, header
+            bind error-message, ''
+            bind is-null, false
+            bind is-json-raw, false
+            bind is-protocol-error, false
+            bind remaining-budget, remaining-budget
+            bind next-offset, after-header
 
-          firm remaining-bytes, subtract(total, after-header)
+      case 45
+        save cursor, after-header
+        save has-leaf, true
+        save leaf
+          make resp2-step
+            bind ok, false
+            bind value, ''
+            bind error-message, header
+            bind is-null, false
+            bind is-json-raw, false
+            bind is-protocol-error, false
+            bind remaining-budget, remaining-budget
+            bind next-offset, after-header
 
-          case is-below(remaining-bytes, add(bulk-length, 2))
-            back make-resp2-protocol-error('truncated RESP2 bulk string', total)
-
-          firm payload-end, add(after-header, bulk-length)
-          firm cr-byte, byte-at-or(octets, payload-end, 0)
-          firm lf-byte, byte-at-or(octets, add(payload-end, 1), 0)
-
-          case or(is-unequal(cr-byte, 13), is-unequal(lf-byte, 10))
-            back make-resp2-protocol-error('malformed RESP2 bulk terminator', total)
-
-          firm decoded, bytes-to-text(bytes-slice(octets, after-header, payload-end))
-
-          back
-            make resp2-step
-              bind ok, true
-              bind value, decoded
-              bind error-message, ''
-              bind is-null, false
-              bind is-json-raw, false
-              bind is-protocol-error, false
-              bind remaining-budget, next-budget
-              bind next-offset, add(payload-end, 2)
-
-    case 42
-      sift parse-strict-resp2-integer(header)
-        case none
-          back make-resp2-protocol-error('invalid RESP2 array length', total)
-        case some
-          take value, name count
-
-          case is-equal(count, -1)
-            back
-              make resp2-step
-                bind ok, true
-                bind value, ''
-                bind error-message, ''
-                bind is-null, true
-                bind is-json-raw, false
-                bind is-protocol-error, false
-                bind remaining-budget, next-budget
-                bind next-offset, after-header
-
-          case is-below(count, -1)
-            back make-resp2-protocol-error('invalid negative RESP2 array length', total)
-
-          case is-above(count, resp2-max-array-items)
-            back make-resp2-protocol-error('RESP2 array length exceeds maximum element limit', total)
-
-          case is-above(count, next-budget)
-            back make-resp2-protocol-error('RESP2 array exceeds remaining element budget', total)
-
-          firm remaining-bytes, subtract(total, after-header)
-
-          case is-above(multiply(count, 3), remaining-bytes)
-            back make-resp2-protocol-error('truncated RESP2 array frame', total)
-
-          firm builder, make-text-builder()
-          builder.append('[')
-          flex cursor, after-header
-          flex cur-budget, next-budget
-          flex index, 0
-
-          walk case, is-below(index, count)
-            case is-above(index, 0)
-              builder.append(',')
-
-            firm elem
-              decode-resp2-bytes-at
-                bind octets, octets
-                bind offset, cursor
-                bind depth, add(depth, 1)
-                bind budget, cur-budget
-
-            case elem.is-protocol-error
-              back elem
+      case 36
+        sift parse-strict-resp2-integer(header)
+          case none
+            back make-resp2-protocol-error('invalid RESP2 bulk length', total)
+          case some
+            take value, name bulk-length
 
             fork
-              case elem.is-null
-                builder.append('null')
-              case not(elem.ok)
-                firm err-json, escape-resp2-json-text(elem.error-message)
-                builder.append('\{"error":{err-json}\}')
-              case elem.is-json-raw
-                builder.append(elem.value)
+              case is-equal(bulk-length, -1)
+                save cursor, after-header
+                save has-leaf, true
+                save leaf
+                  make resp2-step
+                    bind ok, true
+                    bind value, ''
+                    bind error-message, ''
+                    bind is-null, true
+                    bind is-json-raw, false
+                    bind is-protocol-error, false
+                    bind remaining-budget, remaining-budget
+                    bind next-offset, after-header
               miss
-                builder.append(escape-resp2-json-text(elem.value))
+                case is-below(bulk-length, -1)
+                  back make-resp2-protocol-error('invalid negative RESP2 bulk length', total)
 
-            save cursor, elem.next-offset
-            save cur-budget, elem.remaining-budget
-            save index, add(index, 1)
+                case is-above(bulk-length, resp2-max-bulk-bytes)
+                  back make-resp2-protocol-error('RESP2 bulk string exceeds maximum byte limit', total)
 
-          builder.append(']')
+                firm remaining-bytes, subtract(total, after-header)
 
-          back
-            make resp2-step
-              bind ok, true
-              bind value, builder.finish()
-              bind error-message, ''
-              bind is-null, false
-              bind is-json-raw, true
-              bind is-protocol-error, false
-              bind remaining-budget, cur-budget
-              bind next-offset, cursor
+                case is-below(remaining-bytes, add(bulk-length, 2))
+                  back make-resp2-protocol-error('truncated RESP2 bulk string', total)
 
-    miss
-      firm prefix-text, bytes-to-text(bytes-slice(octets, offset, add(offset, 1)))
-      back make-resp2-protocol-error('unexpected RESP2 prefix: {prefix-text}', after-header)
+                firm payload-end, add(after-header, bulk-length)
+                firm cr-byte
+                  byte-at-or
+                    bind value, octets
+                    bind index, payload-end
+                    bind fallback, 0
+                firm lf-byte
+                  byte-at-or
+                    bind value, octets
+                    bind index, add(payload-end, 1)
+                    bind fallback, 0
+
+                case or(is-unequal(cr-byte, 13), is-unequal(lf-byte, 10))
+                  back make-resp2-protocol-error('malformed RESP2 bulk terminator', total)
+
+                firm payload-bytes
+                  bytes-slice
+                    bind value, octets
+                    bind start, after-header
+                    bind end, payload-end
+                firm decoded, bytes-to-text(payload-bytes)
+
+                save cursor, add(payload-end, 2)
+                save has-leaf, true
+                save leaf
+                  make resp2-step
+                    bind ok, true
+                    bind value, decoded
+                    bind error-message, ''
+                    bind is-null, false
+                    bind is-json-raw, false
+                    bind is-protocol-error, false
+                    bind remaining-budget, remaining-budget
+                    bind next-offset, cursor
+
+      case 42
+        sift parse-strict-resp2-integer(header)
+          case none
+            back make-resp2-protocol-error('invalid RESP2 array length', total)
+          case some
+            take value, name count
+
+            fork
+              case is-equal(count, -1)
+                save cursor, after-header
+                save has-leaf, true
+                save leaf
+                  make resp2-step
+                    bind ok, true
+                    bind value, ''
+                    bind error-message, ''
+                    bind is-null, true
+                    bind is-json-raw, false
+                    bind is-protocol-error, false
+                    bind remaining-budget, remaining-budget
+                    bind next-offset, after-header
+              miss
+                case is-below(count, -1)
+                  back make-resp2-protocol-error('invalid negative RESP2 array length', total)
+
+                case is-above(count, resp2-max-array-items)
+                  back make-resp2-protocol-error('RESP2 array length exceeds maximum element limit', total)
+
+                case is-above(count, remaining-budget)
+                  back make-resp2-protocol-error('RESP2 array exceeds remaining element budget', total)
+
+                firm remaining-bytes, subtract(total, after-header)
+
+                case is-above(multiply(count, 3), remaining-bytes)
+                  back make-resp2-protocol-error('truncated RESP2 array frame', total)
+
+                save cursor, after-header
+
+                fork
+                  case is-equal(count, 0)
+                    save has-leaf, true
+                    save leaf
+                      make resp2-step
+                        bind ok, true
+                        bind value, '[]'
+                        bind error-message, ''
+                        bind is-null, false
+                        bind is-json-raw, true
+                        bind is-protocol-error, false
+                        bind remaining-budget, remaining-budget
+                        bind next-offset, cursor
+                  miss
+                    flex parts, like list, like text
+                      make list
+
+                    stack.push
+                      make resp2-array-frame
+                        bind remaining, count
+                        bind parts, parts
+
+      miss
+        firm prefix-bytes
+          bytes-slice
+            bind value, octets
+            bind start, cursor
+            bind end, add(cursor, 1)
+        firm prefix-text, bytes-to-text(prefix-bytes)
+        back make-resp2-protocol-error('unexpected RESP2 prefix: {prefix-text}', after-header)
+
+    case has-leaf
+      flex current, leaf
+      flex closing, true
+      flex close-steps, 0
+
+      walk case, and(closing, is-below(close-steps, max-close-steps))
+        save close-steps, add(close-steps, 1)
+
+        fork
+          case is-equal(stack.length, 0)
+            save completed-step, current
+            save finished, true
+            save closing, false
+          miss
+            firm top-index, subtract(stack.length, 1)
+            firm frame, stack.get(top-index)
+            firm serialized, format-resp2-array-element(current)
+
+            frame.parts.push(serialized)
+            save frame.remaining, subtract(frame.remaining, 1)
+
+            fork
+              case is-equal(frame.remaining, 0)
+                stack.pop()
+                firm joined, frame.parts.join(',')
+
+                save current
+                  make resp2-step
+                    bind ok, true
+                    bind value, '[{joined}]'
+                    bind error-message, ''
+                    bind is-null, false
+                    bind is-json-raw, true
+                    bind is-protocol-error, false
+                    bind remaining-budget, remaining-budget
+                    bind next-offset, cursor
+              miss
+                save closing, false
+
+  case not(finished)
+    back make-resp2-protocol-error('RESP2 decoding step limit exceeded', total)
+
+  back completed-step
 
 # Decode a raw RESP2 wire reply frame (`+`, `-`, `:`, `$`, `*`)
 # into a typed `redis-reply`. Array replies serialize as JSON
 # arrays matching the Node and Rust wire transports.
-task decode-resp2-reply, mark roam
+task decode-resp2-reply
   take raw, like text
   like redis-reply
 
@@ -812,7 +914,6 @@ task decode-resp2-reply, mark roam
 # configured) and return a typed `redis-reply`.
 task send-redis-command
   mark async
-  mark roam
   take connection, like redis-connection
   take command, like redis-command
   take timeout-milliseconds, like number

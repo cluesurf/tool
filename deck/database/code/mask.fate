@@ -1,16 +1,14 @@
-# Canonical `@tool/database` masks (`sql-executor`, `database`),
-# typed outcomes, transactional helper (`with-transaction`), and an
-# in-memory `memory-database` implementation for tests so SQLite,
-# Postgres, D1, and MySQL share one uniform contract.
+# Canonical `@tool/database` async masks (`sql-executor`,
+# `database`), typed outcomes, uniform `database-handle`,
+# transactional helper (`with-transaction`), engine transport
+# capability markers, and an in-memory `memory-database`
+# implementation for tests so SQLite, Postgres, MySQL, D1, and
+# HTTP-bridged Hyperdrive share one uniform async contract.
 mark stable
 
 load ./value
   find sql-param
   find sql-row
-
-load @fate/base/mask
-  find closeable
-  find io-error
 
 load @fate/base/maybe
   find maybe
@@ -36,9 +34,37 @@ form database-error
     link message, like text
   case constraint-violation
     link message, like text
+  case unsupported
+    link reason, like text
   case closed
   case failed
     link message, like text
+
+# Transport capability advertised by each engine module under
+# `@tool/database`. Query-builder-only engines explicitly report
+# `transport-query-builder-only` instead of simulating sockets.
+form engine-transport-capability
+  case transport-native-driver
+  case transport-http-bridge
+  case transport-postgresql-wire-compatible
+  case transport-query-builder-only
+
+# Declarative capability descriptor for a database engine module.
+form database-engine-profile
+  link engine-name, like text
+  link capability, like engine-transport-capability
+  link summary, like text
+
+# Construct a typed `database-error.unsupported` refusal explaining
+# why a target or engine cannot open a direct socket transport.
+task make-unsupported-database-error
+  take engine-name, like text
+  take reason, like text
+  like database-error
+
+  back
+    make database-error.unsupported
+      bind reason, '{engine-name}: {reason}'
 
 form write-outcome
   link rows-affected, like number
@@ -46,62 +72,271 @@ form write-outcome
     like maybe
       like number
 
-# Base query/write surface worn by BOTH databases and transactions
-# (a transaction cannot accidentally call `close()`).
+# Base async query/write surface worn by databases, pooled clients,
+# and checked-out transactions.
 mask sql-executor
-  task query
+  task query, mark async
     take self
     take statement, like text
-    take parameters, like list, like sql-param, fall make list
+    take parameters, like list, like sql-param
+      fall make list
     like result
       like list, like sql-row
       like database-error
 
-  task query-one
+  task query-one, mark async
     take self
     take statement, like text
-    take parameters, like list, like sql-param, fall make list
+    take parameters, like list, like sql-param
+      fall make list
     like result
       like maybe, like sql-row
       like database-error
 
-  task run
+  task execute, mark async
     take self
     take statement, like text
-    take parameters, like list, like sql-param, fall make list
+    take parameters, like list, like sql-param
+      fall make list
     like result
       like write-outcome
       like database-error
 
-# Full database contract paired with `sql-executor` + `closeable`
-# for explicit transaction lifecycle hooks.
+  task run, mark async
+    take self
+    take statement, like text
+    take parameters, like list, like sql-param
+      fall make list
+    like result
+      like write-outcome
+      like database-error
+
+# Full async database lifecycle contract paired with `sql-executor`.
 mask database
-  task begin-transaction
+  task begin, mark async
     take self
     like result
       like boolean
       like database-error
 
-  task commit-transaction
+  task commit, mark async
     take self
     like result
       like boolean
       like database-error
 
-  task rollback-transaction
+  task rollback, mark async
     take self
     like result
       like boolean
       like database-error
 
-# Run `action(db)` inside a transaction: commits on `okay`, rolls back
-# on `error` or `halt`.
-task with-transaction
+  task begin-transaction, mark async
+    take self
+    like result
+      like boolean
+      like database-error
+
+  task commit-transaction, mark async
+    take self
+    like result
+      like boolean
+      like database-error
+
+  task rollback-transaction, mark async
+    take self
+    like result
+      like boolean
+      like database-error
+
+  task close, mark async
+    take self
+    like result
+      like boolean
+      like database-error
+
+# Uniform async SQL handle erased over any `sql-executor` + `database`
+# backend so higher-level stores (`sqlite-kv`, `database-queue-store`,
+# `database-lease-store`) accept SQLite, Postgres, MySQL, D1,
+# Hyperdrive, or `memory-database` uniformly.
+form database-handle
+  link driver-name, like text
+  link query-rows
+    like task
+      mark async
+      take statement, like text
+      take parameters, like list, like sql-param
+      like result
+        like list, like sql-row
+        like database-error
+  link query-first-row
+    like task
+      mark async
+      take statement, like text
+      take parameters, like list, like sql-param
+      like result
+        like maybe, like sql-row
+        like database-error
+  link execute-statement
+    like task
+      mark async
+      take statement, like text
+      take parameters, like list, like sql-param
+      like result
+        like write-outcome
+        like database-error
+  link begin-work
+    like task
+      mark async
+      like result
+        like boolean
+        like database-error
+  link commit-work
+    like task
+      mark async
+      like result
+        like boolean
+        like database-error
+  link rollback-work
+    like task
+      mark async
+      like result
+        like boolean
+        like database-error
+  link close-handle
+    like task
+      mark async
+      like result
+        like boolean
+        like database-error
+
+  wear sql-executor
+    task query, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like list, like sql-row
+        like database-error
+
+      back
+        call self.query-rows
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+
+    task query-one, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like maybe, like sql-row
+        like database-error
+
+      back
+        call self.query-first-row
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+
+    task execute, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      back
+        call self.execute-statement
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+
+    task run, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      back
+        call self.execute-statement
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+
+  wear database
+    task begin, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin-work(wait true)
+
+    task commit, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.commit-work(wait true)
+
+    task rollback, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.rollback-work(wait true)
+
+    task begin-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin-work(wait true)
+
+    task commit-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.commit-work(wait true)
+
+    task rollback-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.rollback-work(wait true)
+
+    task close, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.close-handle(wait true)
+
+# Run async `action(store)` inside a transaction: commits on `okay`,
+# rolls back on `error` or `halt`.
+task with-transaction, mark async
   suit store, need database
   suit output
   take store, like store
   take action
     like task
+      mark async
       take executor, like store
       like result
         like output
@@ -110,50 +345,65 @@ task with-transaction
     like output
     like database-error
 
-  firm started, store.begin-transaction()
+  firm started, store.begin(wait true)
   sift started
     case error
       take value, name begin-problem
-      back make error, bind value, begin-problem
+      back
+        make error
+          bind value, begin-problem
     case okay
       take value, name ignored-begin
+      read ignored-begin
 
   fork
     mark unsafe
-    firm outcome, action(store)
+    firm outcome, action(store, wait true)
     sift outcome
       case okay
         take value, name result-value
-        firm committed, store.commit-transaction()
+        firm committed, store.commit(wait true)
         sift committed
           case error
             take value, name commit-problem
-            store.rollback-transaction()
-            back make error, bind value, commit-problem
+            store.rollback(wait true)
+            back
+              make error
+                bind value, commit-problem
           case okay
-            back make okay, bind value, result-value
+            take value, name ignored-commit
+            read ignored-commit
+            back
+              make okay
+                bind value, result-value
       case error
         take value, name action-problem
-        store.rollback-transaction()
-        back make error, bind value, action-problem
+        store.rollback(wait true)
+        back
+          make error
+            bind value, action-problem
 
   halt take
     take problem
-    store.rollback-transaction()
-    back make error, bind value, make database-error.failed, bind message, problem.note
+    store.rollback(wait true)
+    back
+      make error
+        bind value
+          make database-error.failed
+            bind message, problem.note
 
-# In-memory test double wearing `sql-executor`, `closeable`, and
-# `database` with full rollback support for unit and contract tests.
+# In-memory test double wearing async `sql-executor` and `database`
+# with full transaction snapshot/rollback support for unit and
+# contract tests.
 form memory-database
   link rows-box, like list, like list, like sql-row
   link snapshot-box, like list, like list, like sql-row
   link closed-box, like list, like boolean
-  link in-tx-box, like list, like boolean
+  link in-transaction-box, like list, like boolean
 
   task seed-row
     take self
     take row, like sql-row
-    like void
 
     firm current, self.rows-box.at(0)
     current.push(row)
@@ -164,8 +414,84 @@ form memory-database
 
     back self.closed-box.at(0)
 
+  task to-handle
+    take self
+    like database-handle
+
+    firm store, self
+    back
+      make database-handle
+        bind driver-name, 'memory'
+        bind query-rows
+          task query-rows, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like list, like sql-row
+              like database-error
+
+            back
+              store.query
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind query-first-row
+          task query-first-row, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like maybe, like sql-row
+              like database-error
+
+            back
+              store.query-one
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind execute-statement
+          task execute-statement, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like write-outcome
+              like database-error
+
+            back
+              store.execute
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind begin-work
+          task begin-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.begin(wait true)
+        bind commit-work
+          task commit-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.commit(wait true)
+        bind rollback-work
+          task rollback-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.rollback(wait true)
+        bind close-handle
+          task close-handle, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.close(wait true)
+
   wear sql-executor
-    task query
+    task query, mark async
       take self
       take statement, like text
       take parameters, like list, like sql-param
@@ -174,18 +500,26 @@ form memory-database
         like list, like sql-row
         like database-error
 
+      read statement
+      read parameters
+
       case self.closed-box.at(0)
-        back make error, bind value, make database-error.closed
+        back
+          make error
+            bind value, make database-error.closed
 
       firm current, self.rows-box.at(0)
-      flex copy, make list
+      flex copy, like list, like sql-row
+        make list
       walk current
         take row, like sql-row
         copy.push(row)
 
-      back make okay, bind value, copy
+      back
+        make okay
+          bind value, copy
 
-    task query-one
+    task query-one, mark async
       take self
       take statement, like text
       take parameters, like list, like sql-param
@@ -194,22 +528,35 @@ form memory-database
         like maybe, like sql-row
         like database-error
 
-      firm listed, self.query(statement, parameters)
+      firm listed
+        self.query
+          bind statement, statement
+          bind parameters, parameters
+          wait true
       sift listed
         case error
           take value, name problem
-          back make error, bind value, problem
+          back
+            make error
+              bind value, problem
         case okay
           take value, name rows
           fork
             case is-above(rows.length, 0)
-              firm first-row, make maybe.some, bind value, rows.at(0)
-              back make okay, bind value, first-row
+              firm first-row
+                make maybe.some
+                  bind value, rows.at(0)
+              back
+                make okay
+                  bind value, first-row
             miss
-              firm no-row, make maybe.none
-              back make okay, bind value, no-row
+              firm no-row, like maybe, like sql-row
+                make maybe.none
+              back
+                make okay
+                  bind value, no-row
 
-    task run
+    task execute, mark async
       take self
       take statement, like text
       take parameters, like list, like sql-param
@@ -219,111 +566,185 @@ form memory-database
         like database-error
 
       case self.closed-box.at(0)
-        back make error, bind value, make database-error.closed
+        back
+          make error
+            bind value, make database-error.closed
 
       firm current, self.rows-box.at(0)
       case statement.to-lower-case().starts-with('delete')
         firm removed, current.length
-        flex empty, make list
+        flex empty, like list, like sql-row
+          make list
         self.rows-box.set(0, empty)
+        firm absent-identifier, like maybe, like number
+          make none
         back
           make okay
             bind value
               make write-outcome
                 bind rows-affected, removed
-                bind last-insert-identifier, make none
+                bind last-insert-identifier, absent-identifier
 
-      flex fields, make hash
+      flex fields
+        like hash
+          like text
+          like sql-param
+        make hash
       flex index, 0
       walk parameters
-        take param, like sql-param
-        fields.set('p{index}', param)
+        take parameter, like sql-param
+        fields.set('p{index}', parameter)
         save index, add(index, 1)
 
-      current.push(make sql-row, bind fields, fields)
+      firm inserted-row
+        make sql-row
+          bind fields, fields
+      current.push(inserted-row)
+      firm inserted-identifier
+        make some
+          bind value, current.length
       back
         make okay
           bind value
             make write-outcome
               bind rows-affected, 1
-              bind last-insert-identifier, make some, bind value, current.length
+              bind last-insert-identifier, inserted-identifier
 
-  wear closeable
-    task close
+    task run, mark async
       take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
       like result
-        like boolean
-        like io-error
+        like write-outcome
+        like database-error
 
-      self.closed-box.set(0, true)
-      case false
-        back make error, bind value, make io-error.closed
-      back make okay, bind value, true
+      back
+        self.execute
+          bind statement, statement
+          bind parameters, parameters
+          wait true
 
   wear database
-    task begin-transaction
+    task begin, mark async
       take self
       like result
         like boolean
         like database-error
 
       case self.closed-box.at(0)
-        back make error, bind value, make database-error.closed
+        back
+          make error
+            bind value, make database-error.closed
 
       firm current, self.rows-box.at(0)
-      flex snap, make list
+      flex snapshot, like list, like sql-row
+        make list
       walk current
         take row, like sql-row
-        snap.push(row)
-      self.snapshot-box.set(0, snap)
-      self.in-tx-box.set(0, true)
-      back make okay, bind value, true
+        snapshot.push(row)
+      self.snapshot-box.set(0, snapshot)
+      self.in-transaction-box.set(0, true)
+      back
+        make okay
+          bind value, true
 
-    task commit-transaction
+    task commit, mark async
       take self
       like result
         like boolean
         like database-error
 
-      case false
-        back make error, bind value, make database-error.closed
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
 
-      self.in-tx-box.set(0, false)
-      flex empty, make list
+      self.in-transaction-box.set(0, false)
+      flex empty, like list, like sql-row
+        make list
       self.snapshot-box.set(0, empty)
-      back make okay, bind value, true
+      back
+        make okay
+          bind value, true
 
-    task rollback-transaction
+    task rollback, mark async
       take self
       like result
         like boolean
         like database-error
 
-      case false
-        back make error, bind value, make database-error.closed
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
 
-      case self.in-tx-box.at(0)
+      case self.in-transaction-box.at(0)
         self.rows-box.set(0, self.snapshot-box.at(0))
-        self.in-tx-box.set(0, false)
-      back make okay, bind value, true
+        self.in-transaction-box.set(0, false)
+      back
+        make okay
+          bind value, true
+
+    task begin-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin(wait true)
+
+    task commit-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.commit(wait true)
+
+    task rollback-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.rollback(wait true)
+
+    task close, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      self.closed-box.set(0, true)
+      self.in-transaction-box.set(0, false)
+      back
+        make okay
+          bind value, true
 
 task open-memory-database
   like memory-database
 
-  flex rows-box, make list
-  flex initial-rows, make list
+  flex rows-box, like list, like list, like sql-row
+    make list
+  flex initial-rows, like list, like sql-row
+    make list
   rows-box.push(initial-rows)
-  flex snapshot-box, make list
-  flex initial-snap, make list
-  snapshot-box.push(initial-snap)
-  flex closed-box, make list
+  flex snapshot-box, like list, like list, like sql-row
+    make list
+  flex initial-snapshot, like list, like sql-row
+    make list
+  snapshot-box.push(initial-snapshot)
+  flex closed-box, like list, like boolean
+    make list
   closed-box.push(false)
-  flex in-tx-box, make list
-  in-tx-box.push(false)
+  flex in-transaction-box, like list, like boolean
+    make list
+  in-transaction-box.push(false)
 
   back
     make memory-database
       bind rows-box, rows-box
       bind snapshot-box, snapshot-box
       bind closed-box, closed-box
-      bind in-tx-box, in-tx-box
+      bind in-transaction-box, in-transaction-box

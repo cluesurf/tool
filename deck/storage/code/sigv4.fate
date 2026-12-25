@@ -28,16 +28,23 @@ load @fate/base/ordering
 
 load @fate/base/bytes
   find from-text
+  find length, name bytes-length
   find to-hex
   find to-byte-list
+  find to-text
 
 load @fate/base/cryptography/digest
   find digest-sha256-text
+  find digest-sha256-bytes-text
 
 load @fate/base/cryptography/hmac
   find sha256
 
+load @fate/base/clock
+  find current-time
+
 load @fate/base/text
+  find index-of
   find split
   find trim
   find to-lower-case
@@ -86,7 +93,16 @@ load @tool/network/http/native/security
   find is-private-or-local-host
 
 load ./storage
+  find default-object-list-options
+  find default-object-put-options
   find normalize-object-key
+  find object-entry
+  find object-list-options
+  find object-list-page
+  find object-metadata
+  find object-put-options
+  find object-store
+  find storage-error
 
 # Static credentials and endpoint coordinates for an S3,
 # Cloudflare R2, or Google Cloud Storage S3-compatible bucket.
@@ -1205,3 +1221,746 @@ task make-disk-object-store
     save index, add(index, 1)
 
   back make disk-object-store, bind base-directory, trimmed
+
+# ---- Unified `mask object-store` Drivers (Disk & S3/SigV4) ----
+
+# Local-disk object store driver confined to a root directory,
+# wearing the canonical async `mask object-store`.
+form disk-store
+  link backing, like disk-object-store
+
+  wear object-store
+    task get, mark async
+      take self
+      take key, like text
+      like result
+        like maybe, like object-entry
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          sift self.backing.get(clean-key)
+            case none
+              firm absent, like maybe, like object-entry
+                make none
+              back
+                make okay
+                  bind value, absent
+            case some
+              take content
+              firm payload, from-text(content)
+              firm size, bytes-length(payload)
+              firm etag, digest-sha256-bytes-text(payload)
+              firm no-content-type, like maybe, like text
+                make none
+              firm entry
+                make object-entry
+                  bind key, clean-key
+                  bind body, payload
+                  bind size, size
+                  bind etag, etag
+                  bind content-type, no-content-type
+              firm found
+                make some
+                  bind value, entry
+              back
+                make okay
+                  bind value, found
+
+    task set, mark async
+      take self
+      take key, like text
+      take body, like bytes
+      take options, like object-put-options
+        fall default-object-put-options()
+      like result
+        like object-metadata
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          firm encoded-text, to-text(body)
+          firm wrote, self.backing.put(clean-key, encoded-text)
+
+          sift wrote
+            case error
+              take reason
+              back
+                make error
+                  bind value
+                    make storage-error.backend-failure
+                      bind message, reason
+            case okay
+              take written-path
+              read written-path
+              firm size, bytes-length(body)
+              firm etag, digest-sha256-bytes-text(body)
+              back
+                make okay
+                  bind value
+                    make object-metadata
+                      bind key, clean-key
+                      bind size, size
+                      bind etag, etag
+                      bind content-type, options.content-type
+
+    task has, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          sift self.backing.get(clean-key)
+            case some
+              take ignored
+              read ignored
+              back
+                make okay
+                  bind value, true
+            case none
+              back
+                make okay
+                  bind value, false
+
+    task remove, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          back
+            make okay
+              bind value, self.backing.remove(clean-key)
+
+    task list, mark async
+      take self
+      take options, like object-list-options
+        fall default-object-list-options()
+      like result
+        like object-list-page
+        like storage-error
+
+      firm all-keys, self.backing.list-keys()
+      flex items, like list, like object-metadata
+        make list
+      flex truncated, false
+      flex next-cursor, like maybe, like text
+        make none
+      flex after-cursor, true
+      flex cursor-text, ''
+
+      sift options.cursor
+        case some
+          take marker
+          save cursor-text, marker
+          save after-cursor, false
+        case none
+          code 0
+
+      walk all-keys
+        take entry-key
+
+        fork
+          case not(after-cursor)
+            case is-equal(entry-key, cursor-text)
+              save after-cursor, true
+          miss
+            case or(is-absent(options.prefix), starts-with(entry-key, options.prefix))
+              fork
+                case is-minimum(items.length, options.limit)
+                  save truncated, true
+                miss
+                  flex size, 0
+                  flex etag, ''
+                  sift self.backing.get(entry-key)
+                    case some
+                      take content
+                      firm payload, from-text(content)
+                      save size, bytes-length(payload)
+                      save etag, digest-sha256-bytes-text(payload)
+                    case none
+                      code 0
+                  firm no-content-type, like maybe, like text
+                    make none
+                  firm meta
+                    make object-metadata
+                      bind key, entry-key
+                      bind size, size
+                      bind etag, etag
+                      bind content-type, no-content-type
+                  items.push(meta)
+                  save next-cursor
+                    make some
+                      bind value, entry-key
+
+      case not(truncated)
+        save next-cursor, make none
+
+      back
+        make okay
+          bind value
+            make object-list-page
+              bind items, items
+              bind cursor, next-cursor
+              bind truncated, truncated
+
+    task copy, mark async
+      take self
+      take source-key, like text
+      take destination-key, like text
+      like result
+        like object-metadata
+        like storage-error
+
+      firm loaded, self.get(source-key, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take found
+          sift found
+            case none
+              back
+                make error
+                  bind value
+                    make storage-error.not-found
+                      bind key, source-key
+            case some
+              take entry
+              back
+                self.set
+                  bind key, destination-key
+                  bind body, entry.body
+                  bind options, default-object-put-options()
+                  wait true
+
+# Wrap an existing confined `disk-object-store` as a unified async
+# `disk-store` wearing `mask object-store`.
+task wrap-disk-store
+  take backing, like disk-object-store
+  like disk-store
+
+  back
+    make disk-store
+      bind backing, backing
+
+# Open a local-disk `disk-store` confined strictly to `base-directory`
+# and wearing `mask object-store`.
+task open-disk-store
+  take base-directory, like text
+  like result
+    like disk-store
+    like storage-error
+
+  fork
+    mark unsafe
+    firm backing, make-disk-object-store(base-directory)
+    back
+      make okay
+        bind value, wrap-disk-store(backing)
+
+  halt take
+    take problem
+    back
+      make error
+        bind value
+          make storage-error.invalid-key
+            bind reason, problem.note
+
+# Extract `<Key>...</Key>` entries from an S3 ListObjectsV2 XML body.
+task extract-s3-list-keys, mark private
+  take xml-body, like text
+  like list, like text
+
+  flex extracted, like list, like text
+    make list
+  flex remaining, xml-body
+  flex guard-steps, 4096
+
+  walk case, is-above(guard-steps, 0)
+    firm open-at, index-of(remaining, '<Key>')
+
+    case is-below(open-at, 0)
+      halt
+
+    firm after-open, substring(remaining, add(open-at, 5))
+    firm close-at, index-of(after-open, '</Key>')
+
+    case is-below(close-at, 0)
+      halt
+
+    firm key-value
+      substring
+        bind value, after-open
+        bind start, 0
+        bind end, close-at
+    extracted.push(key-value)
+    save remaining, substring(after-open, add(close-at, 6))
+    save guard-steps, subtract(guard-steps, 1)
+
+  back extracted
+
+# Remote S3 / Cloudflare R2 / GCS SigV4 object store driver wearing
+# the canonical async `mask object-store`.
+form s3-object-store
+  link client, like s3-client
+
+  wear object-store
+    task get, mark async
+      take self
+      take key, like text
+      like result
+        like maybe, like object-entry
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          firm now-seconds, divide(current-time(), 1000)
+          firm response
+            self.client.get
+              bind raw-key, clean-key
+              bind now-seconds, now-seconds
+              wait true
+
+          sift response
+            case transport-not-found
+              firm absent, like maybe, like object-entry
+                make none
+              back
+                make okay
+                  bind value, absent
+            case transport-failed
+              take status-code
+              take reason
+              read status-code
+              back
+                make error
+                  bind value
+                    make storage-error.backend-failure
+                      bind message, reason
+            case transport-ok
+              take status-code
+              take body-text
+              take entity-tag
+              read status-code
+              firm body-bytes, from-text(body-text)
+              firm no-content-type, like maybe, like text
+                make none
+              firm entry
+                make object-entry
+                  bind key, clean-key
+                  bind body, body-bytes
+                  bind size, bytes-length(body-bytes)
+                  bind etag, entity-tag
+                  bind content-type, no-content-type
+              firm found
+                make some
+                  bind value, entry
+              back
+                make okay
+                  bind value, found
+
+    task set, mark async
+      take self
+      take key, like text
+      take body, like bytes
+      take options, like object-put-options
+        fall default-object-put-options()
+      like result
+        like object-metadata
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          flex content-type, 'application/octet-stream'
+
+          sift options.content-type
+            case some
+              take declared-type
+              save content-type, declared-type
+            case none
+              code 0
+
+          firm now-seconds, divide(current-time(), 1000)
+          firm body-text, to-text(body)
+          firm response
+            self.client.put
+              bind raw-key, clean-key
+              bind payload, body-text
+              bind content-type, content-type
+              bind now-seconds, now-seconds
+              wait true
+
+          sift response
+            case transport-failed
+              take status-code
+              take reason
+              read status-code
+              back
+                make error
+                  bind value
+                    make storage-error.backend-failure
+                      bind message, reason
+            case transport-not-found
+              back
+                make error
+                  bind value
+                    make storage-error.not-found
+                      bind key, clean-key
+            case transport-ok
+              take status-code
+              take ignored-body
+              take entity-tag
+              read status-code
+              read ignored-body
+              back
+                make okay
+                  bind value
+                    make object-metadata
+                      bind key, clean-key
+                      bind size, bytes-length(body)
+                      bind etag, entity-tag
+                      bind content-type, options.content-type
+
+    task has, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      firm loaded, self.get(key, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take found
+          sift found
+            case some
+              take entry
+              read entry
+              back
+                make okay
+                  bind value, true
+            case none
+              back
+                make okay
+                  bind value, false
+
+    task remove, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift normalize-object-key(key)
+        case key-invalid
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.invalid-key
+                  bind reason, reason
+        case key-valid
+          take clean-key
+          firm now-seconds, divide(current-time(), 1000)
+          firm response
+            self.client.remove
+              bind raw-key, clean-key
+              bind now-seconds, now-seconds
+              wait true
+
+          sift response
+            case transport-not-found
+              back
+                make okay
+                  bind value, false
+            case transport-failed
+              take status-code
+              take reason
+              read status-code
+              back
+                make error
+                  bind value
+                    make storage-error.backend-failure
+                      bind message, reason
+            case transport-ok
+              take status-code
+              take ignored-body
+              take ignored-etag
+              read status-code
+              read ignored-body
+              read ignored-etag
+              back
+                make okay
+                  bind value, true
+
+    task list, mark async
+      take self
+      take options, like object-list-options
+        fall default-object-list-options()
+      like result
+        like object-list-page
+        like storage-error
+
+      sift validate-s3-endpoint-url(self.client.endpoint-url)
+        case error
+          take reason
+          back
+            make error
+              bind value
+                make storage-error.backend-failure
+                  bind message, reason
+        case okay
+          take safe-endpoint
+          read safe-endpoint
+
+      flex query-parameters
+        like hash
+          like text
+          like text
+        make hash
+      query-parameters.set('list-type', '2')
+      query-parameters.set('max-keys', '{options.limit}')
+
+      case is-present(options.prefix)
+        query-parameters.set('prefix', options.prefix)
+
+      sift options.cursor
+        case some
+          take token
+          query-parameters.set('continuation-token', token)
+        case none
+          code 0
+
+      flex empty-headers
+        like hash
+          like text
+          like text
+        make hash
+      firm host, extract-endpoint-host(self.client.endpoint-url)
+      firm scheme, extract-endpoint-scheme(self.client.endpoint-url)
+      flex list-path, '/'
+
+      case self.client.path-style
+        save list-path, '/{self.client.bucket-name}'
+
+      firm now-seconds, divide(current-time(), 1000)
+      firm sign-input
+        make sigv4-request-input
+          bind method, 'GET'
+          bind host, host
+          bind path, list-path
+          bind query-parameters, query-parameters
+          bind headers, empty-headers
+          bind payload, ''
+          bind amz-date, format-amz-date(now-seconds)
+      firm signed
+        sign-sigv4-request
+          bind configuration, self.client.credentials
+          bind request, sign-input
+          wait true
+      firm canonical-query, build-canonical-query-string(query-parameters)
+      firm target-url, '{scheme}://{host}{list-path}?{canonical-query}'
+      flex status-code, 0
+      flex body-text, ''
+      flex failed-note, ''
+
+      fork
+        mark unsafe
+        firm response
+          call request
+            bind method, 'GET'
+            bind url, target-url
+            bind body, ''
+            bind header, signed.headers
+            bind timeout, self.client.timeout-milliseconds
+            wait true
+        save status-code, response.status
+        save body-text, response.body
+
+      halt take
+        take problem
+        save failed-note, problem.note
+
+      case is-present(failed-note)
+        back
+          make error
+            bind value
+              make storage-error.backend-failure
+                bind message, failed-note
+
+      case or(is-below(status-code, 200), is-minimum(status-code, 300))
+        back
+          make error
+            bind value
+              make storage-error.backend-failure
+                bind message, 'S3 ListObjectsV2 failed with HTTP {status-code}'
+
+      firm key-names, extract-s3-list-keys(body-text)
+      flex items, like list, like object-metadata
+        make list
+
+      walk key-names
+        take key-name
+        firm no-content-type, like maybe, like text
+          make none
+        firm meta
+          make object-metadata
+            bind key, key-name
+            bind size, 0
+            bind etag, ''
+            bind content-type, no-content-type
+        items.push(meta)
+
+      firm no-cursor, like maybe, like text
+        make none
+      back
+        make okay
+          bind value
+            make object-list-page
+              bind items, items
+              bind cursor, no-cursor
+              bind truncated, false
+
+    task copy, mark async
+      take self
+      take source-key, like text
+      take destination-key, like text
+      like result
+        like object-metadata
+        like storage-error
+
+      firm loaded, self.get(source-key, wait true)
+
+      sift loaded
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take found
+          sift found
+            case none
+              back
+                make error
+                  bind value
+                    make storage-error.not-found
+                      bind key, source-key
+            case some
+              take entry
+              back
+                self.set
+                  bind key, destination-key
+                  bind body, entry.body
+                  bind options, default-object-put-options()
+                  wait true
+
+# Wrap an existing SigV4 `s3-client` as a unified async
+# `s3-object-store` wearing `mask object-store`.
+task wrap-s3-store
+  take client, like s3-client
+  like s3-object-store
+
+  back
+    make s3-object-store
+      bind client, client
+
+# Open a validated S3 / R2 / GCS SigV4 `s3-object-store` wearing
+# `mask object-store`.
+task open-s3-store
+  take endpoint-url, like text
+  take bucket-name, like text
+  take credentials, like sigv4-configuration
+  take path-style, like boolean
+    fall true
+  take timeout-milliseconds, like number
+    fall 30000
+  like result
+    like s3-object-store
+    like storage-error
+
+  fork
+    mark unsafe
+    firm client
+      make-s3-client
+        bind endpoint-url, endpoint-url
+        bind bucket-name, bucket-name
+        bind credentials, credentials
+        bind path-style, path-style
+        bind timeout-milliseconds, timeout-milliseconds
+    back
+      make okay
+        bind value, wrap-s3-store(client)
+
+  halt take
+    take problem
+    back
+      make error
+        bind value
+          make storage-error.backend-failure
+            bind message, problem.note

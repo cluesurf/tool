@@ -1,6 +1,4 @@
-// Cloudflare Workers HTTP transport runtime shim over Web Fetch, Request,
-// Response, Headers, URL, ReadableStream (`pull()` backpressure), and
-// ASSETS bindings.
+// minimal-shim-ok: Cloudflare Workers HTTP transport, ReadableStream backpressure, ASSETS boundary guard, and SSRF-validated upstream fetch.
 // Bound via `bind cloudflare-http, name 'global:cloudflare-http'`.
 
 type CloudflareHeaderPair = {
@@ -38,6 +36,207 @@ type CloudflareDrainGateHandle = {
   stopAccepting: () => void
   waitIdle: (deadlineMs: number) => Promise<boolean>
   forceClose: () => void
+}
+
+const cfIsBlockedIpv4Bytes = (a: number, b: number, c: number, d: number): boolean => {
+  void d
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true
+  if (a === 192 && b === 88 && c === 99) return true
+  if (a === 192 && b === 168) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a === 198 && b === 51 && c === 100) return true
+  if (a === 203 && b === 0 && c === 113) return true
+  return false
+}
+
+const cfParseStrictIpv4 = (text: string): [number, number, number, number] | null => {
+  const parts = text.split('.')
+  if (parts.length !== 4) return null
+  const out: number[] = []
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null
+    const value = Number(part)
+    if (!Number.isInteger(value) || value < 0 || value > 255) return null
+    out.push(value)
+  }
+  return [out[0]!, out[1]!, out[2]!, out[3]!]
+}
+
+const cfParseIpv6Side = (side: string, allowIpv4Tail: boolean): number[] | null => {
+  if (side.length === 0) return []
+  const groups = side.split(':')
+  const bytes: number[] = []
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index]!
+    if (group.length === 0) return null
+    if (group.includes('.')) {
+      if (!allowIpv4Tail || index !== groups.length - 1) return null
+      const ipv4 = cfParseStrictIpv4(group)
+      if (!ipv4) return null
+      bytes.push(ipv4[0], ipv4[1], ipv4[2], ipv4[3])
+    } else {
+      if (!/^[0-9a-f]{1,4}$/i.test(group)) return null
+      const hextet = Number.parseInt(group, 16)
+      bytes.push((hextet >> 8) & 0xff, hextet & 0xff)
+    }
+  }
+  return bytes
+}
+
+const cfParseIpv6Bytes = (rawAddress: string): number[] | null => {
+  const zoneIndex = rawAddress.indexOf('%')
+  const address = (zoneIndex >= 0 ? rawAddress.slice(0, zoneIndex) : rawAddress).toLowerCase()
+  if (address.length === 0) return null
+  const doubleColon = address.indexOf('::')
+  if (doubleColon < 0) {
+    const full = cfParseIpv6Side(address, true)
+    return full && full.length === 16 ? full : null
+  }
+  const leftText = address.slice(0, doubleColon)
+  const rightText = address.slice(doubleColon + 2)
+  if (rightText.includes('::')) return null
+  const leftBytes = cfParseIpv6Side(leftText, false)
+  const rightBytes = cfParseIpv6Side(rightText, true)
+  if (!leftBytes || !rightBytes) return null
+  if (leftText.length > 0 && leftBytes.length === 0) return null
+  if (rightText.length > 0 && rightBytes.length === 0) return null
+  const existing = leftBytes.length + rightBytes.length
+  if (existing > 14) return null
+  const out = [...leftBytes]
+  for (let pad = 0; pad < 16 - existing; pad += 1) {
+    out.push(0)
+  }
+  out.push(...rightBytes)
+  return out
+}
+
+const cfIsBlockedIpv6Bytes = (bytes: number[]): boolean => {
+  if (bytes.length !== 16) return true
+  const allZero = (start: number, end: number): boolean => {
+    for (let i = start; i < end; i += 1) {
+      if (bytes[i] !== 0) return false
+    }
+    return true
+  }
+  if (allZero(0, 12)) return true
+  if (allZero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+    return cfIsBlockedIpv4Bytes(bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!)
+  }
+  if (allZero(0, 8) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) {
+    return true
+  }
+  if (
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x64 &&
+    bytes[2] === 0xff &&
+    bytes[3] === 0x9b &&
+    (allZero(4, 12) || (bytes[4] === 0x00 && bytes[5] === 0x01))
+  ) {
+    return true
+  }
+  if (bytes[0] === 0x01 && allZero(1, 8)) return true
+  if (bytes[0] === 0xfc || bytes[0] === 0xfd || bytes[0] === 0xff) return true
+  if (bytes[0] === 0xfe && bytes[1]! >= 0x80) return true
+  if (
+    bytes[0] === 0x20 &&
+    bytes[1] === 0x01 &&
+    ((bytes[2] === 0x0d && bytes[3] === 0xb8) || (bytes[2] === 0x00 && bytes[3] === 0x00))
+  ) {
+    return true
+  }
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) {
+    return cfIsBlockedIpv4Bytes(bytes[2]!, bytes[3]!, bytes[4]!, bytes[5]!)
+  }
+  return false
+}
+
+const cfIsBlockedHost = (rawHost: string): boolean => {
+  let host = rawHost.trim().toLowerCase()
+  if (host.length === 0 || /[\u0000-\u001f\u007f\s]/.test(host)) return true
+  while (host.endsWith('.')) {
+    host = host.slice(0, -1)
+  }
+  if (host.length === 0) return true
+  const hasOpen = host.startsWith('[')
+  const hasClose = host.endsWith(']')
+  if (hasOpen !== hasClose) return true
+  if (hasOpen && hasClose) {
+    host = host.slice(1, -1)
+    if (host.length === 0) return true
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'localhost.localdomain' ||
+    host === 'ip6-localhost' ||
+    host === 'ip6-loopback' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'metadata' ||
+    host === 'instance-data' ||
+    host === '169.254.169.254' ||
+    host === '0.0.0.0'
+  ) {
+    return true
+  }
+  if (host.includes(':')) {
+    const ipv6 = cfParseIpv6Bytes(host)
+    return ipv6 === null ? true : cfIsBlockedIpv6Bytes(ipv6)
+  }
+  if (host.includes('..') || host.startsWith('.') || /[\[\]%@\/\\]/.test(host)) {
+    return true
+  }
+  const ipv4 = cfParseStrictIpv4(host)
+  if (ipv4 !== null) {
+    return cfIsBlockedIpv4Bytes(ipv4[0], ipv4[1], ipv4[2], ipv4[3])
+  }
+  const parts = host.split('.')
+  if (parts.length >= 1 && parts.length <= 4 && parts.every((p) => /^(?:0x[0-9a-f]+|\d+)$/i.test(p))) {
+    return true
+  }
+  return false
+}
+
+const cfValidateUpstreamUrl = (rawUrl: string, allowPrivate: boolean): URL | null => {
+  if (!rawUrl || /[\u0000-\u001f\u007f\s]/.test(rawUrl)) return null
+  const lower = rawUrl.toLowerCase()
+  let rest = ''
+  if (lower.startsWith('https://')) {
+    rest = rawUrl.slice(8)
+  } else if (lower.startsWith('http://')) {
+    rest = rawUrl.slice(7)
+  } else {
+    return null
+  }
+  const authorityEnd = rest.search(/[/?#\\]/)
+  const rawAuthority = authorityEnd >= 0 ? rest.slice(0, authorityEnd) : rest
+  if (!rawAuthority || rawAuthority.includes('@')) return null
+  let rawHost = rawAuthority
+  if (rawAuthority.startsWith('[')) {
+    const close = rawAuthority.indexOf(']')
+    if (close < 0) return null
+    rawHost = rawAuthority.slice(0, close + 1)
+  } else {
+    const colon = rawAuthority.indexOf(':')
+    if (colon >= 0) rawHost = rawAuthority.slice(0, colon)
+  }
+  if (!allowPrivate && cfIsBlockedHost(rawHost)) return null
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  if (parsed.username || parsed.password) return null
+  if (!allowPrivate && cfIsBlockedHost(parsed.hostname)) return null
+  return parsed
 }
 
 const cloudflareHttp = {
@@ -458,6 +657,7 @@ const cloudflareHttp = {
     isHead: boolean,
     given: Map<string, string>,
     extra: CloudflareHeaderPair[],
+    allowPrivate = false,
   ): Promise<Response> => {
     const controller = new AbortController()
     let timedOut = false
@@ -468,12 +668,70 @@ const cloudflareHttp = {
             controller.abort()
           }, timeoutMs)
         : null
+    const MAX_REDIRECT_HOPS = 5
     try {
-      const upstream = await fetch(targetUrl, {
-        method: isHead ? 'HEAD' : method || 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-      })
+      let currentUrl = targetUrl
+      let hopMethod = isHead ? 'HEAD' : method || 'GET'
+      let upstream: Response | null = null
+      for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+        const parsedUrl = cfValidateUpstreamUrl(currentUrl, allowPrivate)
+        if (!parsedUrl) {
+          return new Response('Forbidden upstream URL', {
+            status: 403,
+            headers: { 'content-type': 'text/plain; charset=utf-8' },
+          })
+        }
+        const candidate = await fetch(parsedUrl.toString(), {
+          method: hopMethod,
+          redirect: 'manual',
+          signal: controller.signal,
+        })
+        const status = candidate.status
+        const location = candidate.headers.get('location')
+        const isRedirect =
+          status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+        if (isRedirect && location !== null && location.length > 0) {
+          try {
+            await candidate.body?.cancel()
+          } catch {
+            // Ignore body cancel errors.
+          }
+          if (hop >= MAX_REDIRECT_HOPS || /[\u0000-\u001f\u007f]/.test(location)) {
+            return new Response('Forbidden upstream redirect', {
+              status: 403,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            })
+          }
+          let nextUrl: URL
+          try {
+            nextUrl = new URL(location, parsedUrl)
+          } catch {
+            return new Response('Forbidden upstream redirect', {
+              status: 403,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            })
+          }
+          if (!cfValidateUpstreamUrl(nextUrl.toString(), allowPrivate)) {
+            return new Response('Forbidden upstream redirect', {
+              status: 403,
+              headers: { 'content-type': 'text/plain; charset=utf-8' },
+            })
+          }
+          currentUrl = nextUrl.toString()
+          if (!isHead && (status === 303 || ((status === 301 || status === 302) && hopMethod === 'POST'))) {
+            hopMethod = 'GET'
+          }
+          continue
+        }
+        upstream = candidate
+        break
+      }
+      if (!upstream) {
+        return new Response('Forbidden upstream redirect', {
+          status: 403,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        })
+      }
       const out = new Headers()
       const safeHeaders = [
         'content-type',

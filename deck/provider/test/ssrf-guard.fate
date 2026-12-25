@@ -1,0 +1,314 @@
+# Paired positive and negative-control SSRF hardening and typed
+# `json-value` unit tests for `@tool/provider`.
+#
+# Verifies fail-closed rejection of non-HTTPS schemes, loopback,
+# RFC 1918 private IPs, link-local / cloud metadata IPs, CGNAT,
+# ULA, IPv4-mapped IPv6, non-canonical numeric IP encodings,
+# embedded credentials, control characters, and backslashes across
+# both `transport.fate` and `intelligence/client.fate`, plus strict
+# opt-in behavior for `allow-loopback`.
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @tool/provider/intelligence/base
+  find embedding-request
+  find error-kind
+  find simple-request
+  find stream-event
+
+load @tool/provider/intelligence/client
+  find complete
+  find embed
+  find stream
+
+load @tool/provider/intelligence/openai
+  find compatible-endpoint
+
+load @tool/provider/transport
+  find api-call-input
+  find api-credentials
+  find api-request
+  find execute-api-request
+  find send-service-call
+  find service-call
+  find validate-provider-url
+
+load @tool/provider/value
+  find is-json-null-value
+  find json-field
+  find json-object-field
+  find json-value
+  find json-value-as-boolean
+  find json-value-as-number
+  find json-value-as-text
+  find make-json-array
+  find make-json-boolean
+  find make-json-field
+  find make-json-null
+  find make-json-number
+  find make-json-object
+  find make-json-text
+
+task ignore-stream-event, mark private
+  take event, like stream-event
+  like boolean
+
+  read event
+  back true
+
+test 'validate-provider-url accepts canonical public HTTPS URLs and rejects SSRF and credential targets'
+  # Positive controls: canonical public HTTPS endpoints.
+  want, validate-provider-url('https://api.openai.com/v1').is-okay()
+  want, validate-provider-url('https://api.anthropic.com/v1/messages').is-okay()
+  want, validate-provider-url('https://api.stripe.com/v1/customers').is-okay()
+  want, validate-provider-url('https://openrouter.ai:443/api/v1').is-okay()
+
+  # Negative controls: non-HTTPS schemes.
+  want, validate-provider-url('http://api.openai.com/v1').is-error()
+  want, validate-provider-url('file:///etc/passwd').is-error()
+  want, validate-provider-url('ftp://api.example.com/data').is-error()
+  want, validate-provider-url('gopher://127.0.0.1:6379/_INFO').is-error()
+
+  # Negative controls: empty, control characters, whitespace, backslash, embedded credentials.
+  want, validate-provider-url('').is-error()
+  want, validate-provider-url('https://api.openai.com/v1\r\nX-Injected: 1').is-error()
+  want, validate-provider-url('https://api.openai.com /v1').is-error()
+  want, validate-provider-url('https://api.openai.com\\@169.254.169.254/v1').is-error()
+  want, validate-provider-url('https://user:secret@api.openai.com/v1').is-error()
+  want, validate-provider-url('https://api.openai.com@169.254.169.254/v1').is-error()
+
+  # Negative controls: cloud metadata and link-local targets.
+  want, validate-provider-url('http://169.254.169.254/latest/meta-data/').is-error()
+  want, validate-provider-url('https://169.254.169.254/latest/meta-data/').is-error()
+  want, validate-provider-url('https://metadata.google.internal/computeMetadata/v1/').is-error()
+  want, validate-provider-url('https://metadata.goog/computeMetadata/v1/').is-error()
+  want, validate-provider-url('https://[fe80::1]/v1').is-error()
+
+  # Negative controls: RFC 1918, CGNAT, ULA, unspecified, IPv4-mapped IPv6, and non-canonical IPs.
+  want, validate-provider-url('https://10.0.0.1/v1').is-error()
+  want, validate-provider-url('https://172.16.0.1/v1').is-error()
+  want, validate-provider-url('https://192.168.1.1/v1').is-error()
+  want, validate-provider-url('https://100.64.0.1/v1').is-error()
+  want, validate-provider-url('https://[fc00::1]/v1').is-error()
+  want, validate-provider-url('https://[fd12:3456::1]/v1').is-error()
+  want, validate-provider-url('https://0.0.0.0/v1').is-error()
+  want, validate-provider-url('https://[::]/v1').is-error()
+  want, validate-provider-url('https://[::ffff:169.254.169.254]/v1').is-error()
+  want, validate-provider-url('https://[::ffff:127.0.0.1]/v1').is-error()
+  want, validate-provider-url('https://0x7f000001/v1').is-error()
+  want, validate-provider-url('https://0177.0.0.1/v1').is-error()
+  want, validate-provider-url('https://2130706433/v1').is-error()
+  want, validate-provider-url('https://127.1/v1').is-error()
+
+  # Negative controls: loopback rejected fail-closed by default.
+  want, validate-provider-url('http://127.0.0.1:8080/v1').is-error()
+  want, validate-provider-url('https://127.0.0.1:8443/v1').is-error()
+  want, validate-provider-url('http://localhost:11434/v1').is-error()
+  want, validate-provider-url('http://[::1]:8080/v1').is-error()
+
+test 'validate-provider-url allow-loopback opt-in permits only canonical loopback hosts'
+  # Positive controls under explicit loopback opt-in.
+  want, validate-provider-url('http://127.0.0.1:8080/v1', true).is-okay()
+  want, validate-provider-url('https://127.0.0.1:8443/v1', true).is-okay()
+  want, validate-provider-url('http://localhost:11434/v1', true).is-okay()
+  want, validate-provider-url('http://[::1]:8080/v1', true).is-okay()
+  want, validate-provider-url('https://api.openai.com/v1', true).is-okay()
+
+  # Negative controls still blocked even when allow-loopback is true.
+  want, validate-provider-url('http://api.openai.com/v1', true).is-error()
+  want, validate-provider-url('http://169.254.169.254/latest/meta-data/', true).is-error()
+  want, validate-provider-url('https://169.254.169.254/latest/meta-data/', true).is-error()
+  want, validate-provider-url('https://metadata.google.internal/v1', true).is-error()
+  want, validate-provider-url('http://10.0.0.1:8080/v1', true).is-error()
+  want, validate-provider-url('https://10.0.0.1/v1', true).is-error()
+  want, validate-provider-url('https://172.16.0.1/v1', true).is-error()
+  want, validate-provider-url('https://192.168.1.1/v1', true).is-error()
+  want, validate-provider-url('https://100.64.0.1/v1', true).is-error()
+  want, validate-provider-url('https://[fd00::1]/v1', true).is-error()
+  want, validate-provider-url('https://[fe80::1]/v1', true).is-error()
+  want, validate-provider-url('http://0.0.0.0:8080/v1', true).is-error()
+  want, validate-provider-url('http://[::ffff:127.0.0.1]:8080/v1', true).is-error()
+  want, validate-provider-url('http://0x7f000001:8080/v1', true).is-error()
+  want, validate-provider-url('http://2130706433:8080/v1', true).is-error()
+  want, validate-provider-url('http://user:pass@127.0.0.1:8080/v1', true).is-error()
+  want, validate-provider-url('http://::1/v1', true).is-error()
+
+test 'send-service-call and execute-api-request reject private and metadata URLs fail-closed'
+  mark async
+
+  flex empty-headers
+    like hash
+      like text
+      like text
+    make hash
+
+  firm metadata-call-result
+    send-service-call
+      make service-call
+        bind method, 'GET'
+        bind url, 'http://169.254.169.254/latest/meta-data/iam/security-credentials/'
+        bind body, ''
+        bind headers, empty-headers
+        bind maximum-retries, 0
+      wait true
+
+  want, metadata-call-result.is-error()
+
+  sift metadata-call-result
+    case error
+      take value, name failure
+      want, is-equal(failure.status-code, 0)
+      want, not(failure.retryable)
+    case okay
+      want, false
+
+  firm private-credentials
+    make api-credentials
+      bind api-key, 'test-key'
+      bind base-url, 'https://10.0.0.42/v1'
+      bind maximum-retries, 0
+
+  firm ping-request
+    make api-request
+      bind method, 'GET'
+      bind path, '/ping'
+      bind action, 'ping'
+
+  firm private-api-result
+    execute-api-request
+      bind request, ping-request
+      bind credentials, private-credentials
+      bind input, make api-call-input
+      wait true
+
+  want, private-api-result.is-error()
+
+  sift private-api-result
+    case error
+      take value, name failure
+      want, is-equal(failure.status-code, 0)
+      want, not(failure.retryable)
+    case okay
+      want, false
+
+  firm loopback-credentials
+    make api-credentials
+      bind api-key, 'test-key'
+      bind base-url, 'http://127.0.0.1:1/v1'
+      bind maximum-retries, 0
+
+  firm loopback-api-result
+    execute-api-request
+      bind request, ping-request
+      bind credentials, loopback-credentials
+      bind input, make api-call-input
+      wait true
+
+  want, loopback-api-result.is-error()
+
+test 'intelligence client complete, stream, and embed reject private and metadata base-url fail-closed'
+  mark async
+
+  firm metadata-endpoint
+    compatible-endpoint
+      bind base-url, 'http://169.254.169.254/latest/meta-data'
+      bind api-key, 'sk-test'
+      bind model, 'gpt-4o-mini'
+  firm private-endpoint
+    compatible-endpoint
+      bind base-url, 'https://192.168.1.50/v1'
+      bind api-key, 'sk-test'
+      bind model, 'gpt-4o-mini'
+  firm credential-endpoint
+    compatible-endpoint
+      bind base-url, 'https://attacker:secret@api.openai.com/v1'
+      bind api-key, 'sk-test'
+      bind model, 'gpt-4o-mini'
+
+  firm prompt, simple-request('Ping')
+  firm complete-metadata
+    complete
+      bind endpoint, metadata-endpoint
+      bind request, prompt
+      wait true
+  firm complete-private
+    complete
+      bind endpoint, private-endpoint
+      bind request, prompt
+      wait true
+  firm complete-credentials
+    complete
+      bind endpoint, credential-endpoint
+      bind request, prompt
+      wait true
+
+  want, complete-metadata.is-error()
+  want, complete-private.is-error()
+  want, complete-credentials.is-error()
+
+  firm stream-metadata
+    stream
+      bind endpoint, metadata-endpoint
+      bind request, prompt
+      bind on-event, ignore-stream-event
+      wait true
+
+  want, stream-metadata.is-error()
+
+  flex inputs, like list, like text
+    make list
+
+  inputs.push('probe')
+
+  firm embed-input
+    make embedding-request
+      bind inputs, inputs
+      bind dimensions, 0
+  firm embed-private
+    embed
+      bind endpoint, private-endpoint
+      bind request, embed-input
+      wait true
+
+  want, embed-private.is-error()
+
+test 'canonical json-value constructs and accesses typed JSON payloads'
+  flex fields, like list, like json-field
+    make list
+
+  fields.push(make-json-field('name', make-json-text('cluesurf')))
+  fields.push(make-json-field('score', make-json-number(42.5)))
+  fields.push(make-json-field('active', make-json-boolean(true)))
+  fields.push(make-json-field('empty', make-json-null()))
+
+  flex array-items, like list, like json-value
+    make list
+
+  array-items.push(make-json-text('a'))
+  fields.push(make-json-field('tags', make-json-array(array-items)))
+
+  firm document, make-json-object(fields)
+  firm name-field, json-object-field(document, 'name')
+
+  want, name-field.is-some()
+  want, is-equal(json-value-as-text(name-field.unwrap(), ''), 'cluesurf')
+
+  firm score-field, json-object-field(document, 'score')
+
+  want, score-field.is-some()
+  want, is-equal(json-value-as-number(score-field.unwrap(), 0.0), 42.5)
+
+  firm active-field, json-object-field(document, 'active')
+
+  want, active-field.is-some()
+  want, json-value-as-boolean(active-field.unwrap(), false)
+
+  firm empty-field, json-object-field(document, 'empty')
+
+  want, empty-field.is-some()
+  want, is-json-null-value(empty-field.unwrap())
+  want, json-object-field(document, 'missing').is-none()

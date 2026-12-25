@@ -21,6 +21,7 @@ load @fate/base/json
   find is-null
   find is-object
   find is-text
+  find json-kind
   find make-object
   find parse, name json-parse
   find set-field
@@ -103,22 +104,6 @@ task parse-failure, mark private
       bind message, message
       bind retryable, false
 
-# Safely read a JSON text field with an empty-text fallback.
-task read-text, mark private
-  take object, like dynamic
-  take field-name, like text
-  like text
-
-  case not(is-object(object))
-    back ''
-
-  firm raw, get-field(object, field-name)
-
-  case is-text(raw)
-    back as-text(raw)
-
-  back ''
-
 # Parse a non-negative ASCII integer from text, returning 0 on
 # non-digit input.
 task parse-digits, mark private
@@ -146,31 +131,6 @@ task parse-digits, mark private
     save index, add(index, 1)
 
   back acc
-
-# Read a Sentry issue `count` field that may be encoded as
-# either a JSON string (`"42"`) or a JSON number (`42`).
-task read-count, mark private
-  take object, like dynamic
-  take field-name, like text
-  like number
-
-  case not(is-object(object))
-    back 0
-
-  firm raw, get-field(object, field-name)
-
-  case is-text(raw)
-    back parse-digits(as-text(raw))
-  case
-    or
-      is-null(raw)
-      is-boolean(raw)
-      is-array(raw)
-      is-object(raw)
-
-    back 0
-
-  back to-number(as-number(raw))
 
 # Parse a Sentry DSN of the form
 # `https://{public-key}@{host}/{project-identifier}` (or
@@ -304,10 +264,17 @@ task capture-event, mark async
           make error
             bind value, parse-failure('sentry capture response is not a JSON object')
 
+      flex event-identifier, ''
+      firm id-raw, get-field(parsed, 'id')
+
+      case is-text(id-raw)
+        save event-identifier, as-text(id-raw)
+
       back
         make okay
           bind value
-            make sentry-capture-reply, bind event-identifier, read-text(parsed, 'id')
+            make sentry-capture-reply
+              bind event-identifier, event-identifier
 
 # Build default production Sentry REST API v0 credentials.
 task telemetry-endpoint
@@ -377,14 +344,49 @@ task list-project-issues, mark async
 
       walk case, is-below(index, count)
         firm entry, array-item(parsed, index)
+        flex issue-identifier, ''
+        flex short-identifier, ''
+        flex issue-title, ''
+        flex issue-status, ''
+        flex issue-count, 0
+
+        case is-object(entry)
+          firm id-raw, get-field(entry, 'id')
+
+          case is-text(id-raw)
+            save issue-identifier, as-text(id-raw)
+
+          firm short-raw, get-field(entry, 'shortId')
+
+          case is-text(short-raw)
+            save short-identifier, as-text(short-raw)
+
+          firm title-raw, get-field(entry, 'title')
+
+          case is-text(title-raw)
+            save issue-title, as-text(title-raw)
+
+          firm status-raw, get-field(entry, 'status')
+
+          case is-text(status-raw)
+            save issue-status, as-text(status-raw)
+
+          firm count-raw, get-field(entry, 'count')
+
+          fork
+            case is-text(count-raw)
+              save issue-count, parse-digits(as-text(count-raw))
+            miss
+              case is-equal(json-kind(count-raw), 'number')
+                save issue-count, to-number(as-number(count-raw))
 
         issues.push
           make sentry-issue-summary
-            bind identifier, read-text(entry, 'id')
-            bind short-identifier, read-text(entry, 'shortId')
-            bind title, read-text(entry, 'title')
-            bind status, read-text(entry, 'status')
-            bind count, read-count(entry, 'count')
+            bind identifier, issue-identifier
+            bind short-identifier, short-identifier
+            bind title, issue-title
+            bind status, issue-status
+            bind count, issue-count
 
         save index, add(index, 1)
 

@@ -1,18 +1,16 @@
-# Allowlist-only rich HTML & URL sanitizer (DOMPurify-style
-# defensive tokenizer) and cross-OS secret vault / keychain
-# interface.
+# Allowlist-only rich HTML & URL sanitizer delegating all untrusted
+# HTML sanitization, URL safety checks, and HTML escaping to
+# `@tool/security`, plus the cross-OS secret vault interface.
 #
-# HTML sanitizer guarantees:
-# - Strips dangerous raw-text elements (`script`, `style`,
-#   `iframe`, `object`, `embed`, `noscript`) INCLUDING their
-#   inner contents.
-# - Strips HTML comments, processing instructions, all `on*`
-#   event handler attributes, and any tag or attribute not
-#   present in the explicit allowlist.
-# - Decodes numeric decimal/hex HTML entities inside `href`/`src`
-#   URLs before validating the URL scheme so obfuscated payloads
-#   like `j&#x61;vascript:alert(1)` or `&#106;avascript:` are
-#   unconditionally rejected.
+# Guarantees (enforced canonically by `@tool/security/crypto` and
+# `@tool/security/escape` with zero duplicate regex or tokenizer code):
+# - Strips dangerous raw-text and foreign-namespace containers
+#   (`script`, `style`, `iframe`, `object`, `embed`, `noscript`,
+#   `svg`, `math`, `template`) INCLUDING their inner contents.
+# - Strips HTML comments, CDATA, processing instructions, all `on*`
+#   event handler attributes, and unclosed EOF tags.
+# - Blocks obfuscated `javascript:`, `vbscript:`, `data:`,
+#   protocol-relative `//`, backslash `/\` or `\`, and CR/LF/NUL URLs.
 mark unstable
 
 load @fate/base/maybe
@@ -26,7 +24,6 @@ load @fate/base/list
 
 load @fate/base/hash
   find hash
-  find keys
 
 load @fate/base/bytes
   find from-text, name bytes-from-text
@@ -35,20 +32,22 @@ load @fate/base/bytes
   find byte-at-or
   find slice, name bytes-slice
 
-load @fate/base/rune
-  find rune-to-text
-
 load @fate/base/text
   find trim
   find to-lower-case
   find starts-with
+  find ends-with
   find index-of
   find substring
   find rune-count
   find replace-all
 
-load @fate/base/text/number
-  find parse-integer
+load @tool/security/crypto
+  find sanitize-untrusted-html
+
+load @tool/security/escape
+  find escape-html-strict
+  find is-safe-href-url
 
 # Allowlist policy governing `sanitize-html`.
 form html-sanitize-options
@@ -86,16 +85,16 @@ task default-rich-text-policy
   tags.push('a')
   tags.push('span')
 
-  flex attrs
+  flex attributes
     like hash
       like text
       like list, like text
     make hash
-  flex anchor-attrs, like list, like text
+  flex anchor-attributes, like list, like text
     make list
-  anchor-attrs.push('href')
-  anchor-attrs.push('title')
-  attrs.set('a', anchor-attrs)
+  anchor-attributes.push('href')
+  anchor-attributes.push('title')
+  attributes.set('a', anchor-attributes)
 
   flex schemes, like list, like text
     make list
@@ -106,927 +105,106 @@ task default-rich-text-policy
   back
     make html-sanitize-options
       bind allowed-tags, tags
-      bind allowed-attributes, attrs
+      bind allowed-attributes, attributes
       bind allowed-url-schemes, schemes
 
-# Escape HTML special characters for safe text or attribute
-# output.
-task escape-html-value, mark private
-  take raw, like text
-  like text
-
-  flex out, replace-all(raw, '&', '&amp;')
-  save out, replace-all(out, '<', '&lt;')
-  save out, replace-all(out, '>', '&gt;')
-  save out, replace-all(out, '"', '&quot;')
-  save out, replace-all(out, '\'', '&#39;')
-  back out
-
-task find-byte-from, mark private
-  take source, like bytes
-  take target, like number
-  take start, like number
-  take limit, like number
-  like number
-
-  flex index, start
-
-  walk case, is-below(index, limit)
-    case is-equal(byte-at-or(source, index, -1), target)
-      back index
-
-    save index, add(index, 1)
-
-  back -1
-
-task find-comment-end-from, mark private
-  take source, like bytes
-  take start, like number
-  take limit, like number
-  like number
-
-  flex index, start
-
-  walk case, is-below(add(index, 2), limit)
-    case
-      and
-        is-equal(byte-at-or(source, index, -1), 45)
-        is-equal(byte-at-or(source, add(index, 1), -1), 45)
-        is-equal(byte-at-or(source, add(index, 2), -1), 62)
-
-      back index
-
-    save index, add(index, 1)
-
-  back -1
-
-task find-cdata-end-from, mark private
-  take source, like bytes
-  take start, like number
-  take limit, like number
-  like number
-
-  flex index, start
-
-  walk case, is-below(add(index, 2), limit)
-    case
-      and
-        is-equal(byte-at-or(source, index, -1), 93)
-        is-equal(byte-at-or(source, add(index, 1), -1), 93)
-        is-equal(byte-at-or(source, add(index, 2), -1), 62)
-
-      back index
-
-    save index, add(index, 1)
-
-  back -1
-
-task is-safe-unicode-scalar, mark private
-  take code-point, like number
+# Check whether `allowed-schemes` permits `scheme` case-insensitively.
+task scheme-is-permitted, mark private
+  take scheme, like text
+  take allowed-schemes, like list, like text
   like boolean
 
-  case or(is-maximum(code-point, 0), is-above(code-point, 1114111))
-    back false
-  case and(is-minimum(code-point, 55296), is-maximum(code-point, 57343))
-    back false
+  walk allowed-schemes
+    take candidate
 
-  back true
-
-task is-hex-digit-byte, mark private
-  take code, like number
-  like boolean
-
-  back
-    or
-      and(is-minimum(code, 48), is-maximum(code, 57))
-      and(is-minimum(code, 65), is-maximum(code, 70))
-      and(is-minimum(code, 97), is-maximum(code, 102))
-
-task is-dec-digit-byte, mark private
-  take code, like number
-  like boolean
-
-  back and(is-minimum(code, 48), is-maximum(code, 57))
-
-# Single-pass HTML numeric/named entity decoder supporting
-# semicolon-less numeric entities and rejecting invalid /
-# surrogate code points.
-task decode-url-entities-once, mark private
-  take raw, like text
-  like text
-
-  firm raw-bytes, bytes-from-text(raw)
-  firm len, bytes-length(raw-bytes)
-  flex parts, like list, like text
-    make list
-
-  flex span-start, 0
-  flex pos, 0
-
-  walk case, is-below(pos, len)
-    firm code, byte-at-or(raw-bytes, pos, 0)
-
-    fork
-      case is-equal(code, 38)
-        flex decoded, false
-
-        case and(is-below(add(pos, 2), len), is-equal(byte-at-or(raw-bytes, add(pos, 1), 0), 35))
-          firm marker, byte-at-or(raw-bytes, add(pos, 2), 0)
-
-          fork
-            case or(is-equal(marker, 120), is-equal(marker, 88))
-              flex scan, add(pos, 3)
-              firm max-scan, add(pos, 11)
-
-              walk case
-                and
-                  is-below(scan, len)
-                  is-below(scan, max-scan)
-                  is-hex-digit-byte(byte-at-or(raw-bytes, scan, 0))
-
-                save scan, add(scan, 1)
-
-              case is-above(scan, add(pos, 3))
-                firm hex-str, bytes-to-text(bytes-slice(raw-bytes, add(pos, 3), scan))
-                flex cp, 0
-                flex ok, false
-
-                fork
-                  mark unsafe
-                  save cp, parse-integer(hex-str, 16)
-                  save ok, true
-                halt take
-                  take problem
-                  read problem
-
-                firm next-pos
-                  fork
-                    case and(is-below(scan, len), is-equal(byte-at-or(raw-bytes, scan, 0), 59))
-                      add(scan, 1)
-                    miss
-                      scan
-
-                case is-below(span-start, pos)
-                  parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
-
-                case and(ok, is-safe-unicode-scalar(cp))
-                  parts.push(rune-to-text(cp))
-
-                save pos, next-pos
-                save span-start, pos
-                save decoded, true
-
-            case is-dec-digit-byte(marker)
-              flex scan, add(pos, 2)
-              firm max-scan, add(pos, 10)
-
-              walk case
-                and
-                  is-below(scan, len)
-                  is-below(scan, max-scan)
-                  is-dec-digit-byte(byte-at-or(raw-bytes, scan, 0))
-
-                save scan, add(scan, 1)
-
-              case is-above(scan, add(pos, 2))
-                firm dec-str, bytes-to-text(bytes-slice(raw-bytes, add(pos, 2), scan))
-                flex cp, 0
-                flex ok, false
-
-                fork
-                  mark unsafe
-                  save cp, parse-integer(dec-str, 10)
-                  save ok, true
-                halt take
-                  take problem
-                  read problem
-
-                firm next-pos
-                  fork
-                    case and(is-below(scan, len), is-equal(byte-at-or(raw-bytes, scan, 0), 59))
-                      add(scan, 1)
-                    miss
-                      scan
-
-                case is-below(span-start, pos)
-                  parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
-
-                case and(ok, is-safe-unicode-scalar(cp))
-                  parts.push(rune-to-text(cp))
-
-                save pos, next-pos
-                save span-start, pos
-                save decoded, true
-
-        case not(decoded)
-          firm search-limit
-            fork
-              case is-below(add(pos, 12), len)
-                add(pos, 12)
-              miss
-                len
-          firm semi-abs, find-byte-from(raw-bytes, 59, add(pos, 1), search-limit)
-
-          case is-minimum(semi-abs, 0)
-            firm semi, subtract(semi-abs, pos)
-
-            case and(is-above(semi, 1), is-maximum(semi, 11))
-              firm entity, to-lower-case(bytes-to-text(bytes-slice(raw-bytes, add(pos, 1), semi-abs)))
-              flex replacement, ''
-              flex matched-named, false
-
-              sift entity
-                case 'colon'
-                  save replacement, ':'
-                  save matched-named, true
-                case 'tab'
-                  save replacement, '\t'
-                  save matched-named, true
-                case 'newline'
-                  save replacement, '\n'
-                  save matched-named, true
-                case 'sol'
-                  save replacement, '/'
-                  save matched-named, true
-                case 'bsol'
-                  save replacement, '\\'
-                  save matched-named, true
-                case 'amp'
-                  save replacement, '&'
-                  save matched-named, true
-                case 'lt'
-                  save replacement, '<'
-                  save matched-named, true
-                case 'gt'
-                  save replacement, '>'
-                  save matched-named, true
-                case 'quot'
-                  save replacement, '"'
-                  save matched-named, true
-                case 'apos'
-                  save replacement, '\''
-                  save matched-named, true
-                miss
-                  code 0
-
-              case matched-named
-                case is-below(span-start, pos)
-                  parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
-                parts.push(replacement)
-                save pos, add(semi-abs, 1)
-                save span-start, pos
-                save decoded, true
-
-        case not(decoded)
-          save pos, add(pos, 1)
-      miss
-        save pos, add(pos, 1)
-
-  case is-equal(span-start, 0)
-    back raw
-
-  case is-below(span-start, len)
-    parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, len)))
-
-  back parts.join('')
-
-# Decode nested HTML numeric/named entities in a URL string up to
-# 4 passes before scheme inspection so entity-obfuscated payloads
-# (`j&#x61;vascript:`, `&amp;#x6a;avascript:`, `&sol;&bsol;evil`)
-# can never slip through.
-task decode-url-entities, mark private
-  take raw, like text
-  like text
-
-  flex current, raw
-  flex pass, 0
-
-  walk case, is-below(pass, 4)
-    firm next-val, decode-url-entities-once(current)
-
-    fork
-      case is-equal(next-val, current)
-        save pass, 4
-      miss
-        save current, next-val
-        save pass, add(pass, 1)
-
-  back current
-
-# Strip ASCII control characters and whitespace from a decoded
-# URL before checking scheme prefix (browsers ignore embedded
-# tabs/newlines inside `java\tscript:`).
-task strip-url-control-chars, mark private
-  take raw, like text
-  like text
-
-  firm raw-bytes, bytes-from-text(raw)
-  firm len, bytes-length(raw-bytes)
-  flex parts, like list, like text
-    make list
-
-  flex span-start, 0
-  flex pos, 0
-
-  walk case, is-below(pos, len)
-    firm code, byte-at-or(raw-bytes, pos, 0)
-
-    case or(is-maximum(code, 32), is-equal(code, 127))
-      case is-below(span-start, pos)
-        parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, pos)))
-
-      save span-start, add(pos, 1)
-
-    save pos, add(pos, 1)
-
-  case is-equal(span-start, 0)
-    back raw
-
-  case is-below(span-start, len)
-    parts.push(bytes-to-text(bytes-slice(raw-bytes, span-start, len)))
-
-  back parts.join('')
-
-task has-raw-url-crlf-or-null, mark private
-  take raw, like text
-  like boolean
-
-  firm raw-bytes, bytes-from-text(raw)
-  firm len, bytes-length(raw-bytes)
-  flex pos, 0
-
-  walk case, is-below(pos, len)
-    firm code, byte-at-or(raw-bytes, pos, 0)
-
-    case or(is-equal(code, 0), is-equal(code, 10), is-equal(code, 13))
+    case is-equal(to-lower-case(trim(candidate)), scheme)
       back true
-
-    save pos, add(pos, 1)
 
   back false
 
-# Validate a URL against `allowed-schemes`, permitting relative
-# URLs (`/path`, `#anchor`, `./page`) while blocking protocol-
-# relative `//evil.com`, backslash `/\evil.com` or `\evil.com`,
-# CR/LF/NUL control characters, and dangerous schemes
-# (`javascript:`, `vbscript:`, `data:`).
+# Validate a URL via `@tool/security/escape` (`is-safe-href-url`) and
+# enforce caller `allowed-schemes`, permitting relative `/...` and
+# `#fragment` URLs while blocking `javascript:`, `vbscript:`, `data:`,
+# entity-obfuscated schemes, protocol-relative `//`, backslash `/\`,
+# and CR/LF/NUL control characters.
 task sanitize-url
   take unsafe-url, like text
   take allowed-schemes, like list, like text
     fall default-rich-text-policy().allowed-url-schemes
   like maybe, like text
 
+  case not(is-safe-href-url(unsafe-url))
+    back
+      make none
+
   firm trimmed, trim(unsafe-url)
+  firm lowered, to-lower-case(trimmed)
 
-  case or(is-absent(trimmed), has-raw-url-crlf-or-null(trimmed))
-    back make none
+  case starts-with(lowered, 'https://')
+    case not(scheme-is-permitted('https', allowed-schemes))
+      back
+        make none
 
-  firm decoded, decode-url-entities(trimmed)
-  firm compact-lower, to-lower-case(strip-url-control-chars(decoded))
+  case starts-with(lowered, 'http://')
+    case not(scheme-is-permitted('http', allowed-schemes))
+      back
+        make none
 
-  case is-absent(compact-lower)
-    back make none
-
-  # Block protocol-relative URLs (`//evil.com`) and backslash
-  # scheme-relative variants (`/\evil.com`, `\/evil.com`, `\\evil`).
-  case
-    or
-      starts-with(compact-lower, '//')
-      starts-with(compact-lower, '/\\')
-      starts-with(compact-lower, '\\')
-
-    back make none
-
-  firm colon-pos, index-of(compact-lower, ':')
-  firm slash-pos, index-of(compact-lower, '/')
-  firm query-pos, index-of(compact-lower, '?')
-  firm hash-pos, index-of(compact-lower, '#')
-
-  # Relative path/query/fragment without a scheme before `/`, `?`, `#`.
-  flex has-scheme, is-minimum(colon-pos, 0)
-
-  case and(has-scheme, is-minimum(slash-pos, 0), is-below(slash-pos, colon-pos))
-    save has-scheme, false
-  case and(has-scheme, is-minimum(query-pos, 0), is-below(query-pos, colon-pos))
-    save has-scheme, false
-  case and(has-scheme, is-minimum(hash-pos, 0), is-below(hash-pos, colon-pos))
-    save has-scheme, false
-
-  case not(has-scheme)
-    back make some, bind value, decoded
-
-  firm scheme, substring(compact-lower, 0, colon-pos)
-
-  walk allowed-schemes
-    take allowed
-    case is-equal(to-lower-case(trim(allowed)), scheme)
-      back make some, bind value, decoded
-
-  back make none
-
-# Whether a tag name is a raw-text / executable / foreign-namespace
-# container whose entire inner body must be dropped when not
-# allowlisted.
-task is-drop-content-tag, mark private
-  take tag-name, like text
-  like boolean
+  case starts-with(lowered, 'mailto:')
+    case not(scheme-is-permitted('mailto', allowed-schemes))
+      back
+        make none
 
   back
-    or
-      is-equal(tag-name, 'script')
-      is-equal(tag-name, 'style')
-      is-equal(tag-name, 'iframe')
-      is-equal(tag-name, 'object')
-      is-equal(tag-name, 'embed')
-      is-equal(tag-name, 'noscript')
-      is-equal(tag-name, 'svg')
-      is-equal(tag-name, 'math')
-      is-equal(tag-name, 'template')
-      is-equal(tag-name, 'textarea')
-      is-equal(tag-name, 'title')
-      is-equal(tag-name, 'xmp')
-      is-equal(tag-name, 'applet')
-      is-equal(tag-name, 'form')
-      is-equal(tag-name, 'select')
-      is-equal(tag-name, 'meta')
-      is-equal(tag-name, 'link')
-      is-equal(tag-name, 'base')
-      is-equal(tag-name, 'noembed')
-      is-equal(tag-name, 'noframes')
-      is-equal(tag-name, 'plaintext')
-      is-equal(tag-name, 'frameset')
-      is-equal(tag-name, 'portal')
-      is-equal(tag-name, 'audio')
-      is-equal(tag-name, 'video')
-      is-equal(tag-name, 'canvas')
+    make some
+      bind value, trimmed
 
-task is-nestable-drop-tag, mark private
-  take tag-name, like text
-  like boolean
+# Read byte at `index` from `raw-bytes` defaulting to `0`.
+task read-byte-zero, mark private
+  take raw-bytes, like bytes
+  take index, like number
+  like number
 
   back
-    or
-      is-equal(tag-name, 'svg')
-      is-equal(tag-name, 'math')
-      is-equal(tag-name, 'template')
-      is-equal(tag-name, 'object')
-      is-equal(tag-name, 'iframe')
-      is-equal(tag-name, 'form')
-      is-equal(tag-name, 'select')
-      is-equal(tag-name, 'frameset')
+    call byte-at-or
+      bind value, raw-bytes
+      bind index, index
+      bind fallback, 0
 
-task is-ascii-letter-byte, mark private
-  take code, like number
-  like boolean
-
-  back
-    or
-      and(is-minimum(code, 65), is-maximum(code, 90))
-      and(is-minimum(code, 97), is-maximum(code, 122))
-
-task is-tag-name-byte, mark private
-  take code, like number
-  like boolean
-
-  back
-    or
-      is-ascii-letter-byte(code)
-      and(is-minimum(code, 48), is-maximum(code, 57))
-      is-equal(code, 45)
-      is-equal(code, 58)
-
-task is-tag-start-byte, mark private
-  take code, like number
-  like boolean
-
-  back
-    or
-      is-ascii-letter-byte(code)
-      is-equal(code, 47)
-      is-equal(code, 33)
-      is-equal(code, 63)
-
-# Whether an HTML tag is a void element that carries no closing tag.
-task is-void-html-tag, mark private
-  take tag-name, like text
-  like boolean
-
-  back
-    or
-      is-equal(tag-name, 'br')
-      is-equal(tag-name, 'hr')
-      is-equal(tag-name, 'img')
-
-# Whether a rune code is ASCII whitespace.
-task is-html-space, mark private
-  take code, like number
-  like boolean
-
-  back
-    or
-      is-equal(code, 32)
-      is-equal(code, 9)
-      is-equal(code, 10)
-      is-equal(code, 13)
-      is-equal(code, 12)
-
-# Parse and sanitize attributes inside an opening tag body
-# (after the tag name), emitting only allowlisted attributes with
-# sanitized URLs on `href`/`src` and properly escaped values.
-task sanitize-tag-attributes, mark private
-  take tag-name, like text
-  take raw-attrs, like text
-  take options, like html-sanitize-options
+# Slice a UTF-8 substring from `raw-bytes` over `[start, end)`.
+task slice-utf8, mark private
+  take raw-bytes, like bytes
+  take start, like number
+  take end, like number
   like text
 
-  case not(options.allowed-attributes.has(tag-name))
-    back ''
+  firm segment
+    call bytes-slice
+      bind value, raw-bytes
+      bind start, start
+      bind end, end
 
-  firm permitted, options.allowed-attributes.get(tag-name)
-  flex permitted-set
-    like hash
-      like text
-      like boolean
-    make hash
+  back bytes-to-text(segment)
 
-  walk permitted
-    take permitted-name
-    permitted-set.set(permitted-name, true)
-
-  firm raw-bytes, bytes-from-text(raw-attrs)
-  firm len, bytes-length(raw-bytes)
-  flex out, like list, like text
-    make list
-
-  flex pos, 0
-
-  walk case, is-below(pos, len)
-    walk case, and(is-below(pos, len), is-html-space(byte-at-or(raw-bytes, pos, 0)))
-      save pos, add(pos, 1)
-
-    fork
-      case is-minimum(pos, len)
-        save pos, len
-      miss
-        firm name-start, pos
-
-        walk case
-          and
-            is-below(pos, len)
-            not(is-html-space(byte-at-or(raw-bytes, pos, 0)))
-            is-unequal(byte-at-or(raw-bytes, pos, 0), 61)
-            is-unequal(byte-at-or(raw-bytes, pos, 0), 47)
-
-          save pos, add(pos, 1)
-
-        firm attr-name, to-lower-case(bytes-to-text(bytes-slice(raw-bytes, name-start, pos)))
-
-        walk case, and(is-below(pos, len), is-html-space(byte-at-or(raw-bytes, pos, 0)))
-          save pos, add(pos, 1)
-
-        flex attr-value, ''
-
-        case and(is-below(pos, len), is-equal(byte-at-or(raw-bytes, pos, 0), 61))
-          save pos, add(pos, 1)
-
-          walk case, and(is-below(pos, len), is-html-space(byte-at-or(raw-bytes, pos, 0)))
-            save pos, add(pos, 1)
-
-          case is-below(pos, len)
-            firm quote-code, byte-at-or(raw-bytes, pos, 0)
-
-            fork
-              case or(is-equal(quote-code, 34), is-equal(quote-code, 39))
-                save pos, add(pos, 1)
-                firm val-start, pos
-
-                walk case
-                  and
-                    is-below(pos, len)
-                    is-unequal(byte-at-or(raw-bytes, pos, 0), quote-code)
-
-                  save pos, add(pos, 1)
-
-                save attr-value, bytes-to-text(bytes-slice(raw-bytes, val-start, pos))
-
-                case is-below(pos, len)
-                  save pos, add(pos, 1)
-              miss
-                firm val-start, pos
-
-                walk case
-                  and
-                    is-below(pos, len)
-                    not(is-html-space(byte-at-or(raw-bytes, pos, 0)))
-
-                  save pos, add(pos, 1)
-
-                save attr-value, bytes-to-text(bytes-slice(raw-bytes, val-start, pos))
-
-        case and(is-present(attr-name), not(starts-with(attr-name, 'on')), permitted-set.has(attr-name))
-          fork
-            case or(is-equal(attr-name, 'href'), is-equal(attr-name, 'src'))
-              sift sanitize-url(attr-value, options.allowed-url-schemes)
-                case some
-                  take safe-url
-                  out.push(' {attr-name}="{escape-html-value(safe-url)}"')
-                case none
-                  code 0
-            miss
-              out.push(' {attr-name}="{escape-html-value(attr-value)}"')
-
-        case is-equal(pos, name-start)
-          save pos, add(pos, 1)
-
-  back out.join('')
-
-# Single state-machine HTML sanitization pass with quote-aware tag
-# boundaries, nested drop-container depth tracking, CDATA/comment
-# stripping, EOF unclosed-tag dropping, and nested `<tag` unwinding.
-task sanitize-html-pass, mark private
-  take unsafe-html, like text
-  take options, like html-sanitize-options
-  take allowed-tag-set
-    like hash
-      like text
-      like boolean
-  take final-pass, like boolean
+# Replace all occurrences of `search` with `replacement` in `source`.
+task replace-text-all, mark private
+  take source, like text
+  take search, like text
+  take replacement, like text
   like text
 
-  firm html-bytes, bytes-from-text(unsafe-html)
-  firm len, bytes-length(html-bytes)
-  flex output, like list, like text
-    make list
+  back
+    call replace-all
+      bind value, source
+      bind search, search
+      bind replacement, replacement
 
-  flex pos, 0
-  flex drop-tag, ''
-  flex drop-depth, 0
-
-  walk case, is-below(pos, len)
-    firm tag-start, find-byte-from(html-bytes, 60, pos, len)
-
-    fork
-      case is-below(tag-start, 0)
-        case is-absent(drop-tag)
-          output.push(bytes-to-text(bytes-slice(html-bytes, pos, len)))
-
-        save pos, len
-      miss
-        case and(is-above(tag-start, pos), is-absent(drop-tag))
-          output.push(bytes-to-text(bytes-slice(html-bytes, pos, tag-start)))
-
-        fork
-          case is-present(drop-tag)
-            flex p, add(tag-start, 1)
-
-            walk case, and(is-below(p, len), is-html-space(byte-at-or(html-bytes, p, 0)))
-              save p, add(p, 1)
-
-            flex is-closing, false
-
-            case and(is-below(p, len), is-equal(byte-at-or(html-bytes, p, 0), 47))
-              save is-closing, true
-              save p, add(p, 1)
-
-              walk case, and(is-below(p, len), is-html-space(byte-at-or(html-bytes, p, 0)))
-                save p, add(p, 1)
-
-            firm n-start, p
-
-            walk case, and(is-below(p, len), is-tag-name-byte(byte-at-or(html-bytes, p, 0)))
-              save p, add(p, 1)
-
-            firm t-name, to-lower-case(bytes-to-text(bytes-slice(html-bytes, n-start, p)))
-            firm at-boundary
-              or
-                not(is-below(p, len))
-                is-html-space(byte-at-or(html-bytes, p, 0))
-                is-equal(byte-at-or(html-bytes, p, 0), 47)
-                is-equal(byte-at-or(html-bytes, p, 0), 62)
-
-            fork
-              case and(is-equal(t-name, drop-tag), at-boundary)
-                flex gt, p
-                flex quote, 0
-
-                walk case, is-below(gt, len)
-                  firm ch, byte-at-or(html-bytes, gt, 0)
-
-                  fork
-                    case is-unequal(quote, 0)
-                      case is-equal(ch, quote)
-                        save quote, 0
-                      save gt, add(gt, 1)
-                    case or(is-equal(ch, 34), is-equal(ch, 39))
-                      save quote, ch
-                      save gt, add(gt, 1)
-                    case is-equal(ch, 62)
-                      save quote, -1
-                      save gt, len
-                    miss
-                      save gt, add(gt, 1)
-
-                # Re-scan exact `gt` index cleanly when found (`quote == -1`).
-                fork
-                  case is-equal(quote, -1)
-                    flex scan-gt, p
-                    flex q2, 0
-                    flex found-gt, -1
-
-                    walk case, and(is-below(scan-gt, len), is-below(found-gt, 0))
-                      firm ch2, byte-at-or(html-bytes, scan-gt, 0)
-
-                      fork
-                        case is-unequal(q2, 0)
-                          case is-equal(ch2, q2)
-                            save q2, 0
-                          save scan-gt, add(scan-gt, 1)
-                        case or(is-equal(ch2, 34), is-equal(ch2, 39))
-                          save q2, ch2
-                          save scan-gt, add(scan-gt, 1)
-                        case is-equal(ch2, 62)
-                          save found-gt, scan-gt
-                        miss
-                          save scan-gt, add(scan-gt, 1)
-
-                    fork
-                      case is-closing
-                        save drop-depth, subtract(drop-depth, 1)
-
-                        case is-maximum(drop-depth, 0)
-                          save drop-tag, ''
-                          save drop-depth, 0
-                      miss
-                        case is-nestable-drop-tag(drop-tag)
-                          firm tail-text, trim(bytes-to-text(bytes-slice(html-bytes, p, found-gt)))
-                          firm tail-bytes, bytes-from-text(tail-text)
-                          firm tail-len, bytes-length(tail-bytes)
-                          firm self-closed
-                            and
-                              is-above(tail-len, 0)
-                              is-equal(byte-at-or(tail-bytes, subtract(tail-len, 1), 0), 47)
-
-                          case not(self-closed)
-                            save drop-depth, add(drop-depth, 1)
-
-                    save pos, add(found-gt, 1)
-                  miss
-                    save pos, len
-              miss
-                save pos, add(tag-start, 1)
-          miss
-            firm after-lt-pos, add(tag-start, 1)
-
-            fork
-              case not(is-below(after-lt-pos, len))
-                save pos, len
-              miss
-                firm is-comment
-                  and
-                    is-below(add(after-lt-pos, 2), len)
-                    is-equal(byte-at-or(html-bytes, after-lt-pos, 0), 33)
-                    is-equal(byte-at-or(html-bytes, add(after-lt-pos, 1), 0), 45)
-                    is-equal(byte-at-or(html-bytes, add(after-lt-pos, 2), 0), 45)
-                firm is-cdata
-                  and
-                    is-below(add(after-lt-pos, 7), len)
-                    is-equal(bytes-to-text(bytes-slice(html-bytes, after-lt-pos, add(after-lt-pos, 8))), '![CDATA[')
-                firm next-code, byte-at-or(html-bytes, after-lt-pos, 0)
-
-                fork
-                  case is-comment
-                    firm comment-end, find-comment-end-from(html-bytes, add(after-lt-pos, 3), len)
-
-                    fork
-                      case is-below(comment-end, 0)
-                        save pos, len
-                      miss
-                        save pos, add(comment-end, 3)
-                  case is-cdata
-                    firm cdata-end, find-cdata-end-from(html-bytes, add(after-lt-pos, 8), len)
-
-                    fork
-                      case is-below(cdata-end, 0)
-                        save pos, len
-                      miss
-                        save pos, add(cdata-end, 3)
-                  case or(is-equal(next-code, 33), is-equal(next-code, 63))
-                    firm decl-end, find-byte-from(html-bytes, 62, add(after-lt-pos, 1), len)
-
-                    fork
-                      case is-below(decl-end, 0)
-                        save pos, len
-                      miss
-                        save pos, add(decl-end, 1)
-                  miss
-                    flex p, after-lt-pos
-
-                    walk case, and(is-below(p, len), is-html-space(byte-at-or(html-bytes, p, 0)))
-                      save p, add(p, 1)
-
-                    flex is-closing, false
-
-                    case and(is-below(p, len), is-equal(byte-at-or(html-bytes, p, 0), 47))
-                      save is-closing, true
-                      save p, add(p, 1)
-
-                      walk case, and(is-below(p, len), is-html-space(byte-at-or(html-bytes, p, 0)))
-                        save p, add(p, 1)
-
-                    fork
-                      case or(not(is-below(p, len)), not(is-ascii-letter-byte(byte-at-or(html-bytes, p, 0))))
-                        output.push('&lt;')
-                        save pos, add(tag-start, 1)
-                      miss
-                        firm name-start, p
-
-                        walk case, and(is-below(p, len), is-tag-name-byte(byte-at-or(html-bytes, p, 0)))
-                          save p, add(p, 1)
-
-                        firm tag-name, to-lower-case(bytes-to-text(bytes-slice(html-bytes, name-start, p)))
-                        firm name-end, p
-
-                        flex cursor, name-end
-                        flex quote, 0
-                        flex nested-lt, -1
-                        flex gt-pos, -1
-
-                        walk case
-                          and
-                            is-below(cursor, len)
-                            is-below(nested-lt, 0)
-                            is-below(gt-pos, 0)
-
-                          firm ch, byte-at-or(html-bytes, cursor, 0)
-
-                          fork
-                            case is-unequal(quote, 0)
-                              case is-equal(ch, quote)
-                                save quote, 0
-                              save cursor, add(cursor, 1)
-                            case or(is-equal(ch, 34), is-equal(ch, 39))
-                              save quote, ch
-                              save cursor, add(cursor, 1)
-                            case is-equal(ch, 62)
-                              save gt-pos, cursor
-                            case
-                              and
-                                is-equal(ch, 60)
-                                is-below(add(cursor, 1), len)
-                                is-tag-start-byte(byte-at-or(html-bytes, add(cursor, 1), 0))
-
-                              save nested-lt, cursor
-                            miss
-                              save cursor, add(cursor, 1)
-
-                        fork
-                          case is-minimum(nested-lt, 0)
-                            case not(final-pass)
-                              output.push(bytes-to-text(bytes-slice(html-bytes, tag-start, nested-lt)))
-
-                            save pos, nested-lt
-                          case is-below(gt-pos, 0)
-                            # Unclosed tag at EOF: drop completely (fail closed).
-                            save pos, len
-                          miss
-                            firm attr-part, bytes-to-text(bytes-slice(html-bytes, name-end, gt-pos))
-                            save pos, add(gt-pos, 1)
-
-                            fork
-                              case and(not(is-closing), is-drop-content-tag(tag-name), not(allowed-tag-set.has(tag-name)))
-                                firm trimmed-attrs, trim(attr-part)
-                                firm trimmed-bytes, bytes-from-text(trimmed-attrs)
-                                firm trimmed-len, bytes-length(trimmed-bytes)
-                                firm self-closed
-                                  and
-                                    is-nestable-drop-tag(tag-name)
-                                    is-above(trimmed-len, 0)
-                                    is-equal(byte-at-or(trimmed-bytes, subtract(trimmed-len, 1), 0), 47)
-
-                                case not(self-closed)
-                                  save drop-tag, tag-name
-                                  save drop-depth, 1
-                              miss
-                                case allowed-tag-set.has(tag-name)
-                                  fork
-                                    case is-closing
-                                      case not(is-void-html-tag(tag-name))
-                                        output.push('</{tag-name}>')
-                                    miss
-                                      firm clean-attrs, sanitize-tag-attributes(tag-name, attr-part, options)
-                                      output.push('<{tag-name}{clean-attrs}>')
-
-  back output.join('')
-
-# Sanitize untrusted HTML strictly against `options`, iterating
-# the allowlist state-machine tokenizer to a fixed point so nested
-# mXSS tags, foreign containers (`svg`, `math`, `template`),
-# comments, CDATA, unclosed EOF tags, event handlers, and unsafe
-# URLs are unconditionally stripped.
-task sanitize-html
-  take unsafe-html, like text
+# Filter already-sanitized canonical HTML produced by
+# `@tool/security/crypto` (`sanitize-untrusted-html`) when a caller
+# supplies a narrower custom `html-sanitize-options` allowlist.
+task narrow-sanitized-html, mark private
+  take sanitized, like text
   take options, like html-sanitize-options
-    fall default-rich-text-policy()
   like text
 
   flex allowed-tag-set
@@ -1037,34 +215,248 @@ task sanitize-html
 
   walk options.allowed-tags
     take allowed-tag
-    allowed-tag-set.set(allowed-tag, true)
 
-  flex current, unsafe-html
-  flex converged, false
-  flex pass, 0
+    allowed-tag-set.set(to-lower-case(trim(allowed-tag)), true)
 
-  walk case, is-below(pass, 64)
-    firm next-val, sanitize-html-pass(current, options, allowed-tag-set, false)
+  firm raw-bytes, bytes-from-text(sanitized)
+  firm total, bytes-length(raw-bytes)
+  flex output, like list, like text
+    make list
+  flex position, 0
+
+  walk case, is-below(position, total)
+    flex open-index, -1
+    flex scan, position
+
+    walk case, and(is-below(scan, total), is-below(open-index, 0))
+      case is-equal(read-byte-zero(raw-bytes, scan), 60)
+        save open-index, scan
+      save scan, add(scan, 1)
 
     fork
-      case is-equal(next-val, current)
-        save converged, true
-        save pass, 64
+      case is-below(open-index, 0)
+        firm tail-text
+          call slice-utf8
+            bind raw-bytes, raw-bytes
+            bind start, position
+            bind end, total
+
+        output.push(tail-text)
+        save position, total
       miss
-        save current, next-val
-        save pass, add(pass, 1)
+        case is-above(open-index, position)
+          firm plain-text
+            call slice-utf8
+              bind raw-bytes, raw-bytes
+              bind start, position
+              bind end, open-index
 
-  firm final-out, sanitize-html-pass(current, options, allowed-tag-set, true)
+          output.push(plain-text)
 
-  case not(converged)
-    firm recheck, sanitize-html-pass(final-out, options, allowed-tag-set, true)
+        flex close-index, -1
+        flex end-scan, add(open-index, 1)
 
-    case is-unequal(recheck, final-out)
-      back escape-html-value(recheck)
+        walk case, and(is-below(end-scan, total), is-below(close-index, 0))
+          case is-equal(read-byte-zero(raw-bytes, end-scan), 62)
+            save close-index, end-scan
+          save end-scan, add(end-scan, 1)
 
-    back recheck
+        fork
+          case is-below(close-index, 0)
+            save position, total
+          miss
+            firm inner-raw
+              call slice-utf8
+                bind raw-bytes, raw-bytes
+                bind start, add(open-index, 1)
+                bind end, close-index
+            firm inner, trim(inner-raw)
+            firm is-closing, starts-with(inner, '/')
+            flex name-source, inner
 
-  back final-out
+            case is-closing
+              save name-source, trim(substring(inner, 1))
+
+            firm space-at, index-of(name-source, ' ')
+            flex tag-name, to-lower-case(name-source)
+            flex attribute-tail, ''
+
+            case is-minimum(space-at, 0)
+              firm raw-tag
+                call substring
+                  bind value, name-source
+                  bind start-index, 0
+                  bind end-index, space-at
+
+              save tag-name, to-lower-case(raw-tag)
+              save attribute-tail, trim(substring(name-source, add(space-at, 1)))
+
+            case ends-with(tag-name, '/')
+              save tag-name
+                call substring
+                  bind value, tag-name
+                  bind start-index, 0
+                  bind end-index, subtract(rune-count(tag-name), 1)
+
+            case allowed-tag-set.has(tag-name)
+              fork
+                case is-closing
+                  output.push('</{tag-name}>')
+                case is-absent(attribute-tail)
+                  output.push('<{tag-name}>')
+                miss
+                  firm cleaned-attributes
+                    call filter-canonical-attributes
+                      bind tag-name, tag-name
+                      bind attribute-tail, attribute-tail
+                      bind options, options
+
+                  output.push('<{tag-name}{cleaned-attributes}>')
+
+            save position, add(close-index, 1)
+
+  back output.join('')
+
+# Decode canonical attribute entities already emitted by
+# `@tool/security/crypto` so re-escaping via `escape-html-strict`
+# never double-escapes `&amp;` into `&amp;amp;`.
+task unescape-canonical-attribute, mark private
+  take encoded, like text
+  like text
+
+  flex decoded
+    call replace-text-all
+      bind source, encoded
+      bind search, '&lt;'
+      bind replacement, '<'
+  save decoded
+    call replace-text-all
+      bind source, decoded
+      bind search, '&gt;'
+      bind replacement, '>'
+  save decoded
+    call replace-text-all
+      bind source, decoded
+      bind search, '&quot;'
+      bind replacement, '"'
+  save decoded
+    call replace-text-all
+      bind source, decoded
+      bind search, '&#39;'
+      bind replacement, '\''
+  save decoded
+    call replace-text-all
+      bind source, decoded
+      bind search, '&#96;'
+      bind replacement, '`'
+  save decoded
+    call replace-text-all
+      bind source, decoded
+      bind search, '&amp;'
+      bind replacement, '&'
+  back decoded
+
+# Re-check canonical `name="value"` attributes emitted by
+# `@tool/security/crypto` against a narrower custom policy, escaping
+# values via `@tool/security/escape` (`escape-html-strict`).
+task filter-canonical-attributes, mark private
+  take tag-name, like text
+  take attribute-tail, like text
+  take options, like html-sanitize-options
+  like text
+
+  case not(options.allowed-attributes.has(tag-name))
+    back ''
+
+  firm allowed-list, options.allowed-attributes.get(tag-name)
+  flex allowed-set
+    like hash
+      like text
+      like boolean
+    make hash
+
+  walk allowed-list
+    take allowed-name
+
+    allowed-set.set(to-lower-case(trim(allowed-name)), true)
+
+  firm raw-bytes, bytes-from-text(attribute-tail)
+  firm total, bytes-length(raw-bytes)
+  flex pieces, like list, like text
+    make list
+  flex position, 0
+
+  walk case, is-below(position, total)
+    walk case, and(is-below(position, total), is-equal(read-byte-zero(raw-bytes, position), 32))
+      save position, add(position, 1)
+
+    firm name-start, position
+
+    walk case
+      and
+        is-below(position, total)
+        is-unequal(read-byte-zero(raw-bytes, position), 61)
+        is-unequal(read-byte-zero(raw-bytes, position), 32)
+
+      save position, add(position, 1)
+
+    firm raw-attr-name
+      call slice-utf8
+        bind raw-bytes, raw-bytes
+        bind start, name-start
+        bind end, position
+    firm attribute-name, to-lower-case(raw-attr-name)
+    flex attribute-value, ''
+
+    case and(is-below(position, total), is-equal(read-byte-zero(raw-bytes, position), 61))
+      save position, add(position, 1)
+
+      case and(is-below(position, total), is-equal(read-byte-zero(raw-bytes, position), 34))
+        save position, add(position, 1)
+        firm value-start, position
+
+        walk case, and(is-below(position, total), is-unequal(read-byte-zero(raw-bytes, position), 34))
+          save position, add(position, 1)
+
+        save attribute-value
+          call slice-utf8
+            bind raw-bytes, raw-bytes
+            bind start, value-start
+            bind end, position
+
+        case is-below(position, total)
+          save position, add(position, 1)
+
+    case and(is-present(attribute-name), not(starts-with(attribute-name, 'on')), allowed-set.has(attribute-name))
+      firm plain-value, unescape-canonical-attribute(attribute-value)
+
+      fork
+        case or(is-equal(attribute-name, 'href'), is-equal(attribute-name, 'src'))
+          sift sanitize-url(plain-value, options.allowed-url-schemes)
+            case some
+              take safe-url
+              pieces.push(' {attribute-name}="{escape-html-strict(safe-url)}"')
+            case none
+              code 0
+        miss
+          pieces.push(' {attribute-name}="{escape-html-strict(plain-value)}"')
+
+    case is-equal(position, name-start)
+      save position, add(position, 1)
+
+  back pieces.join('')
+
+# Sanitize untrusted HTML by delegating directly to
+# `@tool/security/crypto` (`sanitize-untrusted-html`), then applying
+# any narrower caller `html-sanitize-options` allowlist fail-closed.
+task sanitize-html
+  take unsafe-html, like text
+  take options, like html-sanitize-options
+    fall default-rich-text-policy()
+  like text
+
+  firm sanitized, sanitize-untrusted-html(unsafe-html)
+  back narrow-sanitized-html(sanitized, options)
 
 # Supported operating-system secret vault / keychain providers.
 form vault-backend-kind

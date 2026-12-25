@@ -1,0 +1,590 @@
+# Pure-Fate RESP2 TCP/TLS wire framing over `@fate/base/network/tcp`.
+# Shared by targets without a bespoke native connection pool (Swift,
+# Kotlin) so Redis runs over real TCP/TLS sockets with zero duplicated
+# host socket shims.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find index-of
+  find rune-code-at
+  find rune-count
+  find substring
+  find trim
+
+load @fate/base/json
+  find format, name format-json
+  find from-boolean
+  find from-text, name json-from-text
+  find make-array
+  find make-null
+  find make-object
+  find push-item
+  find set-field
+
+load @fate/base/network/tcp
+  find connect
+
+firm resp2-maximum-line-bytes, 65536
+firm resp2-maximum-bulk-bytes, 16777216
+firm resp2-maximum-array-items, 65536
+firm resp2-maximum-depth, 32
+firm resp2-maximum-buffer-bytes, 33554432
+
+# Decoded RESP2 reply frame.
+form resp2-wire-frame
+  case frame-simple
+    link value, like text
+  case frame-integer
+    link value, like text
+  case frame-bulk
+    link value, like text
+  case frame-error
+    link value, like text
+  case frame-null
+  case frame-array
+    link items, like list, like text
+
+# Incremental parse state for one RESP2 frame inside a UTF-8 buffer.
+form resp2-wire-parse-outcome
+  case parsed-frame
+    link frame, like resp2-wire-frame
+    link next-offset, like number
+  case parsed-incomplete
+  case parsed-protocol-error
+    link message, like text
+
+# Encode a JSON transport error envelope matching the Redis wire
+# contract (`{"ok":false,"error":...}`).
+task encode-redis-wire-error
+  take message, like text
+  like text
+
+  flex envelope, make-object()
+  save envelope
+    set-field
+      bind value, envelope
+      bind key, 'ok'
+      bind field, from-boolean(false)
+  save envelope
+    set-field
+      bind value, envelope
+      bind key, 'error'
+      bind field, json-from-text(message)
+  back format-json(envelope)
+
+# Encode a JSON transport success envelope matching the Redis wire
+# contract (`{"ok":true,"value":...}`).
+task encode-redis-wire-success
+  take value, like text
+  like text
+
+  flex envelope, make-object()
+  save envelope
+    set-field
+      bind value, envelope
+      bind key, 'ok'
+      bind field, from-boolean(true)
+  save envelope
+    set-field
+      bind value, envelope
+      bind key, 'value'
+      bind field, json-from-text(value)
+  back format-json(envelope)
+
+# Format a parsed `resp2-wire-frame` as the JSON wire envelope expected
+# by `@tool/database/redis`.
+task encode-resp2-wire-envelope
+  take frame, like resp2-wire-frame
+  like text
+
+  sift frame
+    case frame-error
+      take value
+      back encode-redis-wire-error(value)
+    case frame-null
+      back encode-redis-wire-success('')
+    case frame-simple
+      take value
+      back encode-redis-wire-success(value)
+    case frame-integer
+      take value
+      back encode-redis-wire-success(value)
+    case frame-bulk
+      take value
+      back encode-redis-wire-success(value)
+    case frame-array
+      take items
+      flex array-node, make-array()
+
+      walk items
+        take item
+        save array-node
+          push-item
+            bind value, array-node
+            bind item, json-from-text(item)
+
+      back encode-redis-wire-success(format-json(array-node))
+
+# Build the ordered sequence of RESP2 command frames for a fresh TCP
+# connection (`AUTH` if provided, `SELECT` if provided or
+# `database-index > 0`, followed by `wire-payload`).
+task build-redis-wire-frames
+  take wire-payload, like text
+  take database-index, like number
+    fall 0
+  take auth-wire, like text
+    fall ''
+  take select-wire, like text
+    fall ''
+  like list, like text
+
+  flex frames, like list, like text
+    make list
+
+  case is-present(auth-wire)
+    frames.push(auth-wire)
+
+  fork
+    case is-present(select-wire)
+      frames.push(select-wire)
+    miss
+      case is-above(database-index, 0)
+        firm index-text, '{database-index}'
+        firm index-bytes, bytes-length(from-text(index-text))
+        frames.push('*2\r\n$6\r\nSELECT\r\n${index-bytes}\r\n{index-text}\r\n')
+
+  frames.push(wire-payload)
+  back frames
+
+# Parse a strict signed 32-bit decimal integer from a RESP2 header.
+task parse-strict-resp2-integer, mark private
+  take header, like text
+  like maybe, like number
+
+  firm octets, from-text(header)
+  firm total, bytes-length(octets)
+
+  case or(is-equal(total, 0), is-above(total, 11))
+    back make none
+
+  flex index, 0
+  flex negative, false
+
+  case
+    is-equal
+      byte-at-or
+        bind value, octets
+        bind index, 0
+        bind fallback, 0
+      45
+    save negative, true
+    save index, 1
+
+  case is-minimum(index, total)
+    back make none
+
+  flex accumulator, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, octets
+        bind index, index
+        bind fallback, 0
+
+    case or(is-below(code, 48), is-above(code, 57))
+      back make none
+
+    save accumulator, add(multiply(accumulator, 10), subtract(code, 48))
+
+    case is-above(accumulator, 2147483648)
+      back make none
+
+    save index, add(index, 1)
+
+  fork
+    case negative
+      firm signed, subtract(0, accumulator)
+      back
+        make some
+          bind value, signed
+    miss
+      case is-above(accumulator, 2147483647)
+        back make none
+      back
+        make some
+          bind value, accumulator
+
+# Locate the next `\r\n` starting at `start-offset` within a bounded
+# byte/rune scan window. Returns `-1` when not yet present.
+task find-crlf-bounded, mark private
+  take buffer, like text
+  take start-offset, like number
+  like number
+
+  firm tail, substring(buffer, start-offset)
+  firm relative, index-of(tail, '\r\n')
+
+  case is-below(relative, 0)
+    back -1
+
+  case is-above(relative, resp2-maximum-line-bytes)
+    back -2
+
+  back add(start-offset, relative)
+
+# Parse one bounded RESP2 frame starting at `offset` in `buffer`.
+task parse-resp2-wire-frame
+  take buffer, like text
+  take offset, like number
+    fall 0
+  take depth, like number
+    fall 0
+  like resp2-wire-parse-outcome
+
+  case is-above(depth, resp2-maximum-depth)
+    back
+      make parsed-protocol-error
+        bind message, 'RESP2 nesting depth limit exceeded'
+
+  firm total, rune-count(buffer)
+
+  case is-minimum(offset, total)
+    back make parsed-incomplete
+
+  firm crlf, find-crlf-bounded(buffer, offset)
+
+  case is-equal(crlf, -2)
+    back
+      make parsed-protocol-error
+        bind message, 'RESP2 header line exceeds maximum byte limit'
+
+  case is-below(crlf, 0)
+    case is-above(subtract(total, offset), resp2-maximum-line-bytes)
+      back
+        make parsed-protocol-error
+          bind message, 'RESP2 header line exceeds maximum byte limit'
+    back make parsed-incomplete
+
+  firm prefix, rune-code-at(buffer, offset)
+  firm header
+    substring
+      bind value, buffer
+      bind start, add(offset, 1)
+      bind end, crlf
+  firm after, add(crlf, 2)
+
+  # `+` simple string
+  case is-equal(prefix, 43)
+    back
+      make parsed-frame
+        bind frame
+          make frame-simple
+            bind value, header
+        bind next-offset, after
+
+  # `:` integer
+  case is-equal(prefix, 58)
+    back
+      make parsed-frame
+        bind frame
+          make frame-integer
+            bind value, header
+        bind next-offset, after
+
+  # `-` error
+  case is-equal(prefix, 45)
+    back
+      make parsed-frame
+        bind frame
+          make frame-error
+            bind value, header
+        bind next-offset, after
+
+  # `$` bulk string (length is in UTF-8 bytes per RESP2)
+  case is-equal(prefix, 36)
+    sift parse-strict-resp2-integer(header)
+      case none
+        back
+          make parsed-protocol-error
+            bind message, 'invalid RESP2 bulk length'
+      case some
+        take bulk-bytes
+        case is-equal(bulk-bytes, -1)
+          back
+            make parsed-frame
+              bind frame, make frame-null
+              bind next-offset, after
+        case is-below(bulk-bytes, -1)
+          back
+            make parsed-protocol-error
+              bind message, 'invalid negative RESP2 bulk length'
+        case is-above(bulk-bytes, resp2-maximum-bulk-bytes)
+          back
+            make parsed-protocol-error
+              bind message, 'RESP2 bulk string exceeds maximum byte limit'
+
+        firm tail-text, substring(buffer, after)
+        firm tail-bytes, from-text(tail-text)
+        firm needed-bytes, add(bulk-bytes, 2)
+
+        case is-below(bytes-length(tail-bytes), needed-bytes)
+          back make parsed-incomplete
+
+        firm payload-bytes
+          bytes-slice
+            bind value, tail-bytes
+            bind start, 0
+            bind end, bulk-bytes
+        firm terminator-bytes
+          bytes-slice
+            bind value, tail-bytes
+            bind start, bulk-bytes
+            bind end, needed-bytes
+
+        case is-unequal(to-text(terminator-bytes), '\r\n')
+          back
+            make parsed-protocol-error
+              bind message, 'malformed RESP2 bulk terminator'
+
+        firm payload-text, to-text(payload-bytes)
+        firm next-offset, add(after, add(rune-count(payload-text), 2))
+        back
+          make parsed-frame
+            bind frame
+              make frame-bulk
+                bind value, payload-text
+            bind next-offset, next-offset
+
+  # `*` array
+  case is-equal(prefix, 42)
+    sift parse-strict-resp2-integer(header)
+      case none
+        back
+          make parsed-protocol-error
+            bind message, 'invalid RESP2 array length'
+      case some
+        take item-count
+        case is-equal(item-count, -1)
+          back
+            make parsed-frame
+              bind frame, make frame-null
+              bind next-offset, after
+        case is-below(item-count, -1)
+          back
+            make parsed-protocol-error
+              bind message, 'invalid negative RESP2 array length'
+        case is-above(item-count, resp2-maximum-array-items)
+          back
+            make parsed-protocol-error
+              bind message, 'RESP2 array length exceeds maximum element limit'
+
+        flex items, like list, like text
+          make list
+        flex cursor, after
+        flex item-index, 0
+
+        walk case, is-below(item-index, item-count)
+          firm nested
+            parse-resp2-wire-frame
+              bind buffer, buffer
+              bind offset, cursor
+              bind depth, add(depth, 1)
+
+          sift nested
+            case parsed-incomplete
+              back make parsed-incomplete
+            case parsed-protocol-error
+              take message
+              back
+                make parsed-protocol-error
+                  bind message, message
+            case parsed-frame
+              take child-frame
+              take next-cursor
+              save cursor, next-cursor
+
+              sift child-frame
+                case frame-null
+                  items.push('')
+                case frame-simple
+                  take text-value
+                  items.push(text-value)
+                case frame-integer
+                  take text-value
+                  items.push(text-value)
+                case frame-bulk
+                  take text-value
+                  items.push(text-value)
+                case frame-error
+                  take text-value
+                  items.push(text-value)
+                case frame-array
+                  take nested-items
+                  flex nested-json, make-array()
+                  walk nested-items
+                    take entry
+                    save nested-json
+                      push-item
+                        bind value, nested-json
+                        bind item, json-from-text(entry)
+                  items.push(format-json(nested-json))
+
+          save item-index, add(item-index, 1)
+
+        back
+          make parsed-frame
+            bind frame
+              make frame-array
+                bind items, items
+            bind next-offset, cursor
+
+  back
+    make parsed-protocol-error
+      bind message, 'unexpected RESP2 frame prefix'
+
+# Send a RESP2 command (with optional `AUTH` and `SELECT` handshake
+# frames) over `@fate/base/network/tcp` and return the JSON wire
+# reply envelope (`{"ok":true,"value":...}` or `{"ok":false,"error":...}`).
+task send-resp2-over-tcp, mark async
+  take host, like text
+  take port, like number
+  take use-tls, like boolean
+  take wire-payload, like text
+  take timeout-milliseconds, like number
+  take database-index, like number
+    fall 0
+  take auth-wire, like text
+    fall ''
+  take select-wire, like text
+    fall ''
+  like text
+
+  read timeout-milliseconds
+  firm trimmed-host, trim(host)
+
+  case is-absent(trimmed-host)
+    back encode-redis-wire-error('Redis host must not be empty')
+
+  case or(is-below(port, 1), is-above(port, 65535))
+    back encode-redis-wire-error('Redis port must be between 1 and 65535')
+
+  firm frames
+    build-redis-wire-frames
+      bind wire-payload, wire-payload
+      bind database-index, database-index
+      bind auth-wire, auth-wire
+      bind select-wire, select-wire
+
+  flex result-json, encode-redis-wire-error('redis TCP exchange did not complete')
+
+  fork
+    mark unsafe
+    firm stream
+      connect
+        bind host, trimmed-host
+        bind port, port
+        bind secure, use-tls
+        wait true
+
+    flex buffered-chunks, like list, like text
+      make list
+    flex buffered-byte-count, 0
+    flex step-index, 0
+    flex aborted, false
+
+    walk case, and(not(aborted), is-below(step-index, frames.length))
+      firm outbound, frames.get(step-index)
+      stream.write(outbound, wait true)
+
+      flex step-done, false
+      flex reads-remaining, 1024
+
+      walk case, and(not(step-done), is-above(reads-remaining, 0))
+        firm joined-buffer, buffered-chunks.join('')
+        firm parsed
+          parse-resp2-wire-frame
+            bind buffer, joined-buffer
+            bind offset, 0
+            bind depth, 0
+
+        sift parsed
+          case parsed-protocol-error
+            take message
+            save result-json, encode-redis-wire-error(message)
+            save aborted, true
+            save step-done, true
+
+          case parsed-frame
+            take frame
+            take next-offset
+            firm remainder, substring(joined-buffer, next-offset)
+            flex next-chunks, like list, like text
+              make list
+            case is-present(remainder)
+              next-chunks.push(remainder)
+            save buffered-chunks, next-chunks
+            save buffered-byte-count, bytes-length(from-text(remainder))
+            firm is-final-step, is-equal(add(step-index, 1), frames.length)
+
+            fork
+              case is-final-step
+                save result-json, encode-resp2-wire-envelope(frame)
+                save step-done, true
+              miss
+                sift frame
+                  case frame-error
+                    take handshake-error
+                    save result-json, encode-redis-wire-error(handshake-error)
+                    save aborted, true
+                    save step-done, true
+                  miss
+                    save step-done, true
+
+          case parsed-incomplete
+            firm chunk, stream.read(wait true)
+
+            fork
+              case is-absent(chunk)
+                save result-json, encode-redis-wire-error('redis connection closed before reply')
+                save aborted, true
+                save step-done, true
+              miss
+                save buffered-byte-count, add(buffered-byte-count, bytes-length(from-text(chunk)))
+
+                case is-above(buffered-byte-count, resp2-maximum-buffer-bytes)
+                  save result-json, encode-redis-wire-error('RESP2 reply exceeds maximum buffer byte limit')
+                  save aborted, true
+                  save step-done, true
+
+                case not(aborted)
+                  buffered-chunks.push(chunk)
+
+        save reads-remaining, subtract(reads-remaining, 1)
+
+      case not(step-done)
+        save result-json, encode-redis-wire-error('RESP2 read loop exceeded chunk budget')
+        save aborted, true
+
+      save step-index, add(step-index, 1)
+
+    stream.close(wait true)
+
+  halt take
+    take problem
+    save result-json, encode-redis-wire-error(problem.note)
+
+  back result-json

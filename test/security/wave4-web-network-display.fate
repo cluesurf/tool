@@ -71,6 +71,7 @@ load @tool/network/http/rate-limit
   find check-sliding-window
   find make-token-bucket-limiter
   find check-token-bucket
+  find make-rate-limited-response
 
 load @tool/display/view/render
   find is-blocked-attribute-name
@@ -668,3 +669,188 @@ test 'C-H16 and C-M1: native-open enforces scheme allowlists and FileProvider ow
   want contains(render-host-src, 'isSafeCopiedAttribute')
   want contains(render-host-src, 'sanitizeStaticTemplateMarkup')
   want not(contains(render-host-src, '__term_tpl_cache'))
+
+# ---- Wave 6B: UTF-8 authority slicing, DNS-pinned HTTP/Download SSRF, WS SSRF ----
+
+test 'Wave 6B: multi-byte UTF-8 URLs slice authority on rune indices rather than UTF-8 byte offsets'
+  # Positive controls: multi-byte hosts with path, query, fragment, port, and `@` inside path
+  want is-safe-upstream-url('https://café.example.com/v1/items')
+  want is-safe-upstream-url('https://café.example.com/users/alice@example.com')
+  want is-safe-upstream-url('https://日本語.example.com:8443/v1/items')
+  want is-safe-upstream-url('https://café.example.com?search=hello')
+  want is-safe-upstream-url('https://日本語.example.com#section')
+  want is-safe-upstream-url('https://café.example.com')
+
+  # Negative controls: multi-byte local/internal hosts, userinfo before delimiter, invalid ports, backslash
+  want not(is-safe-upstream-url('https://café.localhost/admin'))
+  want not(is-safe-upstream-url('https://日本語.internal/secret'))
+  want not(is-safe-upstream-url('https://café.local/printer'))
+  want not(is-safe-upstream-url('https://café@api.example.com/v1'))
+  want not(is-safe-upstream-url('https://日本語:secret@api.example.com/v1'))
+  want not(is-safe-upstream-url('https://日本語.example.com:0/v1'))
+  want not(is-safe-upstream-url('https://日本語.example.com:99999/v1'))
+  want not(is-safe-upstream-url('https://café.example.com\\evil'))
+
+test 'Wave 6B: Node, Cloudflare, Android, and Apple HTTP/download hosts enforce DNS-pinned SSRF and per-hop redirect validation'
+  firm root, working-directory()
+  firm node-http-src
+    read-file('{root}/deck/network/code/http/native/node/runtime/node-http.ts')
+  firm cf-http-src
+    read-file('{root}/deck/network/code/http/native/cloudflare/runtime/cloudflare-http.ts')
+  firm ws-client-src
+    read-file('{root}/deck/network/code/http/native/node/runtime/websocket-client-host.ts')
+  firm kt-download-src
+    read-file('{root}/deck/display/code/view/native/toolkit/runtime/native-download.kt')
+  firm swift-download-src
+    read-file('{root}/deck/display/code/view/native/toolkit/runtime/native-download.swift')
+
+  # Node HTTP upstream proxy: DNS-pinned custom lookup, manual redirects, zero bare fetch(targetUrl)
+  want contains(node-http-src, 'createPinnedLookup')
+  want contains(node-http-src, 'openPinnedUpstreamRequest')
+  want contains(node-http-src, 'MAX_REDIRECT_HOPS')
+  want contains(node-http-src, 'allowPrivate')
+  want contains(node-http-src, 'SSRF_BLOCKED')
+  want not(contains(node-http-src, 'await fetch(targetUrl)'))
+
+  # Cloudflare HTTP upstream proxy: canonical SSRF check + manual redirect-hop validation
+  want contains(cf-http-src, 'cfValidateUpstreamUrl')
+  want contains(cf-http-src, 'redirect: \'manual\'')
+  want contains(cf-http-src, 'MAX_REDIRECT_HOPS')
+  want contains(cf-http-src, 'Forbidden upstream URL')
+  want contains(cf-http-src, 'Forbidden upstream redirect')
+
+  # Node WebSocket client host: ws/wss scheme check, canonical SSRF IP validation, DNS lookup
+  want contains(ws-client-src, 'wsValidateTargetUrl')
+  want contains(ws-client-src, 'wsIsBlockedHostLiteral')
+  want contains(ws-client-src, 'wsIsBlockedIpAddress')
+  want contains(ws-client-src, 'parsed.protocol !== \'ws:\' && parsed.protocol !== \'wss:\'')
+  want contains(ws-client-src, 'loader(\'node:dns\')')
+  want contains(ws-client-src, 'SSRF blocked')
+
+  # Android and Apple native downloads: scheme allowlist, manual redirects, resolved IP checks
+  want contains(kt-download-src, 'instanceFollowRedirects = false')
+  want contains(kt-download-src, 'InetAddress.getAllByName')
+  want contains(kt-download-src, 'isBlockedInetAddress')
+  want contains(kt-download-src, 'MAX_REDIRECT_HOPS')
+  want contains(swift-download-src, 'NoRedirectSessionDelegate')
+  want contains(swift-download-src, 'getaddrinfo')
+  want contains(swift-download-src, 'isBlockedIpv4')
+  want contains(swift-download-src, 'isBlockedIpv6')
+  want contains(swift-download-src, 'maxRedirectHops')
+
+  # Canonical redirect-target negative controls
+  want not(is-safe-upstream-url('http://127.0.0.1/redirect-target'))
+  want not(is-safe-upstream-url('http://10.0.0.1/internal'))
+  want not(is-safe-upstream-url('http://192.168.1.10/router'))
+  want not(is-safe-upstream-url('http://[::ffff:127.0.0.1]/admin'))
+  want not(is-safe-upstream-url('http://0x7f.0.0.1/hex'))
+  want not(is-safe-upstream-url('http://0177.0.0.01/octal'))
+  want not(is-safe-upstream-url('http://169.254.169.254/latest/meta-data/'))
+
+test 'Wave 6B: behavioral checks for O(1) rate-limit bounds, iterative Unicode escape-html, and progressive-form URL hardening'
+  # Rate-limit behavioral check: non-positive cost clamps to 1, bounded ring never exceeds cap, 429 headers populated
+  firm bounded-sliding
+    make-sliding-window-limiter
+      bind limit, 2
+      bind window-milliseconds, 5000
+      bind maximum-keys, 3
+
+  firm zero-cost-first
+    check-sliding-window
+      bind limiter, bounded-sliding
+      bind key, 'alpha'
+      bind now-milliseconds, 10000
+      bind cost, 0
+  firm negative-cost-second
+    check-sliding-window
+      bind limiter, bounded-sliding
+      bind key, 'alpha'
+      bind now-milliseconds, 10001
+      bind cost, -5
+  firm exhausted-third
+    check-sliding-window
+      bind limiter, bounded-sliding
+      bind key, 'alpha'
+      bind now-milliseconds, 10002
+      bind cost, 1
+
+  want zero-cost-first.allowed
+  want is-equal(zero-cost-first.remaining, 1)
+  want negative-cost-second.allowed
+  want is-equal(negative-cost-second.remaining, 0)
+  want not(exhausted-third.allowed)
+
+  firm too-many-reply, make-rate-limited-response(exhausted-third)
+
+  want is-equal(too-many-reply.status, 429)
+  want is-equal(get-or(too-many-reply.headers, 'x-ratelimit-limit', ''), '2')
+  want is-equal(get-or(too-many-reply.headers, 'x-ratelimit-remaining', ''), '0')
+  want is-present(get-or(too-many-reply.headers, 'retry-after', ''))
+
+  # Token-bucket behavioral check: negative cost clamps to 1 and rapid burst stays bounded at maximum-keys
+  firm bounded-bucket
+    make-token-bucket-limiter
+      bind capacity, 2
+      bind refill-tokens-per-second, 1.0
+      bind maximum-keys, 2
+
+  firm burst-one
+    check-token-bucket
+      bind limiter, bounded-bucket
+      bind key, 'tenant-1'
+      bind now-milliseconds, 1000
+      bind cost, -3
+  firm burst-two
+    check-token-bucket
+      bind limiter, bounded-bucket
+      bind key, 'tenant-2'
+      bind now-milliseconds, 1000
+      bind cost, 2
+  firm burst-overflow
+    check-token-bucket
+      bind limiter, bounded-bucket
+      bind key, 'tenant-3'
+      bind now-milliseconds, 1000
+      bind cost, 1
+
+  want burst-one.allowed
+  want is-equal(burst-one.remaining, 1)
+  want burst-two.allowed
+  want is-equal(burst-two.remaining, 0)
+  want not(burst-overflow.allowed)
+
+  # Iterative escape-html preserves multi-byte Unicode and neutralizes all 5 special HTML characters on large payloads
+  firm unicode-html, escape-html('café <日本> & "ok" \'yes\'')
+
+  want is-equal(unicode-html, 'café &lt;日本&gt; &amp; &quot;ok&quot; &#39;yes&#39;')
+  want is-equal(escape-html(''), '')
+  want is-equal(escape-html('plain-text-123'), 'plain-text-123')
+
+  firm twenty-thousand-payload, repeat-unit('é<"&\'>日', 3000)
+  firm twenty-thousand-escaped, escape-html(twenty-thousand-payload)
+
+  want is-above(rune-count(twenty-thousand-escaped), 20000)
+  want not(contains(twenty-thousand-escaped, '<'))
+  want not(contains(twenty-thousand-escaped, '>'))
+  want contains(twenty-thousand-escaped, 'é&lt;&quot;&amp;&#39;&gt;日')
+
+  # Progressive-forms behavioral checks: control chars, padded schemes, uppercase JS, and safe attribute escaping
+  want not(is-safe-relative-redirect('/next\tbad'))
+  want not(is-safe-relative-redirect('/next\nbad'))
+  want not(is-safe-form-action-url('  JAVASCRIPT:alert(1)'))
+  want not(is-safe-form-action-url('blob:https://app.example.com/1'))
+  want not(is-safe-form-action-url('file:///etc/passwd'))
+  want not(is-safe-form-action-url('https://alice:pass@app.example.com/submit'))
+
+  firm escaped-contract
+    make-progressive-form-contract
+      bind action-url, '/notes/save'
+      bind csrf-token, 'tok" onclick="alert(1)'
+      bind operation-identifier, 'op<1>'
+      bind redirect-on-success, '/notes?saved=1'
+  firm escaped-form-html, render-progressive-form-open(escaped-contract)
+
+  want contains(escaped-form-html, 'action="/notes/save"')
+  want contains(escaped-form-html, '&quot;')
+  want contains(escaped-form-html, '&lt;1&gt;')
+  want not(contains(escaped-form-html, 'onclick="alert(1)"'))

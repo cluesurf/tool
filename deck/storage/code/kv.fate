@@ -1,0 +1,394 @@
+# Canonical TJ-minimal async `mask key-value-store` (`get`, `set`,
+# `remove`, `list`) and deterministic `memory-kv` driver with TTL
+# expiration and sorted prefix listing.
+#
+# Additional drivers wearing `mask key-value-store`:
+# - `@tool/storage/cloudflare-kv` (Cloudflare Workers KV)
+# - `@tool/storage/sqlite-kv` (SQLite / `@tool/database` SQL KV)
+# - `@tool/storage/native/browser/indexeddb` (Browser IndexedDB & WebStorage)
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text
+  find length, name bytes-length
+
+load @fate/base/clock
+  find current-time
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find rune-count
+  find starts-with
+  find trim
+
+load ./storage
+  find storage-error
+
+# Optional write settings for `key-value-store.set`.
+# A positive `ttl-seconds` schedules expiration; `none` persists
+# without automatic expiry.
+form key-value-set-options
+  link ttl-seconds, like maybe, like number
+    fall make none
+
+# Construct default `key-value-set-options` with no TTL expiration.
+task default-key-value-set-options
+  like key-value-set-options
+
+  firm no-ttl, like maybe, like number
+    make none
+
+  back
+    make key-value-set-options
+      bind ttl-seconds, no-ttl
+
+# Prefix and pagination options for `key-value-store.list`.
+form key-value-list-options
+  link prefix, like text
+    fall ''
+  link limit, like number
+    fall 1000
+  link cursor, like maybe, like text
+    fall make none
+
+# Construct default `key-value-list-options` (`prefix = ''`, `limit = 1000`).
+task default-key-value-list-options
+  like key-value-list-options
+
+  firm no-cursor, like maybe, like text
+    make none
+
+  back
+    make key-value-list-options
+      bind prefix, ''
+      bind limit, 1000
+      bind cursor, no-cursor
+
+# Paginated key listing returned by `key-value-store.list`.
+form key-value-list-page
+  link keys, like list, like text
+  link cursor, like maybe, like text
+  link complete, like boolean
+
+# Validate a key-value store key (non-empty, bounded length, zero
+# ASCII control bytes such as NUL/CR/LF).
+task validate-kv-key
+  take raw-key, like text
+  like result
+    like text
+    like storage-error
+
+  firm trimmed, trim(raw-key)
+  firm rune-total, rune-count(trimmed)
+
+  case is-equal(rune-total, 0)
+    back
+      make error
+        bind value
+          make storage-error.invalid-key
+            bind reason, 'key-value store key must not be empty'
+
+  case is-above(rune-total, 512)
+    back
+      make error
+        bind value
+          make storage-error.invalid-key
+            bind reason, 'key-value store key exceeds 512 characters'
+
+  firm octets, from-text(trimmed)
+  firm octet-total, bytes-length(octets)
+  flex index, 0
+
+  walk case, is-below(index, octet-total)
+    firm code
+      byte-at-or
+        bind value, octets
+        bind index, index
+        bind fallback, 0
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back
+        make error
+          bind value
+            make storage-error.invalid-key
+              bind reason, 'key-value store key must not contain control characters'
+
+    save index, add(index, 1)
+
+  back
+    make okay
+      bind value, trimmed
+
+# Canonical TJ-minimal async key-value store mask shared across
+# memory, SQLite, Cloudflare KV, Browser IndexedDB, and WebStorage.
+mask key-value-store
+  task get, mark async
+    take self
+    take key, like text
+    like result
+      like maybe, like text
+      like storage-error
+
+  task set, mark async
+    take self
+    take key, like text
+    take value, like text
+    take options, like key-value-set-options
+      fall default-key-value-set-options()
+    like result
+      like boolean
+      like storage-error
+
+  task remove, mark async
+    take self
+    take key, like text
+    like result
+      like boolean
+      like storage-error
+
+  task list, mark async
+    take self
+    take options, like key-value-list-options
+      fall default-key-value-list-options()
+    like result
+      like key-value-list-page
+      like storage-error
+
+# Stored entry inside `memory-kv` tracking optional expiry timestamp
+# in epoch seconds (`0` means no expiry).
+form memory-kv-entry, mark hide
+  link value, like text
+  link expires-at-seconds, like number
+
+# Deterministic in-memory key-value driver wearing `mask key-value-store`.
+# When `clock-override-seconds` is non-empty, its first element acts
+# as a deterministic test clock instead of reading wall-clock time.
+form memory-kv, mark shared
+  link entries
+    like hash
+      like text
+      like memory-kv-entry
+  link clock-override-seconds, like list, like number
+
+  task current-seconds, mark private
+    take self
+    like number
+
+    case is-above(self.clock-override-seconds.length, 0)
+      back self.clock-override-seconds.at(0)
+
+    back divide(current-time(), 1000)
+
+  # Set a deterministic wall-clock second for TTL unit tests.
+  task set-clock-seconds
+    take self
+    take now-seconds, like number
+
+    fork
+      case is-above(self.clock-override-seconds.length, 0)
+        self.clock-override-seconds.set(0, now-seconds)
+      miss
+        self.clock-override-seconds.push(now-seconds)
+
+  wear key-value-store
+    task get, mark async
+      take self
+      take key, like text
+      like result
+        like maybe, like text
+        like storage-error
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          case not(self.entries.has(clean-key))
+            firm absent, like maybe, like text
+              make none
+            back
+              make okay
+                bind value, absent
+
+          firm entry, self.entries.get(clean-key)
+          firm now-seconds, self.current-seconds()
+
+          case and(is-above(entry.expires-at-seconds, 0), is-minimum(now-seconds, entry.expires-at-seconds))
+            self.entries.remove(clean-key)
+            firm expired-absent, like maybe, like text
+              make none
+            back
+              make okay
+                bind value, expired-absent
+
+          firm found
+            make some
+              bind value, entry.value
+          back
+            make okay
+              bind value, found
+
+    task set, mark async
+      take self
+      take key, like text
+      take value, like text
+      take options, like key-value-set-options
+        fall default-key-value-set-options()
+      like result
+        like boolean
+        like storage-error
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          flex expires-at, 0
+
+          sift options.ttl-seconds
+            case some
+              take ttl
+              case is-maximum(ttl, 0)
+                back
+                  make error
+                    bind value
+                      make storage-error.invalid-key
+                        bind reason, 'ttl-seconds must be positive'
+              save expires-at, add(self.current-seconds(), ttl)
+            case none
+              code 0
+
+          firm entry
+            make memory-kv-entry
+              bind value, value
+              bind expires-at-seconds, expires-at
+          self.entries.set(clean-key, entry)
+          back
+            make okay
+              bind value, true
+
+    task remove, mark async
+      take self
+      take key, like text
+      like result
+        like boolean
+        like storage-error
+
+      sift validate-kv-key(key)
+        case error
+          take problem
+          back
+            make error
+              bind value, problem
+        case okay
+          take clean-key
+          case not(self.entries.has(clean-key))
+            back
+              make okay
+                bind value, false
+
+          self.entries.remove(clean-key)
+          back
+            make okay
+              bind value, true
+
+    task list, mark async
+      take self
+      take options, like key-value-list-options
+        fall default-key-value-list-options()
+      like result
+        like key-value-list-page
+        like storage-error
+
+      firm now-seconds, self.current-seconds()
+      firm sorted-keys, sort(keys(self.entries), from-texts)
+      flex found-keys, like list, like text
+        make list
+      flex complete, true
+      flex next-cursor, like maybe, like text
+        make none
+      flex after-cursor, true
+      flex cursor-text, ''
+
+      sift options.cursor
+        case some
+          take marker
+          save cursor-text, marker
+          save after-cursor, false
+        case none
+          code 0
+
+      walk sorted-keys
+        take entry-key
+        firm entry, self.entries.get(entry-key)
+        firm expired
+          and
+            is-above(entry.expires-at-seconds, 0)
+            is-minimum(now-seconds, entry.expires-at-seconds)
+
+        case not(expired)
+          fork
+            case not(after-cursor)
+              case is-equal(entry-key, cursor-text)
+                save after-cursor, true
+            miss
+              case or(is-absent(options.prefix), starts-with(entry-key, options.prefix))
+                fork
+                  case is-minimum(found-keys.length, options.limit)
+                    save complete, false
+                  miss
+                    found-keys.push(entry-key)
+                    save next-cursor
+                      make some
+                        bind value, entry-key
+
+      case complete
+        save next-cursor, make none
+
+      back
+        make okay
+          bind value
+            make key-value-list-page
+              bind keys, found-keys
+              bind cursor, next-cursor
+              bind complete, complete
+
+# Create an empty in-memory `memory-kv` store wearing `mask key-value-store`.
+task make-memory-kv
+  like memory-kv
+
+  flex entries
+    like hash
+      like text
+      like memory-kv-entry
+    make hash
+  flex clock-override-seconds, like list, like number
+    make list
+
+  back
+    make memory-kv
+      bind entries, entries
+      bind clock-override-seconds, clock-override-seconds

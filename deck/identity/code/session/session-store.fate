@@ -19,22 +19,27 @@ load @fate/base/hash
   find hash
   find keys
 
-load @fate/base/uuid
-  find version4
-
-load @fate/base/text
-  find index-of
-  find substring
-
 load @fate/base/exception
   find defect
+
+load @tool/network/http/cookie
+  find cookie-options
+
+load @tool/network/http/http
+  find request
+  find response
 
 load @tool/network/http/session
   find sign-session
   find verify-session
   find hash-session-token
   find constant-time-match
-  find random-secret-hex
+  find generate-session-token
+  find format-session-envelope
+  find parse-session-envelope
+  find attach-signed-session-cookie
+  find read-raw-session-cookie
+  find clear-session-cookie
 
 # Lifetime and issuer settings for server-backed sessions.
 form session-configuration
@@ -169,6 +174,23 @@ form session-store, mark shared
     like number
 
     back evict-expired-sessions(self, now-seconds)
+
+  # Authenticate an incoming HTTP `request` by reading `cookie-name`
+  # and validating it against this server-backed session store.
+  task authenticate-request, mark async
+    take self
+    take incoming, like request
+    take cookie-name, like text
+    take now-seconds, like number
+    like session-verification
+
+    back
+      call authenticate-request
+        bind store, self
+        bind incoming, incoming
+        bind cookie-name, cookie-name
+        bind now-seconds, now-seconds
+        wait true
 
 # Build a validated `session-configuration`.
 task make-session-configuration
@@ -307,9 +329,10 @@ task issue-session, mark async
 
   evict-expired-sessions(store, now-seconds)
 
-  firm session-id, version4()
-  firm raw-token, random-secret-hex(32)
-  firm token-hash, hash-session-token(raw-token)
+  firm generated, generate-session-token(32)
+  firm session-id, generated.session-identifier
+  firm raw-token, generated.raw-token
+  firm token-hash, generated.token-hash
   firm expires-at, add(now-seconds, store.configuration.absolute-lifetime-seconds)
   firm generation, store.next-generation
   save store.next-generation, add(generation, 1)
@@ -331,7 +354,7 @@ task issue-session, mark async
   store.records.set(session-id, record)
   index-account-session(store, account-id, session-id)
 
-  flex payload, '{session-id}:{raw-token}'
+  firm payload, format-session-envelope(session-id, raw-token)
   firm signed-cookie
     call sign-session
       bind payload, payload
@@ -356,7 +379,8 @@ task open-session, mark async
   like session-verification
 
   case is-absent(signed-cookie)
-    back make session-guest
+    back
+      make session-guest
 
   firm verified
     call verify-session
@@ -377,15 +401,27 @@ task open-session, mark async
       save has-payload, false
 
   case not(has-payload)
-    back make session-rejected, bind reason, 'invalid-signature'
+    back
+      make session-rejected
+        bind reason, 'invalid-signature'
 
-  firm separator, index-of(payload, ':')
+  flex session-id, ''
+  flex raw-token, ''
+  flex valid-envelope, false
 
-  case is-below(separator, 1)
-    back make session-rejected, bind reason, 'invalid-signature'
+  sift parse-session-envelope(payload)
+    case some
+      take envelope
+      save session-id, envelope.session-identifier
+      save raw-token, envelope.raw-token
+      save valid-envelope, true
+    case none
+      save valid-envelope, false
 
-  firm session-id, substring(payload, 0, separator)
-  firm raw-token, substring(payload, add(separator, 1))
+  case not(valid-envelope)
+    back
+      make session-rejected
+        bind reason, 'invalid-signature'
 
   case not(store.records.has(session-id))
     back make session-rejected, bind reason, 'not-found'
@@ -535,6 +571,85 @@ task set-account-disabled
   take store, like session-store
   take account-id, like text
   take disabled, like boolean
-  like void
 
   store.disabled-accounts.set(account-id, disabled)
+
+# Attach an issued server-backed session cookie to an HTTP `response`
+# via `@tool/network/http/session`.
+task write-session-cookie
+  take target, like response
+  take cookie-name, like text
+  take issued, like issued-session
+  take options, like cookie-options
+  like response
+
+  back
+    call attach-signed-session-cookie
+      bind target, target
+      bind cookie-name, cookie-name
+      bind signed-value, issued.signed-cookie
+      bind options, options
+
+# Authenticate an incoming HTTP `request` by reading `cookie-name`
+# through `@tool/network/http/session` and verifying it against the
+# authoritative server-backed `store`.
+task authenticate-request, mark async
+  take store, like session-store
+  take incoming, like request
+  take cookie-name, like text
+  take now-seconds, like number
+  like session-verification
+
+  sift read-raw-session-cookie(incoming, cookie-name)
+    case none
+      back
+        make session-guest
+    case some
+      take raw-cookie
+
+      back
+        call open-session
+          bind store, store
+          bind signed-cookie, raw-cookie
+          bind now-seconds, now-seconds
+          wait true
+
+# Revoke any authenticated session carried on `incoming` and append an
+# expired `Set-Cookie` header to `target` so the client drops it.
+task revoke-request-session, mark async
+  take store, like session-store
+  take incoming, like request
+  take cookie-name, like text
+  take target, like response
+  take options, like cookie-options
+  take reason, like text
+  take now-seconds, like number
+  like response
+
+  firm verification
+    call authenticate-request
+      bind store, store
+      bind incoming, incoming
+      bind cookie-name, cookie-name
+      bind now-seconds, now-seconds
+      wait true
+
+  sift verification
+    case session-authenticated
+      take active-session
+
+      call revoke-session
+        bind store, store
+        bind session-id, active-session.session-id
+        bind reason, reason
+    case session-guest
+      code 0
+    case session-rejected
+      take rejected-reason
+      read rejected-reason
+
+  back
+    call clear-session-cookie
+      bind target, target
+      bind cookie-name, cookie-name
+      bind options, options

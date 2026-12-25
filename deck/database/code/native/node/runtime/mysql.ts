@@ -1,4 +1,4 @@
-// Node MySQL native runtime shim wrapping `mysql2/promise`.
+// minimal-shim-ok: Node MySQL native runtime shim wrapping `mysql2/promise` with `fieldKeys` for unified `sql-row` decoding.
 // Prepended via `bind mysql, name 'global:mysql'`.
 
 type MysqlExecuteResult = [unknown, unknown?]
@@ -354,6 +354,11 @@ const mysql = {
     if (row == null || typeof row !== 'object') return false
     const record = row as Record<string, unknown>
     return Object.prototype.hasOwnProperty.call(record, name) && record[name] != null
+  },
+
+  fieldKeys(row: unknown): string[] {
+    if (row == null || typeof row !== 'object') return []
+    return Object.keys(row as Record<string, unknown>)
   },
 
   field(row: unknown, name: string): string {

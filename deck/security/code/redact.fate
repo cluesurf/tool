@@ -34,6 +34,10 @@ load @fate/base/text
 load @fate/base/text/unicode
   find to-runes
 
+load @fate/base/log/redact
+  find is-sensitive-key, name base-is-sensitive-key
+  find redact-text, name base-redact-log-text
+
 load ./crypto
   find sign-hmac-sha256
 
@@ -647,14 +651,28 @@ task credential-prefix-length-at, mark private
 
   case text-matches-lower-at(window, 'bearer ')
     back 7
+  case text-matches-lower-at(window, 'basic ')
+    back 6
   case text-matches-lower-at(window, 'password=')
     back 9
   case text-matches-lower-at(window, 'password:')
     back 9
+  case text-matches-lower-at(window, 'passwd=')
+    back 7
+  case text-matches-lower-at(window, 'passwd:')
+    back 7
+  case text-matches-lower-at(window, 'token=')
+    back 6
+  case text-matches-lower-at(window, 'token:')
+    back 6
   case text-matches-lower-at(window, 'api_key=')
     back 8
   case text-matches-lower-at(window, 'api_key:')
     back 8
+  case text-matches-lower-at(window, 'apikey=')
+    back 7
+  case text-matches-lower-at(window, 'apikey:')
+    back 7
   case text-matches-lower-at(window, 'secret=')
     back 7
   case text-matches-lower-at(window, 'secret:')
@@ -1020,6 +1038,20 @@ task detect-secret-at, mark private
               bind kind, make secret-github-token
               bind end-index, ghp-end
 
+    firm gho-end
+      match-prefixed-token
+        bind window, window
+        bind prefix, 'gho_'
+        bind minimum-suffix, 20
+
+    case is-above(gho-end, window.start-index)
+      back
+        make some
+          bind value
+            make raw-match
+              bind kind, make secret-github-token
+              bind end-index, gho-end
+
     firm ghpat-end
       match-prefixed-token
         bind window, window
@@ -1050,6 +1082,20 @@ task detect-secret-at, mark private
             make raw-match
               bind kind, make secret-stripe-key
               bind end-index, stripe-sk-end
+
+    firm stripe-test-end
+      match-prefixed-token
+        bind window, window
+        bind prefix, 'sk_test_'
+        bind minimum-suffix, 16
+
+    case is-above(stripe-test-end, window.start-index)
+      back
+        make some
+          bind value
+            make raw-match
+              bind kind, make secret-stripe-key
+              bind end-index, stripe-test-end
 
     firm ant-end
       match-prefixed-token
@@ -1108,6 +1154,51 @@ task detect-secret-at, mark private
 
     back make none
 
+  case is-equal(first-code, 120)
+    firm slack-bot-end
+      match-prefixed-token
+        bind window, window
+        bind prefix, 'xoxb-'
+        bind minimum-suffix, 10
+
+    case is-above(slack-bot-end, window.start-index)
+      back
+        make some
+          bind value
+            make raw-match
+              bind kind, make secret-credential
+              bind end-index, slack-bot-end
+
+    firm slack-user-end
+      match-prefixed-token
+        bind window, window
+        bind prefix, 'xoxp-'
+        bind minimum-suffix, 10
+
+    case is-above(slack-user-end, window.start-index)
+      back
+        make some
+          bind value
+            make raw-match
+              bind kind, make secret-credential
+              bind end-index, slack-user-end
+
+    firm slack-app-end
+      match-prefixed-token
+        bind window, window
+        bind prefix, 'xoxa-'
+        bind minimum-suffix, 10
+
+    case is-above(slack-app-end, window.start-index)
+      back
+        make some
+          bind value
+            make raw-match
+              bind kind, make secret-credential
+              bind end-index, slack-app-end
+
+    back make none
+
   case is-equal(first-code, 101)
     firm jwt-end, match-jwt(window)
 
@@ -1127,6 +1218,8 @@ task detect-secret-at, mark private
       is-equal(first-code, 98)
       is-equal(first-code, 80)
       is-equal(first-code, 112)
+      is-equal(first-code, 84)
+      is-equal(first-code, 116)
       is-equal(first-code, 97)
       is-equal(first-code, 83)
 
@@ -1374,72 +1467,46 @@ task redact-text
       bind findings, findings
       bind redacted-count, findings.length
 
-task is-builtin-secret-key, mark private
-  take lowered, like text
+# True when `key-name` matches `@fate/base/log/redact`'s
+# canonical sensitive field key list.
+task is-sensitive-field-key
+  take key-name, like text
   like boolean
 
-  sift lowered
-    case 'password'
-      back true
-    case 'passwd'
-      back true
-    case 'token'
-      back true
-    case 'access_token'
-      back true
-    case 'refresh_token'
-      back true
-    case 'secret'
-      back true
-    case 'api_key'
-      back true
-    case 'apikey'
-      back true
-    case 'api-key'
-      back true
-    miss back false
+  back base-is-sensitive-key(key-name)
 
-task is-builtin-pii-or-auth-key, mark private
-  take lowered, like text
-  like boolean
+# Scrub free-form log text through both `@fate/base/log/redact`
+# and `@tool/security/redact`'s canonical secret rule set.
+task redact-log-text
+  take input, like text
+  like text
 
-  sift lowered
-    case 'authorization'
-      back true
-    case 'cookie'
-      back true
-    case 'set-cookie'
-      back true
-    case 'private_key'
-      back true
-    case 'private-key'
-      back true
-    case 'ssn'
-      back true
-    case 'credit_card'
-      back true
-    case 'credit-card'
-      back true
-    miss back false
+  firm policy
+    make redaction-policy
+      bind redact-secrets, true
+      bind redact-emails, false
+      bind redact-credit-cards, false
+      bind redact-ssn, false
+      bind redact-ipv4, false
+  firm base-cleaned, base-redact-log-text(input)
+  firm scanned, redact-text(base-cleaned, policy)
+
+  back scanned.text
 
 task is-sensitive-key-name, mark private
   take key-name, like text
   take extra-keys, like list, like text
   like boolean
 
-  firm lowered, to-lower-case(key-name)
-
-  case
-    or
-      is-builtin-secret-key(lowered)
-      is-builtin-pii-or-auth-key(lowered)
-
+  case base-is-sensitive-key(key-name)
     back true
+
+  firm lowered, to-lower-case(key-name)
 
   walk extra-keys
     take extra-key
 
-    case is-equal(to-lower-case(extra-key), lowered)
+    case is-same(to-lower-case(extra-key), lowered)
       back true
 
   back false

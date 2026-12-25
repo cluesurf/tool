@@ -31,6 +31,7 @@ load @fate/base/json
   find is-null
   find is-object
   find is-text
+  find json-kind
   find make-array
   find make-object
   find parse, name json-parse
@@ -104,11 +105,14 @@ task cloud-endpoint
       bind maximum-retries, 2
 
 # Build a preset local `llama.cpp` server endpoint
-# (`http://127.0.0.1:8080/v1` by default).
+# (`http://127.0.0.1:8080/v1` by default). Set `allow-loopback`
+# to `true` to opt in for local loopback harnesses.
 task llama-cpp-endpoint
   take model, like text
   take base-url, like text
     fall 'http://127.0.0.1:8080/v1'
+  take allow-loopback, like boolean
+    fall false
   like provider-endpoint
 
   firm no-org, like maybe, like text
@@ -123,15 +127,19 @@ task llama-cpp-endpoint
       bind organization, no-org
       bind timeout-milliseconds, 120000
       bind maximum-retries, 1
+      bind allow-loopback, allow-loopback
 
 # Build a preset local `vllm` OpenAI-compatible server endpoint
-# (`http://127.0.0.1:8000/v1` by default).
+# (`http://127.0.0.1:8000/v1` by default). Set `allow-loopback`
+# to `true` to opt in for local loopback harnesses.
 task vllm-endpoint
   take model, like text
   take base-url, like text
     fall 'http://127.0.0.1:8000/v1'
   take api-key, like text
     fall 'EMPTY'
+  take allow-loopback, like boolean
+    fall false
   like provider-endpoint
 
   firm no-org, like maybe, like text
@@ -146,12 +154,15 @@ task vllm-endpoint
       bind organization, no-org
       bind timeout-milliseconds, 120000
       bind maximum-retries, 2
+      bind allow-loopback, allow-loopback
 
 # Build a custom OpenAI-compatible gateway endpoint.
 task compatible-endpoint
   take base-url, like text
   take api-key, like text
   take model, like text
+  take allow-loopback, like boolean
+    fall false
   like provider-endpoint
 
   firm no-org, like maybe, like text
@@ -166,6 +177,7 @@ task compatible-endpoint
       bind organization, no-org
       bind timeout-milliseconds, 60000
       bind maximum-retries, 2
+      bind allow-loopback, allow-loopback
 
 # Build HTTP headers for OpenAI / llama.cpp / vllm requests.
 task chat-headers
@@ -336,28 +348,6 @@ task encode-chat-body
 
   back json-format(root)
 
-# Safe integer extraction from a JSON field with fallback 0.
-task json-int-or, mark private
-  take obj, like dynamic
-  take field-name, like text
-  like number
-
-  case not(is-object(obj))
-    back 0
-
-  firm raw, get-field(obj, field-name)
-
-  case
-    or
-      is-null(raw)
-      is-text(raw)
-      is-array(raw)
-      is-object(raw)
-
-    back 0
-
-  back to-number(as-number(raw))
-
 # Decode a non-streaming OpenAI / llama.cpp / vllm Chat
 # Completions JSON response into `completion-response`.
 task decode-chat-response
@@ -446,11 +436,34 @@ task decode-chat-response
           save c-idx, add(c-idx, 1)
 
   firm usage-obj, get-field(parsed, 'usage')
-  firm in-toks, json-int-or(usage-obj, 'prompt_tokens')
-  firm out-toks, json-int-or(usage-obj, 'completion_tokens')
-  firm total-toks, json-int-or(usage-obj, 'total_tokens')
-  firm details, get-field(usage-obj, 'prompt_tokens_details')
-  firm cached-toks, json-int-or(details, 'cached_tokens')
+  flex in-toks, 0
+  flex out-toks, 0
+  flex total-toks, 0
+  flex cached-toks, 0
+
+  case is-object(usage-obj)
+    firm prompt-raw, get-field(usage-obj, 'prompt_tokens')
+
+    case is-equal(json-kind(prompt-raw), 'number')
+      save in-toks, to-number(as-number(prompt-raw))
+
+    firm completion-raw, get-field(usage-obj, 'completion_tokens')
+
+    case is-equal(json-kind(completion-raw), 'number')
+      save out-toks, to-number(as-number(completion-raw))
+
+    firm total-raw, get-field(usage-obj, 'total_tokens')
+
+    case is-equal(json-kind(total-raw), 'number')
+      save total-toks, to-number(as-number(total-raw))
+
+    firm details, get-field(usage-obj, 'prompt_tokens_details')
+
+    case is-object(details)
+      firm cached-raw, get-field(details, 'cached_tokens')
+
+      case is-equal(json-kind(cached-raw), 'number')
+        save cached-toks, to-number(as-number(cached-raw))
 
   back
     make okay
@@ -528,7 +541,13 @@ task decode-chat-frame
 
         walk case, is-below(ti, tc-count)
           firm entry, array-item(tc-arr, ti)
-          firm idx, json-int-or(entry, 'index')
+          flex idx, 0
+
+          case is-object(entry)
+            firm idx-raw, get-field(entry, 'index')
+
+            case is-equal(json-kind(idx-raw), 'number')
+              save idx, to-number(as-number(idx-raw))
           firm cid-v, get-field(entry, 'id')
           firm cid
             fork
@@ -569,14 +588,32 @@ task decode-chat-frame
   firm usage-obj, get-field(parsed, 'usage')
 
   case is-object(usage-obj)
+    flex stream-in-toks, 0
+    flex stream-out-toks, 0
+    flex stream-total-toks, 0
+    firm stream-prompt-raw, get-field(usage-obj, 'prompt_tokens')
+
+    case is-equal(json-kind(stream-prompt-raw), 'number')
+      save stream-in-toks, to-number(as-number(stream-prompt-raw))
+
+    firm stream-completion-raw, get-field(usage-obj, 'completion_tokens')
+
+    case is-equal(json-kind(stream-completion-raw), 'number')
+      save stream-out-toks, to-number(as-number(stream-completion-raw))
+
+    firm stream-total-raw, get-field(usage-obj, 'total_tokens')
+
+    case is-equal(json-kind(stream-total-raw), 'number')
+      save stream-total-toks, to-number(as-number(stream-total-raw))
+
     events.push
       make stream-event.usage-update
         bind usage
           make usage-summary
-            bind input-tokens, json-int-or(usage-obj, 'prompt_tokens')
-            bind output-tokens, json-int-or(usage-obj, 'completion_tokens')
+            bind input-tokens, stream-in-toks
+            bind output-tokens, stream-out-toks
             bind cached-tokens, 0
-            bind total-tokens, json-int-or(usage-obj, 'total_tokens')
+            bind total-tokens, stream-total-toks
 
   back events
 
@@ -662,6 +699,13 @@ task decode-embeddings-response
       save idx, add(idx, 1)
 
   firm usage-obj, get-field(parsed, 'usage')
+  flex embed-total-toks, 0
+
+  case is-object(usage-obj)
+    firm embed-total-raw, get-field(usage-obj, 'total_tokens')
+
+    case is-equal(json-kind(embed-total-raw), 'number')
+      save embed-total-toks, to-number(as-number(embed-total-raw))
 
   back
     make okay
@@ -669,4 +713,4 @@ task decode-embeddings-response
         make embedding-response
           bind model, model-name
           bind vectors, vectors
-          bind total-tokens, json-int-or(usage-obj, 'total_tokens')
+          bind total-tokens, embed-total-toks

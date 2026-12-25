@@ -1,12 +1,14 @@
-// Thin Rust host primitives for `@tool/secret`: private-mode atomic file writes,
-// `/dev/tty` no-echo secret prompts, interactive ceremony prompts, stderr
-// writes, inherited-stdio secret injection, synchronous backoff sleep, and
-// pinned `bws` archive download + bounded in-process single-entry zip unpack.
+// minimal-shim-ok: Thin Rust OS/TLS/DNS-pinned-HTTPS/TTY/zip host primitives for `@tool/secret`.
+// Private-mode atomic file writes, `/dev/tty` no-echo secret prompts,
+// interactive ceremony prompts, stderr writes, inherited-stdio secret
+// injection, synchronous backoff sleep, and DNS-pinned SSRF-safe `bws`
+// archive download + bounded in-process single-entry zip unpack.
 //
-// Bound via `bind secret-host, name 'global:secret-host'` in `../host.term`.
+// Bound via `bind secret-host, name 'global:secret-host'` in `../host.fate`.
 mod secret_host {
     use std::fs::{self, OpenOptions};
     use std::io::{self, BufRead, IsTerminal, Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -761,6 +763,263 @@ mod secret_host {
         }
     }
 
+    struct ParsedHttpsUrl {
+        host: String,
+        port: u16,
+        authority: String,
+    }
+
+    fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+        let [a, b, c, _d] = ip.octets();
+        if a == 0 || a == 10 || a == 127 {
+            return true;
+        }
+        if a == 100 && (64..=127).contains(&b) {
+            return true;
+        }
+        if a == 169 && b == 254 {
+            return true;
+        }
+        if a == 172 && (16..=31).contains(&b) {
+            return true;
+        }
+        if a == 192 && b == 0 && (c == 0 || c == 2) {
+            return true;
+        }
+        if a == 192 && b == 88 && c == 99 {
+            return true;
+        }
+        if a == 192 && b == 168 {
+            return true;
+        }
+        if a == 198 && (b == 18 || b == 19) {
+            return true;
+        }
+        if a == 198 && b == 51 && c == 100 {
+            return true;
+        }
+        if a == 203 && b == 0 && c == 113 {
+            return true;
+        }
+        a >= 224
+    }
+
+    fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+        let g = ip.segments();
+        if g.iter().all(|&x| x == 0) {
+            return true;
+        }
+        if g[0..6].iter().all(|&x| x == 0) {
+            return true;
+        }
+        if g[0..5].iter().all(|&x| x == 0) && g[5] == 0xffff {
+            let v4 = Ipv4Addr::new(
+                (g[6] >> 8) as u8,
+                (g[6] & 0xff) as u8,
+                (g[7] >> 8) as u8,
+                (g[7] & 0xff) as u8,
+            );
+            return is_blocked_ipv4(v4);
+        }
+        if g[0..4].iter().all(|&x| x == 0) && g[4] == 0xffff && g[5] == 0 {
+            let v4 = Ipv4Addr::new(
+                (g[6] >> 8) as u8,
+                (g[6] & 0xff) as u8,
+                (g[7] >> 8) as u8,
+                (g[7] & 0xff) as u8,
+            );
+            return is_blocked_ipv4(v4);
+        }
+        if g[0] == 0x0064 && g[1] == 0xff9b && g[2..6].iter().all(|&x| x == 0) {
+            let v4 = Ipv4Addr::new(
+                (g[6] >> 8) as u8,
+                (g[6] & 0xff) as u8,
+                (g[7] >> 8) as u8,
+                (g[7] & 0xff) as u8,
+            );
+            return is_blocked_ipv4(v4);
+        }
+        if g[0] == 0x0064 && g[1] == 0xff9b && g[2] == 0x0001 {
+            return true;
+        }
+        if g[0] == 0x0100 && g[1] == 0 && g[2] == 0 && g[3] == 0 {
+            return true;
+        }
+        if g[0] == 0x2001 && (g[1] == 0 || g[1] == 0x0db8 || (g[1] == 0x0002 && g[2] == 0)) {
+            return true;
+        }
+        if g[0] == 0x2002 {
+            let v4 = Ipv4Addr::new(
+                (g[1] >> 8) as u8,
+                (g[1] & 0xff) as u8,
+                (g[2] >> 8) as u8,
+                (g[2] & 0xff) as u8,
+            );
+            return is_blocked_ipv4(v4);
+        }
+        if (g[0] & 0xfe00) == 0xfc00
+            || (g[0] & 0xffc0) == 0xfe80
+            || (g[0] & 0xffc0) == 0xfec0
+            || (g[0] & 0xff00) == 0xff00
+        {
+            return true;
+        }
+        false
+    }
+
+    fn is_blocked_ip(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => is_blocked_ipv4(v4),
+            IpAddr::V6(v6) => is_blocked_ipv6(v6),
+        }
+    }
+
+    fn is_numeric_ipv4_literal(host: &str) -> bool {
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.is_empty() || parts.len() > 4 {
+            return false;
+        }
+        parts.iter().all(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            } else {
+                part.bytes().all(|b| b.is_ascii_digit())
+            }
+        })
+    }
+
+    fn is_blocked_hostname(host: &str) -> bool {
+        let cleaned = host.trim_end_matches('.').to_ascii_lowercase();
+        if cleaned.is_empty() || cleaned.contains('%') {
+            return true;
+        }
+        if cleaned == "localhost"
+            || cleaned.ends_with(".localhost")
+            || cleaned == "local"
+            || cleaned.ends_with(".local")
+            || cleaned == "internal"
+            || cleaned.ends_with(".internal")
+            || cleaned == "metadata"
+            || cleaned == "metadata.goog"
+            || cleaned == "instance-data"
+            || cleaned.ends_with(".localdomain")
+            || cleaned.ends_with(".home.arpa")
+        {
+            return true;
+        }
+        if let Ok(ip) = cleaned.parse::<IpAddr>() {
+            return is_blocked_ip(ip);
+        }
+        is_numeric_ipv4_literal(&cleaned)
+    }
+
+    fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl, String> {
+        if !url.starts_with("https://") || has_control_or_space(url) {
+            return Err("download URL must use https://".to_string());
+        }
+        let rest = &url["https://".len()..];
+        let authority_end = rest
+            .find(|ch| ch == '/' || ch == '?' || ch == '#')
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if authority.is_empty() {
+            return Err("download URL is missing host".to_string());
+        }
+        if authority.contains('@') {
+            return Err("download URL must not contain embedded credentials".to_string());
+        }
+        let (host, port) = if authority.starts_with('[') {
+            let close = authority
+                .find(']')
+                .ok_or_else(|| "download URL has malformed IPv6 host".to_string())?;
+            let inner = &authority[1..close];
+            let trailing = &authority[close + 1..];
+            let port = if trailing.is_empty() {
+                443
+            } else if let Some(port_str) = trailing.strip_prefix(':') {
+                let parsed: u16 = port_str
+                    .parse()
+                    .map_err(|_| "download URL port is invalid".to_string())?;
+                if parsed == 0 {
+                    return Err("download URL port is invalid".to_string());
+                }
+                parsed
+            } else {
+                return Err("download URL has malformed IPv6 authority".to_string());
+            };
+            (inner.to_string(), port)
+        } else if let Some(colon) = authority.rfind(':') {
+            let host_part = &authority[..colon];
+            let port_part = &authority[colon + 1..];
+            let parsed: u16 = port_part
+                .parse()
+                .map_err(|_| "download URL port is invalid".to_string())?;
+            if parsed == 0 {
+                return Err("download URL port is invalid".to_string());
+            }
+            (host_part.to_string(), parsed)
+        } else {
+            (authority.to_string(), 443)
+        };
+        if is_blocked_hostname(&host) {
+            return Err(format!("refusing SSRF-blocked host {}", host));
+        }
+        Ok(ParsedHttpsUrl {
+            host,
+            port,
+            authority: authority.to_string(),
+        })
+    }
+
+    fn resolve_and_validate_host(host: &str, port: u16) -> Result<IpAddr, String> {
+        if is_blocked_hostname(host) {
+            return Err(format!("refusing SSRF-blocked host {}", host));
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_blocked_ip(ip) {
+                return Err(format!("refusing SSRF-blocked IP address {}", ip));
+            }
+            return Ok(ip);
+        }
+        let addrs: Vec<IpAddr> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for {}: {}", host, e))?
+            .map(|sa| sa.ip())
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("DNS resolution returned no addresses for {}", host));
+        }
+        for &ip in &addrs {
+            if is_blocked_ip(ip) {
+                return Err(format!(
+                    "refusing DNS resolution to blocked IP {} for {}",
+                    ip, host
+                ));
+            }
+        }
+        Ok(addrs[0])
+    }
+
+    fn resolve_redirect_url(current: &ParsedHttpsUrl, location: &str) -> Result<String, String> {
+        let trimmed = location.trim();
+        if trimmed.is_empty() || has_control_or_space(trimmed) {
+            return Err("redirect location URL is invalid".to_string());
+        }
+        if trimmed.starts_with("https://") {
+            return Ok(trimmed.to_string());
+        }
+        if trimmed.starts_with("//") {
+            return Ok(format!("https:{}", trimmed));
+        }
+        if trimmed.starts_with('/') {
+            return Ok(format!("https://{}{}", current.authority, trimmed));
+        }
+        Err("redirect downgraded away from https://".to_string())
+    }
+
     pub fn download_file_sync(
         url: String,
         destination: String,
@@ -768,12 +1027,6 @@ mod secret_host {
         timeout_ms: i64,
         max_bytes: i64,
     ) -> String {
-        if !url.starts_with("https://") || has_control_or_space(&url) {
-            return format!(
-                "bws could not be fetched from {}\n\n  download URL must use https://\n\nNothing was asked of the provider.",
-                url
-            );
-        }
         if destination.is_empty() || destination.starts_with('-') || destination.contains('\0') {
             return "bws download destination path is invalid".to_string();
         }
@@ -792,9 +1045,33 @@ mod secret_host {
 
         let seconds = ((timeout_ms.max(1000) + 999) / 1000).to_string();
         let max_size = max_bytes.to_string();
-        let output = Command::new("curl")
-            .args([
-                "-fsSL",
+        let mut current_url = url.clone();
+
+        for hop in 0..=5 {
+            let parsed = match parse_https_url(&current_url) {
+                Ok(value) => value,
+                Err(reason) => {
+                    let _ = fs::remove_file(dest_path);
+                    return format!(
+                        "bws could not be fetched from {}\n\n  {}\n\nNothing was asked of the provider.",
+                        url, reason
+                    );
+                }
+            };
+            let pinned_ip = match resolve_and_validate_host(&parsed.host, parsed.port) {
+                Ok(ip) => ip,
+                Err(reason) => {
+                    let _ = fs::remove_file(dest_path);
+                    return format!(
+                        "bws could not be fetched from {}\n\n  {}\n\nNothing was asked of the provider.",
+                        url, reason
+                    );
+                }
+            };
+
+            let mut cmd = Command::new("curl");
+            cmd.args([
+                "-sS",
                 "--proto",
                 "=https",
                 "--proto-redir",
@@ -807,50 +1084,110 @@ mod secret_host {
                 &max_size,
                 "-A",
                 &user_agent,
+                "-w",
+                "%{http_code}\n%{redirect_url}",
                 "-o",
                 &destination,
-                "--",
-                &url,
-            ])
-            .output();
-        match output {
-            Ok(result) if result.status.success() => match fs::symlink_metadata(dest_path) {
-                Ok(meta) => {
-                    if !meta.file_type().is_file() || meta.len() > (max_bytes as u64) {
+            ]);
+            if parsed.host.parse::<IpAddr>().is_err() {
+                let pin_spec = match pinned_ip {
+                    IpAddr::V4(v4) => format!("{}:{}:{}", parsed.host, parsed.port, v4),
+                    IpAddr::V6(v6) => format!("{}:{}:[{}]", parsed.host, parsed.port, v6),
+                };
+                cmd.args(["--resolve", &pin_spec]);
+            }
+            cmd.args(["--", &current_url]);
+
+            match cmd.output() {
+                Ok(result) if result.status.success() => {
+                    let meta_out = String::from_utf8_lossy(&result.stdout);
+                    let mut lines = meta_out.lines();
+                    let status_code: u16 = lines
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .parse()
+                        .unwrap_or(0);
+                    let redirect_target = lines.next().unwrap_or("").trim();
+
+                    if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                        let _ = fs::remove_file(dest_path);
+                        if hop >= 5 {
+                            return format!(
+                                "bws could not be fetched from {}\n\n  too many redirects (max 5)\n\nNothing was asked of the provider.",
+                                url
+                            );
+                        }
+                        match resolve_redirect_url(&parsed, redirect_target) {
+                            Ok(next_url) => {
+                                current_url = next_url;
+                                continue;
+                            }
+                            Err(reason) => {
+                                return format!(
+                                    "bws could not be fetched from {}\n\n  {}\n\nNothing was asked of the provider.",
+                                    url, reason
+                                );
+                            }
+                        }
+                    }
+
+                    if !(200..300).contains(&status_code) {
                         let _ = fs::remove_file(dest_path);
                         return format!(
-                            "the zip at {} is over {} bytes or is not a regular file",
-                            url, max_bytes
+                            "bws could not be fetched from {}: HTTP {}.\nNothing was asked of the provider.",
+                            url, status_code
                         );
                     }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(dest_path, fs::Permissions::from_mode(0o600));
-                    }
-                    String::new()
+
+                    return match fs::symlink_metadata(dest_path) {
+                        Ok(meta) => {
+                            if !meta.file_type().is_file() || meta.len() > (max_bytes as u64) {
+                                let _ = fs::remove_file(dest_path);
+                                return format!(
+                                    "the zip at {} is over {} bytes or is not a regular file",
+                                    url, max_bytes
+                                );
+                            }
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = fs::set_permissions(
+                                    dest_path,
+                                    fs::Permissions::from_mode(0o600),
+                                );
+                            }
+                            String::new()
+                        }
+                        Err(error) => format!(
+                            "bws download verification failed for {}\n\n  {}",
+                            destination, error
+                        ),
+                    };
                 }
-                Err(error) => format!(
-                    "bws download verification failed for {}\n\n  {}",
-                    destination, error
-                ),
-            },
-            Ok(result) => {
-                let _ = fs::remove_file(dest_path);
-                let reason = String::from_utf8_lossy(&result.stderr).trim().to_string();
-                format!(
-                    "bws could not be fetched from {}\n\n  {}\n\nNothing was asked of the provider.",
-                    url, reason
-                )
-            }
-            Err(error) => {
-                let _ = fs::remove_file(dest_path);
-                format!(
-                    "bws could not be fetched from {}\n\n  {}\n\nNothing was asked of the provider.",
-                    url, error
-                )
+                Ok(result) => {
+                    let _ = fs::remove_file(dest_path);
+                    let reason = String::from_utf8_lossy(&result.stderr).trim().to_string();
+                    return format!(
+                        "bws could not be fetched from {}\n\n  {}\n\nNothing was asked of the provider.",
+                        url, reason
+                    );
+                }
+                Err(error) => {
+                    let _ = fs::remove_file(dest_path);
+                    return format!(
+                        "bws could not be fetched from {}\n\n  {}\n\nNothing was asked of the provider.",
+                        url, error
+                    );
+                }
             }
         }
+
+        let _ = fs::remove_file(dest_path);
+        format!(
+            "bws could not be fetched from {}\n\n  too many redirects (max 5)\n\nNothing was asked of the provider.",
+            url
+        )
     }
 
     pub async fn download_file(

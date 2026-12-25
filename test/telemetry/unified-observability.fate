@@ -1,0 +1,318 @@
+# Paired positive and negative-control verification suite for
+# unified `@tool/telemetry` observability:
+# - W3C trace/span ID generation via `@fate/base/cryptography/random`
+#   (zero inverted dependency on `@tool/network/http/session`).
+# - Unified `mask error-sink` / `form error-event` / `capture-error`
+#   connecting memory sink, `@fate/base/log`, OTLP Logs JSON, and
+#   Sentry Envelopes with strict `@fate/base/log/redact` scrubbing.
+mark stable
+
+load @fate/base/environment
+  find directory, name working-directory
+
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/log
+  find memory-sink
+  find reset-logger
+  find set-sink
+
+load @fate/base/log/sink
+  find memory-sink-events
+
+load @fate/base/text
+  find contains
+  find rune-count
+  find split
+
+load @tool/telemetry/error-sink
+  find capture-error
+  find error-event-to-log-event
+  find error-severity
+  find format-otlp-error-payload
+  find format-sentry-envelope
+  find make-error-event
+  find make-log-error-sink
+  find make-memory-error-sink
+  find parse-sentry-dsn
+  find redact-error-event
+  find sentry-auth-header
+  find sentry-envelope-url
+  find severity-name
+
+load @tool/telemetry/observe
+  find make-tracer
+  find parse-traceparent
+
+test 'observe generates W3C trace/span IDs from @fate/base/cryptography/random without @tool/network dependency'
+  # Architectural negative control: observe.fate and telemetry/deck.fate must
+  # never import `@tool/network`.
+  firm root, working-directory()
+  firm observe-source
+    read-file('{root}/deck/telemetry/code/observe.fate')
+  firm deck-source
+    read-file('{root}/deck/telemetry/deck.fate')
+
+  want contains(observe-source, '@fate/base/cryptography/random')
+  want not(contains(observe-source, '@tool/network'))
+  want not(contains(deck-source, '@tool/network'))
+
+  # Positive control: generated trace and span IDs pass strict W3C validation
+  # and are distinct across spans.
+  firm tracer, make-tracer('payments-api', '1.4.0')
+  firm first-span, tracer.start-span('checkout.authorize', 1700000001000)
+  firm second-span, tracer.start-span('checkout.capture', 1700000002000)
+
+  want is-equal(rune-count(first-span.trace-identifier), 32)
+  want is-equal(rune-count(first-span.span-identifier), 16)
+  want is-unequal(first-span.trace-identifier, '00000000000000000000000000000000')
+  want is-unequal(first-span.span-identifier, '0000000000000000')
+  want is-unequal(first-span.trace-identifier, second-span.trace-identifier)
+  want is-unequal(first-span.span-identifier, second-span.span-identifier)
+
+  sift parse-traceparent(first-span.to-traceparent(true))
+    case okay
+      take parsed
+      want is-equal(parsed.trace-identifier, first-span.trace-identifier)
+      want is-equal(parsed.parent-span-identifier, first-span.span-identifier)
+      want parsed.sampled
+    case error
+      want false
+
+test 'error-sink redacts secrets via @fate/base/log/redact across memory, log, OTLP, and Sentry backends', mark async
+  flex frames, like list, like text
+    make list
+
+  frames.push('authorize at checkout.fate:42 with Bearer super-secret-jwt-token')
+  frames.push('charge at gateway.fate:88 api_key=sk_live_99999999')
+
+  flex tags
+    like hash
+      like text
+      like text
+    make hash
+
+  tags.set('region', 'us-west')
+  tags.set('authorization', 'Bearer header-secret-token')
+
+  flex context
+    like hash
+      like text
+      like text
+    make hash
+
+  context.set('password', 'hunter2-secret-password')
+  context.set('api_key', 'sk_live_context_secret')
+  context.set('cookie', 'sid=raw-session-cookie-secret')
+  context.set('github_pat', 'ghp_inlineTokenValue12345')
+  context.set('order_status', 'pending')
+
+  firm raw-event
+    call make-error-event
+      bind kind, 'PaymentError'
+      bind message, 'charge failed for Bearer body-secret-token password=inline-pass'
+      bind severity, make error-severity.error
+      bind timestamp-milliseconds, 1700000500000
+      bind service, 'billing-worker'
+      bind environment, 'production'
+      bind release, '2.3.1'
+      bind code, 'card-declined'
+      bind frames, frames
+      bind tags, tags
+      bind context, context
+      bind trace-identifier, '4bf92f3577b34da6a3ce929d0e0e4736'
+      bind span-identifier, '00f067aa0ba902b7'
+      bind request-identifier, 'req-9001'
+
+  want is-equal(rune-count(raw-event.event-identifier), 32)
+  want is-equal(severity-name(raw-event.severity), 'error')
+
+  # Direct redaction check: zero secrets survive; safe fields remain intact.
+  firm scrubbed, redact-error-event(raw-event)
+
+  want not(contains(scrubbed.message, 'body-secret-token'))
+  want not(contains(scrubbed.message, 'inline-pass'))
+  want contains(scrubbed.message, '[redacted]')
+  want is-equal(scrubbed.tags.get-or('region', ''), 'us-west')
+  want is-equal(scrubbed.tags.get-or('authorization', ''), '[redacted]')
+  want is-equal(scrubbed.context.get-or('password', ''), '[redacted]')
+  want is-equal(scrubbed.context.get-or('api_key', ''), '[redacted]')
+  want is-equal(scrubbed.context.get-or('cookie', ''), '[redacted]')
+  want is-equal(scrubbed.context.get-or('github_pat', ''), '[redacted]')
+  want is-equal(scrubbed.context.get-or('order_status', ''), 'pending')
+
+  # Memory sink: bounded retention and drop-oldest eviction.
+  firm memory, make-memory-error-sink(2)
+
+  sift
+    call capture-error
+      bind sink, memory
+      bind event, raw-event
+      wait true
+    case captured
+      take captured-identifier
+      want is-equal(captured-identifier, raw-event.event-identifier)
+    case dropped
+      want false
+    case failed
+      want false
+
+  want is-equal(memory.events().length, 1)
+  want is-equal(memory.dropped(), 0)
+  want not(contains(memory.events().get(0).message, 'body-secret-token'))
+
+  firm second-event
+    call make-error-event
+      bind kind, 'TimeoutError'
+      bind message, 'gateway timed out'
+
+  firm third-event
+    call make-error-event
+      bind kind, 'RateLimitError'
+      bind message, 'upstream throttled'
+
+  call capture-error
+    bind sink, memory
+    bind event, second-event
+    wait true
+
+  call capture-error
+    bind sink, memory
+    bind event, third-event
+    wait true
+
+  want is-equal(memory.events().length, 2)
+  want is-equal(memory.dropped(), 1)
+  want is-equal(memory.events().get(0).kind, 'TimeoutError')
+  want is-equal(memory.events().get(1).kind, 'RateLimitError')
+
+  # Structured log sink: integrates directly with `@fate/base/log`.
+  reset-logger()
+  firm log-capture-sink, memory-sink()
+  set-sink(log-capture-sink)
+
+  firm log-sink, make-log-error-sink('billing')
+
+  sift
+    call capture-error
+      bind sink, log-sink
+      bind event, raw-event
+      wait true
+    case captured
+      take captured-identifier
+      want is-equal(captured-identifier, raw-event.event-identifier)
+    case dropped
+      want false
+    case failed
+      want false
+
+  firm emitted-logs, memory-sink-events(log-capture-sink)
+  reset-logger()
+
+  want is-equal(emitted-logs.length, 1)
+  want is-equal(emitted-logs.get(0).scope, 'billing')
+  want is-equal(emitted-logs.get(0).trace-id, '4bf92f3577b34da6a3ce929d0e0e4736')
+  want not(contains(emitted-logs.get(0).message, 'body-secret-token'))
+
+  firm direct-log, error-event-to-log-event(raw-event, 'direct')
+
+  want is-equal(direct-log.span-id, '00f067aa0ba902b7')
+
+  # OTLP Logs JSON payload: valid structure and zero leaked secrets.
+  firm otlp-json, format-otlp-error-payload(raw-event)
+
+  want contains(otlp-json, '"resourceLogs"')
+  want contains(otlp-json, '"billing-worker"')
+  want contains(otlp-json, '"PaymentError"')
+  want contains(otlp-json, '"4bf92f3577b34da6a3ce929d0e0e4736"')
+  want contains(otlp-json, '"1700000500000000000"')
+  want not(contains(otlp-json, 'body-secret-token'))
+  want not(contains(otlp-json, 'hunter2-secret-password'))
+  want not(contains(otlp-json, 'sk_live_context_secret'))
+  want not(contains(otlp-json, 'super-secret-jwt-token'))
+
+test 'error-sink parses Sentry DSN fail-closed and formats redacted 3-line Sentry envelopes'
+  # Positive control: valid Sentry DSN with subpath prefix.
+  sift parse-sentry-dsn('https://publickey123@o42.ingest.sentry.io/sub/987654')
+    case okay
+      take parsed-dsn
+
+      want is-equal(parsed-dsn.public-key, 'publickey123')
+      want is-equal(parsed-dsn.host, 'o42.ingest.sentry.io')
+      want is-equal(parsed-dsn.path-prefix, '/sub')
+      want is-equal(parsed-dsn.project-identifier, '987654')
+      want is-equal(sentry-envelope-url(parsed-dsn), 'https://o42.ingest.sentry.io/sub/api/987654/envelope/')
+      want contains(sentry-auth-header(parsed-dsn), 'sentry_key=publickey123')
+
+      flex secret-context
+        like hash
+          like text
+          like text
+        make hash
+
+      secret-context.set('authorization', 'Bearer sentry-never-leak-token')
+      secret-context.set('tenant', 'acme')
+
+      firm sample-event
+        call make-error-event
+          bind kind, 'DatabaseError'
+          bind message, 'connection refused with password=db-root-pass'
+          bind severity, make error-severity.fatal
+          bind service, 'api-gateway'
+          bind environment, 'production'
+          bind release, '3.0.0'
+          bind context, secret-context
+          bind trace-identifier, '4bf92f3577b34da6a3ce929d0e0e4736'
+          bind span-identifier, '00f067aa0ba902b7'
+
+      firm envelope, format-sentry-envelope(parsed-dsn, sample-event)
+      firm lines, split(envelope, '\n')
+
+      want is-equal(lines.length, 3)
+      want contains(lines.get(0), '"event_id"')
+      want contains(lines.get(1), '"type":"event"')
+      want contains(lines.get(2), '"level":"fatal"')
+      want contains(lines.get(2), '"DatabaseError"')
+      want contains(lines.get(2), '"tenant":"acme"')
+      want not(contains(envelope, 'sentry-never-leak-token'))
+      want not(contains(envelope, 'db-root-pass'))
+    case error
+      want false
+
+  # Negative controls: malformed DSNs must fail closed.
+  sift parse-sentry-dsn('')
+    case okay
+      want false
+    case error
+      want true
+
+  sift parse-sentry-dsn('ftp://key@sentry.io/123')
+    case okay
+      want false
+    case error
+      want true
+
+  sift parse-sentry-dsn('https://sentry.io/123')
+    case okay
+      want false
+    case error
+      want true
+
+  sift parse-sentry-dsn('https://key@sentry.io/')
+    case okay
+      want false
+    case error
+      want true
+
+  sift parse-sentry-dsn('https://key@sentry.io/123\r\nX-Injected: 1')
+    case okay
+      want false
+    case error
+      want true

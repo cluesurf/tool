@@ -37,6 +37,9 @@ load @fate/base/float
   find to-decimal
   find to-number
 
+load @fate/base/hash
+  find hash
+
 load @fate/base/json
   find as-number
   find as-text
@@ -44,10 +47,10 @@ load @fate/base/json
   find from-number
   find from-text
   find get-field
-  find is-null
   find is-object
-  find is-text
+  find json-kind
   find make-object
+  find object-keys
   find parse, name json-parse
   find set-field
 
@@ -111,51 +114,23 @@ task encode-license-payload
 
   back json-format(root)
 
-# Extract a required text field from a parsed JSON object.
-task read-payload-text, mark private
-  take source, like dynamic
-  take key, like text
-  like text
+# Typed field maps extracted from a flat JSON license payload object.
+form parsed-payload-fields
+  mark private
+  link texts
+    like hash
+      like text
+      like text
+  link numbers
+    like hash
+      like text
+      like number
 
-  firm value, get-field(source, key)
-
-  case is-text(value)
-    back as-text(value)
-
-  back ''
-
-# Extract a numeric field from a parsed JSON object with a
-# fallback default.
-task read-payload-number, mark private
-  take source, like dynamic
-  take key, like text
-  take fallback, like number
-  like number
-
-  firm value, get-field(source, key)
-
-  case is-null(value)
-    back fallback
-
-  flex parsed, fallback
-
-  fork
-    mark unsafe
-    save parsed, to-number(as-number(value))
-
-  halt take
-    take problem
-
-    read problem
-
-    save parsed, fallback
-
-  back parsed
-
-# Decode a canonical license payload JSON string.
-task decode-license-payload
+# Parse a JSON object string into typed text and numeric maps.
+task parse-payload-fields
+  mark private
   take raw-json, like text
-  like maybe, like license-payload
+  like maybe, like parsed-payload-fields
 
   flex parsed, make-object()
   flex parse-failed, false
@@ -174,31 +149,108 @@ task decode-license-payload
   case or(parse-failed, not(is-object(parsed)))
     back make none
 
-  firm license-id, read-payload-text(parsed, 'license_identifier')
-  firm product, read-payload-text(parsed, 'product')
-  firm edition, read-payload-text(parsed, 'edition')
-  firm issued-at, read-payload-text(parsed, 'issued_at')
-  firm buyer-hash, read-payload-text(parsed, 'buyer_hash')
+  firm texts
+    like hash
+      like text
+      like text
+    make hash
 
-  case
-    or
-      is-absent(license-id)
-      is-absent(product)
+  firm numbers
+    like hash
+      like text
+      like number
+    make hash
 
-    back make none
+  walk object-keys(parsed)
+    take key
 
-  firm seats, read-payload-number(parsed, 'maximum_seats', 1)
+    firm value, get-field(parsed, key)
+    firm kind, json-kind(value)
+
+    case is-equal(kind, 'text')
+      texts.set(key, as-text(value))
+
+    case is-equal(kind, 'number')
+      numbers.set(key, to-number(as-number(value)))
 
   back
     make some
       bind value
-        make license-payload
-          bind license-identifier, license-id
-          bind product, product
-          bind edition, edition
-          bind issued-at, issued-at
-          bind buyer-hash, buyer-hash
-          bind maximum-seats, seats
+        make parsed-payload-fields
+          bind texts, texts
+          bind numbers, numbers
+
+# Extract a required text field from parsed payload fields.
+task read-payload-text
+  mark private
+  take fields, like parsed-payload-fields
+  take key, like text
+  like text
+
+  firm texts, fields.texts
+
+  case texts.has(key)
+    back texts.get(key)
+
+  back ''
+
+# Extract a numeric field from parsed payload fields with a
+# fallback default.
+task read-payload-number
+  mark private
+  take fields, like parsed-payload-fields
+  take key, like text
+  take fallback, like number
+  like number
+
+  firm numbers, fields.numbers
+
+  case numbers.has(key)
+    back numbers.get(key)
+
+  back fallback
+
+# Decode a canonical license payload JSON string.
+task decode-license-payload
+  take raw-json, like text
+  like maybe, like license-payload
+
+  sift parse-payload-fields(raw-json)
+    case none
+      back make none
+
+    case some
+      take fields
+
+      firm license-id, read-payload-text(fields, 'license_identifier')
+      firm product, read-payload-text(fields, 'product')
+      firm edition, read-payload-text(fields, 'edition')
+      firm issued-at, read-payload-text(fields, 'issued_at')
+      firm buyer-hash, read-payload-text(fields, 'buyer_hash')
+
+      case
+        or
+          is-absent(license-id)
+          is-absent(product)
+
+        back make none
+
+      firm seats
+        read-payload-number
+          bind fields, fields
+          bind key, 'maximum_seats'
+          bind fallback, 1
+
+      back
+        make some
+          bind value
+            make license-payload
+              bind license-identifier, license-id
+              bind product, product
+              bind edition, edition
+              bind issued-at, issued-at
+              bind buyer-hash, buyer-hash
+              bind maximum-seats, seats
 
 # Derive the 32-byte Ed25519 public key from a 32-byte signing
 # seed for embedding in released applications.
@@ -504,60 +556,72 @@ task decode-device-lease-payload
   take raw-json, like text
   like maybe, like device-lease-payload
 
-  flex parsed, make-object()
-  flex parse-failed, false
+  sift parse-payload-fields(raw-json)
+    case none
+      back make none
 
-  fork
-    mark unsafe
-    save parsed, json-parse(raw-json)
+    case some
+      take fields
 
-  halt take
-    take problem
+      firm license-id, read-payload-text(fields, 'license_identifier')
+      firm product, read-payload-text(fields, 'product')
+      firm edition, read-payload-text(fields, 'edition')
+      firm buyer-hash, read-payload-text(fields, 'buyer_hash')
+      firm device-hash, read-payload-text(fields, 'device_hash')
 
-    read problem
+      firm seat-number
+        read-payload-number
+          bind fields, fields
+          bind key, 'seat_number'
+          bind fallback, 1
 
-    save parse-failed, true
+      firm maximum-seats
+        read-payload-number
+          bind fields, fields
+          bind key, 'maximum_seats'
+          bind fallback, 3
 
-  case or(parse-failed, not(is-object(parsed)))
-    back make none
+      firm issued-at-unix
+        read-payload-number
+          bind fields, fields
+          bind key, 'issued_at_unix'
+          bind fallback, 0
 
-  firm license-id, read-payload-text(parsed, 'license_identifier')
-  firm product, read-payload-text(parsed, 'product')
-  firm edition, read-payload-text(parsed, 'edition')
-  firm buyer-hash, read-payload-text(parsed, 'buyer_hash')
-  firm device-hash, read-payload-text(parsed, 'device_hash')
-  firm seat-number, read-payload-number(parsed, 'seat_number', 1)
-  firm maximum-seats, read-payload-number(parsed, 'maximum_seats', 3)
-  firm issued-at-unix, read-payload-number(parsed, 'issued_at_unix', 0)
+      firm refresh-after-unix
+        read-payload-number
+          bind fields, fields
+          bind key, 'refresh_after_unix'
+          bind fallback, 0
 
-  firm refresh-after-unix
-    read-payload-number(parsed, 'refresh_after_unix', 0)
+      firm expires-at-unix
+        read-payload-number
+          bind fields, fields
+          bind key, 'expires_at_unix'
+          bind fallback, 0
 
-  firm expires-at-unix, read-payload-number(parsed, 'expires_at_unix', 0)
+      case
+        or
+          is-absent(license-id)
+          is-absent(product)
+          is-absent(device-hash)
+          is-maximum(expires-at-unix, 0)
 
-  case
-    or
-      is-absent(license-id)
-      is-absent(product)
-      is-absent(device-hash)
-      is-maximum(expires-at-unix, 0)
+        back make none
 
-    back make none
-
-  back
-    make some
-      bind value
-        make device-lease-payload
-          bind license-identifier, license-id
-          bind product, product
-          bind edition, edition
-          bind buyer-hash, buyer-hash
-          bind device-hash, device-hash
-          bind seat-number, seat-number
-          bind maximum-seats, maximum-seats
-          bind issued-at-unix, issued-at-unix
-          bind refresh-after-unix, refresh-after-unix
-          bind expires-at-unix, expires-at-unix
+      back
+        make some
+          bind value
+            make device-lease-payload
+              bind license-identifier, license-id
+              bind product, product
+              bind edition, edition
+              bind buyer-hash, buyer-hash
+              bind device-hash, device-hash
+              bind seat-number, seat-number
+              bind maximum-seats, maximum-seats
+              bind issued-at-unix, issued-at-unix
+              bind refresh-after-unix, refresh-after-unix
+              bind expires-at-unix, expires-at-unix
 
 # Mint a hardware-bound Ed25519 signed offline lease
 # (`BASE-2.<payload>.<signature>`) using a 32-byte signing seed,

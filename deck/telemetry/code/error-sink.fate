@@ -1,0 +1,1098 @@
+# Unified error reporting mask (`error-sink`), canonical event model
+# (`error-event`), and capture pipeline (`capture-error`) connecting
+# `@fate/base/log`, `@fate/base/log/redact`, OTLP Logs JSON, and
+# Sentry Envelopes with zero duplicate redactors and zero `like dynamic`.
+#
+# Every event passes through `@fate/base/log/redact` before reaching
+# any sink so authorization headers, bearer tokens, API keys, cookies,
+# passwords, and PII never leave the process boundary.
+mark stable
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find to-hex
+
+load @fate/base/cryptography/random
+  find fill-bytes
+
+load @fate/base/hash
+  find hash
+  find keys
+
+load @fate/base/list
+  find list
+  find sort
+
+load @fate/base/log
+  find emit
+
+load @fate/base/log/event
+  find field
+  find level-error
+  find level-fatal
+  find level-warn
+  find log-error
+  find log-event
+  find log-field
+  find log-level
+  find log-text
+  find no-log-error
+
+load @fate/base/log/redact
+  find is-sensitive-key
+  find is-sensitive-value
+  find redact-text
+  find redacted-marker
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/network/http
+  find request
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/result
+  find result
+
+load @fate/base/text
+  find index-of
+  find last-index-of
+  find rune-count
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/data/base
+  find data
+  find data-entry
+
+load @fate/data/json
+  find format, name format-data-json
+
+# Severity level of a captured error event.
+form error-severity
+  case warning
+  case error
+  case fatal
+
+# Canonical structured error report shared across structured logs,
+# in-memory test sinks, OTLP collectors, and Sentry envelopes.
+form error-event
+  link event-identifier, like text
+  link timestamp-milliseconds, like number
+  link severity, like error-severity
+  link service, like text
+  link environment, like text
+  link release, like text
+  link kind, like text
+  link code, like text
+  link message, like text
+  link frames, like list, like text
+  link tags
+    like hash
+      like text
+      like text
+  link context
+    like hash
+      like text
+      like text
+  link trace-identifier, like text
+  link span-identifier, like text
+  link request-identifier, like text
+
+# Outcome returned by `error-sink.capture` and `capture-error`.
+form capture-outcome
+  case captured
+    link event-identifier, like text
+  case dropped
+    link reason, like text
+  case failed
+    link reason, like text
+
+# Uniform pluggable error-reporting sink implemented by memory,
+# structured log, OTLP, and Sentry backends.
+mask error-sink
+  task capture, mark async
+    take self
+    take event, like error-event
+    like capture-outcome
+
+# Generate a 32-hex random event identifier via `@fate/base/cryptography/random`.
+task generate-event-identifier
+  like text
+
+  back to-hex(fill-bytes(16))
+
+# Build an `error-event` with a fresh 32-hex identifier and sensible defaults.
+task make-error-event
+  take kind, like text
+  take message, like text
+  take severity, like error-severity
+    fall make error-severity.error
+  take timestamp-milliseconds, like number
+    fall 0
+  take service, like text
+    fall ''
+  take environment, like text
+    fall ''
+  take release, like text
+    fall ''
+  take code, like text
+    fall ''
+  take frames, like list, like text
+    fall make list
+  take tags
+    like hash
+      like text
+      like text
+    fall make hash
+  take context
+    like hash
+      like text
+      like text
+    fall make hash
+  take trace-identifier, like text
+    fall ''
+  take span-identifier, like text
+    fall ''
+  take request-identifier, like text
+    fall ''
+  like error-event
+
+  back
+    make error-event
+      bind event-identifier, generate-event-identifier()
+      bind timestamp-milliseconds, timestamp-milliseconds
+      bind severity, severity
+      bind service, service
+      bind environment, environment
+      bind release, release
+      bind kind, kind
+      bind code, code
+      bind message, message
+      bind frames, frames
+      bind tags, tags
+      bind context, context
+      bind trace-identifier, trace-identifier
+      bind span-identifier, span-identifier
+      bind request-identifier, request-identifier
+
+# Scrub every entry of a text map strictly via `@fate/base/log/redact`.
+task redact-text-map, mark private
+  take source
+    like hash
+      like text
+      like text
+  like hash
+    like text
+    like text
+
+  flex cleaned
+    like hash
+      like text
+      like text
+    make hash
+
+  walk keys(source)
+    take entry-key
+
+    firm raw-value, source.get-or(entry-key, '')
+    firm blocked
+      or
+        is-sensitive-key(entry-key)
+        is-sensitive-value(raw-value)
+
+    fork
+      case blocked
+        cleaned.set(entry-key, redacted-marker)
+      miss
+        cleaned.set(entry-key, redact-text(raw-value))
+
+  back cleaned
+
+# Redact an `error-event` strictly using `@fate/base/log/redact`
+# (zero duplicate regex or credential-list implementations).
+task redact-error-event
+  take event, like error-event
+  like error-event
+
+  flex cleaned-frames, like list, like text
+    make list
+
+  walk event.frames
+    take frame
+
+    cleaned-frames.push(redact-text(frame))
+
+  back
+    make error-event
+      bind event-identifier, event.event-identifier
+      bind timestamp-milliseconds, event.timestamp-milliseconds
+      bind severity, event.severity
+      bind service, event.service
+      bind environment, event.environment
+      bind release, event.release
+      bind kind, redact-text(event.kind)
+      bind code, redact-text(event.code)
+      bind message, redact-text(event.message)
+      bind frames, cleaned-frames
+      bind tags, redact-text-map(event.tags)
+      bind context, redact-text-map(event.context)
+      bind trace-identifier, event.trace-identifier
+      bind span-identifier, event.span-identifier
+      bind request-identifier, event.request-identifier
+
+# Redact `event` via `@fate/base/log/redact` and deliver it to any
+# `error-sink` implementation.
+task capture-error, mark async
+  suit sink-type, need error-sink
+  take sink, like sink-type
+  take event, like error-event
+  like capture-outcome
+
+  firm cleaned, redact-error-event(event)
+
+  back sink.capture(cleaned, wait true)
+
+# Map `error-severity` to a lowercase label (`warning`, `error`, `fatal`).
+task severity-name
+  take severity, like error-severity
+  like text
+
+  sift severity
+    case warning
+      back 'warning'
+    case error
+      back 'error'
+    case fatal
+      back 'fatal'
+
+# Map `error-severity` to its OpenTelemetry Logs severity number.
+task severity-otel-number, mark private
+  take severity, like error-severity
+  like number
+
+  sift severity
+    case warning
+      back 13
+    case error
+      back 17
+    case fatal
+      back 21
+
+# Map `error-severity` to its OpenTelemetry Logs severity text.
+task severity-otel-text, mark private
+  take severity, like error-severity
+  like text
+
+  sift severity
+    case warning
+      back 'WARN'
+    case error
+      back 'ERROR'
+    case fatal
+      back 'FATAL'
+
+# Map `error-severity` to `@fate/base/log/event` `log-level`.
+task severity-log-level, mark private
+  take severity, like error-severity
+  like log-level
+
+  sift severity
+    case warning
+      back level-warn()
+    case error
+      back level-error()
+    case fatal
+      back level-fatal()
+
+# ---- Memory Error Sink ----
+
+# Bounded in-memory `error-sink` for deterministic testing and local
+# inspection. Drops oldest events once `maximum-events` is reached.
+form memory-error-sink, mark shared
+  link maximum-events, like number
+  link stored, like list, like error-event
+  link dropped-count, like number
+
+  wear error-sink
+    task capture, mark async
+      take self
+      take event, like error-event
+      like capture-outcome
+
+      firm cleaned, redact-error-event(event)
+
+      case is-minimum(self.stored.length, self.maximum-events)
+        firm trimmed, self.stored.slice(1, self.stored.length)
+        save self.stored, trimmed
+        save self.dropped-count, add(self.dropped-count, 1)
+
+      self.stored.push(cleaned)
+
+      back
+        make captured
+          bind event-identifier, cleaned.event-identifier
+
+  # Return all retained error events in arrival order.
+  task events
+    take self
+    like list, like error-event
+
+    back self.stored
+
+  # Return how many oldest events were evicted due to `maximum-events`.
+  task dropped
+    take self
+    like number
+
+    back self.dropped-count
+
+  # Remove all stored events and reset the dropped counter.
+  task clear
+    take self
+
+    flex empty-events, like list, like error-event
+      make list
+
+    save self.stored, empty-events
+    save self.dropped-count, 0
+
+# Create a bounded `memory-error-sink` retaining up to `maximum-events`.
+task make-memory-error-sink
+  take maximum-events, like number
+    fall 256
+  like memory-error-sink
+
+  flex safe-limit, maximum-events
+
+  case is-below(safe-limit, 1)
+    save safe-limit, 1
+
+  flex initial-events, like list, like error-event
+    make list
+
+  back
+    make memory-error-sink
+      bind maximum-events, safe-limit
+      bind stored, initial-events
+      bind dropped-count, 0
+
+# ---- Structured Log Error Sink ----
+
+# Convert an `error-event` into a redacted `@fate/base/log/event`
+# `log-event` carrying `log-error` details, trace/span/request IDs,
+# and structured tags/context fields.
+task error-event-to-log-event
+  take event, like error-event
+  take scope, like text
+    fall 'error'
+  like log-event
+
+  firm cleaned, redact-error-event(event)
+  flex fields, like list, like log-field
+    make list
+
+  fields.push(field('event_id', log-text(cleaned.event-identifier)))
+
+  case is-present(cleaned.environment)
+    fields.push(field('environment', log-text(cleaned.environment)))
+
+  walk sort(keys(cleaned.tags), from-texts)
+    take tag-key
+
+    fields.push(field('tag.{tag-key}', log-text(cleaned.tags.get-or(tag-key, ''))))
+
+  walk sort(keys(cleaned.context), from-texts)
+    take context-key
+
+    fields.push(field('context.{context-key}', log-text(cleaned.context.get-or(context-key, ''))))
+
+  flex empty-source, like list, like text
+    make list
+
+  firm failure
+    make log-error
+      bind kind, cleaned.kind
+      bind code, cleaned.code
+      bind message, cleaned.message
+      bind hint, ''
+      bind file, ''
+      bind line, 0
+      bind column, 0
+      bind source-lines, empty-source
+      bind span-length, 0
+      bind frames, cleaned.frames
+      bind cause, no-log-error()
+
+  back
+    make log-event
+      bind time-ms, cleaned.timestamp-milliseconds
+      bind time-iso, ''
+      bind level, severity-log-level(cleaned.severity)
+      bind scope, scope
+      bind message, cleaned.message
+      bind fields, fields
+      bind error
+        make some
+          bind value, failure
+      bind request-id, cleaned.request-identifier
+      bind trace-id, cleaned.trace-identifier
+      bind span-id, cleaned.span-identifier
+      bind duration-ms, -1
+      bind service, cleaned.service
+      bind version, cleaned.release
+      bind sequence, 0
+
+# `error-sink` forwarding redacted error events into `@fate/base/log`.
+form log-error-sink
+  link scope, like text
+
+  wear error-sink
+    task capture, mark async
+      take self
+      take event, like error-event
+      like capture-outcome
+
+      firm cleaned, redact-error-event(event)
+      firm entry, error-event-to-log-event(cleaned, self.scope)
+
+      fork
+        mark unsafe
+        emit(entry)
+      halt take
+        take problem
+
+        back
+          make failed
+            bind reason, problem.note
+
+      back
+        make captured
+          bind event-identifier, cleaned.event-identifier
+
+# Create a `log-error-sink` emitting under `scope` (default `'error'`).
+task make-log-error-sink
+  take scope, like text
+    fall 'error'
+  like log-error-sink
+
+  back
+    make log-error-sink
+      bind scope, scope
+
+# ---- Pure `@fate/data` JSON Builders (Zero `like dynamic`) ----
+
+task make-text-entry, mark private
+  take entry-name, like text
+  take text-value, like text
+  like data-entry
+
+  back
+    make data-entry
+      bind name, entry-name
+      bind base
+        make data.text
+          bind value, text-value
+
+task make-number-entry, mark private
+  take entry-name, like text
+  take number-value, like number
+  like data-entry
+
+  back
+    make data-entry
+      bind name, entry-name
+      bind base
+        make data.number
+          bind value, number-value
+
+task make-object-entry, mark private
+  take entry-name, like text
+  take entries, like list, like data-entry
+  like data-entry
+
+  back
+    make data-entry
+      bind name, entry-name
+      bind base
+        make data.hash
+          bind list, entries
+
+task make-array-entry, mark private
+  take entry-name, like text
+  take items, like list, like data
+  like data-entry
+
+  back
+    make data-entry
+      bind name, entry-name
+      bind base
+        make data.array
+          bind list, items
+
+task make-otlp-string-attribute, mark private
+  take attribute-key, like text
+  take attribute-value, like text
+  like data
+
+  flex value-entries, like list, like data-entry
+    make list
+
+  value-entries.push(make-text-entry('stringValue', attribute-value))
+
+  flex pair-entries, like list, like data-entry
+    make list
+
+  pair-entries.push(make-text-entry('key', attribute-key))
+  pair-entries.push(make-object-entry('value', value-entries))
+
+  back
+    make data.hash
+      bind list, pair-entries
+
+task sorted-map-to-data-entries, mark private
+  take source
+    like hash
+      like text
+      like text
+  like list, like data-entry
+
+  flex entries, like list, like data-entry
+    make list
+
+  walk sort(keys(source), from-texts)
+    take entry-key
+
+    entries.push(make-text-entry(entry-key, source.get-or(entry-key, '')))
+
+  back entries
+
+# ---- OTLP Logs JSON Error Sink ----
+
+# Serialize a redacted `error-event` into an OpenTelemetry OTLP/HTTP
+# JSON `resourceLogs` payload using pure `@fate/data/json`.
+task format-otlp-error-payload
+  take event, like error-event
+  like text
+
+  firm cleaned, redact-error-event(event)
+
+  flex resource-attributes, like list, like data
+    make list
+
+  case is-present(cleaned.service)
+    resource-attributes.push(make-otlp-string-attribute('service.name', cleaned.service))
+  case is-present(cleaned.release)
+    resource-attributes.push(make-otlp-string-attribute('service.version', cleaned.release))
+  case is-present(cleaned.environment)
+    resource-attributes.push(make-otlp-string-attribute('deployment.environment', cleaned.environment))
+
+  flex resource-entries, like list, like data-entry
+    make list
+
+  resource-entries.push(make-array-entry('attributes', resource-attributes))
+
+  flex record-attributes, like list, like data
+    make list
+
+  record-attributes.push(make-otlp-string-attribute('event.id', cleaned.event-identifier))
+  record-attributes.push(make-otlp-string-attribute('exception.type', cleaned.kind))
+  record-attributes.push(make-otlp-string-attribute('exception.message', cleaned.message))
+
+  case is-present(cleaned.code)
+    record-attributes.push(make-otlp-string-attribute('error.code', cleaned.code))
+  case is-present(cleaned.request-identifier)
+    record-attributes.push(make-otlp-string-attribute('request.id', cleaned.request-identifier))
+  case is-above(cleaned.frames.length, 0)
+    record-attributes.push(make-otlp-string-attribute('exception.stacktrace', cleaned.frames.join('\n')))
+
+  walk sort(keys(cleaned.tags), from-texts)
+    take tag-key
+
+    record-attributes.push
+      make-otlp-string-attribute('tag.{tag-key}', cleaned.tags.get-or(tag-key, ''))
+
+  walk sort(keys(cleaned.context), from-texts)
+    take context-key
+
+    record-attributes.push
+      make-otlp-string-attribute('context.{context-key}', cleaned.context.get-or(context-key, ''))
+
+  flex body-entries, like list, like data-entry
+    make list
+
+  body-entries.push(make-text-entry('stringValue', cleaned.message))
+
+  flex log-record-entries, like list, like data-entry
+    make list
+
+  log-record-entries.push(make-text-entry('timeUnixNano', '{cleaned.timestamp-milliseconds}000000'))
+  log-record-entries.push(make-number-entry('severityNumber', severity-otel-number(cleaned.severity)))
+  log-record-entries.push(make-text-entry('severityText', severity-otel-text(cleaned.severity)))
+  log-record-entries.push(make-object-entry('body', body-entries))
+  log-record-entries.push(make-array-entry('attributes', record-attributes))
+
+  case is-present(cleaned.trace-identifier)
+    log-record-entries.push(make-text-entry('traceId', cleaned.trace-identifier))
+  case is-present(cleaned.span-identifier)
+    log-record-entries.push(make-text-entry('spanId', cleaned.span-identifier))
+
+  flex log-records, like list, like data
+    make list
+
+  log-records.push
+    make data.hash
+      bind list, log-record-entries
+
+  flex scope-entries, like list, like data-entry
+    make list
+
+  scope-entries.push(make-text-entry('name', '@tool/telemetry/error-sink'))
+
+  flex scope-log-entries, like list, like data-entry
+    make list
+
+  scope-log-entries.push(make-object-entry('scope', scope-entries))
+  scope-log-entries.push(make-array-entry('logRecords', log-records))
+
+  flex scope-logs, like list, like data
+    make list
+
+  scope-logs.push
+    make data.hash
+      bind list, scope-log-entries
+
+  flex resource-log-entries, like list, like data-entry
+    make list
+
+  resource-log-entries.push(make-object-entry('resource', resource-entries))
+  resource-log-entries.push(make-array-entry('scopeLogs', scope-logs))
+
+  flex resource-logs, like list, like data
+    make list
+
+  resource-logs.push
+    make data.hash
+      bind list, resource-log-entries
+
+  flex envelope-entries, like list, like data-entry
+    make list
+
+  envelope-entries.push(make-array-entry('resourceLogs', resource-logs))
+
+  firm document
+    make data.hash
+      bind list, envelope-entries
+
+  back format-data-json(document)
+
+# `error-sink` exporting redacted OTLP/HTTP JSON log records to an
+# OpenTelemetry collector (`.../v1/logs`).
+form otlp-error-sink
+  link endpoint-url, like text
+  link timeout-milliseconds, like number
+
+  wear error-sink
+    task capture, mark async
+      take self
+      take event, like error-event
+      like capture-outcome
+
+      firm cleaned, redact-error-event(event)
+      firm payload, format-otlp-error-payload(cleaned)
+
+      flex headers
+        like hash
+          like text
+          like text
+        make hash
+
+      headers.set('content-type', 'application/json')
+
+      flex status-code, 0
+      flex error-reason, ''
+
+      fork
+        mark unsafe
+        firm reply
+          call request
+            bind method, 'POST'
+            bind url, self.endpoint-url
+            bind body, payload
+            bind header, headers
+            bind timeout, self.timeout-milliseconds
+            wait true
+
+        save status-code, reply.status
+      halt take
+        take problem
+
+        save error-reason, problem.note
+
+      case is-present(error-reason)
+        back
+          make failed
+            bind reason, error-reason
+
+      case and(is-minimum(status-code, 200), is-below(status-code, 300))
+        back
+          make captured
+            bind event-identifier, cleaned.event-identifier
+
+      back
+        make failed
+          bind reason, 'otlp-error-http-{status-code}'
+
+# Create an `otlp-error-sink` posting to `endpoint-url`.
+task make-otlp-error-sink
+  take endpoint-url, like text
+  take timeout-milliseconds, like number
+    fall 10000
+  like otlp-error-sink
+
+  back
+    make otlp-error-sink
+      bind endpoint-url, endpoint-url
+      bind timeout-milliseconds, timeout-milliseconds
+
+# ---- Sentry DSN and Envelope Error Sink ----
+
+# Validated Sentry Data Source Name (DSN) parsed fail-closed.
+form sentry-dsn
+  link raw, like text
+  link scheme, like text
+  link public-key, like text
+  link host, like text
+  link path-prefix, like text
+  link project-identifier, like text
+
+# Return whether `value` contains whitespace or ASCII control characters
+# in linear O(N) time over UTF-8 bytes.
+task has-dsn-control-or-space, mark private
+  take value, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm octet
+      call byte-at-or
+        bind value, raw-bytes
+        bind index, index
+        bind fallback, 0
+
+    case or(is-maximum(octet, 32), is-equal(octet, 127))
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Parse and validate a Sentry DSN (`https://<public-key>@<host>/<project-id>`).
+task parse-sentry-dsn
+  take raw-dsn, like text
+  like result
+    like sentry-dsn
+    like text
+
+  firm trimmed, trim(raw-dsn)
+
+  case or(is-absent(trimmed), has-dsn-control-or-space(trimmed))
+    back
+      make error
+        bind value, 'invalid-sentry-dsn-format'
+
+  firm scheme-end, index-of(trimmed, '://')
+
+  case is-below(scheme-end, 1)
+    back
+      make error
+        bind value, 'invalid-sentry-dsn-scheme'
+
+  firm raw-scheme
+    call substring
+      bind value, trimmed
+      bind start-index, 0
+      bind end-index, scheme-end
+  firm scheme, to-lower-case(raw-scheme)
+
+  case and(is-unequal(scheme, 'https'), is-unequal(scheme, 'http'))
+    back
+      make error
+        bind value, 'invalid-sentry-dsn-scheme'
+
+  firm remainder, substring(trimmed, add(scheme-end, 3))
+  firm at-index, index-of(remainder, '@')
+
+  case is-below(at-index, 1)
+    back
+      make error
+        bind value, 'missing-sentry-public-key'
+
+  firm userinfo
+    call substring
+      bind value, remainder
+      bind start-index, 0
+      bind end-index, at-index
+  firm colon-in-userinfo, index-of(userinfo, ':')
+  flex public-key, userinfo
+
+  case is-minimum(colon-in-userinfo, 0)
+    save public-key
+      call substring
+        bind value, userinfo
+        bind start-index, 0
+        bind end-index, colon-in-userinfo
+
+  case is-absent(public-key)
+    back
+      make error
+        bind value, 'missing-sentry-public-key'
+
+  firm host-and-path, substring(remainder, add(at-index, 1))
+  firm first-slash, index-of(host-and-path, '/')
+
+  case is-below(first-slash, 1)
+    back
+      make error
+        bind value, 'missing-sentry-project-identifier'
+
+  firm host
+    call substring
+      bind value, host-and-path
+      bind start-index, 0
+      bind end-index, first-slash
+  firm full-path, substring(host-and-path, first-slash)
+  firm last-slash, last-index-of(full-path, '/')
+  firm project-identifier, substring(full-path, add(last-slash, 1))
+
+  case is-absent(project-identifier)
+    back
+      make error
+        bind value, 'missing-sentry-project-identifier'
+
+  firm path-prefix
+    call substring
+      bind value, full-path
+      bind start-index, 0
+      bind end-index, last-slash
+
+  back
+    make okay
+      bind value
+        make sentry-dsn
+          bind raw, trimmed
+          bind scheme, scheme
+          bind public-key, public-key
+          bind host, host
+          bind path-prefix, path-prefix
+          bind project-identifier, project-identifier
+
+# Return the Sentry Envelope ingest URL for `dsn`.
+task sentry-envelope-url
+  take dsn, like sentry-dsn
+  like text
+
+  back '{dsn.scheme}://{dsn.host}{dsn.path-prefix}/api/{dsn.project-identifier}/envelope/'
+
+# Build the `X-Sentry-Auth` header value for `dsn`.
+task sentry-auth-header
+  take dsn, like sentry-dsn
+  like text
+
+  back 'Sentry sentry_version=7, sentry_client=fate-telemetry/0.4, sentry_key={dsn.public-key}'
+
+# Serialize a redacted `error-event` into a 3-line newline-delimited
+# Sentry Envelope payload (`envelope-header\nitem-header\nevent-json`)
+# using pure `@fate/data/json`.
+task format-sentry-envelope
+  take dsn, like sentry-dsn
+  take event, like error-event
+  like text
+
+  firm cleaned, redact-error-event(event)
+
+  flex envelope-header-entries, like list, like data-entry
+    make list
+
+  envelope-header-entries.push(make-text-entry('event_id', cleaned.event-identifier))
+  envelope-header-entries.push(make-text-entry('dsn', dsn.raw))
+
+  firm envelope-header-doc
+    make data.hash
+      bind list, envelope-header-entries
+  firm envelope-header-line, format-data-json(envelope-header-doc)
+
+  flex item-header-entries, like list, like data-entry
+    make list
+
+  item-header-entries.push(make-text-entry('type', 'event'))
+  item-header-entries.push(make-text-entry('content_type', 'application/json'))
+
+  firm item-header-doc
+    make data.hash
+      bind list, item-header-entries
+  firm item-header-line, format-data-json(item-header-doc)
+
+  flex frame-items, like list, like data
+    make list
+
+  walk cleaned.frames
+    take frame-line
+
+    flex frame-entries, like list, like data-entry
+      make list
+
+    frame-entries.push(make-text-entry('function', frame-line))
+    frame-items.push
+      make data.hash
+        bind list, frame-entries
+
+  flex stacktrace-entries, like list, like data-entry
+    make list
+
+  stacktrace-entries.push(make-array-entry('frames', frame-items))
+
+  flex exception-value-entries, like list, like data-entry
+    make list
+
+  exception-value-entries.push(make-text-entry('type', cleaned.kind))
+  exception-value-entries.push(make-text-entry('value', cleaned.message))
+
+  case is-above(cleaned.frames.length, 0)
+    exception-value-entries.push(make-object-entry('stacktrace', stacktrace-entries))
+
+  flex exception-values, like list, like data
+    make list
+
+  exception-values.push
+    make data.hash
+      bind list, exception-value-entries
+
+  flex exception-entries, like list, like data-entry
+    make list
+
+  exception-entries.push(make-array-entry('values', exception-values))
+
+  flex event-entries, like list, like data-entry
+    make list
+
+  event-entries.push(make-text-entry('event_id', cleaned.event-identifier))
+  event-entries.push(make-text-entry('level', severity-name(cleaned.severity)))
+  event-entries.push(make-text-entry('platform', 'fate'))
+  event-entries.push(make-object-entry('exception', exception-entries))
+
+  case is-present(cleaned.service)
+    event-entries.push(make-text-entry('server_name', cleaned.service))
+  case is-present(cleaned.environment)
+    event-entries.push(make-text-entry('environment', cleaned.environment))
+  case is-present(cleaned.release)
+    event-entries.push(make-text-entry('release', cleaned.release))
+
+  firm tag-entries, sorted-map-to-data-entries(cleaned.tags)
+
+  case is-above(tag-entries.length, 0)
+    event-entries.push(make-object-entry('tags', tag-entries))
+
+  firm extra-entries, sorted-map-to-data-entries(cleaned.context)
+
+  case is-above(extra-entries.length, 0)
+    event-entries.push(make-object-entry('extra', extra-entries))
+
+  case or(is-present(cleaned.trace-identifier), is-present(cleaned.span-identifier))
+    flex trace-entries, like list, like data-entry
+      make list
+
+    case is-present(cleaned.trace-identifier)
+      trace-entries.push(make-text-entry('trace_id', cleaned.trace-identifier))
+    case is-present(cleaned.span-identifier)
+      trace-entries.push(make-text-entry('span_id', cleaned.span-identifier))
+
+    flex contexts-entries, like list, like data-entry
+      make list
+
+    contexts-entries.push(make-object-entry('trace', trace-entries))
+    event-entries.push(make-object-entry('contexts', contexts-entries))
+
+  firm event-doc
+    make data.hash
+      bind list, event-entries
+  firm event-line, format-data-json(event-doc)
+
+  back '{envelope-header-line}\n{item-header-line}\n{event-line}'
+
+# `error-sink` delivering redacted Sentry Envelope payloads over HTTPS.
+form sentry-error-sink
+  link dsn, like sentry-dsn
+  link timeout-milliseconds, like number
+
+  wear error-sink
+    task capture, mark async
+      take self
+      take event, like error-event
+      like capture-outcome
+
+      firm cleaned, redact-error-event(event)
+      firm envelope, format-sentry-envelope(self.dsn, cleaned)
+
+      flex headers
+        like hash
+          like text
+          like text
+        make hash
+
+      headers.set('content-type', 'application/x-sentry-envelope')
+      headers.set('x-sentry-auth', sentry-auth-header(self.dsn))
+
+      flex status-code, 0
+      flex error-reason, ''
+
+      fork
+        mark unsafe
+        firm reply
+          call request
+            bind method, 'POST'
+            bind url, sentry-envelope-url(self.dsn)
+            bind body, envelope
+            bind header, headers
+            bind timeout, self.timeout-milliseconds
+            wait true
+
+        save status-code, reply.status
+      halt take
+        take problem
+
+        save error-reason, problem.note
+
+      case is-present(error-reason)
+        back
+          make failed
+            bind reason, error-reason
+
+      case and(is-minimum(status-code, 200), is-below(status-code, 300))
+        back
+          make captured
+            bind event-identifier, cleaned.event-identifier
+
+      back
+        make failed
+          bind reason, 'sentry-envelope-http-{status-code}'
+
+# Create a `sentry-error-sink` targeting a validated `sentry-dsn`.
+task make-sentry-error-sink
+  take dsn, like sentry-dsn
+  take timeout-milliseconds, like number
+    fall 10000
+  like sentry-error-sink
+
+  back
+    make sentry-error-sink
+      bind dsn, dsn
+      bind timeout-milliseconds, timeout-milliseconds

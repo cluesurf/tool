@@ -34,9 +34,19 @@ load @fate/base/list
 load @fate/base/maybe
   find maybe
 
+load @fate/base/result
+  find result
+
 load @fate/base/exception
   find defect
   find failure
+
+load @tool/database/mask
+  find database
+  find database-error
+  find database-handle
+  find sql-executor
+  find write-outcome
 
 load @tool/database/value
   find sql-param
@@ -51,6 +61,7 @@ load @tool/database/value
   find sql-error-text
 
 load @tool/database/native/{platform}/database/postgres
+  find native-pg-pool
   find pg-take-error-host
   find pg-pool-state-host
   find pg-make-pool-host
@@ -83,7 +94,7 @@ form postgres-configuration
 # A PostgreSQL connection pool (or checked-out transaction
 # client).
 form postgres-pool
-  link dock, like dynamic
+  link dock, like native-pg-pool
   link url, like text
 
   # Report the current lifecycle state of this pool: `unopened`,
@@ -461,8 +472,7 @@ task make-postgres-configuration
 # Raise any host driver error recorded on the Postgres handle as
 # a typed `failure`.
 task check-postgres-error, mark private
-  take dock, like dynamic
-  like void
+  take dock, like native-pg-pool
 
   firm problem, pg-take-error-host(dock)
 
@@ -563,3 +573,491 @@ task connect-postgres-configuration
     make postgres-pool
       bind dock, dock
       bind url, configuration.url
+
+# Classify a PostgreSQL host error string into a structured
+# `database-error` variant (`unsupported` where raw TCP is
+# unavailable, otherwise `query-failed`).
+task classify-postgres-database-error, mark private
+  take statement, like text
+  take message, like text
+  like database-error
+
+  case is-equal(message, 'browser-postgres-requires-http-proxy')
+    back
+      make database-error.unsupported
+        bind reason, message
+
+  back
+    make database-error.query-failed
+      bind statement, statement
+      bind message, message
+
+# Async PostgreSQL adapter wearing the canonical `@tool/database/mask`
+# `sql-executor` and `database` contracts. Manages checked-out
+# transaction clients cleanly across `begin` / `commit` / `rollback`.
+form postgres-database
+  link pool, like postgres-pool
+  link active-transaction-box, like list, like maybe, like postgres-pool
+  link closed-box, like list, like boolean
+
+  task current-executor, mark private
+    take self
+    like postgres-pool
+
+    sift self.active-transaction-box.at(0)
+      case some
+        take transaction-client
+        back transaction-client
+      case none
+        back self.pool
+
+  task to-handle
+    take self
+    like database-handle
+
+    firm store, self
+    back
+      make database-handle
+        bind driver-name, 'postgres'
+        bind query-rows
+          task query-rows, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like list, like sql-row
+              like database-error
+
+            back
+              store.query
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind query-first-row
+          task query-first-row, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like maybe, like sql-row
+              like database-error
+
+            back
+              store.query-one
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind execute-statement
+          task execute-statement, mark async
+            take statement, like text
+            take parameters, like list, like sql-param
+            like result
+              like write-outcome
+              like database-error
+
+            back
+              store.execute
+                bind statement, statement
+                bind parameters, parameters
+                wait true
+        bind begin-work
+          task begin-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.begin(wait true)
+        bind commit-work
+          task commit-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.commit(wait true)
+        bind rollback-work
+          task rollback-work, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.rollback(wait true)
+        bind close-handle
+          task close-handle, mark async
+            like result
+              like boolean
+              like database-error
+
+            back store.close(wait true)
+
+  wear sql-executor
+    task query, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like list, like sql-row
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      firm executor, self.current-executor()
+
+      fork
+        mark unsafe
+        firm rows
+          executor.query-all
+            bind sql, statement
+            bind parameters, parameters
+            wait true
+        back
+          make okay
+            bind value, rows
+
+      halt take
+        take problem
+        back
+          make error
+            bind value, classify-postgres-database-error(statement, sql-error-text(problem))
+
+    task query-one, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like maybe, like sql-row
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      firm executor, self.current-executor()
+
+      fork
+        mark unsafe
+        firm row
+          executor.query-first
+            bind sql, statement
+            bind parameters, parameters
+            wait true
+        back
+          make okay
+            bind value, row
+
+      halt take
+        take problem
+        back
+          make error
+            bind value, classify-postgres-database-error(statement, sql-error-text(problem))
+
+    task execute, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      firm executor, self.current-executor()
+
+      fork
+        mark unsafe
+        firm summary
+          executor.run
+            bind sql, statement
+            bind parameters, parameters
+            wait true
+        firm absent-identifier, like maybe, like number
+          make none
+        back
+          make okay
+            bind value
+              make write-outcome
+                bind rows-affected, summary.changes
+                bind last-insert-identifier, absent-identifier
+
+      halt take
+        take problem
+        back
+          make error
+            bind value, classify-postgres-database-error(statement, sql-error-text(problem))
+
+    task run, mark async
+      take self
+      take statement, like text
+      take parameters, like list, like sql-param
+        fall make list
+      like result
+        like write-outcome
+        like database-error
+
+      back
+        self.execute
+          bind statement, statement
+          bind parameters, parameters
+          wait true
+
+  wear database
+    task begin, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      sift self.active-transaction-box.at(0)
+        case some
+          take existing-client
+          read existing-client
+          back
+            make error
+              bind value
+                make database-error.failed
+                  bind message, 'PostgreSQL transaction is already active on this handle'
+        case none
+          code 0
+
+      flex empty, like list, like sql-param
+        make list
+
+      fork
+        mark unsafe
+        firm transaction-dock, pg-checkout-client-host(self.pool.dock, wait true)
+        check-postgres-error(transaction-dock)
+
+        firm transaction-client
+          make postgres-pool
+            bind dock, transaction-dock
+            bind url, self.pool.url
+
+        fork
+          mark unsafe
+          transaction-client.run
+            bind sql, 'BEGIN'
+            bind parameters, empty
+            wait true
+
+        halt take
+          take begin-problem
+          pg-discard-client-host(transaction-dock)
+          back
+            make error
+              bind value, classify-postgres-database-error('BEGIN', sql-error-text(begin-problem))
+
+        firm active-client
+          make some
+            bind value, transaction-client
+        self.active-transaction-box.set(0, active-client)
+        back
+          make okay
+            bind value, true
+
+      halt take
+        take problem
+        back
+          make error
+            bind value, classify-postgres-database-error('BEGIN', sql-error-text(problem))
+
+    task commit, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      sift self.active-transaction-box.at(0)
+        case none
+          back
+            make error
+              bind value
+                make database-error.failed
+                  bind message, 'no active PostgreSQL transaction to commit'
+        case some
+          take transaction-client
+          firm no-active, like maybe, like postgres-pool
+            make none
+          self.active-transaction-box.set(0, no-active)
+          flex empty, like list, like sql-param
+            make list
+
+          fork
+            mark unsafe
+            transaction-client.run
+              bind sql, 'COMMIT'
+              bind parameters, empty
+              wait true
+            pg-release-client-host(transaction-client.dock)
+            back
+              make okay
+                bind value, true
+
+          halt take
+            take problem
+            pg-discard-client-host(transaction-client.dock)
+            back
+              make error
+                bind value, classify-postgres-database-error('COMMIT', sql-error-text(problem))
+
+    task rollback, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make error
+            bind value, make database-error.closed
+
+      sift self.active-transaction-box.at(0)
+        case none
+          back
+            make okay
+              bind value, true
+        case some
+          take transaction-client
+          firm no-active, like maybe, like postgres-pool
+            make none
+          self.active-transaction-box.set(0, no-active)
+          flex empty, like list, like sql-param
+            make list
+
+          fork
+            mark unsafe
+            transaction-client.run
+              bind sql, 'ROLLBACK'
+              bind parameters, empty
+              wait true
+            pg-release-client-host(transaction-client.dock)
+            back
+              make okay
+                bind value, true
+
+          halt take
+            take problem
+            pg-discard-client-host(transaction-client.dock)
+            back
+              make error
+                bind value, classify-postgres-database-error('ROLLBACK', sql-error-text(problem))
+
+    task begin-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.begin(wait true)
+
+    task commit-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.commit(wait true)
+
+    task rollback-transaction, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      back self.rollback(wait true)
+
+    task close, mark async
+      take self
+      like result
+        like boolean
+        like database-error
+
+      case self.closed-box.at(0)
+        back
+          make okay
+            bind value, true
+
+      sift self.active-transaction-box.at(0)
+        case some
+          take transaction-client
+          pg-discard-client-host(transaction-client.dock)
+          firm no-active, like maybe, like postgres-pool
+            make none
+          self.active-transaction-box.set(0, no-active)
+        case none
+          code 0
+
+      self.closed-box.set(0, true)
+      self.pool.close(wait true)
+      back
+        make okay
+          bind value, true
+
+# Wrap an existing `postgres-pool` in an async `postgres-database`
+# wearing `sql-executor` and `database`.
+task wrap-postgres-database
+  take pool, like postgres-pool
+  like postgres-database
+
+  flex active-transaction-box, like list, like maybe, like postgres-pool
+    make list
+  firm no-active, like maybe, like postgres-pool
+    make none
+  active-transaction-box.push(no-active)
+  flex closed-box, like list, like boolean
+    make list
+  closed-box.push(false)
+
+  back
+    make postgres-database
+      bind pool, pool
+      bind active-transaction-box, active-transaction-box
+      bind closed-box, closed-box
+
+# Connect a PostgreSQL pool from `configuration` and return it as a
+# unified async `postgres-database`.
+task open-postgres-database, mark async
+  take configuration, like postgres-configuration
+  like result
+    like postgres-database
+    like database-error
+
+  fork
+    mark unsafe
+    firm pool, connect-postgres-configuration(configuration)
+    back
+      make okay
+        bind value, wrap-postgres-database(pool)
+
+  halt take
+    take problem
+    firm reason, sql-error-text(problem)
+
+    case is-equal(reason, 'browser-postgres-requires-http-proxy')
+      back
+        make error
+          bind value
+            make database-error.unsupported
+              bind reason, reason
+
+    back
+      make error
+        bind value
+          make database-error.connection-failed
+            bind message, reason

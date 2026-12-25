@@ -4,6 +4,9 @@
 # runtime/native-battery.ts (term-self-host-001-0730): the
 # host's calls are binds, the answer, the subscription's steps
 # and the fan-out (./watch) are Term.
+load @fate/base/maybe
+  find maybe
+
 load @tool/web/report
   find report-raise
 
@@ -14,100 +17,113 @@ load ./watch
 load ./page-host
   find page-has-navigator
   find page-is-absent
-  find page-nothing
   find page-fixed
 
 bind device-host, name 'global:device-host'
 
+bind native-battery-manager, name 'any'
+  mark type
+
+bind native-battery-status, name 'any'
+  mark type
+
 # the browser's battery manager, a promise, or nothing where it
 # has none
 task battery-manager
-  like dynamic
+  like maybe, like native-battery-manager
 
   fork
     mark unsafe
-    back device-host.battery-manager()
+    firm raw, device-host.battery-manager()
+
+    case page-is-absent(raw)
+      back make none
+
+    back
+      make some
+        bind value, raw
 
   halt take
     take problem
 
     read problem
-    back page-nothing()
+    back make none
 
 task battery-of, mark async
-  take manager, like dynamic
-  like dynamic
+  take manager, like native-battery-manager
+  like native-battery-status
 
   back device-host.battery-of(manager, wait true)
 
 # `run` with the battery once the manager answers, and nothing
 # waited
 task battery-then
-  take manager, like dynamic
+  take manager, like native-battery-manager
   take run
     like task
-      take battery, like dynamic
-  like void
+      take battery, like native-battery-status
 
   device-host.battery-then(manager, run)
 
 task battery-level
-  take battery, like dynamic
+  take battery, like native-battery-status
   like float
 
   back device-host.battery-level(battery)
 
 task battery-charging
-  take battery, like dynamic
+  take battery, like native-battery-status
   like boolean
 
   back device-host.battery-charging(battery)
 
 task battery-listen
-  take battery, like dynamic
+  take battery, like native-battery-status
   take event, like text
   take run, like task
-  like void
 
   device-host.battery-listen(battery, event, run)
 
 task battery-unlisten
-  take battery, like dynamic
+  take battery, like native-battery-status
   take event, like text
   take run, like task
-  like void
 
   device-host.battery-unlisten(battery, event, run)
 
 task battery-manager-of, mark private
-  like dynamic
+  like maybe, like native-battery-manager
 
   case page-has-navigator()
     back battery-manager()
 
-  back page-nothing()
+  back make none
 
 # `<level> <state>`, or unavailable
 task read-battery, mark async
   like text
 
-  firm manager, battery-manager-of()
+  firm maybe-manager, battery-manager-of()
 
-  case page-is-absent(manager)
-    back 'unavailable'
+  sift maybe-manager
+    case none
+      back 'unavailable'
 
-  firm battery, battery-of(manager)
-  firm level, battery-level(battery)
-  flex state, 'unplugged'
+    case some
+      take manager
 
-  case battery-charging(battery)
-    save state, 'charging'
+      firm battery, battery-of(manager)
+      firm level, battery-level(battery)
+      flex state, 'unplugged'
 
-    case is-minimum(level, 1.0)
-      save state, 'full'
+      case battery-charging(battery)
+        save state, 'charging'
 
-  firm shown, page-fixed(level, 2)
-  back '{shown} {state}'
+        case is-minimum(level, 1.0)
+          save state, 'full'
+
+      firm shown, page-fixed(level, 2)
+      back '{shown} {state}'
 
 task tell-battery
   mark private
@@ -134,51 +150,67 @@ task start-battery, mark private
       take value, like text
   like task
 
-  firm manager, battery-manager-of()
+  firm maybe-manager, battery-manager-of()
 
-  case page-is-absent(manager)
-    call tell, 'unavailable'
+  sift maybe-manager
+    case none
+      call tell, 'unavailable'
 
-    back
-      task stop
-        firm skip, 0
-
-  # one task, so the battery drops the very listener it was
-  # given
-  firm report
-    task report
-      tick tell-battery, read tell
-
-  firm watching
-    make battery-watching
-      bind ended, false
-      bind end
-        task end
+      back
+        task stop
           firm skip, 0
 
-  # an end before the manager answers: the battery, when it
-  # comes, is not listened to
-  save watching.end
-    task end
-      save watching.ended, true
+    case some
+      take manager
 
-  battery-then manager
-    task found
-      take battery, like dynamic
+      # one task, so the battery drops the very listener it was
+      # given
+      firm report
+        task report
+          tick tell-battery, read tell
 
-      case not(watching.ended)
-        report()
-        battery-listen(battery, 'levelchange', report)
-        battery-listen(battery, 'chargingchange', report)
+      firm watching
+        make battery-watching
+          bind ended, false
+          bind end
+            task end
+              firm skip, 0
 
-        save watching.end
-          task end
-            battery-unlisten(battery, 'levelchange', report)
-            battery-unlisten(battery, 'chargingchange', report)
+      # an end before the manager answers: the battery, when it
+      # comes, is not listened to
+      save watching.end
+        task end
+          save watching.ended, true
 
-  back
-    task stop
-      watching.end()
+      battery-then manager
+        task found
+          take battery, like native-battery-status
+
+          case not(watching.ended)
+            report()
+            battery-listen
+              bind battery, battery
+              bind event, 'levelchange'
+              bind run, report
+            battery-listen
+              bind battery, battery
+              bind event, 'chargingchange'
+              bind run, report
+
+            save watching.end
+              task end
+                battery-unlisten
+                  bind battery, battery
+                  bind event, 'levelchange'
+                  bind run, report
+                battery-unlisten
+                  bind battery, battery
+                  bind event, 'chargingchange'
+                  bind run, report
+
+      back
+        task stop
+          watching.end()
 
 task follow-battery
   take handler
