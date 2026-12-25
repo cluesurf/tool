@@ -122,16 +122,75 @@ task scheme-is-permitted, mark private
 
   back false
 
+# Return whether `value` contains any ASCII control character
+# (`0x00..0x1f` or `0x7f`, including NUL, TAB, CR, and LF).
+task has-url-control-byte, mark private
+  take value, like text
+  like boolean
+
+  firm raw-bytes, bytes-from-text(value)
+  firm total, bytes-length(raw-bytes)
+  flex position, 0
+
+  walk case, is-below(position, total)
+    firm code
+      call byte-at-or
+        bind value, raw-bytes
+        bind index, position
+        bind fallback, 0
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back true
+
+    save position, add(position, 1)
+
+  back false
+
+# Return whether `code` is an HTML ASCII whitespace byte (`SP`,
+# `HTAB`, `LF`, `FF`, or `CR`).
+task is-ascii-whitespace, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-equal(code, 32)
+      is-equal(code, 9)
+      is-equal(code, 10)
+      is-equal(code, 12)
+      is-equal(code, 13)
+
+# Return whether `attribute-name` carries a navigation or resource
+# URL that must pass scheme validation.
+task is-url-attribute, mark private
+  take attribute-name, like text
+  like boolean
+
+  back
+    or
+      is-equal(attribute-name, 'href')
+      is-equal(attribute-name, 'src')
+      is-equal(attribute-name, 'action')
+      is-equal(attribute-name, 'formaction')
+      is-equal(attribute-name, 'xlink:href')
+      is-equal(attribute-name, 'poster')
+      is-equal(attribute-name, 'cite')
+      is-equal(attribute-name, 'data')
+
 # Validate a URL via `@tool/security/escape` (`is-safe-href-url`) and
 # enforce caller `allowed-schemes`, permitting relative `/...` and
 # `#fragment` URLs while blocking `javascript:`, `vbscript:`, `data:`,
 # entity-obfuscated schemes, protocol-relative `//`, backslash `/\`,
-# and CR/LF/NUL control characters.
+# and all ASCII control characters (`0x00..0x1f`, `0x7f`).
 task sanitize-url
   take unsafe-url, like text
   take allowed-schemes, like list, like text
     fall default-rich-text-policy().allowed-url-schemes
   like maybe, like text
+
+  case has-url-control-byte(unsafe-url)
+    back
+      make none
 
   case not(is-safe-href-url(unsafe-url))
     back
@@ -202,7 +261,11 @@ task replace-text-all, mark private
 # Filter already-sanitized canonical HTML produced by
 # `@tool/security/crypto` (`sanitize-untrusted-html`) when a caller
 # supplies a narrower custom `html-sanitize-options` allowlist.
-task narrow-sanitized-html, mark private
+# Tracks double-quote (`"`) and single-quote (`'`) attribute state
+# while scanning for `>` so unescaped `>` inside quoted attribute
+# values (as emitted by `ammonia`/`html5ever`) never closes a tag
+# early or promotes attribute text into live DOM.
+task narrow-sanitized-html
   take sanitized, like text
   take options, like html-sanitize-options
   like text
@@ -255,10 +318,28 @@ task narrow-sanitized-html, mark private
 
         flex close-index, -1
         flex end-scan, add(open-index, 1)
+        flex active-quote, 0
+        flex expect-quote, false
 
         walk case, and(is-below(end-scan, total), is-below(close-index, 0))
-          case is-equal(read-byte-zero(raw-bytes, end-scan), 62)
-            save close-index, end-scan
+          firm scan-byte, read-byte-zero(raw-bytes, end-scan)
+
+          fork
+            case is-unequal(active-quote, 0)
+              case is-equal(scan-byte, active-quote)
+                save active-quote, 0
+            case and(expect-quote, or(is-equal(scan-byte, 34), is-equal(scan-byte, 39)))
+              save active-quote, scan-byte
+              save expect-quote, false
+            case is-equal(scan-byte, 61)
+              save expect-quote, true
+            case is-ascii-whitespace(scan-byte)
+              code 0
+            case is-equal(scan-byte, 62)
+              save close-index, end-scan
+            miss
+              save expect-quote, false
+
           save end-scan, add(end-scan, 1)
 
         fork
@@ -277,26 +358,34 @@ task narrow-sanitized-html, mark private
             case is-closing
               save name-source, trim(substring(inner, 1))
 
-            firm space-at, index-of(name-source, ' ')
-            flex tag-name, to-lower-case(name-source)
+            firm name-bytes, bytes-from-text(name-source)
+            firm name-total, bytes-length(name-bytes)
+            flex name-end, 0
+
+            walk case
+              and
+                is-below(name-end, name-total)
+                not(is-ascii-whitespace(read-byte-zero(name-bytes, name-end)))
+                is-unequal(read-byte-zero(name-bytes, name-end), 47)
+
+              save name-end, add(name-end, 1)
+
+            firm raw-tag
+              call slice-utf8
+                bind raw-bytes, name-bytes
+                bind start, 0
+                bind end, name-end
+            flex tag-name, to-lower-case(raw-tag)
             flex attribute-tail, ''
 
-            case is-minimum(space-at, 0)
-              firm raw-tag
-                call substring
-                  bind value, name-source
-                  bind start-index, 0
-                  bind end-index, space-at
+            case is-below(name-end, name-total)
+              firm raw-tail
+                call slice-utf8
+                  bind raw-bytes, name-bytes
+                  bind start, name-end
+                  bind end, name-total
 
-              save tag-name, to-lower-case(raw-tag)
-              save attribute-tail, trim(substring(name-source, add(space-at, 1)))
-
-            case ends-with(tag-name, '/')
-              save tag-name
-                call substring
-                  bind value, tag-name
-                  bind start-index, 0
-                  bind end-index, subtract(rune-count(tag-name), 1)
+              save attribute-tail, trim(raw-tail)
 
             case allowed-tag-set.has(tag-name)
               fork
@@ -356,9 +445,11 @@ task unescape-canonical-attribute, mark private
       bind replacement, '&'
   back decoded
 
-# Re-check canonical `name="value"` attributes emitted by
-# `@tool/security/crypto` against a narrower custom policy, escaping
-# values via `@tool/security/escape` (`escape-html-strict`).
+# Re-check canonical attributes emitted by `@tool/security/crypto`
+# against a narrower custom policy, validating all URL-bearing
+# attributes, unconditionally blocking `on*` and `srcdoc`, and
+# strictly escaping `&`, `<`, `>`, `"`, `'`, and backticks in every
+# emitted attribute value as defense-in-depth.
 task filter-canonical-attributes, mark private
   take tag-name, like text
   take attribute-tail, like text
@@ -387,7 +478,13 @@ task filter-canonical-attributes, mark private
   flex position, 0
 
   walk case, is-below(position, total)
-    walk case, and(is-below(position, total), is-equal(read-byte-zero(raw-bytes, position), 32))
+    walk case
+      and
+        is-below(position, total)
+        or
+          is-ascii-whitespace(read-byte-zero(raw-bytes, position))
+          is-equal(read-byte-zero(raw-bytes, position), 47)
+
       save position, add(position, 1)
 
     firm name-start, position
@@ -396,50 +493,102 @@ task filter-canonical-attributes, mark private
       and
         is-below(position, total)
         is-unequal(read-byte-zero(raw-bytes, position), 61)
-        is-unequal(read-byte-zero(raw-bytes, position), 32)
+        is-unequal(read-byte-zero(raw-bytes, position), 47)
+        not(is-ascii-whitespace(read-byte-zero(raw-bytes, position)))
 
       save position, add(position, 1)
 
-    firm raw-attr-name
+    firm raw-attribute-name
       call slice-utf8
         bind raw-bytes, raw-bytes
         bind start, name-start
         bind end, position
-    firm attribute-name, to-lower-case(raw-attr-name)
+    firm attribute-name, to-lower-case(raw-attribute-name)
     flex attribute-value, ''
+    flex malformed-value, false
+
+    walk case
+      and
+        is-below(position, total)
+        is-ascii-whitespace(read-byte-zero(raw-bytes, position))
+
+      save position, add(position, 1)
 
     case and(is-below(position, total), is-equal(read-byte-zero(raw-bytes, position), 61))
       save position, add(position, 1)
 
-      case and(is-below(position, total), is-equal(read-byte-zero(raw-bytes, position), 34))
+      walk case
+        and
+          is-below(position, total)
+          is-ascii-whitespace(read-byte-zero(raw-bytes, position))
+
         save position, add(position, 1)
-        firm value-start, position
 
-        walk case, and(is-below(position, total), is-unequal(read-byte-zero(raw-bytes, position), 34))
-          save position, add(position, 1)
+      case is-below(position, total)
+        firm lead-value-byte, read-byte-zero(raw-bytes, position)
 
-        save attribute-value
-          call slice-utf8
-            bind raw-bytes, raw-bytes
-            bind start, value-start
-            bind end, position
+        fork
+          case or(is-equal(lead-value-byte, 34), is-equal(lead-value-byte, 39))
+            save position, add(position, 1)
+            firm value-start, position
 
-        case is-below(position, total)
-          save position, add(position, 1)
+            walk case
+              and
+                is-below(position, total)
+                is-unequal(read-byte-zero(raw-bytes, position), lead-value-byte)
 
-    case and(is-present(attribute-name), not(starts-with(attribute-name, 'on')), allowed-set.has(attribute-name))
+              save position, add(position, 1)
+
+            fork
+              case is-below(position, total)
+                save attribute-value
+                  call slice-utf8
+                    bind raw-bytes, raw-bytes
+                    bind start, value-start
+                    bind end, position
+                save position, add(position, 1)
+              miss
+                save malformed-value, true
+          miss
+            firm value-start, position
+
+            walk case
+              and
+                is-below(position, total)
+                not(is-ascii-whitespace(read-byte-zero(raw-bytes, position)))
+                is-unequal(read-byte-zero(raw-bytes, position), 47)
+
+              save position, add(position, 1)
+
+            save attribute-value
+              call slice-utf8
+                bind raw-bytes, raw-bytes
+                bind start, value-start
+                bind end, position
+
+    firm is-admissible
+      and
+        not(malformed-value)
+        is-present(attribute-name)
+        not(starts-with(attribute-name, 'on'))
+        is-unequal(attribute-name, 'srcdoc')
+        allowed-set.has(attribute-name)
+
+    case is-admissible
       firm plain-value, unescape-canonical-attribute(attribute-value)
 
       fork
-        case or(is-equal(attribute-name, 'href'), is-equal(attribute-name, 'src'))
+        case is-url-attribute(attribute-name)
           sift sanitize-url(plain-value, options.allowed-url-schemes)
             case some
               take safe-url
-              pieces.push(' {attribute-name}="{escape-html-strict(safe-url)}"')
+              firm escaped-url, escape-html-strict(safe-url)
+              pieces.push(' {attribute-name}="{escaped-url}"')
             case none
               code 0
         miss
-          pieces.push(' {attribute-name}="{escape-html-strict(plain-value)}"')
+          firm escaped-value, escape-html-strict(plain-value)
+          pieces.push(' {attribute-name}="{escaped-value}"')
 
     case is-equal(position, name-start)
       save position, add(position, 1)
@@ -515,7 +664,8 @@ form secret-vault, mark shared
       back
         make error
           bind value
-            make vault-invalid-key, bind reason, 'empty-service-or-account'
+            make vault-invalid-key
+              bind reason, 'empty-service-or-account'
 
     back call self.read-secret, trim(service), trim(account)
 
@@ -533,7 +683,8 @@ form secret-vault, mark shared
       back
         make error
           bind value
-            make vault-invalid-key, bind reason, 'empty-service-or-account'
+            make vault-invalid-key
+              bind reason, 'empty-service-or-account'
 
     back call self.write-secret, trim(service), trim(account), secret
 
@@ -550,7 +701,8 @@ form secret-vault, mark shared
       back
         make error
           bind value
-            make vault-invalid-key, bind reason, 'empty-service-or-account'
+            make vault-invalid-key
+              bind reason, 'empty-service-or-account'
 
     back call self.delete-secret, trim(service), trim(account)
 
@@ -590,9 +742,12 @@ task make-memory-secret-vault
               back
                 make okay
                   bind value
-                    make some, bind value, entries.get(k)
+                    make some
+                      bind value, entries.get(k)
             miss
-              back make okay, bind value, make none
+              back
+                make okay
+                  bind value, make none
       bind write-secret
         task write-mem
           take service, like text
@@ -603,7 +758,9 @@ task make-memory-secret-vault
             like vault-error
 
           entries.set(vault-composite-key(service, account), secret)
-          back make okay, bind value, true
+          back
+            make okay
+              bind value, true
       bind delete-secret
         task delete-mem
           take service, like text
@@ -614,6 +771,10 @@ task make-memory-secret-vault
 
           firm k, vault-composite-key(service, account)
           case not(entries.has(k))
-            back make okay, bind value, false
+            back
+              make okay
+                bind value, false
           entries.remove(k)
-          back make okay, bind value, true
+          back
+            make okay
+              bind value, true

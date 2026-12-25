@@ -9,6 +9,7 @@
 mark stable
 
 load @fate/base/bytes
+  find byte-at-or
   find from-text, name bytes-from-text
   find to-text, name bytes-to-text
   find length, name bytes-length
@@ -182,10 +183,133 @@ task from-base-http-response
       bind body, wire.body
       bind headers, copied-headers
 
+# Return whether `name` is a non-empty RFC 9110 HTTP header field
+# name (`tchar+`, rejecting whitespace, separators, CR, LF, NUL, and
+# all control or non-ASCII bytes).
+task is-valid-wire-header-name, mark private
+  take name, like text
+  like boolean
+
+  firm raw, bytes-from-text(name)
+  firm total, bytes-length(raw)
+
+  case is-equal(total, 0)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+    firm is-alpha-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+    firm is-alpha-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+    firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+    firm is-token-punctuation
+      or
+        is-equal(code, 33)
+        is-equal(code, 35)
+        is-equal(code, 36)
+        is-equal(code, 37)
+        is-equal(code, 38)
+        is-equal(code, 39)
+        is-equal(code, 42)
+        is-equal(code, 43)
+        is-equal(code, 45)
+        is-equal(code, 46)
+        is-equal(code, 94)
+        is-equal(code, 95)
+        is-equal(code, 96)
+        is-equal(code, 124)
+        is-equal(code, 126)
+
+    case not(or(is-alpha-upper, is-alpha-lower, is-digit, is-token-punctuation))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Return whether `value` is free of CR (`\r`), LF (`\n`), NUL (`\0`),
+# and ASCII control bytes (`< 0x20` or `0x7f`) so it cannot inject
+# headers onto the wire.
+task is-valid-wire-header-value, mark private
+  take value, like text
+  like boolean
+
+  firm raw, bytes-from-text(value)
+  firm total, bytes-length(raw)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    firm code
+      byte-at-or
+        bind value, raw
+        bind index, index
+        bind fallback, 0
+
+    case or(is-below(code, 32), is-equal(code, 127))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+# Return whether any `Location` header (case-insensitive) across
+# `primary` or `extra` fails `is-safe-redirect-location`.
+task has-unsafe-location-header, mark private
+  take primary
+    like hash
+      like text
+      like text
+  take extra, like list, like header-pair
+  like boolean
+
+  walk keys(primary)
+    take header-name
+
+    case is-equal(to-lower-case(header-name), 'location')
+      firm location-value, primary.get-or(header-name, '')
+
+      case not(is-safe-redirect-location(location-value))
+        back true
+
+  walk extra
+    take pair
+
+    case is-equal(to-lower-case(pair.name), 'location')
+      case not(is-safe-redirect-location(pair.value))
+        back true
+
+  back false
+
+# Build a fail-closed `400 Bad Request` response for rejected
+# redirect targets without forwarding any untrusted response headers.
+task make-invalid-redirect-response, mark private
+  take is-head, like boolean
+  like base-server-response
+
+  flex empty-extra, like list, like header-pair
+    make list
+  firm error-headers
+    flatten-base-headers
+      single-header-map('Content-Type', 'text/plain; charset=utf-8')
+      empty-extra
+
+  back
+    call make-text-wire-response
+      bind status-code, 400
+      bind headers, error-headers
+      bind body-text, 'invalid redirect location'
+      bind is-head, is-head
+
 # Convert a `@tool/network/http` `response` into a
 # `@fate/base/network/response` `http-response`, lowercasing header
-# names, joining repeated headers with `", "`, and sorting names in
-# code point order to match `@fate/base/network/http`.
+# names, stripping invalid/CRLF headers, joining repeated headers
+# with `", "`, and sorting names in code point order to match
+# `@fate/base/network/http`.
 task to-base-http-response
   take answer, like response
   like http-response
@@ -202,29 +326,32 @@ task to-base-http-response
   walk keys(answer.headers)
     take raw-name
 
-    firm lower-name, to-lower-case(raw-name)
     firm header-value, answer.headers.get-or(raw-name, '')
 
-    fork
-      case seen.has(lower-name)
-        firm prior, seen.get-or(lower-name, '')
-        seen.set(lower-name, '{prior}, {header-value}')
-      miss
-        seen.set(lower-name, header-value)
-        names.push(lower-name)
+    case and(is-valid-wire-header-name(raw-name), is-valid-wire-header-value(header-value))
+      firm lower-name, to-lower-case(raw-name)
+
+      fork
+        case seen.has(lower-name)
+          firm prior, seen.get-or(lower-name, '')
+          seen.set(lower-name, '{prior}, {header-value}')
+        miss
+          seen.set(lower-name, header-value)
+          names.push(lower-name)
 
   walk answer.extra-headers
     take pair
 
-    firm lower-name, to-lower-case(pair.name)
+    case and(is-valid-wire-header-name(pair.name), is-valid-wire-header-value(pair.value))
+      firm lower-name, to-lower-case(pair.name)
 
-    fork
-      case seen.has(lower-name)
-        firm prior, seen.get-or(lower-name, '')
-        seen.set(lower-name, '{prior}, {pair.value}')
-      miss
-        seen.set(lower-name, pair.value)
-        names.push(lower-name)
+      fork
+        case seen.has(lower-name)
+          firm prior, seen.get-or(lower-name, '')
+          seen.set(lower-name, '{prior}, {pair.value}')
+        miss
+          seen.set(lower-name, pair.value)
+          names.push(lower-name)
 
   flex sorted-headers
     like hash
@@ -255,7 +382,8 @@ task to-base-http-response
 
 # Convert a `@fate/base/network/server/request` `request` (delivered by
 # Swift Hummingbird, Kotlin Ktor, Rust hyper, or Node http) into a
-# `@tool/network/http` `request`.
+# `@tool/network/http` `request`, joining repeated `cookie` headers
+# with `"; "` per RFC 9113 instead of `", "`.
 task from-base-server-request
   take incoming, like base-server-request
   like request
@@ -275,7 +403,12 @@ task from-base-server-request
     fork
       case normalized-headers.has(lower-name)
         firm prior, normalized-headers.get-or(lower-name, '')
-        normalized-headers.set(lower-name, '{prior}, {header-value}')
+
+        fork
+          case is-equal(lower-name, 'cookie')
+            normalized-headers.set(lower-name, '{prior}; {header-value}')
+          miss
+            normalized-headers.set(lower-name, '{prior}, {header-value}')
       miss
         normalized-headers.set(lower-name, header-value)
 
@@ -359,7 +492,10 @@ task single-header-map, mark private
   back headers
 
 # Flatten a header map plus ordered `extra-headers` into `@fate/base/network/server/response`
-# `header` pairs, preserving repeated headers like `Set-Cookie`.
+# `header` pairs, preserving repeated headers like `Set-Cookie` while
+# stripping any header whose name is not a valid RFC 9110 token or
+# whose value contains CR (`\r`), LF (`\n`), NUL (`\0`), or control
+# characters (`< 0x20` or `0x7f`).
 task flatten-base-headers, mark private
   take primary
     like hash
@@ -375,22 +511,25 @@ task flatten-base-headers, mark private
     take header-name
 
     firm header-value, primary.get-or(header-name, '')
-    firm item
-      make base-header
-        bind name, header-name
-        bind value, header-value
 
-    collected.push(item)
+    case and(is-valid-wire-header-name(header-name), is-valid-wire-header-value(header-value))
+      firm item
+        make base-header
+          bind name, header-name
+          bind value, header-value
+
+      collected.push(item)
 
   walk extra
     take pair
 
-    firm item
-      make base-header
-        bind name, pair.name
-        bind value, pair.value
+    case and(is-valid-wire-header-name(pair.name), is-valid-wire-header-value(pair.value))
+      firm item
+        make base-header
+          bind name, pair.name
+          bind value, pair.value
 
-    collected.push(item)
+      collected.push(item)
 
   back collected
 
@@ -462,6 +601,13 @@ task to-base-server-response
   firm extra-headers, answer.extra-headers
   firm is-head, is-equal(to-upper-case(trim(method)), 'HEAD')
 
+  # Unconditionally validate every `Location` header (case-insensitive)
+  # across `headers` and `extra-headers` regardless of whether
+  # `output-body` is empty, `body-bytes` is present, or `Content-Type`
+  # is set.
+  case has-unsafe-location-header(given-headers, extra-headers)
+    back make-invalid-redirect-response(is-head)
+
   # Pre-encoded raw wire bytes (for example compressed payloads).
   sift answer.body-bytes
     case some
@@ -520,17 +666,7 @@ task to-base-server-response
   # 3xx redirect with target URL in `body`, fail-closed on unsafe locations.
   case and(is-redirect, is-present(output-body))
     case not(is-safe-redirect-location(output-body))
-      firm error-headers
-        flatten-base-headers
-          single-header-map('Content-Type', 'text/plain; charset=utf-8')
-          extra-headers
-
-      back
-        call make-text-wire-response
-          bind status-code, 400
-          bind headers, error-headers
-          bind body-text, 'invalid redirect location'
-          bind is-head, is-head
+      back make-invalid-redirect-response(is-head)
 
     firm redirect-headers
       merge-header-maps(given-headers, single-header-map('Location', output-body))
