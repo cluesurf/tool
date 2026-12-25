@@ -1,0 +1,105 @@
+# Cloudflare Workers Queues lease-expiry fencing tests for
+# `@tool/cluster/cloudflare-queue`.
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/native/cloudflare/queue
+  find queue-message
+  find queue-producer
+
+load @fate/base/result
+  find result
+
+load @tool/cluster/cloudflare-queue
+  find open-cloudflare-queue
+
+test 'cluster cloudflare-queue: rejects complete and fail after lease expiry'
+  firm dummy-producer
+    make queue-producer
+      bind dock, 0
+  firm store, open-cloudflare-queue(dummy-producer)
+  firm delivered
+    make queue-message
+      bind id, 'cf-msg-expiry-1'
+      bind body, '\{"event":"sync"\}'
+      bind attempts, 0
+      bind dock, 0
+
+  store.register-delivered-message
+    bind queue-name, 'events'
+    bind message, delivered
+    bind now-seconds, 100
+
+  sift
+    store.claim
+      bind queue-name, 'events'
+      bind worker-identifier, 'worker-cf'
+      bind lease-duration-seconds, 30
+      bind now-seconds, 100
+      wait true
+    case error
+      take problem
+      read problem
+      want, false
+    case okay
+      take claimed-maybe
+      sift claimed-maybe
+        case none
+          want, false
+        case some
+          take claimed
+          want, is-equal(claimed.fencing-generation, 1)
+          want, is-equal(claimed.lease-expires-at-seconds, 130)
+
+          # Negative control 1: complete at exact expiry boundary (`130`) fails closed with `lease-expired`.
+          sift
+            store.complete
+              bind job-identifier, claimed.job.job-identifier
+              bind worker-identifier, 'worker-cf'
+              bind fencing-generation, 1
+              bind now-seconds, 130
+              wait true
+            case okay
+              take ignored
+              read ignored
+              want, false
+            case error
+              take problem
+              sift problem
+                case fenced-out
+                  take expected-generation
+                  take given-generation
+                  take reason
+                  read expected-generation
+                  read given-generation
+                  want, is-equal(reason, 'lease-expired')
+                miss
+                  want, false
+
+          # Negative control 2: fail past expiry (`135`) fails closed with `lease-expired`.
+          sift
+            store.fail
+              bind job-identifier, claimed.job.job-identifier
+              bind worker-identifier, 'worker-cf'
+              bind fencing-generation, 1
+              bind error-message, 'timed-out'
+              bind retry-delay-seconds, 10
+              bind now-seconds, 135
+              wait true
+            case okay
+              take ignored
+              read ignored
+              want, false
+            case error
+              take problem
+              sift problem
+                case fenced-out
+                  take expected-generation
+                  take given-generation
+                  take reason
+                  read expected-generation
+                  read given-generation
+                  want, is-equal(reason, 'lease-expired')
+                miss
+                  want, false

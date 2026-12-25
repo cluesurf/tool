@@ -8,11 +8,9 @@ mod sqlite {
     type SqliteHandle = (RefCell<Option<rusqlite::Connection>>, RefCell<String>);
 
     fn bind_params(params: &Rc<RefCell<Vec<Rc<dyn Any>>>>) -> Vec<rusqlite::types::Value> {
-        params
-            .borrow()
-            .iter()
-            .map(|item| {
-                if let Some(s) = item.downcast_ref::<String>() {
+        params.borrow().iter().map(|raw| {
+            let item = raw.downcast_ref::<Rc<dyn Any>>().unwrap_or(raw);
+            if let Some(s) = item.downcast_ref::<String>() {
                     rusqlite::types::Value::Text(s.clone())
                 } else if let Some(n) = item.downcast_ref::<i64>() {
                     rusqlite::types::Value::Integer(*n)
@@ -77,7 +75,7 @@ mod sqlite {
         dock: Rc<dyn Any>,
         sql: impl AsRef<str>,
         params: Rc<RefCell<Vec<Rc<dyn Any>>>>,
-    ) -> Rc<RefCell<Vec<i64>>> {
+    ) -> Vec<i64> {
         let mut out = vec![0_i64, 0_i64];
         if let Some((slot, err_slot)) = dock.downcast_ref::<SqliteHandle>() {
             err_slot.borrow_mut().clear();
@@ -97,14 +95,14 @@ mod sqlite {
                 *err_slot.borrow_mut() = "sqlite connection is closed".to_string();
             }
         }
-        Rc::new(RefCell::new(out))
+        out
     }
 
     pub fn query_all(
         dock: Rc<dyn Any>,
         sql: impl AsRef<str>,
         params: Rc<RefCell<Vec<Rc<dyn Any>>>>,
-    ) -> Rc<RefCell<Vec<Rc<dyn Any>>>> {
+    ) -> Vec<Rc<dyn Any>> {
         let mut out: Vec<Rc<dyn Any>> = Vec::new();
         if let Some((slot, err_slot)) = dock.downcast_ref::<SqliteHandle>() {
             err_slot.borrow_mut().clear();
@@ -150,7 +148,7 @@ mod sqlite {
                 *err_slot.borrow_mut() = "sqlite connection is closed".to_string();
             }
         }
-        Rc::new(RefCell::new(out))
+        out
     }
 
     pub fn query_one(

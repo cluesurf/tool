@@ -279,11 +279,9 @@ mod postgres {
     fn box_params(
         params: &Rc<RefCell<Vec<Rc<dyn Any>>>>,
     ) -> Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> {
-        params
-            .borrow()
-            .iter()
-            .map(|item| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
-                if let Some((tag, val)) = item.downcast_ref::<(&'static str, String)>() {
+        params.borrow().iter().map(|raw| -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
+            let item = raw.downcast_ref::<Rc<dyn Any>>().unwrap_or(raw);
+            if let Some((tag, val)) = item.downcast_ref::<(&'static str, String)>() {
                     match *tag {
                         "uuid" => Box::new(PgUuidParam(val.clone())),
                         "jsonb" => Box::new(PgJsonbParam(val.clone())),
