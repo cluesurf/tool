@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use glam::{Vec3, Vec4};
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -93,49 +93,15 @@ fn project_aabb_to_screen_rect(
     width: u32,
     height: u32,
 ) -> [u32; 4] {
-    let vp = scene.camera.view_projection(width, height);
-    let mut min_x = width as f32;
-    let mut min_y = height as f32;
-    let mut max_x = 0.0f32;
-    let mut max_y = 0.0f32;
-    let mut any_visible = false;
-
-    for xi in 0..2 {
-        let x = if xi == 0 { bmin[0] } else { bmax[0] };
-        for yi in 0..2 {
-            let y = if yi == 0 { bmin[1] } else { bmax[1] };
-            for zi in 0..2 {
-                let z = if zi == 0 { bmin[2] } else { bmax[2] };
-                let clip: Vec4 = vp * Vec4::new(x, y, z, 1.0);
-                if clip.w <= 1e-4 {
-                    return [0, 0, width, height];
-                }
-                let ndc_x = clip.x / clip.w;
-                let ndc_y = clip.y / clip.w;
-                let sx = (ndc_x * 0.5 + 0.5) * (width as f32);
-                let sy = (0.5 - ndc_y * 0.5) * (height as f32);
-                min_x = min_x.min(sx);
-                min_y = min_y.min(sy);
-                max_x = max_x.max(sx);
-                max_y = max_y.max(sy);
-                any_visible = true;
-            }
-        }
-    }
-
-    if !any_visible {
-        return [0, 0, width, height];
-    }
-
-    let pad = 20.0f32;
-    let x0 = (min_x - pad).clamp(0.0, width as f32) as u32;
-    let y0 = (min_y - pad).clamp(0.0, height as f32) as u32;
-    let x1 = (max_x + pad).ceil().clamp(0.0, width as f32) as u32;
-    let y1 = (max_y + pad).ceil().clamp(0.0, height as f32) as u32;
-    if x1 <= x0 || y1 <= y0 {
+    let vp_cols: Vec<f64> = scene.camera.view_projection(width, height).to_cols_array().iter().map(|&v| v as f64).collect();
+    let rect = crate::project_world_dirty_rect(
+        &vp_cols, bmin[0] as f64, bmin[1] as f64, bmin[2] as f64,
+        bmax[0] as f64, bmax[1] as f64, bmax[2] as f64, width as i64, height as i64, 20,
+    );
+    if !rect.visible || rect.width <= 0 || rect.height <= 0 {
         [0, 0, width, height]
     } else {
-        [x0, y0, x1, y1]
+        [rect.x as u32, rect.y as u32, (rect.x + rect.width) as u32, (rect.y + rect.height) as u32]
     }
 }
 

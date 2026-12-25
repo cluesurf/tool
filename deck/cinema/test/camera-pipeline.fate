@@ -1,0 +1,506 @@
+# Deterministic verification suite for `@tool/cinema/camera`:
+# thick-lens circle-of-confusion and polygonal bokeh, continuous 180-degree
+# shutter weights summing to `1.0`, CMOS sensor noise and highlight roll-off,
+# ACEScg <-> CIE XYZ <-> Rec.2020 <-> Display-P3 <-> sRGB color transforms,
+# binary OpenEXR 2.0 half-float serializer (`0x76, 0x2f, 0x31, 0x01`,
+# `1.0 -> 0x3c00`), film halation glow, equal-time regression lab, programmatic
+# multi-act film compiler, cinema camera rigs, and three-mode solver parity.
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/list
+  find list
+
+load @tool/cinema/camera/camera-rig
+  find evaluate-dolly-track
+  find evaluate-handheld-micro-shake
+  find evaluate-jib-crane-arc
+  find evaluate-rack-focus-pull
+  find steadicam-damper-state
+  find step-steadicam-damper
+
+load @tool/cinema/camera/color-pipeline
+  find acescg-to-cie-xyz
+  find apply-agx-display-transform
+  find bradford-chromatic-adaptation
+  find cie-xyz-to-acescg
+  find cie-xyz-to-display-p3
+  find cie-xyz-to-linear-srgb
+  find cie-xyz-to-rec2020
+  find display-p3-to-cie-xyz
+  find linear-srgb-to-cie-xyz
+  find make-color-triple
+  find rec2020-to-cie-xyz
+  find white-point-d60-xyz
+  find white-point-d65-xyz
+
+load @tool/cinema/camera/equal-time-lab
+  find evaluate-equal-time-regression
+  find make-default-equal-time-thresholds
+  find render-tier-frame-report
+
+load @tool/cinema/camera/exr-serializer
+  find float-to-half-bits
+  find make-half-exr-channel
+  find serialize-openexr-half-byte-list
+
+load @tool/cinema/camera/film-emulsion
+  find apply-optical-halation-row
+  find apply-silver-halide-grain
+  find film-rgb-pixel
+  find make-cinema-500t-emulsion
+  find make-film-rgb-pixel
+
+load @tool/cinema/camera/optical-lens
+  find effective-focal-length-millimeters
+  find lateral-chromatic-radial-shift
+  find make-cinema-prime-50mm-thick-lens
+  find make-macro-90mm-thick-lens
+  find sample-polygonal-bokeh-point
+  find thick-lens-circle-of-confusion-radius-millimeters
+
+load @tool/cinema/camera/programmatic-film
+  find compile-film-program-manifests
+  find make-sample-two-act-film-program
+
+load @tool/cinema/camera/render-comparison
+  find build-solver-frame-snapshot
+  find mode-cinematic
+  find mode-real-time
+  find mode-reference
+  find verify-three-mode-parity
+
+load @tool/cinema/camera/sensor-model
+  find evaluate-sensor-pixel
+  find make-cinema-full-frame-sensor
+
+load @tool/cinema/camera/shutter-motion
+  find generate-shutter-sub-frames
+  find make-cinema-180-shutter
+  find rolling-shutter-scanline-offset-seconds
+  find shutter-open-duration-seconds
+
+test 'thick-lens circle-of-confusion vanishes at focus plane, grows off-focus, and models focus breathing'
+  firm prime, make-cinema-prime-50mm-thick-lens()
+  firm macro, make-macro-90mm-thick-lens()
+
+  firm confusion-at-focus, thick-lens-circle-of-confusion-radius-millimeters(prime, 4.0)
+  firm confusion-foreground, thick-lens-circle-of-confusion-radius-millimeters(prime, 1.5)
+  firm confusion-background, thick-lens-circle-of-confusion-radius-millimeters(prime, 14.0)
+
+  want is-below(confusion-at-focus, 0.0001)
+  want is-above(confusion-foreground, 0.1)
+  want is-above(confusion-background, 0.05)
+
+  # Close-focus macro exhibits stronger breathing contraction than 4 m prime focus.
+  firm effective-macro, effective-focal-length-millimeters(macro)
+
+  want is-below(effective-macro, macro.focal-length-millimeters)
+  want is-above(effective-macro, 70.0)
+
+  firm bokeh-point
+    sample-polygonal-bokeh-point
+      bind lens, prime
+      bind sample-u, 0.85
+      bind sample-v, 0.25
+
+  want is-maximum(absolute(bokeh-point.x), 1.2)
+  want is-maximum(absolute(bokeh-point.y), 1.2)
+
+  firm chroma, lateral-chromatic-radial-shift(prime, 0.9)
+
+  want is-above(chroma.red-radial-offset, 0.0)
+  want is-below(chroma.blue-radial-offset, 0.0)
+
+test 'shutter integration weights sum strictly to 1.0 and rolling shutter advances across scanlines'
+  firm shutter, make-cinema-180-shutter(8)
+  firm exposure, shutter-open-duration-seconds(shutter)
+
+  # 180-degree shutter at 24 fps equals 1/48 s (~0.0208333 s).
+  want is-below(absolute(subtract(exposure, divide(1.0, 48.0))), 0.00001)
+
+  firm samples, generate-shutter-sub-frames(shutter, 1.0)
+
+  want is-same(samples.length, 8)
+
+  flex weight-sum, 0.0
+  flex index, 0
+
+  walk case, is-below(index, samples.length)
+    save weight-sum, add(weight-sum, samples.get(index).integration-weight)
+    save index, add(index, 1)
+
+  want is-below(absolute(subtract(weight-sum, 1.0)), 0.00001)
+
+  firm top-offset, rolling-shutter-scanline-offset-seconds(shutter, 0)
+  firm bottom-offset, rolling-shutter-scanline-offset-seconds(shutter, 2159)
+
+  want is-below(absolute(top-offset), 0.000001)
+  want is-below(absolute(subtract(bottom-offset, 0.0072)), 0.00001)
+
+test 'color pipeline preserves ACEScg, Rec.2020, Display-P3, and sRGB round-trip precision and AgX bounds'
+  firm sample-aces
+    make-color-triple
+      bind first, 0.42
+      bind second, 0.68
+      bind third, 0.19
+
+  firm as-xyz, acescg-to-cie-xyz(sample-aces)
+  firm round-trip-aces, cie-xyz-to-acescg(as-xyz)
+
+  want is-below(absolute(subtract(round-trip-aces.first, sample-aces.first)), 0.0001)
+  want is-below(absolute(subtract(round-trip-aces.second, sample-aces.second)), 0.0001)
+  want is-below(absolute(subtract(round-trip-aces.third, sample-aces.third)), 0.0001)
+
+  firm round-trip-rec2020, rec2020-to-cie-xyz(cie-xyz-to-rec2020(as-xyz))
+  firm round-trip-p3, display-p3-to-cie-xyz(cie-xyz-to-display-p3(as-xyz))
+  firm round-trip-srgb, linear-srgb-to-cie-xyz(cie-xyz-to-linear-srgb(as-xyz))
+
+  want is-below(absolute(subtract(round-trip-rec2020.first, as-xyz.first)), 0.0001)
+  want is-below(absolute(subtract(round-trip-p3.second, as-xyz.second)), 0.0001)
+  want is-below(absolute(subtract(round-trip-srgb.third, as-xyz.third)), 0.0001)
+
+  firm adapted-white
+    bradford-chromatic-adaptation
+      bind xyz-color, white-point-d60-xyz()
+      bind source-white-xyz, white-point-d60-xyz()
+      bind target-white-xyz, white-point-d65-xyz()
+
+  want is-below(absolute(subtract(adapted-white.first, white-point-d65-xyz().first)), 0.0002)
+  want is-below(absolute(subtract(adapted-white.second, 1.0)), 0.0002)
+
+  firm bright-hdr
+    make-color-triple
+      bind first, 18.0
+      bind second, 6.0
+      bind third, 1.5
+  firm display-rgb, apply-agx-display-transform(bright-hdr)
+
+  want is-above(display-rgb.first, 0.5)
+  want is-maximum(display-rgb.first, 1.0)
+  want is-minimum(display-rgb.third, 0.0)
+
+test 'OpenEXR serializer encodes IEEE 754 binary16 bits and magic header 0x76 0x2f 0x31 0x01'
+  want is-same(float-to-half-bits(0.0), 0)
+  want is-same(float-to-half-bits(1.0), 15360)
+  want is-same(float-to-half-bits(0.5), 14336)
+  want is-same(float-to-half-bits(-2.0), 49152)
+
+  flex red-values, like list float
+    make list
+  flex green-values, like list float
+    make list
+  flex blue-values, like list float
+    make list
+
+  red-values.push(1.0)
+  red-values.push(0.5)
+  green-values.push(0.5)
+  green-values.push(0.25)
+  blue-values.push(0.25)
+  blue-values.push(1.0)
+
+  flex channels, like list half-exr-channel
+    make list
+
+  channels.push(make-half-exr-channel('R', red-values))
+  channels.push(make-half-exr-channel('G', green-values))
+  channels.push(make-half-exr-channel('B', blue-values))
+
+  firm bytes-out
+    serialize-openexr-half-byte-list
+      bind width, 2
+      bind height, 1
+      bind channels, channels
+
+  want is-above(bytes-out.length, 120)
+  want is-same(bytes-out.get(0), 118)
+  want is-same(bytes-out.get(1), 47)
+  want is-same(bytes-out.get(2), 49)
+  want is-same(bytes-out.get(3), 1)
+  want is-same(bytes-out.get(4), 2)
+
+test 'sensor model, film grain, and optical halation glow behave deterministically'
+  firm sensor, make-cinema-full-frame-sensor(800.0)
+  firm response-a
+    evaluate-sensor-pixel
+      bind sensor, sensor
+      bind scene-red, 2.5
+      bind scene-green, 1.8
+      bind scene-blue, 0.9
+      bind exposure-seconds, 0.02
+      bind pixel-x, 12
+      bind pixel-y, 24
+      bind frame-seed, 9
+  firm response-b
+    evaluate-sensor-pixel
+      bind sensor, sensor
+      bind scene-red, 2.5
+      bind scene-green, 1.8
+      bind scene-blue, 0.9
+      bind exposure-seconds, 0.02
+      bind pixel-x, 12
+      bind pixel-y, 24
+      bind frame-seed, 9
+
+  want is-below(absolute(subtract(response-a.red, response-b.red)), 0.000001)
+  want is-above(response-a.red, 0.0)
+
+  firm emulsion, make-cinema-500t-emulsion()
+  firm grained
+    apply-silver-halide-grain
+      bind profile, emulsion
+      bind pixel
+        make-film-rgb-pixel
+          bind red, 0.4
+          bind green, 0.35
+          bind blue, 0.25
+      bind pixel-x, 5
+      bind pixel-y, 7
+      bind frame-seed, 11
+
+  want is-minimum(grained.red, 0.0)
+
+  flex scanline, like list film-rgb-pixel
+    make list
+
+  firm dim-pixel
+    make-film-rgb-pixel
+      bind red, 0.05
+      bind green, 0.05
+      bind blue, 0.05
+  firm campfire-pixel
+    make-film-rgb-pixel
+      bind red, 12.0
+      bind green, 4.5
+      bind blue, 0.8
+
+  scanline.push(dim-pixel)
+  scanline.push(dim-pixel)
+  scanline.push(campfire-pixel)
+  scanline.push(dim-pixel)
+  scanline.push(dim-pixel)
+
+  firm halated, apply-optical-halation-row(emulsion, scanline)
+  firm neighbor-left, halated.get(1)
+
+  # Bright campfire core at pixel 2 spreads red-dominant halation glow to pixel 1.
+  want is-above(neighbor-left.red, 0.2)
+  want is-above(neighbor-left.red, neighbor-left.blue)
+
+test 'equal-time lab passes calibrated candidate and rejects regressed flicker or budget overrun'
+  flex reference-luminance, like list float
+    make list
+  flex good-luminance, like list float
+    make list
+  flex noisy-luminance, like list float
+    make list
+
+  reference-luminance.push(0.25)
+  reference-luminance.push(0.5)
+  reference-luminance.push(0.75)
+  reference-luminance.push(0.4)
+
+  good-luminance.push(0.26)
+  good-luminance.push(0.49)
+  good-luminance.push(0.74)
+  good-luminance.push(0.41)
+
+  noisy-luminance.push(0.65)
+  noisy-luminance.push(0.1)
+  noisy-luminance.push(0.95)
+  noisy-luminance.push(0.05)
+
+  firm reference-report
+    make render-tier-frame-report
+      bind tier-name, 'reference'
+      bind scene-name, 'twilight-clearing'
+      bind render-milliseconds, 16.0
+      bind time-budget-milliseconds, 16.6
+      bind luminance-values, reference-luminance
+      bind previous-luminance, reference-luminance
+      bind next-luminance, reference-luminance
+      bind high-frequency-energy, 1.0
+
+  firm good-report
+    make render-tier-frame-report
+      bind tier-name, 'real-time'
+      bind scene-name, 'twilight-clearing'
+      bind render-milliseconds, 15.2
+      bind time-budget-milliseconds, 16.6
+      bind luminance-values, good-luminance
+      bind previous-luminance, good-luminance
+      bind next-luminance, good-luminance
+      bind high-frequency-energy, 0.94
+
+  firm bad-report
+    make render-tier-frame-report
+      bind tier-name, 'real-time'
+      bind scene-name, 'twilight-clearing'
+      bind render-milliseconds, 15.2
+      bind time-budget-milliseconds, 16.6
+      bind luminance-values, noisy-luminance
+      bind previous-luminance, reference-luminance
+      bind next-luminance, reference-luminance
+      bind high-frequency-energy, 0.4
+
+  firm thresholds, make-default-equal-time-thresholds()
+  firm pass-verdict
+    evaluate-equal-time-regression
+      bind reference-report, reference-report
+      bind candidate-report, good-report
+      bind thresholds, thresholds
+  firm fail-verdict
+    evaluate-equal-time-regression
+      bind reference-report, reference-report
+      bind candidate-report, bad-report
+      bind thresholds, thresholds
+
+  want pass-verdict.passed
+  want is-above(pass-verdict.psnr-decibels, 35.0)
+  want not(fail-verdict.passed)
+  want is-same(fail-verdict.failure-reason, 'rms-error-exceeded')
+
+test 'programmatic film compiler, physical camera rigs, and three-mode parity ledger verify cleanly'
+  firm script, make-sample-two-act-film-program(24.0)
+  firm manifests, compile-film-program-manifests(script)
+
+  want is-same(manifests.length, 96)
+  want is-same(manifests.get(0).act-index, 1)
+  want is-same(manifests.get(95).act-index, 2)
+
+  firm dolly-mid
+    evaluate-dolly-track
+      bind start-x, 0.0
+      bind start-y, 1.5
+      bind start-z, 10.0
+      bind end-x, 0.0
+      bind end-y, 1.5
+      bind end-z, 2.0
+      bind target-x, 0.0
+      bind target-y, 1.5
+      bind target-z, -4.0
+      bind progress, 0.5
+      bind focus-distance-meters, 6.0
+
+  want is-below(absolute(subtract(dolly-mid.position-z, 6.0)), 0.0001)
+
+  firm crane-pose
+    evaluate-jib-crane-arc
+      bind pivot-x, 0.0
+      bind pivot-y, 1.0
+      bind pivot-z, 0.0
+      bind arm-length-meters, 4.0
+      bind start-azimuth-radians, 0.0
+      bind end-azimuth-radians, 1.5707963
+      bind start-elevation-radians, 0.0
+      bind end-elevation-radians, 0.5235987
+      bind target-x, 0.0
+      bind target-y, 1.5
+      bind target-z, -5.0
+      bind progress, 1.0
+      bind focus-distance-meters, 5.0
+
+  want is-above(crane-pose.position-y, 2.9)
+
+  firm initial-damper
+    make steadicam-damper-state
+      bind position-x, 0.0
+      bind position-y, 1.5
+      bind position-z, 0.0
+      bind velocity-x, 0.0
+      bind velocity-y, 0.0
+      bind velocity-z, 0.0
+      bind stiffness, 40.0
+      bind damping, 12.0
+
+  flex damper, initial-damper
+  flex step-index, 0
+
+  walk case, is-below(step-index, 60)
+    save damper
+      step-steadicam-damper
+        bind state, damper
+        bind desired-x, 2.0
+        bind desired-y, 1.5
+        bind desired-z, -3.0
+        bind delta-seconds, 0.016
+    save step-index, add(step-index, 1)
+
+  want is-below(absolute(subtract(damper.position-x, 2.0)), 0.1)
+  want is-below(absolute(subtract(damper.position-z, -3.0)), 0.1)
+
+  firm handheld
+    evaluate-handheld-micro-shake
+      bind base-pose, dolly-mid
+      bind time-seconds, 1.25
+      bind amplitude-meters, 0.015
+      bind seed, 5
+
+  want is-maximum(absolute(subtract(handheld.position-x, dolly-mid.position-x)), 0.02)
+
+  firm pulled-focus
+    evaluate-rack-focus-pull
+      bind near-focus-meters, 0.8
+      bind far-focus-meters, 6.8
+      bind progress, 0.5
+
+  want is-below(absolute(subtract(pulled-focus, 3.8)), 0.001)
+
+  firm reference-snapshot
+    build-solver-frame-snapshot
+      bind mode, make mode-reference
+      bind world-identifier, 'shasta-clearing-42'
+      bind world-revision, 3
+      bind physical-time-seconds, 1.5
+      bind camera-x, 0.0
+      bind camera-y, 1.5
+      bind camera-z, 6.0
+      bind target-x, 0.0
+      bind target-y, 1.2
+      bind target-z, -2.0
+      bind focal-length-millimeters, 50.0
+      bind object-count, 84
+      bind scene-checksum, 123456
+  firm cinematic-snapshot
+    build-solver-frame-snapshot
+      bind mode, make mode-cinematic
+      bind world-identifier, 'shasta-clearing-42'
+      bind world-revision, 3
+      bind physical-time-seconds, 1.5
+      bind camera-x, 0.0
+      bind camera-y, 1.5
+      bind camera-z, 6.0
+      bind target-x, 0.0
+      bind target-y, 1.2
+      bind target-z, -2.0
+      bind focal-length-millimeters, 50.0
+      bind object-count, 84
+      bind scene-checksum, 123456
+  firm real-time-snapshot
+    build-solver-frame-snapshot
+      bind mode, make mode-real-time
+      bind world-identifier, 'shasta-clearing-42'
+      bind world-revision, 3
+      bind physical-time-seconds, 1.5
+      bind camera-x, 0.0
+      bind camera-y, 1.5
+      bind camera-z, 6.0
+      bind target-x, 0.0
+      bind target-y, 1.2
+      bind target-z, -2.0
+      bind focal-length-millimeters, 50.0
+      bind object-count, 84
+      bind scene-checksum, 123456
+
+  firm parity
+    verify-three-mode-parity
+      bind reference-snapshot, reference-snapshot
+      bind cinematic-snapshot, cinematic-snapshot
+      bind real-time-snapshot, real-time-snapshot
+      bind pose-tolerance, 0.0001
+
+  want parity.parity-passed
+  want is-same(parity.mismatch-summary, 'parity-ok')

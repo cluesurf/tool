@@ -1,0 +1,236 @@
+# Shared Physical Temperature Field (`@tool/physics/fields/temperature-field`).
+#
+# Models atmospheric and surface temperature deterministically from four physical
+# mechanisms:
+#   1. Altitude environmental adiabatic lapse rate (-6.5 C per kilometer)
+#   2. Diurnal solar heating cycle with afternoon thermal lag and slope exposure
+#   3. Nocturnal radiative sky cooling attenuated by cloud and canopy cover
+#   4. Localized campfire convective thermal plume with buoyancy rise
+mark stable
+
+load @fate/base/float
+  find cosine
+  find exponent
+  find pi
+  find sine
+  find square-root
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+# Standard atmospheric environmental lapse rate (-0.0065 K per meter = -6.5 C/km).
+firm standard-lapse-rate-kelvin-per-meter, -0.0065
+firm freezing-kelvin, 273.15
+
+# Localized thermal heat source such as a campfire or volcanic fumarole.
+form thermal-plume-source
+  link origin, like vector-3
+  link core-excess-kelvin, like float
+  link horizontal-radius-meters, like float
+  link plume-height-meters, like float
+  link wind-drift-x, like float
+  link wind-drift-z, like float
+
+# Regional atmospheric temperature forcing parameters.
+form temperature-field-configuration
+  link sea-level-temperature-kelvin, like float
+  link lapse-rate-kelvin-per-meter, like float
+  link diurnal-amplitude-kelvin, like float
+  link nocturnal-sky-cooling-kelvin, like float
+  link cloud-cover-fraction, like float
+  link canopy-cover-fraction, like float
+  link plume-source, like thermal-plume-source
+
+# Evaluated physical temperature components at a world point and solar hour.
+form temperature-field-sample
+  link air-temperature-kelvin, like float
+  link air-temperature-celsius, like float
+  link altitude-baseline-kelvin, like float
+  link diurnal-delta-kelvin, like float
+  link radiative-cooling-kelvin, like float
+  link plume-excess-kelvin, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+# Construct a default temperate alpine temperature field with a campfire plume.
+task make-default-temperature-field
+  take campfire-origin, like vector-3
+  like temperature-field-configuration
+
+  firm plume
+    make thermal-plume-source
+      bind origin, campfire-origin
+      bind core-excess-kelvin, 920.0
+      bind horizontal-radius-meters, 0.85
+      bind plume-height-meters, 5.5
+      bind wind-drift-x, 0.18
+      bind wind-drift-z, 0.06
+
+  back
+    make temperature-field-configuration
+      bind sea-level-temperature-kelvin, 294.15
+      bind lapse-rate-kelvin-per-meter, standard-lapse-rate-kelvin-per-meter
+      bind diurnal-amplitude-kelvin, 7.8
+      bind nocturnal-sky-cooling-kelvin, 4.4
+      bind cloud-cover-fraction, 0.15
+      bind canopy-cover-fraction, 0.35
+      bind plume-source, plume
+
+# Evaluate altitude baseline temperature from sea-level reference and lapse rate.
+task evaluate-altitude-temperature-kelvin
+  take sea-level-temperature-kelvin, like float
+  take lapse-rate-kelvin-per-meter, like float
+  take elevation-meters, like float
+  like float
+
+  firm clamped-elevation, positive-floor(elevation-meters, -400.0)
+  firm delta, multiply(lapse-rate-kelvin-per-meter, clamped-elevation)
+
+  back positive-floor(add(sea-level-temperature-kelvin, delta), 180.0)
+
+# Evaluate diurnal solar heating offset peaking at 14:30 local solar hour.
+task evaluate-diurnal-solar-heating
+  take diurnal-amplitude-kelvin, like float
+  take solar-hour, like float
+  take cloud-cover-fraction, like float
+  take canopy-cover-fraction, like float
+  like float
+
+  firm tau, multiply(2.0, pi())
+  firm normalized-hour, divide(subtract(solar-hour, 14.5), 24.0)
+  firm cycle, cosine(multiply(tau, normalized-hour))
+  firm sky-transmittance
+    clamp-float
+      bind value, subtract(1.0, multiply(0.55, cloud-cover-fraction))
+      bind minimum-value, 0.25
+      bind maximum-value, 1.0
+
+  firm canopy-damping
+    clamp-float
+      bind value, subtract(1.0, multiply(0.45, canopy-cover-fraction))
+      bind minimum-value, 0.3
+      bind maximum-value, 1.0
+
+  back multiply(multiply(diurnal-amplitude-kelvin, cycle), multiply(sky-transmittance, canopy-damping))
+
+# Evaluate nocturnal radiative cooling toward clear night sky (strongest pre-dawn).
+task evaluate-nocturnal-radiative-cooling
+  take nocturnal-sky-cooling-kelvin, like float
+  take solar-hour, like float
+  take cloud-cover-fraction, like float
+  take canopy-cover-fraction, like float
+  like float
+
+  firm tau, multiply(2.0, pi())
+  firm solar-wave, sine(multiply(tau, divide(subtract(solar-hour, 6.0), 24.0)))
+  firm night-weight
+    clamp-float
+      bind value, subtract(0.0, solar-wave)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clear-sky-factor
+    clamp-float
+      bind value, subtract(1.0, multiply(0.75, cloud-cover-fraction))
+      bind minimum-value, 0.1
+      bind maximum-value, 1.0
+
+  firm open-sky-view
+    clamp-float
+      bind value, subtract(1.0, multiply(0.65, canopy-cover-fraction))
+      bind minimum-value, 0.2
+      bind maximum-value, 1.0
+
+  back multiply(multiply(nocturnal-sky-cooling-kelvin, night-weight), multiply(clear-sky-factor, open-sky-view))
+
+# Evaluate localized campfire convective thermal plume excess temperature in Kelvin.
+task evaluate-convective-plume-excess
+  take plume, like thermal-plume-source
+  take world-position, like vector-3
+  like float
+
+  case is-maximum(plume.core-excess-kelvin, 0.0)
+    back 0.0
+
+  firm height-above-fire, subtract(world-position.y, plume.origin.y)
+  firm positive-height, positive-floor(height-above-fire, 0.0)
+  firm drift-x, multiply(plume.wind-drift-x, positive-height)
+  firm drift-z, multiply(plume.wind-drift-z, positive-height)
+  firm offset-x, subtract(world-position.x, add(plume.origin.x, drift-x))
+  firm offset-z, subtract(world-position.z, add(plume.origin.z, drift-z))
+
+  # Buoyant plume expands radially with height above the fire bed.
+  firm radius-at-height, add(positive-floor(plume.horizontal-radius-meters, 0.1), multiply(0.18, positive-height))
+  firm radial-squared, add(multiply(offset-x, offset-x), multiply(offset-z, offset-z))
+  firm radial-factor, exponent(subtract(0.0, divide(radial-squared, multiply(2.0, multiply(radius-at-height, radius-at-height)))))
+
+  flex vertical-factor, 0.0
+
+  fork
+    case is-below(height-above-fire, 0.0)
+      firm below-distance, subtract(0.0, height-above-fire)
+      save vertical-factor, exponent(subtract(0.0, multiply(below-distance, 3.5)))
+    miss
+      firm plume-scale, positive-floor(plume.plume-height-meters, 0.25)
+      save vertical-factor, exponent(subtract(0.0, divide(height-above-fire, plume-scale)))
+
+  back multiply(plume.core-excess-kelvin, multiply(radial-factor, vertical-factor))
+
+# Evaluate complete physical temperature field at a 3D world position and solar hour.
+task evaluate-temperature-field
+  take configuration, like temperature-field-configuration
+  take world-position, like vector-3
+  take elevation-meters, like float
+  take solar-hour, like float
+  like temperature-field-sample
+
+  firm altitude-baseline
+    evaluate-altitude-temperature-kelvin
+      bind sea-level-temperature-kelvin, configuration.sea-level-temperature-kelvin
+      bind lapse-rate-kelvin-per-meter, configuration.lapse-rate-kelvin-per-meter
+      bind elevation-meters
+
+  firm diurnal-delta
+    evaluate-diurnal-solar-heating
+      bind diurnal-amplitude-kelvin, configuration.diurnal-amplitude-kelvin
+      bind solar-hour
+      bind cloud-cover-fraction, configuration.cloud-cover-fraction
+      bind canopy-cover-fraction, configuration.canopy-cover-fraction
+
+  firm radiative-cooling
+    evaluate-nocturnal-radiative-cooling
+      bind nocturnal-sky-cooling-kelvin, configuration.nocturnal-sky-cooling-kelvin
+      bind solar-hour
+      bind cloud-cover-fraction, configuration.cloud-cover-fraction
+      bind canopy-cover-fraction, configuration.canopy-cover-fraction
+
+  firm plume-excess
+    evaluate-convective-plume-excess
+      bind plume, configuration.plume-source
+      bind world-position
+
+  firm air-kelvin
+    positive-floor
+      bind value, add(subtract(add(altitude-baseline, diurnal-delta), radiative-cooling), plume-excess)
+      bind minimum-floor, 180.0
+
+  firm air-celsius, subtract(air-kelvin, freezing-kelvin)
+
+  back
+    make temperature-field-sample
+      bind air-temperature-kelvin, air-kelvin
+      bind air-temperature-celsius, air-celsius
+      bind altitude-baseline-kelvin, altitude-baseline
+      bind diurnal-delta-kelvin, diurnal-delta
+      bind radiative-cooling-kelvin, radiative-cooling
+      bind plume-excess-kelvin, plume-excess

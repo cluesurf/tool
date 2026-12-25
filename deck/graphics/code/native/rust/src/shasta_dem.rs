@@ -137,60 +137,28 @@ pub fn build_shasta_massif(
     let peak_relief = 278.0f32;
     let base_y = -8.0f32;
 
-    let mut vertices = Vec::with_capacity(size * size);
-    let height_at = |gx: usize, gz: usize| -> f32 {
-        let u = (gx as f32) / ((size - 1) as f32);
-        let v = (gz as f32) / ((size - 1) as f32);
-        let h_norm = grid[gz * size + gx];
-        let dx = (u - 0.5) * 2.0;
-        let dz = (v - 0.5) * 2.0;
-        let radial = (dx * dx + dz * dz).sqrt();
-        let skirt = 1.0 - smoothstep(0.78, 1.0, radial);
-        // Subtle natural alpine micro-ridge relief
-        let ridge_detail = (fbm(u * 26.0, v * 26.0) - 0.5) * 7.5 * smoothstep(0.15, 0.5, h_norm);
-        base_y + (h_norm * peak_relief + ridge_detail) * skirt
-    };
-
-    let cell_x = span_x / ((size - 1) as f32);
-    let cell_z = span_z / ((size - 1) as f32);
-
-    for gz in 0..size {
-        for gx in 0..size {
-            let u = (gx as f32) / ((size - 1) as f32);
-            let v = (gz as f32) / ((size - 1) as f32);
-            let x = center_x + (u - 0.5) * span_x;
-            let z = center_z + (v - 0.5) * span_z;
-            let y = height_at(gx, gz);
-
-            let xm = gx.saturating_sub(1);
-            let xp = (gx + 1).min(size - 1);
-            let zm = gz.saturating_sub(1);
-            let zp = (gz + 1).min(size - 1);
-
-            let dhdx = (height_at(xp, gz) - height_at(xm, gz)) / (((xp - xm).max(1) as f32) * cell_x);
-            let dhdz = (height_at(gx, zp) - height_at(gx, zm)) / (((zp - zm).max(1) as f32) * cell_z);
-            let normal = Vec3::new(-dhdx, 1.0, -dhdz).normalize();
-            let tangent = Vec3::new(1.0, dhdx, 0.0).normalize();
-
-            vertices.push(Vertex {
-                position: [x, y, z],
-                normal: normal.to_array(),
-                tangent: [tangent.x, tangent.y, tangent.z, 1.0],
-                uv: [u, v],
-            });
-        }
+    let grid_f64: Vec<f64> = grid.iter().map(|&v| v as f64).collect();
+    let massif = crate::build_shasta_massif_mesh(
+        &grid_f64, size as i64, size as i64, 1,
+        center_x as f64, center_z as f64, span_x as f64, span_z as f64,
+        base_y as f64, peak_relief as f64,
+    );
+    let pos_ref = massif.positions.borrow();
+    let nor_ref = massif.normals.borrow();
+    let uv_ref = massif.uvs.borrow();
+    let vcount = pos_ref.len() / 3;
+    let mut vertices = Vec::with_capacity(vcount);
+    for i in 0..vcount {
+        let normal = Vec3::new(nor_ref[i * 3] as f32, nor_ref[i * 3 + 1] as f32, nor_ref[i * 3 + 2] as f32);
+        let tangent = Vec3::new(normal.y, -normal.x, 0.0).normalize_or_zero();
+        vertices.push(Vertex {
+            position: [pos_ref[i * 3] as f32, pos_ref[i * 3 + 1] as f32, pos_ref[i * 3 + 2] as f32],
+            normal: normal.to_array(),
+            tangent: [tangent.x, tangent.y, tangent.z, 1.0],
+            uv: [uv_ref[i * 2] as f32, uv_ref[i * 2 + 1] as f32],
+        });
     }
-
-    let mut indices = Vec::with_capacity((size - 1) * (size - 1) * 6);
-    for gz in 0..(size - 1) {
-        for gx in 0..(size - 1) {
-            let i0 = (gz * size + gx) as u32;
-            let i1 = i0 + 1;
-            let i2 = i0 + (size as u32);
-            let i3 = i2 + 1;
-            indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
-        }
-    }
+    let indices: Vec<u32> = massif.indices.borrow().iter().map(|&idx| idx as u32).collect();
 
     let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("shasta.massif.vertices"),

@@ -1,0 +1,128 @@
+# Shared Physical Weathering and Surface Aging Field (`@tool/physics/fields/weathering-field`).
+#
+# Models long-timescale geological and biological surface modification:
+#   1. Freeze-thaw mechanical rock fracture rate across the 273.15 K phase boundary
+#   2. Aspect and shade moss and lichen colonization probability
+#   3. Surface oxidation and mineral patina aging
+#   4. Slope-dependent alpine snowpack retention vs gravitational sloughing
+mark stable
+
+load @fate/base/float
+  find cosine
+  find exponent
+
+load @tool/graphics/math
+  find clamp-float
+
+firm water-freezing-kelvin, 273.15
+
+# Environmental exposure inputs driving weathering, lichen growth, patina, and snow retention.
+form weathering-exposure-input
+  link temperature-kelvin, like float
+  link diurnal-swing-kelvin, like float
+  link moisture-fraction, like float
+  link rock-porosity, like float
+  link aspect-radians, like float
+  link canopy-shade-fraction, like float
+  link slope-radians, like float
+  link exposure-years, like float
+
+# Evaluated weathering rates and surface colonization coverage fractions.
+form weathering-field-sample
+  link freeze-thaw-fracture-rate, like float
+  link moss-colonization-probability, like float
+  link lichen-colonization-probability, like float
+  link surface-patina-index, like float
+  link snowpack-retention-fraction, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+# Evaluate freeze-thaw fracture rate, moss/lichen colonization, patina, and snow retention.
+task evaluate-weathering-field
+  take exposure, like weathering-exposure-input
+  like weathering-field-sample
+
+  firm moisture
+    clamp-float
+      bind value, exposure.moisture-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm porosity
+    clamp-float
+      bind value, exposure.rock-porosity
+      bind minimum-value, 0.01
+      bind maximum-value, 1.0
+
+  firm shade
+    clamp-float
+      bind value, exposure.canopy-shade-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm years, positive-floor(exposure.exposure-years, 0.0)
+  firm slope, positive-floor(exposure.slope-radians, 0.0)
+
+  # Freeze-thaw fracture peaks when diurnal cycles cross 273.15 K with water trapped inside pores.
+  firm freezing-offset, subtract(exposure.temperature-kelvin, water-freezing-kelvin)
+  firm swing-width, positive-floor(exposure.diurnal-swing-kelvin, 1.5)
+  firm crossing-gaussian, exponent(subtract(0.0, divide(multiply(freezing-offset, freezing-offset), multiply(2.0, multiply(swing-width, swing-width)))))
+  firm freeze-thaw-rate, multiply(multiply(crossing-gaussian, moisture), multiply(porosity, 0.85))
+
+  # North-facing aspect (aspect = 0 rad -> cos = +1) stays cooler and moister for moss and lichen.
+  firm northness, multiply(0.5, add(1.0, cosine(exposure.aspect-radians)))
+  firm shade-microclimate, add(multiply(0.55, northness), multiply(0.45, shade))
+  firm growth-maturity, subtract(1.0, exponent(subtract(0.0, divide(years, 25.0))))
+  firm mild-temperature-window
+    clamp-float
+      bind value, divide(subtract(exposure.temperature-kelvin, 266.0), 18.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm moss-probability
+    clamp-float
+      bind value, multiply(multiply(multiply(moisture, moisture), shade-microclimate), multiply(growth-maturity, mild-temperature-window))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  # Crustose alpine lichen tolerates drier, sunnier, older exposed rock better than moss.
+  firm lichen-probability
+    clamp-float
+      bind value, multiply(multiply(add(0.25, multiply(0.75, shade-microclimate)), add(0.35, multiply(0.65, moisture))), subtract(1.0, exponent(subtract(0.0, divide(years, 40.0)))))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  # Surface patina builds monotonically with exposure years, moisture oxidation, and porosity.
+  firm patina-rate, multiply(add(0.3, multiply(0.7, moisture)), add(0.4, multiply(0.6, porosity)))
+  firm surface-patina, subtract(1.0, exponent(subtract(0.0, multiply(divide(years, 60.0), patina-rate))))
+
+  # Snowpack retains on cold, shallow-to-moderate slopes and sloughs off steep cliffs (> 55 deg).
+  firm cold-factor
+    clamp-float
+      bind value, divide(subtract(275.5, exposure.temperature-kelvin), 7.5)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm slope-retention
+    clamp-float
+      bind value, subtract(1.0, divide(positive-floor(subtract(slope, 0.35), 0.0), 0.72))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm snowpack-retention, multiply(cold-factor, slope-retention)
+
+  back
+    make weathering-field-sample
+      bind freeze-thaw-fracture-rate, freeze-thaw-rate
+      bind moss-colonization-probability, moss-probability
+      bind lichen-colonization-probability, lichen-probability
+      bind surface-patina-index, surface-patina
+      bind snowpack-retention-fraction, snowpack-retention

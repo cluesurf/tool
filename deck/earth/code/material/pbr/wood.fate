@@ -1,0 +1,165 @@
+# Anisotropic Wood Grain and Glowing Ember Char OpenPBR Material (`@tool/earth/material/pbr/wood`).
+#
+# Models cut timber, fallen logs, and campfire firewood with:
+#   - Directional wood-grain fiber roughness anisotropy
+#   - Moisture swelling darkening and weathered silver-grey UV patina
+#   - Pyrolysis char blackening above 540 K and incandescent ember glow above 680 K
+mark stable
+
+load @fate/base/float
+  find exponent
+  find power
+
+load @tool/earth/material/pbr/types
+  find apply-snow-overlay
+  find clamp-range
+  find clamp-unit
+  find mix-float
+  find openpbr-bsdf-response
+  find physical-surface-state
+
+# Timber optical and grain structure parameters.
+form wood-material-parameters
+  link heartwood-r, like float
+  link heartwood-g, like float
+  link heartwood-b, like float
+  link grain-anisotropy, like float
+  link char-threshold-kelvin, like float
+
+# Calibrated dry pine campfire log preset.
+task make-pine-wood-parameters
+  like wood-material-parameters
+
+  back
+    make wood-material-parameters
+      bind heartwood-r, 0.44
+      bind heartwood-g, 0.28
+      bind heartwood-b, 0.15
+      bind grain-anisotropy, 0.58
+      bind char-threshold-kelvin, 540.0
+
+task ember-band-radiance, mark private
+  take wavelength-micrometers, like float
+  take temperature-kelvin, like float
+  like float
+
+  case is-maximum(temperature-kelvin, 660.0)
+    back 0.0
+
+  firm exponent-argument, divide(14387.7688, multiply(wavelength-micrometers, temperature-kelvin))
+
+  case is-above(exponent-argument, 60.0)
+    back 0.0
+
+  firm denominator, subtract(exponent(exponent-argument), 1.0)
+
+  case is-maximum(denominator, 0.000001)
+    back 0.0
+
+  back divide(38000.0, multiply(power(wavelength-micrometers, 5.0), denominator))
+
+# Evaluate anisotropic wood grain, moisture swelling, and ember char transition.
+task evaluate-wood-material
+  take parameters, like wood-material-parameters
+  take state, like physical-surface-state
+  like openpbr-bsdf-response
+
+  firm moisture, clamp-unit(state.moisture)
+  firm porosity, clamp-unit(state.porosity)
+  firm weathering, clamp-unit(state.weathering-age)
+
+  # Sun-bleached outdoor driftwood shifts toward cool silver-grey before wetting.
+  firm aged-r
+    mix-float
+      bind start-value, clamp-unit(parameters.heartwood-r)
+      bind end-value, 0.34
+      bind factor, weathering
+
+  firm aged-g
+    mix-float
+      bind start-value, clamp-unit(parameters.heartwood-g)
+      bind end-value, 0.33
+      bind factor, weathering
+
+  firm aged-b
+    mix-float
+      bind start-value, clamp-unit(parameters.heartwood-b)
+      bind end-value, 0.31
+      bind factor, weathering
+
+  # Moisture penetrates wood cellulose fibers, darkening albedo and softening glossy sheen.
+  firm wet-darkening, subtract(1.0, multiply(multiply(0.48, moisture), add(0.3, multiply(0.7, porosity))))
+  firm damp-r, multiply(aged-r, wet-darkening)
+  firm damp-g, multiply(aged-g, wet-darkening)
+  firm damp-b, multiply(aged-b, wet-darkening)
+
+  # Pyrolysis chars wood to matte carbon black above char-threshold-kelvin.
+  firm char-fraction
+    clamp-unit
+      divide(subtract(state.temperature-kelvin, parameters.char-threshold-kelvin), 220.0)
+
+  firm final-r
+    mix-float
+      bind start-value, damp-r
+      bind end-value, 0.025
+      bind factor, char-fraction
+
+  firm final-g
+    mix-float
+      bind start-value, damp-g
+      bind end-value, 0.022
+      bind factor, char-fraction
+
+  firm final-b
+    mix-float
+      bind start-value, damp-b
+      bind end-value, 0.02
+      bind factor, char-fraction
+
+  firm wet-roughness
+    clamp-range
+      bind value, subtract(state.roughness-base, multiply(0.36, moisture))
+      bind minimum-value, 0.14
+      bind maximum-value, 0.96
+
+  firm final-roughness
+    mix-float
+      bind start-value, wet-roughness
+      bind end-value, 0.92
+      bind factor, char-fraction
+
+  firm glow-scale, clamp-unit(divide(subtract(state.temperature-kelvin, 660.0), 420.0))
+  firm emission-r, multiply(ember-band-radiance(0.65, state.temperature-kelvin), glow-scale)
+  firm emission-g, multiply(ember-band-radiance(0.55, state.temperature-kelvin), glow-scale)
+  firm emission-b, multiply(ember-band-radiance(0.45, state.temperature-kelvin), glow-scale)
+
+  firm base-response
+    make openpbr-bsdf-response
+      bind base-r, clamp-unit(final-r)
+      bind base-g, clamp-unit(final-g)
+      bind base-b, clamp-unit(final-b)
+      bind roughness, final-roughness
+      bind metallic, 0.0
+      bind ior, 1.52
+      bind specular-weight, subtract(0.44, multiply(0.24, char-fraction))
+      bind coat-weight, multiply(moisture, subtract(1.0, char-fraction))
+      bind coat-roughness
+        clamp-range
+          bind value, subtract(0.22, multiply(0.14, moisture))
+          bind minimum-value, 0.05
+          bind maximum-value, 0.3
+      bind transmission-weight, 0.0
+      bind subsurface-weight, multiply(0.05, subtract(1.0, char-fraction))
+      bind sheen-weight, multiply(0.14, weathering)
+      bind anisotropy, multiply(clamp-unit(parameters.grain-anisotropy), subtract(1.0, char-fraction))
+      bind emission-r
+      bind emission-g
+      bind emission-b
+
+  case is-above(char-fraction, 0.1)
+    back base-response
+
+  back
+    apply-snow-overlay
+      bind response, base-response
+      bind snow-coverage, state.snow-coverage

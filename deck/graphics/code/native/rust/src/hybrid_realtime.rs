@@ -46,6 +46,15 @@ const HYBRID_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/hybrid_gbuffer
 const RESTIR_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/hybrid_restir.wgsl"));
 const SVGF_TEMPORAL_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/hybrid_svgf_temporal.wgsl"));
 const SVGF_ATROUS_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/hybrid_svgf_atrous.wgsl"));
+const NEXTGEN_WGSL_MODULES: [(&str, &str); 7] = [
+    ("meshlet_cull", include_str!(concat!(env!("OUT_DIR"), "/meshlet_cull.wgsl"))),
+    ("visibility_buffer", include_str!(concat!(env!("OUT_DIR"), "/visibility_buffer.wgsl"))),
+    ("temporal_upscaler", include_str!(concat!(env!("OUT_DIR"), "/temporal_upscaler.wgsl"))),
+    ("restir_pt", include_str!(concat!(env!("OUT_DIR"), "/restir_pt.wgsl"))),
+    ("volumetric_fog", include_str!(concat!(env!("OUT_DIR"), "/volumetric_fog.wgsl"))),
+    ("camera_post", include_str!(concat!(env!("OUT_DIR"), "/camera_post.wgsl"))),
+    ("tree64_agg", include_str!(concat!(env!("OUT_DIR"), "/tree64_agg.wgsl"))),
+];
 
 pub struct HybridRealtimeRenderer {
     width: u32,
@@ -105,6 +114,12 @@ impl HybridRealtimeRenderer {
         let height = height.max(1);
         let pixel_count = (width as u64) * (height as u64);
 
+        for (label, wgsl) in NEXTGEN_WGSL_MODULES {
+            let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+        }
         let gbuf_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rt.gbuffer_wgsl"),
             source: wgpu::ShaderSource::Wgsl(HYBRID_WGSL.into()),
@@ -613,81 +628,33 @@ pub fn compute_temporal_flicker(frames_linear: &[Vec<[f32; 4]>], exposure: f32) 
     if frames_linear.len() < 3 {
         return 0.0;
     }
-    let luma_frames: Vec<Vec<f32>> = frames_linear
-        .iter()
-        .map(|frame| {
-            frame
-                .iter()
-                .map(|px| {
-                    let srgb = acescg_tonemap_srgb(Vec3::new(px[0], px[1], px[2]), exposure);
-                    (0.2126 * (srgb[0] as f32)
-                        + 0.7152 * (srgb[1] as f32)
-                        + 0.0722 * (srgb[2] as f32))
-                        / 255.0
-                })
-                .collect()
-        })
-        .collect();
-
-    let n_pix = luma_frames[0].len();
-    if n_pix == 0 {
-        return 0.0;
-    }
-    let mut sum = 0.0f64;
-    let mut count = 0u64;
-    for t in 1..(luma_frames.len() - 1) {
-        let prev = &luma_frames[t - 1];
-        let curr = &luma_frames[t];
-        let next = &luma_frames[t + 1];
-        for i in 0..n_pix {
-            sum += ((prev[i] - 2.0 * curr[i] + next[i]).abs()) as f64;
-            count += 1;
+    let to_rgb = |frame: &[[f32; 4]]| -> Vec<f64> {
+        let mut out = Vec::with_capacity(frame.len() * 3);
+        for px in frame {
+            let s = acescg_tonemap_srgb(Vec3::new(px[0], px[1], px[2]), exposure);
+            out.push(s[0] as f64 / 255.0); out.push(s[1] as f64 / 255.0); out.push(s[2] as f64 / 255.0);
         }
+        out
+    };
+    let rgbs: Vec<Vec<f64>> = frames_linear.iter().map(|f| to_rgb(f)).collect();
+    let mut sum = 0.0f64;
+    for t in 1..(rgbs.len() - 1) {
+        sum += crate::compute_temporal_flicker_metric(&rgbs[t - 1], &rgbs[t], &rgbs[t + 1]);
     }
-    ((sum / (count.max(1) as f64)) / 6.0f64.sqrt()) as f32
+    (sum / ((rgbs.len() - 2).max(1) as f64)) as f32
 }
 
-/// Compute RMS and PSNR (dB) between two linear HDR frames after identical ACEScg sRGB transfer.
-pub fn compute_rms_and_psnr(
-    reference_linear: &[[f32; 4]],
-    candidate_linear: &[[f32; 4]],
-    exposure: f32,
-) -> (f32, f32) {
+pub fn compute_rms_and_psnr(reference_linear: &[[f32; 4]], candidate_linear: &[[f32; 4]], exposure: f32) -> (f32, f32) {
     let n = reference_linear.len().min(candidate_linear.len());
-    if n == 0 {
-        return (0.0, 100.0);
-    }
-    let mut mse = 0.0f64;
+    if n == 0 { return (0.0, 100.0); }
+    let (mut ref_rgb, mut cand_rgb) = (Vec::with_capacity(n * 3), Vec::with_capacity(n * 3));
     for i in 0..n {
-        let a = acescg_tonemap_srgb(
-            Vec3::new(
-                reference_linear[i][0],
-                reference_linear[i][1],
-                reference_linear[i][2],
-            ),
-            exposure,
-        );
-        let b = acescg_tonemap_srgb(
-            Vec3::new(
-                candidate_linear[i][0],
-                candidate_linear[i][1],
-                candidate_linear[i][2],
-            ),
-            exposure,
-        );
-        for c in 0..3 {
-            let diff = ((a[c] as f64) - (b[c] as f64)) / 255.0;
-            mse += diff * diff;
-        }
+        let a = acescg_tonemap_srgb(Vec3::new(reference_linear[i][0], reference_linear[i][1], reference_linear[i][2]), exposure);
+        let b = acescg_tonemap_srgb(Vec3::new(candidate_linear[i][0], candidate_linear[i][1], candidate_linear[i][2]), exposure);
+        for c in 0..3 { ref_rgb.push(a[c] as f64 / 255.0); cand_rgb.push(b[c] as f64 / 255.0); }
     }
-    mse /= (n * 3) as f64;
-    let rms = mse.sqrt() as f32;
-    let psnr = if mse > 1e-12 {
-        (10.0 * (1.0 / mse).log10()) as f32
-    } else {
-        100.0
-    };
-    (rms, psnr)
+    let m = crate::compute_image_rms_psnr(&ref_rgb, &cand_rgb);
+    (m.rms as f32, m.psnr_db as f32)
 }
 
 #[derive(Serialize)]

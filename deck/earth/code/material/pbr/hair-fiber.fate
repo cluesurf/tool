@@ -1,0 +1,159 @@
+# Chiang Hair and Animal Fur Fiber Scattering Model (`@tool/earth/material/pbr/hair-fiber`).
+#
+# Models cylindrical keratin fibers (human hair, animal fur, wool strands) with:
+#   - Longitudinal and azimuthal Chiang scattering lobes (`R`, `TT`, `TRT`)
+#   - Cuticle scale tilt angle shifting primary and secondary specular highlights
+#   - Eumelanin and pheomelanin Beer-Lambert fiber interior absorption
+mark stable
+
+load @fate/base/float
+  find exponent
+  find power
+
+load @tool/earth/material/pbr/types
+  find clamp-range
+  find clamp-unit
+  find openpbr-bsdf-response
+  find physical-surface-state
+
+firm keratin-ior, 1.55
+
+# Pigment and cuticle microgeometry parameters for a hair or fur fiber.
+form hair-fiber-parameters
+  link eumelanin-concentration, like float
+  link pheomelanin-concentration, like float
+  link cuticle-tilt-degrees, like float
+  link longitudinal-roughness, like float
+  link azimuthal-roughness, like float
+
+# Evaluated Chiang fiber scattering lobe weights, shifts, and pigment absorption.
+form chiang-fiber-response
+  link absorption-r, like float
+  link absorption-g, like float
+  link absorption-b, like float
+  link reflection-lobe-weight, like float
+  link transmission-lobe-weight, like float
+  link internal-reflection-lobe-weight, like float
+  link reflection-shift-radians, like float
+  link transmission-shift-radians, like float
+  link internal-shift-radians, like float
+  link longitudinal-variance, like float
+  link azimuthal-variance, like float
+
+# Calibrated natural dark-brown keratin hair fiber preset.
+task make-brown-hair-parameters
+  like hair-fiber-parameters
+
+  back
+    make hair-fiber-parameters
+      bind eumelanin-concentration, 1.15
+      bind pheomelanin-concentration, 0.28
+      bind cuticle-tilt-degrees, 2.5
+      bind longitudinal-roughness, 0.28
+      bind azimuthal-roughness, 0.36
+
+# Evaluate Chiang longitudinal/azimuthal R, TT, and TRT lobe parameters from pigment and cuticle tilt.
+task evaluate-chiang-fiber-scattering
+  take parameters, like hair-fiber-parameters
+  take state, like physical-surface-state
+  like chiang-fiber-response
+
+  firm eumelanin
+    clamp-range
+      bind value, parameters.eumelanin-concentration
+      bind minimum-value, 0.0
+      bind maximum-value, 8.0
+
+  firm pheomelanin
+    clamp-range
+      bind value, parameters.pheomelanin-concentration
+      bind minimum-value, 0.0
+      bind maximum-value, 5.0
+
+  firm moisture, clamp-unit(state.moisture)
+
+  # Standard Marschner/Chiang absorption cross-sections for eumelanin and pheomelanin.
+  firm absorption-r, add(multiply(0.419, eumelanin), multiply(0.187, pheomelanin))
+  firm absorption-g, add(multiply(0.697, eumelanin), multiply(0.4, pheomelanin))
+  firm absorption-b, add(multiply(1.37, eumelanin), multiply(1.05, pheomelanin))
+
+  # Cuticle tilt alpha shifts R by -2*alpha, TT by +alpha, and TRT by +4*alpha.
+  firm alpha-radians, multiply(parameters.cuticle-tilt-degrees, 0.0174532925)
+  firm r-shift, multiply(-2.0, alpha-radians)
+  firm tt-shift, alpha-radians
+  firm trt-shift, multiply(4.0, alpha-radians)
+
+  # Moisture coats keratin fibers, sharpening specular R lobe and darkening internal TRT paths.
+  firm beta-m
+    clamp-range
+      bind value, subtract(parameters.longitudinal-roughness, multiply(0.12, moisture))
+      bind minimum-value, 0.05
+      bind maximum-value, 0.95
+
+  firm beta-n
+    clamp-range
+      bind value, subtract(parameters.azimuthal-roughness, multiply(0.08, moisture))
+      bind minimum-value, 0.05
+      bind maximum-value, 0.95
+
+  firm mean-transmission, exponent(subtract(0.0, multiply(0.3333, add(add(absorption-r, absorption-g), absorption-b))))
+  firm reflection-weight, clamp-unit(add(0.14, multiply(0.16, moisture)))
+  firm transmission-weight, clamp-unit(multiply(0.58, mean-transmission))
+  firm internal-weight, clamp-unit(multiply(0.42, multiply(mean-transmission, subtract(1.0, multiply(0.35, moisture)))))
+
+  back
+    make chiang-fiber-response
+      bind absorption-r
+      bind absorption-g
+      bind absorption-b
+      bind reflection-lobe-weight, reflection-weight
+      bind transmission-lobe-weight, transmission-weight
+      bind internal-reflection-lobe-weight, internal-weight
+      bind reflection-shift-radians, r-shift
+      bind transmission-shift-radians, tt-shift
+      bind internal-shift-radians, trt-shift
+      bind longitudinal-variance, power(beta-m, 2.0)
+      bind azimuthal-variance, power(beta-n, 2.0)
+
+# Map Chiang hair/fur scattering parameters onto an OpenPBR BSDF response.
+task evaluate-hair-fiber-material
+  take parameters, like hair-fiber-parameters
+  take state, like physical-surface-state
+  like openpbr-bsdf-response
+
+  firm chiang
+    evaluate-chiang-fiber-scattering
+      bind parameters
+      bind state
+
+  firm moisture, clamp-unit(state.moisture)
+  firm wet-darken, subtract(1.0, multiply(0.34, moisture))
+
+  firm base-r, clamp-unit(multiply(exponent(subtract(0.0, chiang.absorption-r)), wet-darken))
+  firm base-g, clamp-unit(multiply(exponent(subtract(0.0, chiang.absorption-g)), wet-darken))
+  firm base-b, clamp-unit(multiply(exponent(subtract(0.0, chiang.absorption-b)), wet-darken))
+
+  firm effective-roughness
+    clamp-range
+      bind value, subtract(parameters.longitudinal-roughness, multiply(0.14, moisture))
+      bind minimum-value, 0.08
+      bind maximum-value, 0.92
+
+  back
+    make openpbr-bsdf-response
+      bind base-r
+      bind base-g
+      bind base-b
+      bind roughness, effective-roughness
+      bind metallic, 0.0
+      bind ior, keratin-ior
+      bind specular-weight, add(0.55, multiply(0.35, chiang.reflection-lobe-weight))
+      bind coat-weight, multiply(0.45, moisture)
+      bind coat-roughness, 0.08
+      bind transmission-weight, chiang.transmission-lobe-weight
+      bind subsurface-weight, chiang.internal-reflection-lobe-weight
+      bind sheen-weight, 0.35
+      bind anisotropy, 0.88
+      bind emission-r, 0.0
+      bind emission-g, 0.0
+      bind emission-b, 0.0

@@ -1,0 +1,512 @@
+# Pure-Fate GPU-driven meshlet frustum, backface normal-cone, and screen-footprint
+# culling compute shader (`cs_meshlet_cull`) lowered deterministically through
+# `@tool/grammar/text/slang/lace` for Khronos `slangc -target wgsl`.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @tool/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-numthreads
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find decl-fn
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-plain
+  find grp
+  find id
+  find idx
+  find lit-bool
+  find lit-float
+  find lit-raw-float
+  find lit-uint
+  find make-unit
+  find mem
+  find mul-e
+  find param-plain
+  find param-semantic
+  find stmt-if
+  find stmt-ret
+  find stmt-ret-void
+  find stmt-set
+  find stmt-var
+  find stmt-var-uninit
+  find sub-e
+  find tern
+  find ty
+  find ty-gen
+  find un
+
+# ---- Private AST Shorthands ----
+
+task make-float-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector3-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float3'
+      bind name, name
+      bind init-expr, expression
+
+task make-unsigned-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'uint'
+      bind name, name
+      bind init-expr, expression
+
+task make-boolean-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'bool'
+      bind name, name
+      bind init-expr, expression
+
+task maximum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'max'
+      bind a, left
+      bind b, right
+
+task dot-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'dot'
+      bind a, left
+      bind b, right
+
+task make-vector3, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'float3'
+      bind a, first
+      bind b, second
+      bind c, third
+
+task less-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '<'
+      bind left, left
+      bind right, right
+
+task greater-equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>='
+      bind left, left
+      bind right, right
+
+task logical-and-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '&&'
+      bind left, left
+      bind right, right
+
+# ---- Structs and Bindings ----
+
+task append-meshlet-cull-structs-and-bindings, mark private
+  take declarations, like list, like slang-declaration
+
+  flex uniform-fields, make list
+
+  uniform-fields.push(field-plain('float4', 'cam_origin_focal'))
+  uniform-fields.push(field-plain('float4', 'cam_forward_near'))
+  uniform-fields.push(field-plain('float4', 'frustum_plane_0'))
+  uniform-fields.push(field-plain('float4', 'frustum_plane_1'))
+  uniform-fields.push(field-plain('float4', 'frustum_plane_2'))
+  uniform-fields.push(field-plain('float4', 'frustum_plane_3'))
+  uniform-fields.push(field-plain('float4', 'frustum_plane_4'))
+  uniform-fields.push(field-plain('float4', 'frustum_plane_5'))
+  uniform-fields.push(field-plain('float4', 'lod_pixel_bounds'))
+  uniform-fields.push(field-plain('uint4', 'counts_and_flags'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'MeshletCullUniforms'
+      bind fields, uniform-fields
+
+  flex descriptor-fields, make list
+
+  descriptor-fields.push(field-plain('float4', 'sphere_center_radius'))
+  descriptor-fields.push(field-plain('float4', 'cone_apex_cutoff'))
+  descriptor-fields.push(field-plain('float4', 'cone_axis_lod_error'))
+  descriptor-fields.push(field-plain('uint4', 'mesh_counts'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuMeshletDescriptor'
+      bind fields, descriptor-fields
+
+  flex transform-fields, make list
+
+  transform-fields.push(field-plain('float4', 'row0'))
+  transform-fields.push(field-plain('float4', 'row1'))
+  transform-fields.push(field-plain('float4', 'row2'))
+  transform-fields.push(field-plain('float4', 'scale_and_lod'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuInstanceTransform'
+      bind fields, transform-fields
+
+  flex visible-fields, make list
+
+  visible-fields.push(field-plain('uint', 'instance_id'))
+  visible-fields.push(field-plain('uint', 'meshlet_id'))
+  visible-fields.push(field-plain('uint', 'visible_flag'))
+  visible-fields.push(field-plain('float', 'projected_pixels'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuVisibleMeshlet'
+      bind fields, visible-fields
+
+  flex indirect-fields, make list
+
+  indirect-fields.push(field-plain('uint', 'index_count'))
+  indirect-fields.push(field-plain('uint', 'instance_count'))
+  indirect-fields.push(field-plain('uint', 'first_index'))
+  indirect-fields.push(field-plain('uint', 'base_vertex'))
+  indirect-fields.push(field-plain('uint', 'first_instance'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuIndirectDrawCommand'
+      bind fields, indirect-fields
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 0
+      bind group-slot, 0
+      bind resource-type, ty-gen('ConstantBuffer', 'MeshletCullUniforms')
+      bind name, 'u_cull'
+  declarations.push
+    decl-resource
+      bind binding-slot, 1
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'GpuMeshletDescriptor')
+      bind name, 'meshlets'
+  declarations.push
+    decl-resource
+      bind binding-slot, 2
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'GpuInstanceTransform')
+      bind name, 'instances'
+  declarations.push
+    decl-resource
+      bind binding-slot, 3
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'GpuVisibleMeshlet')
+      bind name, 'visible_meshlets'
+  declarations.push
+    decl-resource
+      bind binding-slot, 4
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'GpuIndirectDrawCommand')
+      bind name, 'indirect_commands'
+
+# ---- Helper Functions ----
+
+task make-plane-test-statement, mark private
+  take plane-field, like text
+  like slang-statement
+
+  flex reject-statements, make list
+
+  reject-statements.push(stmt-ret(lit-bool(false)))
+
+  firm plane-expression, mem(id('u_cull'), plane-field)
+  firm signed-distance
+    add-e
+      dot-of(mem(plane-expression, 'xyz'), id('center'))
+      mem(plane-expression, 'w')
+
+  back
+    stmt-if
+      bind condition, less-of(signed-distance, un('-', id('radius')))
+      bind then-stmts, reject-statements
+
+task append-meshlet-cull-helpers, mark private
+  take declarations, like list, like slang-declaration
+
+  flex frustum-parameters, make list
+
+  frustum-parameters.push(param-plain(ty('float3'), 'center'))
+  frustum-parameters.push(param-plain(ty('float'), 'radius'))
+
+  flex frustum-statements, make list
+
+  frustum-statements.push(make-plane-test-statement('frustum_plane_0'))
+  frustum-statements.push(make-plane-test-statement('frustum_plane_1'))
+  frustum-statements.push(make-plane-test-statement('frustum_plane_2'))
+  frustum-statements.push(make-plane-test-statement('frustum_plane_3'))
+  frustum-statements.push(make-plane-test-statement('frustum_plane_4'))
+  frustum-statements.push(make-plane-test-statement('frustum_plane_5'))
+  frustum-statements.push(stmt-ret(lit-bool(true)))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('bool')
+      bind name, 'sphere_in_frustum'
+      bind parameters, frustum-parameters
+      bind return-semantic, make none
+      bind body, frustum-statements
+
+  flex transform-point-parameters, make list
+
+  transform-point-parameters.push(param-plain(ty('GpuInstanceTransform'), 'xf'))
+  transform-point-parameters.push(param-plain(ty('float3'), 'p'))
+
+  flex transform-point-statements, make list
+
+  transform-point-statements.push
+    stmt-ret
+      make-vector3
+        bind first, add-e(dot-of(mem(mem(id('xf'), 'row0'), 'xyz'), id('p')), mem(mem(id('xf'), 'row0'), 'w'))
+        bind second, add-e(dot-of(mem(mem(id('xf'), 'row1'), 'xyz'), id('p')), mem(mem(id('xf'), 'row1'), 'w'))
+        bind third, add-e(dot-of(mem(mem(id('xf'), 'row2'), 'xyz'), id('p')), mem(mem(id('xf'), 'row2'), 'w'))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'transform_point'
+      bind parameters, transform-point-parameters
+      bind return-semantic, make none
+      bind body, transform-point-statements
+
+  flex transform-direction-parameters, make list
+
+  transform-direction-parameters.push(param-plain(ty('GpuInstanceTransform'), 'xf'))
+  transform-direction-parameters.push(param-plain(ty('float3'), 'd'))
+
+  flex transform-direction-statements, make list
+
+  transform-direction-statements.push
+    make-vector3-variable
+      bind name, 'rotated'
+      bind expression
+        make-vector3
+          bind first, dot-of(mem(mem(id('xf'), 'row0'), 'xyz'), id('d'))
+          bind second, dot-of(mem(mem(id('xf'), 'row1'), 'xyz'), id('d'))
+          bind third, dot-of(mem(mem(id('xf'), 'row2'), 'xyz'), id('d'))
+  transform-direction-statements.push(stmt-ret(call-1('normalize', id('rotated'))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'transform_direction'
+      bind parameters, transform-direction-parameters
+      bind return-semantic, make none
+      bind body, transform-direction-statements
+
+# ---- Compute Entry Point ----
+
+task append-meshlet-cull-kernel, mark private
+  take declarations, like list, like slang-declaration
+
+  flex attributes, make list
+
+  attributes.push(attr-shader('compute'))
+  attributes.push
+    attr-numthreads
+      bind x, 64
+      bind y, 1
+      bind z, 1
+
+  flex parameters, make list
+
+  parameters.push
+    param-semantic
+      bind type-spec, ty('uint3')
+      bind name, 'gid'
+      bind semantic-name, 'SV_DispatchThreadID'
+
+  flex bounds-return-statements, make list
+
+  bounds-return-statements.push(stmt-ret-void())
+
+  flex statements, make list
+
+  statements.push(make-unsigned-variable('meshlet_id', mem(id('gid'), 'x')))
+  statements.push(make-unsigned-variable('meshlet_count', mem(mem(id('u_cull'), 'counts_and_flags'), 'x')))
+  statements.push(stmt-if(greater-equal-of(id('meshlet_id'), id('meshlet_count')), bounds-return-statements))
+  statements.push
+    stmt-var
+      bind type-name, 'GpuMeshletDescriptor'
+      bind name, 'desc'
+      bind init-expr, idx(id('meshlets'), id('meshlet_id'))
+  statements.push(make-unsigned-variable('instance_id', mem(mem(id('desc'), 'mesh_counts'), 'w')))
+  statements.push
+    stmt-var
+      bind type-name, 'GpuInstanceTransform'
+      bind name, 'xf'
+      bind init-expr, idx(id('instances'), id('instance_id'))
+  statements.push
+    make-vector3-variable
+      bind name, 'world_center'
+      bind expression
+        call-2
+          bind callee, 'transform_point'
+          bind a, id('xf')
+          bind b, mem(mem(id('desc'), 'sphere_center_radius'), 'xyz')
+  statements.push(make-float-variable('world_scale', maximum-of(mem(mem(id('xf'), 'scale_and_lod'), 'x'), lit-raw-float('1e-4'))))
+  statements.push(make-float-variable('world_radius', mul-e(mem(mem(id('desc'), 'sphere_center_radius'), 'w'), id('world_scale'))))
+  statements.push
+    make-boolean-variable
+      bind name, 'in_frustum'
+      bind expression
+        call-2
+          bind callee, 'sphere_in_frustum'
+          bind a, id('world_center')
+          bind b, id('world_radius')
+  statements.push(make-vector3-variable('cam_origin', mem(mem(id('u_cull'), 'cam_origin_focal'), 'xyz')))
+  statements.push(make-vector3-variable('view_offset', sub-e(id('world_center'), id('cam_origin'))))
+  statements.push(make-float-variable('view_dist', maximum-of(call-1('length', id('view_offset')), lit-raw-float('1e-4'))))
+  statements.push
+    make-vector3-variable
+      bind name, 'world_cone_axis'
+      bind expression
+        call-2
+          bind callee, 'transform_direction'
+          bind a, id('xf')
+          bind b, mem(mem(id('desc'), 'cone_axis_lod_error'), 'xyz')
+  statements.push(make-float-variable('cone_cutoff', mem(mem(id('desc'), 'cone_apex_cutoff'), 'w')))
+  statements.push(make-float-variable('cone_dot', dot-of(id('view_offset'), id('world_cone_axis'))))
+  statements.push(make-float-variable('cone_limit', add-e(mul-e(id('cone_cutoff'), id('view_dist')), id('world_radius'))))
+  statements.push(make-boolean-variable('front_facing', less-of(id('cone_dot'), id('cone_limit'))))
+  statements.push(make-float-variable('depth_proj', maximum-of(dot-of(id('view_offset'), mem(mem(id('u_cull'), 'cam_forward_near'), 'xyz')), mem(mem(id('u_cull'), 'cam_forward_near'), 'w'))))
+  statements.push(make-float-variable('focal_px', mem(mem(id('u_cull'), 'cam_origin_focal'), 'w')))
+  statements.push(make-float-variable('projected_pixels', div-e(mul-e(id('world_radius'), id('focal_px')), id('depth_proj'))))
+  statements.push(make-float-variable('min_px', mem(mem(id('u_cull'), 'lod_pixel_bounds'), 'x')))
+  statements.push(make-float-variable('max_px', mem(mem(id('u_cull'), 'lod_pixel_bounds'), 'y')))
+  statements.push
+    make-boolean-variable
+      bind name, 'in_lod_band'
+      bind expression
+        logical-and-of
+          greater-equal-of(id('projected_pixels'), id('min_px'))
+          less-of(id('projected_pixels'), id('max_px'))
+  statements.push(make-boolean-variable('is_visible', logical-and-of(logical-and-of(id('in_frustum'), id('front_facing')), id('in_lod_band'))))
+  statements.push(stmt-var-uninit('GpuVisibleMeshlet', 'vis_entry'))
+  statements.push(stmt-set(mem(id('vis_entry'), 'instance_id'), id('instance_id')))
+  statements.push(stmt-set(mem(id('vis_entry'), 'meshlet_id'), id('meshlet_id')))
+  statements.push
+    stmt-set
+      bind target, mem(id('vis_entry'), 'visible_flag')
+      bind value
+        tern
+          bind condition, id('is_visible')
+          bind when-true, lit-uint(1)
+          bind when-false, lit-uint(0)
+  statements.push(stmt-set(mem(id('vis_entry'), 'projected_pixels'), id('projected_pixels')))
+  statements.push(stmt-set(idx(id('visible_meshlets'), id('meshlet_id')), id('vis_entry')))
+  statements.push(stmt-var-uninit('GpuIndirectDrawCommand', 'draw_cmd'))
+  statements.push
+    stmt-set
+      bind target, mem(id('draw_cmd'), 'index_count')
+      bind value
+        tern
+          bind condition, id('is_visible')
+          bind when-true, mul-e(mem(mem(id('desc'), 'mesh_counts'), 'z'), lit-uint(3))
+          bind when-false, lit-uint(0)
+  statements.push
+    stmt-set
+      bind target, mem(id('draw_cmd'), 'instance_count')
+      bind value
+        tern
+          bind condition, id('is_visible')
+          bind when-true, lit-uint(1)
+          bind when-false, lit-uint(0)
+  statements.push(stmt-set(mem(id('draw_cmd'), 'first_index'), mem(mem(id('desc'), 'mesh_counts'), 'y')))
+  statements.push(stmt-set(mem(id('draw_cmd'), 'base_vertex'), mem(mem(id('desc'), 'mesh_counts'), 'x')))
+  statements.push(stmt-set(mem(id('draw_cmd'), 'first_instance'), id('instance_id')))
+  statements.push(stmt-set(idx(id('indirect_commands'), id('meshlet_id')), id('draw_cmd')))
+  declarations.push
+    decl-fn
+      bind attributes, attributes
+      bind is-public, false
+      bind return-type, ty('void')
+      bind name, 'cs_meshlet_cull'
+      bind parameters, parameters
+      bind return-semantic, make none
+      bind body, statements
+
+task build-meshlet-cull-shader
+  like slang-unit
+
+  flex declarations, make list
+
+  append-meshlet-cull-structs-and-bindings(declarations)
+  append-meshlet-cull-helpers(declarations)
+  append-meshlet-cull-kernel(declarations)
+  back make-unit(declarations)

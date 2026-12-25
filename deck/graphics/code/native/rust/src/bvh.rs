@@ -5,9 +5,6 @@ pub const PRIM_TYPE_TRIANGLE: u32 = 0;
 pub const PRIM_TYPE_SPHERE: u32 = 1;
 pub const PRIM_TYPE_CURVE: u32 = 2;
 
-const SAH_BINS: usize = 12;
-const LEAF_MAX_PRIMS: usize = 4;
-
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct GpuBvhNode {
@@ -223,39 +220,14 @@ impl Aabb {
     }
 
     pub fn intersect_ray(&self, origin: Vec3, inv_dir: Vec3, t_min: f32, t_max: f32) -> Option<f32> {
-        let t0 = (self.min - origin) * inv_dir;
-        let t1 = (self.max - origin) * inv_dir;
-        let t_near_v = t0.min(t1);
-        let t_far_v = t0.max(t1);
-        let t_enter = t_near_v.x.max(t_near_v.y).max(t_near_v.z).max(t_min);
-        let t_exit = t_far_v.x.min(t_far_v.y).min(t_far_v.z).min(t_max);
-        if t_exit >= t_enter {
-            Some(t_enter)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Copy, Clone)]
-struct BuildPrim {
-    prim_ref: GpuPrimitiveRef,
-    bounds: Aabb,
-    centroid: Vec3,
-}
-
-#[derive(Copy, Clone)]
-struct SahBin {
-    bounds: Aabb,
-    count: usize,
-}
-
-impl Default for SahBin {
-    fn default() -> Self {
-        Self {
-            bounds: Aabb::empty(),
-            count: 0,
-        }
+        let d = crate::oracle_ray_aabb(
+            origin.x as f64, origin.y as f64, origin.z as f64,
+            inv_dir.x as f64, inv_dir.y as f64, inv_dir.z as f64,
+            self.min.x as f64, self.min.y as f64, self.min.z as f64,
+            self.max.x as f64, self.max.y as f64, self.max.z as f64,
+            t_min as f64, t_max as f64,
+        );
+        if d < 1e29 { Some(d as f32) } else { None }
     }
 }
 
@@ -266,216 +238,49 @@ pub struct BvhTree {
 
 impl BvhTree {
     pub fn build(triangles: &[GpuTriangle], analytic_prims: &[GpuAnalyticPrim]) -> Self {
-        let mut items = Vec::with_capacity(triangles.len() + analytic_prims.len());
-        for (idx, tri) in triangles.iter().enumerate() {
-            items.push(BuildPrim {
-                prim_ref: GpuPrimitiveRef {
-                    prim_type: PRIM_TYPE_TRIANGLE,
-                    prim_index: idx as u32,
-                    object_id: tri.object_id,
-                    material_index: tri.material_index,
-                },
-                bounds: tri.bounds(),
-                centroid: tri.centroid(),
-            });
-        }
-        for (idx, prim) in analytic_prims.iter().enumerate() {
-            items.push(BuildPrim {
-                prim_ref: GpuPrimitiveRef {
-                    prim_type: prim.prim_type,
-                    prim_index: idx as u32,
-                    object_id: prim.object_id,
-                    material_index: prim.material_index,
-                },
-                bounds: prim.bounds(),
-                centroid: prim.centroid(),
-            });
-        }
-
-        if items.is_empty() {
+        let total = triangles.len() + analytic_prims.len();
+        if total == 0 {
             return Self {
                 nodes: vec![GpuBvhNode {
-                    bounds_min: [0.0; 3],
-                    left_first: 0,
-                    bounds_max: [0.0; 3],
-                    prim_count: 0,
+                    bounds_min: [0.0; 3], left_first: 0, bounds_max: [0.0; 3], prim_count: 0,
                 }],
                 prim_refs: vec![GpuPrimitiveRef::zeroed()],
             };
         }
-
-        let mut nodes = Vec::with_capacity(items.len() * 2);
-        nodes.push(GpuBvhNode {
-            bounds_min: [0.0; 3],
-            left_first: 0,
-            bounds_max: [0.0; 3],
-            prim_count: items.len() as u32,
-        });
-
-        let total = items.len();
-        subdivide_sah(&mut nodes, &mut items, 0, 0, total, 0);
-
-        let prim_refs = items.into_iter().map(|it| it.prim_ref).collect();
+        let mut raw_refs = Vec::with_capacity(total);
+        let mut item_indices = Vec::with_capacity(total);
+        let (mut min_x, mut min_y, mut min_z) = (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
+        let (mut max_x, mut max_y, mut max_z) = (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
+        for (idx, tri) in triangles.iter().enumerate() {
+            let b = tri.bounds();
+            item_indices.push(raw_refs.len() as i64);
+            raw_refs.push(GpuPrimitiveRef {
+                prim_type: PRIM_TYPE_TRIANGLE, prim_index: idx as u32,
+                object_id: tri.object_id, material_index: tri.material_index,
+            });
+            min_x.push(b.min.x as f64); min_y.push(b.min.y as f64); min_z.push(b.min.z as f64);
+            max_x.push(b.max.x as f64); max_y.push(b.max.y as f64); max_z.push(b.max.z as f64);
+        }
+        for (idx, prim) in analytic_prims.iter().enumerate() {
+            let b = prim.bounds();
+            item_indices.push(raw_refs.len() as i64);
+            raw_refs.push(GpuPrimitiveRef {
+                prim_type: prim.prim_type, prim_index: idx as u32,
+                object_id: prim.object_id, material_index: prim.material_index,
+            });
+            min_x.push(b.min.x as f64); min_y.push(b.min.y as f64); min_z.push(b.min.z as f64);
+            max_x.push(b.max.x as f64); max_y.push(b.max.y as f64); max_z.push(b.max.z as f64);
+        }
+        let built = crate::build_world_sah_bvh(&item_indices, &min_x, &min_y, &min_z, &max_x, &max_y, &max_z);
+        let nodes = built.nodes.borrow().iter().map(|n| GpuBvhNode {
+            bounds_min: [n.min_x as f32, n.min_y as f32, n.min_z as f32],
+            left_first: n.left_first as u32,
+            bounds_max: [n.max_x as f32, n.max_y as f32, n.max_z as f32],
+            prim_count: n.primitive_count as u32,
+        }).collect();
+        let prim_refs = built.primitive_indices.iter().map(|&idx| raw_refs[idx as usize]).collect();
         Self { nodes, prim_refs }
     }
-}
-
-fn subdivide_sah(
-    nodes: &mut Vec<GpuBvhNode>,
-    items: &mut [BuildPrim],
-    node_idx: usize,
-    start: usize,
-    count: usize,
-    depth: usize,
-) {
-    let mut node_bounds = Aabb::empty();
-    let mut centroid_bounds = Aabb::empty();
-    for item in &items[start..start + count] {
-        node_bounds.grow_aabb(&item.bounds);
-        centroid_bounds.grow_point(item.centroid);
-    }
-
-    nodes[node_idx].bounds_min = node_bounds.min.to_array();
-    nodes[node_idx].bounds_max = node_bounds.max.to_array();
-    nodes[node_idx].left_first = start as u32;
-    nodes[node_idx].prim_count = count as u32;
-
-    if count <= LEAF_MAX_PRIMS || depth >= 48 {
-        return;
-    }
-
-    let parent_area = node_bounds.surface_area();
-    let leaf_cost = count as f32;
-    let centroid_ext = centroid_bounds.extent();
-
-    let mut best_axis = 0usize;
-    let mut best_split_pos = 0.0f32;
-    let mut best_cost = f32::INFINITY;
-
-    for axis in 0..3 {
-        let axis_len = centroid_ext[axis];
-        if axis_len < 1e-6 {
-            continue;
-        }
-        let axis_min = centroid_bounds.min[axis];
-        let scale = (SAH_BINS as f32) / axis_len;
-
-        let mut bins = [SahBin::default(); SAH_BINS];
-        for item in &items[start..start + count] {
-            let b = (((item.centroid[axis] - axis_min) * scale) as usize).min(SAH_BINS - 1);
-            bins[b].count += 1;
-            bins[b].bounds.grow_aabb(&item.bounds);
-        }
-
-        let mut left_area = [0.0f32; SAH_BINS - 1];
-        let mut left_count = [0usize; SAH_BINS - 1];
-        let mut right_area = [0.0f32; SAH_BINS - 1];
-        let mut right_count = [0usize; SAH_BINS - 1];
-
-        let mut acc_left = Aabb::empty();
-        let mut acc_left_n = 0usize;
-        for i in 0..(SAH_BINS - 1) {
-            acc_left_n += bins[i].count;
-            if bins[i].count > 0 {
-                acc_left.grow_aabb(&bins[i].bounds);
-            }
-            left_count[i] = acc_left_n;
-            left_area[i] = acc_left.surface_area();
-        }
-
-        let mut acc_right = Aabb::empty();
-        let mut acc_right_n = 0usize;
-        for i in (1..SAH_BINS).rev() {
-            acc_right_n += bins[i].count;
-            if bins[i].count > 0 {
-                acc_right.grow_aabb(&bins[i].bounds);
-            }
-            right_count[i - 1] = acc_right_n;
-            right_area[i - 1] = acc_right.surface_area();
-        }
-
-        let bin_step = axis_len / (SAH_BINS as f32);
-        for split in 0..(SAH_BINS - 1) {
-            if left_count[split] == 0 || right_count[split] == 0 {
-                continue;
-            }
-            let cost = 0.5
-                + ((left_count[split] as f32) * left_area[split]
-                    + (right_count[split] as f32) * right_area[split])
-                    / parent_area.max(1e-9);
-            if cost < best_cost {
-                best_cost = cost;
-                best_axis = axis;
-                best_split_pos = axis_min + ((split + 1) as f32) * bin_step;
-            }
-        }
-    }
-
-    if best_cost >= leaf_cost && count <= 12 {
-        return;
-    }
-
-    let mut mid = if best_cost.is_finite() {
-        partition_in_place(&mut items[start..start + count], best_axis, best_split_pos) + start
-    } else {
-        start
-    };
-
-    if mid == start || mid == start + count {
-        // Fallback: split along longest centroid axis by median index
-        let fallback_axis = if centroid_ext.x >= centroid_ext.y && centroid_ext.x >= centroid_ext.z
-        {
-            0
-        } else if centroid_ext.y >= centroid_ext.z {
-            1
-        } else {
-            2
-        };
-        let half = count / 2;
-        items[start..start + count].select_nth_unstable_by(half, |a, b| {
-            a.centroid[fallback_axis]
-                .partial_cmp(&b.centroid[fallback_axis])
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        mid = start + half;
-    }
-
-    let left_count = mid - start;
-    let right_count = count - left_count;
-    if left_count == 0 || right_count == 0 {
-        return;
-    }
-
-    let left_child_idx = nodes.len();
-    nodes.push(GpuBvhNode::zeroed());
-    nodes.push(GpuBvhNode::zeroed());
-
-    nodes[node_idx].left_first = left_child_idx as u32;
-    nodes[node_idx].prim_count = 0;
-
-    subdivide_sah(nodes, items, left_child_idx, start, left_count, depth + 1);
-    subdivide_sah(
-        nodes,
-        items,
-        left_child_idx + 1,
-        mid,
-        right_count,
-        depth + 1,
-    );
-}
-
-fn partition_in_place(slice: &mut [BuildPrim], axis: usize, split_pos: f32) -> usize {
-    let mut i = 0usize;
-    let mut j = slice.len();
-    while i < j {
-        if slice[i].centroid[axis] < split_pos {
-            i += 1;
-        } else {
-            j -= 1;
-            slice.swap(i, j);
-        }
-    }
-    i
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -488,122 +293,60 @@ pub struct CpuHit {
     pub material_index: u32,
 }
 
-/// Watertight Moller-Trumbore ray-triangle intersection (CPU reference).
+/// Watertight Moller-Trumbore ray-triangle intersection (pure-Fate oracle).
 pub fn intersect_triangle_cpu(
-    ray_origin: Vec3,
-    ray_dir: Vec3,
-    t_min: f32,
-    t_max: f32,
-    tri: &GpuTriangle,
+    ray_origin: Vec3, ray_dir: Vec3, t_min: f32, t_max: f32, tri: &GpuTriangle,
 ) -> Option<(f32, Vec3)> {
-    let v0 = Vec3::from_array(tri.v0);
-    let v1 = Vec3::from_array(tri.v1);
-    let v2 = Vec3::from_array(tri.v2);
-    let e1 = v1 - v0;
-    let e2 = v2 - v0;
-    let pvec = ray_dir.cross(e2);
-    let det = e1.dot(pvec);
-    if det.abs() < 1e-9 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    let tvec = ray_origin - v0;
-    let u = tvec.dot(pvec) * inv_det;
-    if !(-1e-6..=1.0 + 1e-6).contains(&u) {
-        return None;
-    }
-    let qvec = tvec.cross(e1);
-    let v = ray_dir.dot(qvec) * inv_det;
-    if v < -1e-6 || u + v > 1.0 + 1e-6 {
-        return None;
-    }
-    let t = e2.dot(qvec) * inv_det;
-    if t < t_min || t > t_max {
-        return None;
-    }
+    let hit = crate::oracle_ray_triangle(
+        ray_origin.x as f64, ray_origin.y as f64, ray_origin.z as f64,
+        ray_dir.x as f64, ray_dir.y as f64, ray_dir.z as f64,
+        tri.v0[0] as f64, tri.v0[1] as f64, tri.v0[2] as f64,
+        tri.v1[0] as f64, tri.v1[1] as f64, tri.v1[2] as f64,
+        tri.v2[0] as f64, tri.v2[1] as f64, tri.v2[2] as f64,
+        t_min as f64, t_max as f64,
+    );
+    if !hit.hit { return None; }
+    let (u, v) = (hit.barycentric_u as f32, hit.barycentric_v as f32);
     let w = (1.0 - u - v).max(0.0);
-    let n = (Vec3::from_array(tri.n0) * w
-        + Vec3::from_array(tri.n1) * u.max(0.0)
-        + Vec3::from_array(tri.n2) * v.max(0.0))
-    .normalize_or_zero();
-    let normal = if n.length_squared() > 0.5 {
-        n
-    } else {
-        e1.cross(e2).normalize_or_zero()
-    };
-    Some((t, normal))
+    let n = (Vec3::from_array(tri.n0) * w + Vec3::from_array(tri.n1) * u.max(0.0) + Vec3::from_array(tri.n2) * v.max(0.0)).normalize_or_zero();
+    let normal = if n.length_squared() > 0.5 { n } else { (Vec3::from_array(tri.v1) - Vec3::from_array(tri.v0)).cross(Vec3::from_array(tri.v2) - Vec3::from_array(tri.v0)).normalize_or_zero() };
+    Some((hit.distance as f32, normal))
 }
 
 pub fn intersect_sphere_cpu(
-    ray_origin: Vec3,
-    ray_dir: Vec3,
-    t_min: f32,
-    t_max: f32,
-    prim: &GpuAnalyticPrim,
+    ray_origin: Vec3, ray_dir: Vec3, t_min: f32, t_max: f32, prim: &GpuAnalyticPrim,
 ) -> Option<(f32, Vec3)> {
+    let d = crate::oracle_ray_sphere(
+        ray_origin.x as f64, ray_origin.y as f64, ray_origin.z as f64,
+        ray_dir.x as f64, ray_dir.y as f64, ray_dir.z as f64,
+        prim.p0[0] as f64, prim.p0[1] as f64, prim.p0[2] as f64,
+        prim.r0 as f64, t_min as f64, t_max as f64,
+    );
+    if d >= 1e29 { return None; }
+    let t = d as f32;
     let center = Vec3::from_array(prim.p0);
-    let oc = ray_origin - center;
-    let b = oc.dot(ray_dir);
-    let c = oc.dot(oc) - prim.r0 * prim.r0;
-    let disc = b * b - c;
-    if disc < 0.0 {
-        return None;
-    }
-    let sq = disc.sqrt();
-    let mut t = -b - sq;
-    if t < t_min || t > t_max {
-        t = -b + sq;
-        if t < t_min || t > t_max {
-            return None;
-        }
-    }
-    let p = ray_origin + ray_dir * t;
-    Some((t, (p - center) / prim.r0))
+    Some((t, (ray_origin + ray_dir * t - center) / prim.r0))
 }
 
-/// Tapered capsule/cylinder intersection for sub-pixel botanical curve strands.
+/// Tapered capsule/cylinder intersection for sub-pixel botanical curve strands (pure-Fate oracle).
 pub fn intersect_curve_cpu(
-    ray_origin: Vec3,
-    ray_dir: Vec3,
-    t_min: f32,
-    t_max: f32,
-    prim: &GpuAnalyticPrim,
+    ray_origin: Vec3, ray_dir: Vec3, t_min: f32, t_max: f32, prim: &GpuAnalyticPrim,
 ) -> Option<(f32, Vec3)> {
-    let a = Vec3::from_array(prim.p0);
-    let b = Vec3::from_array(prim.p1);
+    let d = crate::oracle_ray_curve(
+        ray_origin.x as f64, ray_origin.y as f64, ray_origin.z as f64,
+        ray_dir.x as f64, ray_dir.y as f64, ray_dir.z as f64,
+        prim.p0[0] as f64, prim.p0[1] as f64, prim.p0[2] as f64, prim.r0 as f64,
+        prim.p1[0] as f64, prim.p1[1] as f64, prim.p1[2] as f64, prim.r1 as f64,
+        t_min as f64, t_max as f64,
+    );
+    if d >= 1e29 { return None; }
+    let t = d as f32;
+    let (a, b) = (Vec3::from_array(prim.p0), Vec3::from_array(prim.p1));
     let ba = b - a;
     let len_sq = ba.dot(ba);
-    if len_sq < 1e-10 {
-        return intersect_sphere_cpu(ray_origin, ray_dir, t_min, t_max, prim);
-    }
-    let oa = ray_origin - a;
-    let baba = len_sq;
-    let bard = ba.dot(ray_dir);
-    let baoa = ba.dot(oa);
-    let rdoa = ray_dir.dot(oa);
-    let oaoa = oa.dot(oa);
-
-    let r_mid = 0.5 * (prim.r0 + prim.r1);
-    let qa = baba - bard * bard;
-    let qb = baba * rdoa - baoa * bard;
-    let qc = baba * oaoa - baoa * baoa - r_mid * r_mid * baba;
-    let disc = qb * qb - qa * qc;
-    if disc < 0.0 || qa.abs() < 1e-10 {
-        return None;
-    }
-    let t = (-qb - disc.sqrt()) / qa;
-    if t < t_min || t > t_max {
-        return None;
-    }
-    let y = baoa + t * bard;
-    if y < 0.0 || y > baba {
-        return None;
-    }
-    let s = (y / baba).clamp(0.0, 1.0);
-    let axis_pt = a + ba * s;
     let hit_pt = ray_origin + ray_dir * t;
-    let normal = (hit_pt - axis_pt).normalize_or_zero();
-    Some((t, normal))
+    let axis_pt = if len_sq < 1e-10 { a } else { a + ba * ((hit_pt - a).dot(ba) / len_sq).clamp(0.0, 1.0) };
+    Some((t, (hit_pt - axis_pt).normalize_or_zero()))
 }
 
 pub fn trace_bvh_cpu(

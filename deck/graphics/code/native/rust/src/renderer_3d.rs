@@ -36,28 +36,15 @@ pub struct Renderer3d {
 }
 
 fn build_directional_light_matrix(center: Vec3, sun_dir: Vec3, half_extent: f32) -> Mat4 {
-    let dir = sun_dir.normalize();
-    let up = if dir.y.abs() > 0.96 { Vec3::X } else { Vec3::Y };
-    // Texel-snap cascade origin so shadows NEVER swim when the camera moves!
-    let light_view_raw = Mat4::look_at_rh(center + dir * 45.0, center, up);
-    let world_units_per_texel = (half_extent * 2.0) / 1024.0;
-    let light_space_center = light_view_raw.transform_point3(center);
-    let snapped_x = (light_space_center.x / world_units_per_texel).floor() * world_units_per_texel;
-    let snapped_y = (light_space_center.y / world_units_per_texel).floor() * world_units_per_texel;
-    let delta_x = snapped_x - light_space_center.x;
-    let delta_y = snapped_y - light_space_center.y;
-
-    let mut proj = Mat4::orthographic_rh(
-        -half_extent,
-        half_extent,
-        -half_extent,
-        half_extent,
-        1.0,
-        110.0,
+    let cols = crate::build_texel_snapped_shadow_matrix(
+        center.x as f64, center.y as f64, center.z as f64,
+        sun_dir.x as f64, sun_dir.y as f64, sun_dir.z as f64,
+        half_extent as f64, 1024,
     );
-    proj.w_axis.x += delta_x * (1.0 / half_extent);
-    proj.w_axis.y += delta_y * (1.0 / half_extent);
-    proj * light_view_raw
+    let cols_ref = cols.borrow();
+    let mut arr = [0.0f32; 16];
+    for i in 0..16 { arr[i] = cols_ref.get(i).copied().unwrap_or(0.0) as f32; }
+    Mat4::from_cols_array(&arr)
 }
 
 impl Renderer3d {

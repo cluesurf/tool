@@ -1,0 +1,197 @@
+# Shared Physical Spatial Acoustic Field (`@tool/physics/fields/acoustic-field`).
+#
+# Derives spatial environmental sound fields directly from physical world state:
+#   1. Campfire wood crackle burst rate from core temperature and wood moisture
+#   2. Snowmelt creek turbulence loudness from discharge velocity and bed slope
+#   3. Pine canopy wind rustle Strouhal center frequency and loudness from airflow
+#   4. Inverse-square geometric spreading plus atmospheric absorption attenuation
+mark stable
+
+load @fate/base/float
+  find exponent
+  find logarithm-10
+  find power
+  find square-root
+
+load @tool/graphics/math
+  find clamp-float
+  find vector-3
+
+# Physical inputs describing campfire, creek, pine canopy, and atmospheric conditions.
+form acoustic-environment-input
+  link listener-position, like vector-3
+  link campfire-position, like vector-3
+  link campfire-temperature-kelvin, like float
+  link wood-moisture-fraction, like float
+  link creek-position, like vector-3
+  link creek-flow-meters-per-second, like float
+  link creek-bed-slope-gradient, like float
+  link canopy-wind-speed-meters-per-second, like float
+  link canopy-foliage-density, like float
+  link relative-humidity, like float
+
+# Evaluated physical acoustic descriptors for procedural spatial audio synthesis.
+form acoustic-field-sample
+  link campfire-crackle-rate-hertz, like float
+  link campfire-received-pressure, like float
+  link creek-turbulence-loudness, like float
+  link creek-received-pressure, like float
+  link canopy-rustle-frequency-hertz, like float
+  link canopy-rustle-loudness, like float
+  link total-sound-pressure-level-decibels, like float
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+# Compute inverse-square geometric spreading plus frequency-dependent atmospheric absorption.
+task compute-acoustic-attenuation
+  take distance-meters, like float
+  take frequency-hertz, like float
+  take relative-humidity, like float
+  like float
+
+  firm safe-distance, positive-floor(distance-meters, 0.5)
+  firm safe-frequency, positive-floor(frequency-hertz, 50.0)
+  firm humidity
+    clamp-float
+      bind value, relative-humidity
+      bind minimum-value, 0.05
+      bind maximum-value, 1.0
+
+  # Geometric 1/r pressure amplitude spreading (1/r^2 intensity).
+  firm geometric-factor, divide(1.0, safe-distance)
+
+  # High frequencies attenuate faster in dry air; absorption scales roughly with f^2 / humidity.
+  firm frequency-kilohertz, divide(safe-frequency, 1000.0)
+  firm absorption-coefficient, divide(multiply(0.0042, multiply(frequency-kilohertz, frequency-kilohertz)), add(0.25, humidity))
+  firm atmospheric-factor, exponent(subtract(0.0, multiply(absorption-coefficient, safe-distance)))
+
+  back multiply(geometric-factor, atmospheric-factor)
+
+# Compute campfire wood crackle rate in bursts per second from temperature and wood moisture.
+task compute-campfire-crackle-rate
+  take campfire-temperature-kelvin, like float
+  take wood-moisture-fraction, like float
+  like float
+
+  case is-maximum(campfire-temperature-kelvin, 460.0)
+    back 0.0
+
+  firm thermal-drive
+    clamp-float
+      bind value, divide(subtract(campfire-temperature-kelvin, 460.0), 750.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 2.2
+
+  firm moisture
+    clamp-float
+      bind value, wood-moisture-fraction
+      bind minimum-value, 0.02
+      bind maximum-value, 0.65
+
+  # Moderately damp resinous wood pops and crackles most actively as trapped sap vaporizes.
+  firm sap-vapor-factor, add(0.35, multiply(4.8, moisture))
+
+  back multiply(multiply(3.2, thermal-drive), sap-vapor-factor)
+
+# Compute snowmelt creek turbulence acoustic source power from flow speed and bed gradient.
+task compute-creek-turbulence-loudness
+  take flow-meters-per-second, like float
+  take bed-slope-gradient, like float
+  like float
+
+  firm speed, positive-floor(flow-meters-per-second, 0.0)
+  firm slope, positive-floor(bed-slope-gradient, 0.0)
+
+  # Turbulent white-water acoustic power scales strongly with flow speed^2.5 and slope cascade energy.
+  firm raw-loudness, multiply(multiply(0.18, power(speed, 2.5)), add(0.4, multiply(8.5, slope)))
+
+  back
+    clamp-float
+      bind value, raw-loudness
+      bind minimum-value, 0.0
+      bind maximum-value, 2.5
+
+# Compute Aeolian Strouhal pine needle rustle center frequency in Hertz from wind speed.
+task compute-canopy-rustle-frequency
+  take wind-speed-meters-per-second, like float
+  like float
+
+  firm speed, positive-floor(wind-speed-meters-per-second, 0.0)
+
+  # Strouhal shedding over ~1.4 mm pine needles shifts rustle spectral centroid upward with wind speed.
+  firm strouhal-number, 0.21
+  firm needle-diameter-meters, 0.0014
+
+  back add(180.0, multiply(divide(strouhal-number, needle-diameter-meters), speed))
+
+# Evaluate full spatial acoustic field at the listener position.
+task evaluate-acoustic-field
+  take environment, like acoustic-environment-input
+  like acoustic-field-sample
+
+  firm campfire-distance, environment.listener-position.subtract-vector(environment.campfire-position).length()
+  firm creek-distance, environment.listener-position.subtract-vector(environment.creek-position).length()
+
+  firm crackle-rate
+    compute-campfire-crackle-rate
+      bind campfire-temperature-kelvin, environment.campfire-temperature-kelvin
+      bind wood-moisture-fraction, environment.wood-moisture-fraction
+
+  firm campfire-attenuation
+    compute-acoustic-attenuation
+      bind distance-meters, campfire-distance
+      bind frequency-hertz, 2800.0
+      bind relative-humidity, environment.relative-humidity
+
+  firm campfire-source-pressure, multiply(0.16, square-root(positive-floor(crackle-rate, 0.0)))
+  firm campfire-received, multiply(campfire-source-pressure, campfire-attenuation)
+
+  firm creek-loudness
+    compute-creek-turbulence-loudness
+      bind flow-meters-per-second, environment.creek-flow-meters-per-second
+      bind bed-slope-gradient, environment.creek-bed-slope-gradient
+
+  firm creek-attenuation
+    compute-acoustic-attenuation
+      bind distance-meters, creek-distance
+      bind frequency-hertz, 1400.0
+      bind relative-humidity, environment.relative-humidity
+
+  firm creek-received, multiply(creek-loudness, creek-attenuation)
+
+  firm rustle-frequency, compute-canopy-rustle-frequency(environment.canopy-wind-speed-meters-per-second)
+  firm wind-speed, positive-floor(environment.canopy-wind-speed-meters-per-second, 0.0)
+  firm foliage
+    clamp-float
+      bind value, environment.canopy-foliage-density
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm rustle-loudness
+    clamp-float
+      bind value, multiply(multiply(0.028, power(wind-speed, 1.85)), add(0.2, multiply(0.8, foliage)))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.5
+
+  # Combine uncorrelated acoustic sources in pressure-squared power domain and convert to dB SPL.
+  firm pressure-squared, add(add(multiply(campfire-received, campfire-received), multiply(creek-received, creek-received)), multiply(rustle-loudness, rustle-loudness))
+  firm root-mean-square-pressure, positive-floor(square-root(pressure-squared), 0.00002)
+  firm decibels, multiply(20.0, logarithm-10(divide(root-mean-square-pressure, 0.00002)))
+
+  back
+    make acoustic-field-sample
+      bind campfire-crackle-rate-hertz, crackle-rate
+      bind campfire-received-pressure, campfire-received
+      bind creek-turbulence-loudness, creek-loudness
+      bind creek-received-pressure, creek-received
+      bind canopy-rustle-frequency-hertz, rustle-frequency
+      bind canopy-rustle-loudness, rustle-loudness
+      bind total-sound-pressure-level-decibels, decibels

@@ -1,0 +1,347 @@
+# Spatial tile streaming manager for `@tool/world/studio`:
+# H3/Hilbert `.rack` and `.slab` tile priority queue, camera-distance and
+# view-cone priority scoring, O(N log N) priority ordering, and strict VRAM
+# residency eviction governor.
+mark stable
+
+load @fate/base/float
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# One spatial world tile backed by `.rack` (geometry/voxel) or `.slab` (height/texture) storage.
+form spatial-tile-entry
+  link tile-identifier, like text
+  link h3-cell-index, like number
+  link hilbert-order-key, like number
+  link container-format, like text
+  link center-x, like float
+  link center-y, like float
+  link center-z, like float
+  link radius-meters, like float
+  link memory-megabytes, like float
+  link priority-score, like float
+  link last-used-frame, like number
+  link resident, like boolean
+
+# Complete VRAM residency state produced by the streaming governor.
+form streaming-budget-state
+  link maximum-vram-megabytes, like float
+  link resident-vram-megabytes, like float
+  link current-frame, like number
+  link loaded-tile-count, like number
+  link eviction-count, like number
+  link tiles, like list spatial-tile-entry
+
+# Compute a deterministic 2D Hilbert curve order key for `(grid-x, grid-y)`
+# on an `order-bits`-bit square grid (`side = 2^order-bits`).
+task hilbert-order-key-2d
+  take grid-x, like number
+  take grid-y, like number
+  take order-bits, like number
+  like number
+
+  flex side, 1
+  flex step, 0
+
+  walk case, is-below(step, order-bits)
+    save side, multiply(side, 2)
+    save step, add(step, 1)
+
+  flex local-x, modulo(grid-x, side)
+  flex local-y, modulo(grid-y, side)
+
+  case is-below(local-x, 0)
+    save local-x, add(local-x, side)
+
+  case is-below(local-y, 0)
+    save local-y, add(local-y, side)
+
+  flex key, 0
+  flex scale, divide(side, 2)
+
+  walk case, is-above(scale, 0)
+    firm region-x, modulo(divide(local-x, scale), 2)
+    firm region-y, modulo(divide(local-y, scale), 2)
+    flex quadrant, 0
+
+    fork
+      case and(is-same(region-x, 0), is-same(region-y, 1))
+        save quadrant, 1
+      case and(is-same(region-x, 1), is-same(region-y, 1))
+        save quadrant, 2
+      case and(is-same(region-x, 1), is-same(region-y, 0))
+        save quadrant, 3
+
+    save key, add(key, multiply(multiply(scale, scale), quadrant))
+
+    case is-same(region-y, 0)
+      case is-same(region-x, 1)
+        save local-x, subtract(subtract(side, 1), local-x)
+        save local-y, subtract(subtract(side, 1), local-y)
+
+      firm swapped-x, local-y
+      save local-y, local-x
+      save local-x, swapped-x
+
+    save scale, divide(scale, 2)
+
+  back key
+
+# Score a spatial tile using camera distance, bounding radius, and forward view-cone alignment.
+task compute-tile-priority
+  take tile, like spatial-tile-entry
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take forward-x, like float
+  take forward-y, like float
+  take forward-z, like float
+  like float
+
+  firm delta-x, subtract(tile.center-x, camera-x)
+  firm delta-y, subtract(tile.center-y, camera-y)
+  firm delta-z, subtract(tile.center-z, camera-z)
+  firm distance-squared
+    add
+      add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+      multiply(delta-z, delta-z)
+  firm distance, square-root(distance-squared)
+  firm safe-distance
+    clamp-float
+      bind value, distance
+      bind minimum-value, 0.25
+      bind maximum-value, 1000000.0
+
+  firm forward-length
+    square-root
+      add
+        add(multiply(forward-x, forward-x), multiply(forward-y, forward-y))
+        multiply(forward-z, forward-z)
+  firm safe-forward-length
+    clamp-float
+      bind value, forward-length
+      bind minimum-value, 0.0001
+      bind maximum-value, 1000.0
+
+  firm dot-value
+    add
+      add(multiply(delta-x, forward-x), multiply(delta-y, forward-y))
+      multiply(delta-z, forward-z)
+  firm cosine-angle, divide(dot-value, multiply(safe-distance, safe-forward-length))
+  firm clamped-cosine
+    clamp-float
+      bind value, cosine-angle
+      bind minimum-value, -1.0
+      bind maximum-value, 1.0
+
+  # Tiles inside the forward view cone receive a strong multiplier; behind-camera
+  # tiles retain a small floor so immediate nearby cover stays warm.
+  firm view-cone-weight, add(0.2, multiply(0.8, multiply(add(clamped-cosine, 1.0), 0.5)))
+  firm angular-size, divide(add(tile.radius-meters, 1.0), add(safe-distance, 1.0))
+
+  back multiply(angular-size, multiply(view-cone-weight, 100.0))
+
+# Compare two spatial tiles in descending priority order (ties broken by Hilbert locality).
+task tile-precedes, mark private
+  take left, like spatial-tile-entry
+  take right, like spatial-tile-entry
+  like boolean
+
+  case is-above(left.priority-score, right.priority-score)
+    back true
+
+  case is-below(left.priority-score, right.priority-score)
+    back false
+
+  case is-above(left.last-used-frame, right.last-used-frame)
+    back true
+
+  case is-below(left.last-used-frame, right.last-used-frame)
+    back false
+
+  back is-maximum(left.hilbert-order-key, right.hilbert-order-key)
+
+# O(N log N) bottom-up merge sort ordering spatial tiles from highest to lowest priority.
+task sort-tiles-by-priority
+  take tiles, like list spatial-tile-entry
+  like list spatial-tile-entry
+
+  firm count, tiles.length
+
+  case is-maximum(count, 1)
+    back tiles
+
+  flex current, like list spatial-tile-entry
+    make list
+
+  walk tiles
+    take entry
+
+    current.push(entry)
+
+  flex width, 1
+
+  walk case, is-below(width, count)
+    flex next-pass, like list spatial-tile-entry
+      make list
+    flex left-start, 0
+
+    walk case, is-below(left-start, count)
+      flex middle, add(left-start, width)
+
+      case is-above(middle, count)
+        save middle, count
+
+      flex right-end, add(left-start, multiply(width, 2))
+
+      case is-above(right-end, count)
+        save right-end, count
+
+      flex left-cursor, left-start
+      flex right-cursor, middle
+
+      walk case, and(is-below(left-cursor, middle), is-below(right-cursor, right-end))
+        firm left-item, current.get(left-cursor)
+        firm right-item, current.get(right-cursor)
+
+        fork
+          case tile-precedes(left-item, right-item)
+            next-pass.push(left-item)
+            save left-cursor, add(left-cursor, 1)
+          miss
+            next-pass.push(right-item)
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, middle)
+        next-pass.push(current.get(left-cursor))
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        next-pass.push(current.get(right-cursor))
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, add(left-start, multiply(width, 2))
+
+    save current, next-pass
+    save width, multiply(width, 2)
+
+  back current
+
+# Score all tiles for the active camera pose, sort by priority, load tiles within
+# `maximum-vram-megabytes`, and strictly evict lower-priority excess tiles.
+task enforce-vram-residency-budget
+  take tiles, like list spatial-tile-entry
+  take maximum-vram-megabytes, like float
+  take current-frame, like number
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take forward-x, like float
+  take forward-y, like float
+  take forward-z, like float
+  like streaming-budget-state
+
+  firm safe-budget
+    clamp-float
+      bind value, maximum-vram-megabytes
+      bind minimum-value, 1.0
+      bind maximum-value, 1048576.0
+
+  flex scored, like list spatial-tile-entry
+    make list
+  flex index, 0
+
+  walk case, is-below(index, tiles.length)
+    firm tile, tiles.get(index)
+    firm score
+      compute-tile-priority
+        bind tile, tile
+        bind camera-x, camera-x
+        bind camera-y, camera-y
+        bind camera-z, camera-z
+        bind forward-x, forward-x
+        bind forward-y, forward-y
+        bind forward-z, forward-z
+
+    scored.push
+      make spatial-tile-entry
+        bind tile-identifier, tile.tile-identifier
+        bind h3-cell-index, tile.h3-cell-index
+        bind hilbert-order-key, tile.hilbert-order-key
+        bind container-format, tile.container-format
+        bind center-x, tile.center-x
+        bind center-y, tile.center-y
+        bind center-z, tile.center-z
+        bind radius-meters, tile.radius-meters
+        bind memory-megabytes, tile.memory-megabytes
+        bind priority-score, score
+        bind last-used-frame, tile.last-used-frame
+        bind resident, tile.resident
+
+    save index, add(index, 1)
+
+  firm ordered, sort-tiles-by-priority(scored)
+  flex final-tiles, like list spatial-tile-entry
+    make list
+  flex used-vram, 0.0
+  flex loaded-count, 0
+  flex eviction-count, 0
+  flex cursor, 0
+
+  walk case, is-below(cursor, ordered.length)
+    firm tile, ordered.get(cursor)
+    firm projected-vram, add(used-vram, tile.memory-megabytes)
+
+    fork
+      case is-maximum(projected-vram, safe-budget)
+        save used-vram, projected-vram
+        save loaded-count, add(loaded-count, 1)
+        final-tiles.push
+          make spatial-tile-entry
+            bind tile-identifier, tile.tile-identifier
+            bind h3-cell-index, tile.h3-cell-index
+            bind hilbert-order-key, tile.hilbert-order-key
+            bind container-format, tile.container-format
+            bind center-x, tile.center-x
+            bind center-y, tile.center-y
+            bind center-z, tile.center-z
+            bind radius-meters, tile.radius-meters
+            bind memory-megabytes, tile.memory-megabytes
+            bind priority-score, tile.priority-score
+            bind last-used-frame, current-frame
+            bind resident, true
+      miss
+        case tile.resident
+          save eviction-count, add(eviction-count, 1)
+
+        final-tiles.push
+          make spatial-tile-entry
+            bind tile-identifier, tile.tile-identifier
+            bind h3-cell-index, tile.h3-cell-index
+            bind hilbert-order-key, tile.hilbert-order-key
+            bind container-format, tile.container-format
+            bind center-x, tile.center-x
+            bind center-y, tile.center-y
+            bind center-z, tile.center-z
+            bind radius-meters, tile.radius-meters
+            bind memory-megabytes, tile.memory-megabytes
+            bind priority-score, tile.priority-score
+            bind last-used-frame, tile.last-used-frame
+            bind resident, false
+
+    save cursor, add(cursor, 1)
+
+  back
+    make streaming-budget-state
+      bind maximum-vram-megabytes, safe-budget
+      bind resident-vram-megabytes, used-vram
+      bind current-frame
+      bind loaded-tile-count, loaded-count
+      bind eviction-count
+      bind tiles, final-tiles

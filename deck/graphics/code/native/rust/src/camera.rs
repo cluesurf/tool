@@ -132,79 +132,52 @@ impl InteractiveCamera {
     }
 
     pub fn view_matrix(&self) -> Mat4 {
-        Mat4::look_at_rh(self.position, self.position + self.forward(), Vec3::Y)
+        let t = self.position + self.forward();
+        let cols = crate::compute_camera_look_at(
+            self.position.x as f64, self.position.y as f64, self.position.z as f64,
+            t.x as f64, t.y as f64, t.z as f64, 0.0, 1.0, 0.0,
+        );
+        let c = cols.borrow();
+        let mut arr = [0.0f32; 16];
+        for i in 0..16 { arr[i] = c.get(i).copied().unwrap_or(0.0) as f32; }
+        Mat4::from_cols_array(&arr)
     }
 
     pub fn projection_matrix(&self, aspect: f32) -> Mat4 {
-        Mat4::perspective_rh(
-            self.fov_degrees.to_radians(),
-            aspect.max(0.1),
-            self.near,
-            self.far,
-        )
+        let cols = crate::compute_camera_perspective(
+            self.fov_degrees as f64, aspect.max(0.1) as f64, self.near as f64, self.far as f64,
+        );
+        let c = cols.borrow();
+        let mut arr = [0.0f32; 16];
+        for i in 0..16 { arr[i] = c.get(i).copied().unwrap_or(0.0) as f32; }
+        Mat4::from_cols_array(&arr)
     }
 
     pub fn view_projection(&self, aspect: f32) -> Mat4 {
         self.projection_matrix(aspect) * self.view_matrix()
     }
 
-    /// Evaluates a C2 Catmull-Rom cinema spline from pure-Term world keyframes.
+    /// Evaluates a C2 Catmull-Rom cinema spline from pure-Fate world keyframes.
     pub fn evaluate_keyframes(keys: &[CameraKeyframe], t_normalized: f32) -> Self {
         let t = t_normalized.clamp(0.0, 1.0);
         if keys.is_empty() {
-            return Self::from_preset(&CameraPreset {
-                name: "Default".to_string(),
-                position: Vec3::new(0.0, 2.0, 8.0),
-                target: Vec3::ZERO,
-                fov_degrees: 45.0,
-            });
+            return Self::from_preset(&CameraPreset { name: "Default".to_string(), position: Vec3::new(0.0, 2.0, 8.0), target: Vec3::ZERO, fov_degrees: 45.0 });
         }
         if keys.len() == 1 {
-            return Self::from_preset(&CameraPreset {
-                name: keys[0].stage_name.clone(),
-                position: keys[0].position,
-                target: keys[0].target,
-                fov_degrees: keys[0].fov_degrees,
-            });
+            return Self::from_preset(&CameraPreset { name: keys[0].stage_name.clone(), position: keys[0].position, target: keys[0].target, fov_degrees: keys[0].fov_degrees });
         }
-
         let mut seg = 0usize;
-        while seg + 1 < keys.len() - 1 && t > keys[seg + 1].time_normalized {
-            seg += 1;
-        }
-        let k0 = &keys[seg.saturating_sub(1)];
-        let k1 = &keys[seg];
-        let k2 = &keys[(seg + 1).min(keys.len() - 1)];
-        let k3 = &keys[(seg + 2).min(keys.len() - 1)];
-
-        let span = (k2.time_normalized - k1.time_normalized).max(1e-4);
-        let u = ((t - k1.time_normalized) / span).clamp(0.0, 1.0);
-        let u2 = u * u;
-        let u3 = u2 * u;
-
-        let catmull = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3| -> Vec3 {
-            0.5 * ((2.0 * p1)
-                + (-p0 + p2) * u
-                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
-                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
-        };
-        let catmull_f = |p0: f32, p1: f32, p2: f32, p3: f32| -> f32 {
-            0.5 * ((2.0 * p1)
-                + (-p0 + p2) * u
-                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2
-                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3)
-        };
-
-        let position = catmull(k0.position, k1.position, k2.position, k3.position);
-        let target = catmull(k0.target, k1.target, k2.target, k3.target);
-        let fov_degrees = catmull_f(k0.fov_degrees, k1.fov_degrees, k2.fov_degrees, k3.fov_degrees).clamp(28.0, 56.0);
-
-        let preset = CameraPreset {
+        while seg + 1 < keys.len() - 1 && t > keys[seg + 1].time_normalized { seg += 1; }
+        let (k0, k1, k2, k3) = (&keys[seg.saturating_sub(1)], &keys[seg], &keys[(seg + 1).min(keys.len() - 1)], &keys[(seg + 2).min(keys.len() - 1)]);
+        let u = ((t - k1.time_normalized) / (k2.time_normalized - k1.time_normalized).max(1e-4)).clamp(0.0, 1.0);
+        let (u2, u3) = (u * u, u * u * u);
+        let cm = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3| 0.5 * ((2.0 * p1) + (-p0 + p2) * u + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3);
+        let cmf = |p0: f32, p1: f32, p2: f32, p3: f32| 0.5 * ((2.0 * p1) + (-p0 + p2) * u + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * u2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * u3);
+        Self::from_preset(&CameraPreset {
             name: k1.stage_name.clone(),
-            position,
-            target,
-            fov_degrees,
-        };
-        Self::from_preset(&preset)
+            position: cm(k0.position, k1.position, k2.position, k3.position),
+            target: cm(k0.target, k1.target, k2.target, k3.target),
+            fov_degrees: cmf(k0.fov_degrees, k1.fov_degrees, k2.fov_degrees, k3.fov_degrees).clamp(28.0, 56.0),
+        })
     }
 }

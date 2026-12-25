@@ -1,0 +1,656 @@
+# Pure-Fate temporal super-resolution upscaler compute shader (`cs_tsr_resolve`)
+# performing motion-vector reprojection, YCoCg 3x3 neighborhood variance clamping,
+# Catmull-Rom-weighted history resampling, and disocclusion rejection for
+# 720p -> 1080p temporal upscaling through `@tool/grammar/text/slang/lace`.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @tool/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-numthreads
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-4
+  find decl-fn
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-plain
+  find grp
+  find id
+  find idx
+  find lit-float
+  find lit-int
+  find lit-raw-float
+  find make-unit
+  find mem
+  find mul-e
+  find param-plain
+  find param-semantic
+  find stmt-add-assign
+  find stmt-for-int-inclusive
+  find stmt-if
+  find stmt-ret
+  find stmt-ret-void
+  find stmt-set
+  find stmt-var
+  find sub-e
+  find tern
+  find ty
+  find ty-gen
+
+# ---- Private AST Shorthands ----
+
+task make-float-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector2-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float2'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector3-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float3'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector4-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float4'
+      bind name, name
+      bind init-expr, expression
+
+task make-integer-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'int'
+      bind name, name
+      bind init-expr, expression
+
+task make-unsigned-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'uint'
+      bind name, name
+      bind init-expr, expression
+
+task make-boolean-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'bool'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector2, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'float2'
+      bind a, first
+      bind b, second
+
+task make-vector3, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'float3'
+      bind a, first
+      bind b, second
+      bind c, third
+
+task make-vector4, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    call-4
+      bind callee, 'float4'
+      bind a, first
+      bind b, second
+      bind c, third
+      bind d, fourth
+
+task splat-vector3, mark private
+  take scalar, like slang-expression
+  like slang-expression
+
+  back
+    make-vector3
+      bind first, scalar
+      bind second, scalar
+      bind third, scalar
+
+task maximum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'max'
+      bind a, left
+      bind b, right
+
+task less-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '<'
+      bind left, left
+      bind right, right
+
+task greater-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>'
+      bind left, left
+      bind right, right
+
+task greater-equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>='
+      bind left, left
+      bind right, right
+
+task logical-or-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '||'
+      bind left, left
+      bind right, right
+
+task clamp-int-index, mark private
+  take value, like slang-expression
+  take upper-bound, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'clamp'
+      bind a, value
+      bind b, lit-int(0)
+      bind c, sub-e(upper-bound, lit-int(1))
+
+# ---- Structs and Bindings ----
+
+task append-tsr-structs-and-bindings, mark private
+  take declarations, like list, like slang-declaration
+
+  flex uniform-fields, make list
+
+  uniform-fields.push(field-plain('uint4', 'render_and_output_size'))
+  uniform-fields.push(field-plain('float4', 'jitter_and_blend'))
+  uniform-fields.push(field-plain('float4', 'disocclusion_params'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'TsrUniforms'
+      bind fields, uniform-fields
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 0
+      bind group-slot, 0
+      bind resource-type, ty-gen('ConstantBuffer', 'TsrUniforms')
+      bind name, 'u_tsr'
+  declarations.push
+    decl-resource
+      bind binding-slot, 1
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'float4')
+      bind name, 'current_color'
+  declarations.push
+    decl-resource
+      bind binding-slot, 2
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'float4')
+      bind name, 'current_motion_depth'
+  declarations.push
+    decl-resource
+      bind binding-slot, 3
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'float4')
+      bind name, 'history_color'
+  declarations.push
+    decl-resource
+      bind binding-slot, 4
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'float4')
+      bind name, 'prev_motion_depth'
+  declarations.push
+    decl-resource
+      bind binding-slot, 5
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'float4')
+      bind name, 'resolved_output'
+
+# ---- Helpers: YCoCg and Catmull-Rom History ----
+
+task append-tsr-helpers, mark private
+  take declarations, like list, like slang-declaration
+
+  flex rgb-to-ycocg-parameters, make list
+
+  rgb-to-ycocg-parameters.push(param-plain(ty('float3'), 'c'))
+
+  flex rgb-to-ycocg-statements, make list
+
+  rgb-to-ycocg-statements.push(make-float-variable('co', sub-e(mem(id('c'), 'x'), mem(id('c'), 'z'))))
+  rgb-to-ycocg-statements.push(make-float-variable('t', add-e(mem(id('c'), 'z'), mul-e(id('co'), lit-float(0.5)))))
+  rgb-to-ycocg-statements.push(make-float-variable('cg', sub-e(mem(id('c'), 'y'), id('t'))))
+  rgb-to-ycocg-statements.push(make-float-variable('y', add-e(id('t'), mul-e(id('cg'), lit-float(0.5)))))
+  rgb-to-ycocg-statements.push
+    stmt-ret
+      make-vector3
+        bind first, id('y')
+        bind second, id('co')
+        bind third, id('cg')
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'rgb_to_ycocg'
+      bind parameters, rgb-to-ycocg-parameters
+      bind return-semantic, make none
+      bind body, rgb-to-ycocg-statements
+
+  flex ycocg-to-rgb-parameters, make list
+
+  ycocg-to-rgb-parameters.push(param-plain(ty('float3'), 'ycc'))
+
+  flex ycocg-to-rgb-statements, make list
+
+  ycocg-to-rgb-statements.push(make-float-variable('t', sub-e(mem(id('ycc'), 'x'), mul-e(mem(id('ycc'), 'z'), lit-float(0.5)))))
+  ycocg-to-rgb-statements.push(make-float-variable('g', add-e(mem(id('ycc'), 'z'), id('t'))))
+  ycocg-to-rgb-statements.push(make-float-variable('b', sub-e(id('t'), mul-e(mem(id('ycc'), 'y'), lit-float(0.5)))))
+  ycocg-to-rgb-statements.push(make-float-variable('r', add-e(id('b'), mem(id('ycc'), 'y'))))
+  ycocg-to-rgb-statements.push
+    stmt-ret
+      maximum-of
+        make-vector3
+          bind first, id('r')
+          bind second, id('g')
+          bind third, id('b')
+        splat-vector3(lit-float(0.0))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'ycocg_to_rgb'
+      bind parameters, ycocg-to-rgb-parameters
+      bind return-semantic, make none
+      bind body, ycocg-to-rgb-statements
+
+  flex fetch-history-parameters, make list
+
+  fetch-history-parameters.push(param-plain(ty('int'), 'px'))
+  fetch-history-parameters.push(param-plain(ty('int'), 'py'))
+  fetch-history-parameters.push(param-plain(ty('int'), 'w'))
+  fetch-history-parameters.push(param-plain(ty('int'), 'h'))
+
+  flex fetch-history-statements, make list
+
+  fetch-history-statements.push(make-integer-variable('cx', clamp-int-index(id('px'), id('w'))))
+  fetch-history-statements.push(make-integer-variable('cy', clamp-int-index(id('py'), id('h'))))
+  fetch-history-statements.push(make-unsigned-variable('flat', call-1('uint', add-e(mul-e(id('cy'), id('w')), id('cx')))))
+  fetch-history-statements.push(stmt-ret(mem(idx(id('history_color'), id('flat')), 'xyz')))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'fetch_history_clamped'
+      bind parameters, fetch-history-parameters
+      bind return-semantic, make none
+      bind body, fetch-history-statements
+
+  flex catmull-parameters, make list
+
+  catmull-parameters.push(param-plain(ty('float2'), 'uv'))
+  catmull-parameters.push(param-plain(ty('int'), 'out_w'))
+  catmull-parameters.push(param-plain(ty('int'), 'out_h'))
+
+  flex catmull-statements, make list
+
+  catmull-statements.push
+    make-vector2-variable
+      bind name, 'sample_pos'
+      bind expression
+        sub-e
+          make-vector2
+            bind first, mul-e(mem(id('uv'), 'x'), call-1('float', id('out_w')))
+            bind second, mul-e(mem(id('uv'), 'y'), call-1('float', id('out_h')))
+          make-vector2(lit-float(0.5), lit-float(0.5))
+  catmull-statements.push(make-vector2-variable('tc1', call-1('floor', id('sample_pos'))))
+  catmull-statements.push(make-vector2-variable('f', sub-e(id('sample_pos'), id('tc1'))))
+  catmull-statements.push(make-vector2-variable('f2', mul-e(id('f'), id('f'))))
+  catmull-statements.push(make-vector2-variable('f3', mul-e(id('f2'), id('f'))))
+  catmull-statements.push(make-vector2-variable('w0', sub-e(sub-e(mul-e(id('f2'), lit-float(1.0)), mul-e(id('f3'), lit-float(0.5))), mul-e(id('f'), lit-float(0.5)))))
+  catmull-statements.push(make-vector2-variable('w1', add-e(sub-e(mul-e(id('f3'), lit-float(1.5)), mul-e(id('f2'), lit-float(2.5))), make-vector2(lit-float(1.0), lit-float(1.0)))))
+  catmull-statements.push(make-vector2-variable('w2', add-e(sub-e(mul-e(id('f2'), lit-float(2.0)), mul-e(id('f3'), lit-float(1.5))), mul-e(id('f'), lit-float(0.5)))))
+  catmull-statements.push(make-vector2-variable('w3', sub-e(mul-e(id('f3'), lit-float(0.5)), mul-e(id('f2'), lit-float(0.5)))))
+  catmull-statements.push(make-integer-variable('bx', call-1('int', mem(id('tc1'), 'x'))))
+  catmull-statements.push(make-integer-variable('by', call-1('int', mem(id('tc1'), 'y'))))
+  catmull-statements.push(make-float-variable('wx_center', add-e(mem(id('w1'), 'x'), mem(id('w2'), 'x'))))
+  catmull-statements.push(make-float-variable('wy_center', add-e(mem(id('w1'), 'y'), mem(id('w2'), 'y'))))
+  catmull-statements.push
+    make-vector3-variable
+      bind name, 'c_center'
+      bind expression
+        call-4
+          bind callee, 'fetch_history_clamped'
+          bind a, id('bx')
+          bind b, id('by')
+          bind c, id('out_w')
+          bind d, id('out_h')
+  catmull-statements.push
+    make-vector3-variable
+      bind name, 'c_left'
+      bind expression
+        call-4
+          bind callee, 'fetch_history_clamped'
+          bind a, sub-e(id('bx'), lit-int(1))
+          bind b, id('by')
+          bind c, id('out_w')
+          bind d, id('out_h')
+  catmull-statements.push
+    make-vector3-variable
+      bind name, 'c_right'
+      bind expression
+        call-4
+          bind callee, 'fetch_history_clamped'
+          bind a, add-e(id('bx'), lit-int(1))
+          bind b, id('by')
+          bind c, id('out_w')
+          bind d, id('out_h')
+  catmull-statements.push
+    make-vector3-variable
+      bind name, 'c_up'
+      bind expression
+        call-4
+          bind callee, 'fetch_history_clamped'
+          bind a, id('bx')
+          bind b, sub-e(id('by'), lit-int(1))
+          bind c, id('out_w')
+          bind d, id('out_h')
+  catmull-statements.push
+    make-vector3-variable
+      bind name, 'c_down'
+      bind expression
+        call-4
+          bind callee, 'fetch_history_clamped'
+          bind a, id('bx')
+          bind b, add-e(id('by'), lit-int(1))
+          bind c, id('out_w')
+          bind d, id('out_h')
+  catmull-statements.push(make-float-variable('w_c', mul-e(id('wx_center'), id('wy_center'))))
+  catmull-statements.push(make-float-variable('w_l', mul-e(mem(id('w0'), 'x'), id('wy_center'))))
+  catmull-statements.push(make-float-variable('w_r', mul-e(mem(id('w3'), 'x'), id('wy_center'))))
+  catmull-statements.push(make-float-variable('w_u', mul-e(id('wx_center'), mem(id('w0'), 'y'))))
+  catmull-statements.push(make-float-variable('w_d', mul-e(id('wx_center'), mem(id('w3'), 'y'))))
+  catmull-statements.push(make-float-variable('w_sum', maximum-of(add-e(add-e(add-e(id('w_c'), id('w_l')), add-e(id('w_r'), id('w_u'))), id('w_d')), lit-raw-float('1e-4'))))
+  catmull-statements.push
+    make-vector3-variable
+      bind name, 'blended'
+      bind expression
+        div-e
+          grp
+            add-e
+              add-e
+                add-e(mul-e(id('c_center'), id('w_c')), mul-e(id('c_left'), id('w_l')))
+                add-e(mul-e(id('c_right'), id('w_r')), mul-e(id('c_up'), id('w_u')))
+              mul-e(id('c_down'), id('w_d'))
+          id('w_sum')
+  catmull-statements.push(stmt-ret(maximum-of(id('blended'), splat-vector3(lit-float(0.0)))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'sample_history_catmull_rom'
+      bind parameters, catmull-parameters
+      bind return-semantic, make none
+      bind body, catmull-statements
+
+# ---- Compute Entry Point ----
+
+task append-tsr-kernel, mark private
+  take declarations, like list, like slang-declaration
+
+  flex attributes, make list
+
+  attributes.push(attr-shader('compute'))
+  attributes.push
+    attr-numthreads
+      bind x, 8
+      bind y, 8
+      bind z, 1
+
+  flex parameters, make list
+
+  parameters.push
+    param-semantic
+      bind type-spec, ty('uint3')
+      bind name, 'gid'
+      bind semantic-name, 'SV_DispatchThreadID'
+
+  flex bounds-return-statements, make list
+
+  bounds-return-statements.push(stmt-ret-void())
+
+  flex inner-x-statements, make list
+
+  inner-x-statements.push(make-integer-variable('nx', clamp-int-index(add-e(id('rx'), id('dx')), id('render_w'))))
+  inner-x-statements.push(make-integer-variable('ny', clamp-int-index(add-e(id('ry'), id('dy')), id('render_h'))))
+  inner-x-statements.push(make-unsigned-variable('nidx', call-1('uint', add-e(mul-e(id('ny'), id('render_w')), id('nx')))))
+  inner-x-statements.push(make-vector3-variable('nycc', call-1('rgb_to_ycocg', mem(idx(id('current_color'), id('nidx')), 'xyz'))))
+  inner-x-statements.push(stmt-add-assign(id('m1'), id('nycc')))
+  inner-x-statements.push(stmt-add-assign(id('m2'), mul-e(id('nycc'), id('nycc'))))
+
+  flex outer-y-statements, make list
+
+  outer-y-statements.push
+    stmt-for-int-inclusive
+      bind counter, 'dx'
+      bind start-expr, lit-int(-1)
+      bind end-expr, lit-int(1)
+      bind body-statements, inner-x-statements
+
+  flex statements, make list
+
+  statements.push(make-unsigned-variable('out_w_u', mem(mem(id('u_tsr'), 'render_and_output_size'), 'z')))
+  statements.push(make-unsigned-variable('out_h_u', mem(mem(id('u_tsr'), 'render_and_output_size'), 'w')))
+  statements.push(stmt-if(logical-or-of(greater-equal-of(mem(id('gid'), 'x'), id('out_w_u')), greater-equal-of(mem(id('gid'), 'y'), id('out_h_u'))), bounds-return-statements))
+  statements.push(make-integer-variable('render_w', call-1('int', mem(mem(id('u_tsr'), 'render_and_output_size'), 'x'))))
+  statements.push(make-integer-variable('render_h', call-1('int', mem(mem(id('u_tsr'), 'render_and_output_size'), 'y'))))
+  statements.push(make-integer-variable('out_w', call-1('int', id('out_w_u'))))
+  statements.push(make-integer-variable('out_h', call-1('int', id('out_h_u'))))
+  statements.push
+    make-vector2-variable
+      bind name, 'out_uv'
+      bind expression
+        make-vector2
+          bind first, div-e(grp(add-e(call-1('float', mem(id('gid'), 'x')), lit-float(0.5))), call-1('float', id('out_w_u')))
+          bind second, div-e(grp(add-e(call-1('float', mem(id('gid'), 'y')), lit-float(0.5))), call-1('float', id('out_h_u')))
+  statements.push(make-integer-variable('rx', clamp-int-index(call-1('int', add-e(mul-e(mem(id('out_uv'), 'x'), call-1('float', id('render_w'))), mem(mem(id('u_tsr'), 'jitter_and_blend'), 'x'))), id('render_w'))))
+  statements.push(make-integer-variable('ry', clamp-int-index(call-1('int', add-e(mul-e(mem(id('out_uv'), 'y'), call-1('float', id('render_h'))), mem(mem(id('u_tsr'), 'jitter_and_blend'), 'y'))), id('render_h'))))
+  statements.push(make-unsigned-variable('ridx', call-1('uint', add-e(mul-e(id('ry'), id('render_w')), id('rx')))))
+  statements.push(make-vector3-variable('curr_rgb', mem(idx(id('current_color'), id('ridx')), 'xyz')))
+  statements.push(make-vector4-variable('curr_md', idx(id('current_motion_depth'), id('ridx'))))
+  statements.push(make-vector3-variable('m1', splat-vector3(lit-float(0.0))))
+  statements.push(make-vector3-variable('m2', splat-vector3(lit-float(0.0))))
+  statements.push
+    stmt-for-int-inclusive
+      bind counter, 'dy'
+      bind start-expr, lit-int(-1)
+      bind end-expr, lit-int(1)
+      bind body-statements, outer-y-statements
+  statements.push(make-vector3-variable('mean_ycc', div-e(id('m1'), lit-float(9.0))))
+  statements.push(make-vector3-variable('var_ycc', maximum-of(sub-e(div-e(id('m2'), lit-float(9.0)), mul-e(id('mean_ycc'), id('mean_ycc'))), splat-vector3(lit-float(0.0)))))
+  statements.push(make-vector3-variable('sigma_ycc', call-1('sqrt', id('var_ycc'))))
+  statements.push(make-float-variable('gamma_box', mem(mem(id('u_tsr'), 'jitter_and_blend'), 'w')))
+  statements.push(make-vector3-variable('box_min', sub-e(id('mean_ycc'), mul-e(id('sigma_ycc'), id('gamma_box')))))
+  statements.push(make-vector3-variable('box_max', add-e(id('mean_ycc'), mul-e(id('sigma_ycc'), id('gamma_box')))))
+  statements.push(make-vector2-variable('prev_uv', sub-e(id('out_uv'), mem(id('curr_md'), 'xy'))))
+  statements.push
+    make-boolean-variable
+      bind name, 'offscreen'
+      bind expression
+        logical-or-of
+          logical-or-of(less-of(mem(id('prev_uv'), 'x'), lit-float(0.0)), greater-of(mem(id('prev_uv'), 'x'), lit-float(1.0)))
+          logical-or-of(less-of(mem(id('prev_uv'), 'y'), lit-float(0.0)), greater-of(mem(id('prev_uv'), 'y'), lit-float(1.0)))
+  statements.push(make-integer-variable('prx', clamp-int-index(call-1('int', mul-e(mem(id('prev_uv'), 'x'), call-1('float', id('render_w')))), id('render_w'))))
+  statements.push(make-integer-variable('pry', clamp-int-index(call-1('int', mul-e(mem(id('prev_uv'), 'y'), call-1('float', id('render_h')))), id('render_h'))))
+  statements.push(make-unsigned-variable('pridx', call-1('uint', add-e(mul-e(id('pry'), id('render_w')), id('prx')))))
+  statements.push(make-vector4-variable('prev_md', idx(id('prev_motion_depth'), id('pridx'))))
+  statements.push(make-float-variable('depth_diff', call-1('abs', sub-e(mem(id('curr_md'), 'z'), mem(id('prev_md'), 'z')))))
+  statements.push(make-float-variable('depth_limit', mul-e(maximum-of(mem(id('curr_md'), 'z'), lit-raw-float('0.1')), mem(mem(id('u_tsr'), 'disocclusion_params'), 'x'))))
+  statements.push(make-boolean-variable('disoccluded', logical-or-of(id('offscreen'), greater-of(id('depth_diff'), id('depth_limit')))))
+  statements.push
+    make-vector3-variable
+      bind name, 'hist_rgb'
+      bind expression
+        call-3
+          bind callee, 'sample_history_catmull_rom'
+          bind a, id('prev_uv')
+          bind b, id('out_w')
+          bind c, id('out_h')
+  statements.push(make-vector3-variable('hist_ycc', call-1('rgb_to_ycocg', id('hist_rgb'))))
+  statements.push
+    make-vector3-variable
+      bind name, 'clamped_hist_ycc'
+      bind expression
+        call-3
+          bind callee, 'clamp'
+          bind a, id('hist_ycc')
+          bind b, id('box_min')
+          bind c, id('box_max')
+  statements.push(make-vector3-variable('clamped_hist_rgb', call-1('ycocg_to_rgb', id('clamped_hist_ycc'))))
+  statements.push
+    make-float-variable
+      bind name, 'blend_alpha'
+      bind expression
+        tern
+          bind condition, id('disoccluded')
+          bind when-true, lit-float(1.0)
+          bind when-false, mem(mem(id('u_tsr'), 'jitter_and_blend'), 'z')
+  statements.push
+    make-vector3-variable
+      bind name, 'resolved_rgb'
+      bind expression
+        call-3
+          bind callee, 'lerp'
+          bind a, id('clamped_hist_rgb')
+          bind b, id('curr_rgb')
+          bind c, id('blend_alpha')
+  statements.push(make-unsigned-variable('out_index', add-e(mul-e(mem(id('gid'), 'y'), id('out_w_u')), mem(id('gid'), 'x'))))
+  statements.push
+    stmt-set
+      bind target, idx(id('resolved_output'), id('out_index'))
+      bind value
+        make-vector4
+          bind first, mem(id('resolved_rgb'), 'x')
+          bind second, mem(id('resolved_rgb'), 'y')
+          bind third, mem(id('resolved_rgb'), 'z')
+          bind fourth, sub-e(lit-float(1.0), id('blend_alpha'))
+  declarations.push
+    decl-fn
+      bind attributes, attributes
+      bind is-public, false
+      bind return-type, ty('void')
+      bind name, 'cs_tsr_resolve'
+      bind parameters, parameters
+      bind return-semantic, make none
+      bind body, statements
+
+task build-temporal-upscaler-shader
+  like slang-unit
+
+  flex declarations, make list
+
+  append-tsr-structs-and-bindings(declarations)
+  append-tsr-helpers(declarations)
+  append-tsr-kernel(declarations)
+  back make-unit(declarations)

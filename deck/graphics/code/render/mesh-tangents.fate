@@ -1,0 +1,726 @@
+# Pure-Fate mesh tangent-frame orthogonalization (MikkTSpace-style Gram-Schmidt
+# with bitangent handedness), RGBA8 mipmap downsampling (linear sRGB with
+# foliage alpha coverage preservation and renormalized tangent normals), and
+# linear-time meshlet cluster partitioning with bounding spheres and normal
+# culling cones for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+load @tool/graphics/render/texture-pack
+  find linear-to-srgb-channel
+  find srgb-to-linear-channel
+
+# Bounded triangle cluster ready for mesh-shader or GPU-driven culling dispatch.
+form meshlet-cluster
+  link first-triangle, like number
+  link triangle-count, like number
+  link center-x, like float
+  link center-y, like float
+  link center-z, like float
+  link radius, like float
+  link cone-axis-x, like float
+  link cone-axis-y, like float
+  link cone-axis-z, like float
+  link cone-cutoff, like float
+
+task minimum-mesh-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-mesh-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-mesh-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-mesh-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Compute orthogonalized per-vertex tangents and handedness (`[tx, ty, tz, sign, ...]`)
+# over flat 3-float `positions`, 3-float `normals`, 2-float `uvs`, and triangle `indices`.
+task compute-mesh-tangents
+  take positions, like list, like float
+  take normals, like list, like float
+  take uvs, like list, like float
+  take indices, like list, like number
+  like list, like float
+
+  flex tangents, like list, like float
+    make list
+
+  firm vertex-count, divide(positions.length, 3)
+
+  case
+    or
+      is-maximum(vertex-count, 0)
+      is-below(normals.length, multiply(vertex-count, 3))
+      is-below(uvs.length, multiply(vertex-count, 2))
+
+    back tangents
+
+  flex tangent-s-x, like list, like float
+    make list
+  flex tangent-s-y, like list, like float
+    make list
+  flex tangent-s-z, like list, like float
+    make list
+  flex tangent-t-x, like list, like float
+    make list
+  flex tangent-t-y, like list, like float
+    make list
+  flex tangent-t-z, like list, like float
+    make list
+  flex clear-index, 0
+
+  walk case, is-below(clear-index, vertex-count)
+    tangent-s-x.push(0.0)
+    tangent-s-y.push(0.0)
+    tangent-s-z.push(0.0)
+    tangent-t-x.push(0.0)
+    tangent-t-y.push(0.0)
+    tangent-t-z.push(0.0)
+    save clear-index, add(clear-index, 1)
+
+  firm triangle-count, divide(indices.length, 3)
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm base-offset, multiply(triangle-index, 3)
+    firm index-0, indices.get(base-offset)
+    firm index-1, indices.get(add(base-offset, 1))
+    firm index-2, indices.get(add(base-offset, 2))
+
+    firm valid-indices
+      and
+        is-minimum(index-0, 0)
+        is-below(index-0, vertex-count)
+        is-minimum(index-1, 0)
+        is-below(index-1, vertex-count)
+        is-minimum(index-2, 0)
+        is-below(index-2, vertex-count)
+
+    case valid-indices
+      firm p0-offset, multiply(index-0, 3)
+      firm p1-offset, multiply(index-1, 3)
+      firm p2-offset, multiply(index-2, 3)
+      firm uv0-offset, multiply(index-0, 2)
+      firm uv1-offset, multiply(index-1, 2)
+      firm uv2-offset, multiply(index-2, 2)
+
+      firm edge-1-x, subtract(positions.get(p1-offset), positions.get(p0-offset))
+      firm edge-1-y, subtract(positions.get(add(p1-offset, 1)), positions.get(add(p0-offset, 1)))
+      firm edge-1-z, subtract(positions.get(add(p1-offset, 2)), positions.get(add(p0-offset, 2)))
+      firm edge-2-x, subtract(positions.get(p2-offset), positions.get(p0-offset))
+      firm edge-2-y, subtract(positions.get(add(p2-offset, 1)), positions.get(add(p0-offset, 1)))
+      firm edge-2-z, subtract(positions.get(add(p2-offset, 2)), positions.get(add(p0-offset, 2)))
+
+      firm delta-u1, subtract(uvs.get(uv1-offset), uvs.get(uv0-offset))
+      firm delta-v1, subtract(uvs.get(add(uv1-offset, 1)), uvs.get(add(uv0-offset, 1)))
+      firm delta-u2, subtract(uvs.get(uv2-offset), uvs.get(uv0-offset))
+      firm delta-v2, subtract(uvs.get(add(uv2-offset, 1)), uvs.get(add(uv0-offset, 1)))
+
+      firm determinant, subtract(multiply(delta-u1, delta-v2), multiply(delta-u2, delta-v1))
+
+      case is-minimum(absolute(determinant), 0.00000001)
+        firm inverse-determinant, divide(1.0, determinant)
+        firm direction-s-x
+          multiply(subtract(multiply(edge-1-x, delta-v2), multiply(edge-2-x, delta-v1)), inverse-determinant)
+        firm direction-s-y
+          multiply(subtract(multiply(edge-1-y, delta-v2), multiply(edge-2-y, delta-v1)), inverse-determinant)
+        firm direction-s-z
+          multiply(subtract(multiply(edge-1-z, delta-v2), multiply(edge-2-z, delta-v1)), inverse-determinant)
+        firm direction-t-x
+          multiply(subtract(multiply(edge-2-x, delta-u1), multiply(edge-1-x, delta-u2)), inverse-determinant)
+        firm direction-t-y
+          multiply(subtract(multiply(edge-2-y, delta-u1), multiply(edge-1-y, delta-u2)), inverse-determinant)
+        firm direction-t-z
+          multiply(subtract(multiply(edge-2-z, delta-u1), multiply(edge-1-z, delta-u2)), inverse-determinant)
+
+        tangent-s-x.set(index-0, add(tangent-s-x.get(index-0), direction-s-x))
+        tangent-s-y.set(index-0, add(tangent-s-y.get(index-0), direction-s-y))
+        tangent-s-z.set(index-0, add(tangent-s-z.get(index-0), direction-s-z))
+        tangent-s-x.set(index-1, add(tangent-s-x.get(index-1), direction-s-x))
+        tangent-s-y.set(index-1, add(tangent-s-y.get(index-1), direction-s-y))
+        tangent-s-z.set(index-1, add(tangent-s-z.get(index-1), direction-s-z))
+        tangent-s-x.set(index-2, add(tangent-s-x.get(index-2), direction-s-x))
+        tangent-s-y.set(index-2, add(tangent-s-y.get(index-2), direction-s-y))
+        tangent-s-z.set(index-2, add(tangent-s-z.get(index-2), direction-s-z))
+
+        tangent-t-x.set(index-0, add(tangent-t-x.get(index-0), direction-t-x))
+        tangent-t-y.set(index-0, add(tangent-t-y.get(index-0), direction-t-y))
+        tangent-t-z.set(index-0, add(tangent-t-z.get(index-0), direction-t-z))
+        tangent-t-x.set(index-1, add(tangent-t-x.get(index-1), direction-t-x))
+        tangent-t-y.set(index-1, add(tangent-t-y.get(index-1), direction-t-y))
+        tangent-t-z.set(index-1, add(tangent-t-z.get(index-1), direction-t-z))
+        tangent-t-x.set(index-2, add(tangent-t-x.get(index-2), direction-t-x))
+        tangent-t-y.set(index-2, add(tangent-t-y.get(index-2), direction-t-y))
+        tangent-t-z.set(index-2, add(tangent-t-z.get(index-2), direction-t-z))
+
+    save triangle-index, add(triangle-index, 1)
+
+  flex vertex-index, 0
+
+  walk case, is-below(vertex-index, vertex-count)
+    firm normal-offset, multiply(vertex-index, 3)
+    firm raw-nx, normals.get(normal-offset)
+    firm raw-ny, normals.get(add(normal-offset, 1))
+    firm raw-nz, normals.get(add(normal-offset, 2))
+    firm normal-length
+      square-root(add(add(multiply(raw-nx, raw-nx), multiply(raw-ny, raw-ny)), multiply(raw-nz, raw-nz)))
+    firm inverse-normal, divide(1.0, maximum-mesh-float(normal-length, 0.000001))
+    firm unit-nx, multiply(raw-nx, inverse-normal)
+    firm unit-ny, multiply(raw-ny, inverse-normal)
+    firm unit-nz, multiply(raw-nz, inverse-normal)
+
+    firm raw-tx, tangent-s-x.get(vertex-index)
+    firm raw-ty, tangent-s-y.get(vertex-index)
+    firm raw-tz, tangent-s-z.get(vertex-index)
+    firm projection
+      add(add(multiply(unit-nx, raw-tx), multiply(unit-ny, raw-ty)), multiply(unit-nz, raw-tz))
+    firm ortho-x, subtract(raw-tx, multiply(unit-nx, projection))
+    firm ortho-y, subtract(raw-ty, multiply(unit-ny, projection))
+    firm ortho-z, subtract(raw-tz, multiply(unit-nz, projection))
+    firm ortho-length-squared
+      add(add(multiply(ortho-x, ortho-x), multiply(ortho-y, ortho-y)), multiply(ortho-z, ortho-z))
+
+    fork
+      case is-above(ortho-length-squared, 0.000001)
+        firm inverse-ortho, divide(1.0, square-root(ortho-length-squared))
+        firm cross-x, subtract(multiply(unit-ny, raw-tz), multiply(unit-nz, raw-ty))
+        firm cross-y, subtract(multiply(unit-nz, raw-tx), multiply(unit-nx, raw-tz))
+        firm cross-z, subtract(multiply(unit-nx, raw-ty), multiply(unit-ny, raw-tx))
+        firm handedness-dot
+          add
+            add
+              multiply(cross-x, tangent-t-x.get(vertex-index))
+              multiply(cross-y, tangent-t-y.get(vertex-index))
+            multiply(cross-z, tangent-t-z.get(vertex-index))
+
+        flex handedness, 1.0
+
+        case is-below(handedness-dot, 0.0)
+          save handedness, -1.0
+
+        tangents.push(multiply(ortho-x, inverse-ortho))
+        tangents.push(multiply(ortho-y, inverse-ortho))
+        tangents.push(multiply(ortho-z, inverse-ortho))
+        tangents.push(handedness)
+      miss
+        flex fallback-x, 0.0
+        flex fallback-y, 0.0
+        flex fallback-z, 0.0
+
+        fork
+          case is-below(absolute(unit-ny), 0.99)
+            save fallback-x, unit-nz
+            save fallback-y, 0.0
+            save fallback-z, subtract(0.0, unit-nx)
+          miss
+            save fallback-x, 0.0
+            save fallback-y, subtract(0.0, unit-nz)
+            save fallback-z, unit-ny
+
+        firm fallback-length
+          square-root
+            add
+              add(multiply(fallback-x, fallback-x), multiply(fallback-y, fallback-y))
+              multiply(fallback-z, fallback-z)
+        firm inverse-fallback, divide(1.0, maximum-mesh-float(fallback-length, 0.000001))
+
+        tangents.push(multiply(fallback-x, inverse-fallback))
+        tangents.push(multiply(fallback-y, inverse-fallback))
+        tangents.push(multiply(fallback-z, inverse-fallback))
+        tangents.push(1.0)
+
+    save vertex-index, add(vertex-index, 1)
+
+  back tangents
+
+# Downsample one RGBA8 texture level by 2x along width and height, linearizing
+# sRGB channels with foliage alpha-coverage preservation or renormalizing
+# tangent-space normal maps to unit vectors.
+task downsample-rgba-mip-level
+  take source-rgba, like list, like number
+  take width, like number
+  take height, like number
+  take is-srgb, like boolean
+  take is-normal, like boolean
+  like list, like number
+
+  flex output, like list, like number
+    make list
+
+  firm expected-bytes, multiply(multiply(width, height), 4)
+
+  case or(is-maximum(width, 0), is-maximum(height, 0), is-below(source-rgba.length, expected-bytes))
+    back output
+
+  firm next-width, maximum-mesh-number(divide(width, 2), 1)
+  firm next-height, maximum-mesh-number(divide(height, 2), 1)
+  firm maximum-source-x, subtract(width, 1)
+  firm maximum-source-y, subtract(height, 1)
+  flex target-y, 0
+
+  walk case, is-below(target-y, next-height)
+    firm sample-y0, minimum-mesh-number(multiply(target-y, 2), maximum-source-y)
+    firm sample-y1, minimum-mesh-number(add(multiply(target-y, 2), 1), maximum-source-y)
+    flex target-x, 0
+
+    walk case, is-below(target-x, next-width)
+      firm sample-x0, minimum-mesh-number(multiply(target-x, 2), maximum-source-x)
+      firm sample-x1, minimum-mesh-number(add(multiply(target-x, 2), 1), maximum-source-x)
+
+      firm offset-00, multiply(add(multiply(sample-y0, width), sample-x0), 4)
+      firm offset-10, multiply(add(multiply(sample-y0, width), sample-x1), 4)
+      firm offset-01, multiply(add(multiply(sample-y1, width), sample-x0), 4)
+      firm offset-11, multiply(add(multiply(sample-y1, width), sample-x1), 4)
+
+      fork
+        case is-normal
+          firm sum-nx
+            add
+              add
+                subtract(divide(to-decimal(source-rgba.get(offset-00)), 127.5), 1.0)
+                subtract(divide(to-decimal(source-rgba.get(offset-10)), 127.5), 1.0)
+              add
+                subtract(divide(to-decimal(source-rgba.get(offset-01)), 127.5), 1.0)
+                subtract(divide(to-decimal(source-rgba.get(offset-11)), 127.5), 1.0)
+          firm sum-ny
+            add
+              add
+                subtract(divide(to-decimal(source-rgba.get(add(offset-00, 1))), 127.5), 1.0)
+                subtract(divide(to-decimal(source-rgba.get(add(offset-10, 1))), 127.5), 1.0)
+              add
+                subtract(divide(to-decimal(source-rgba.get(add(offset-01, 1))), 127.5), 1.0)
+                subtract(divide(to-decimal(source-rgba.get(add(offset-11, 1))), 127.5), 1.0)
+          firm sum-nz
+            add
+              add
+                subtract(divide(to-decimal(source-rgba.get(add(offset-00, 2))), 127.5), 1.0)
+                subtract(divide(to-decimal(source-rgba.get(add(offset-10, 2))), 127.5), 1.0)
+              add
+                subtract(divide(to-decimal(source-rgba.get(add(offset-01, 2))), 127.5), 1.0)
+                subtract(divide(to-decimal(source-rgba.get(add(offset-11, 2))), 127.5), 1.0)
+          firm length-squared
+            add(add(multiply(sum-nx, sum-nx), multiply(sum-ny, sum-ny)), multiply(sum-nz, sum-nz))
+
+          flex unit-x, 0.0
+          flex unit-y, 0.0
+          flex unit-z, 1.0
+
+          case is-above(length-squared, 0.000001)
+            firm inverse-length, divide(1.0, square-root(length-squared))
+
+            save unit-x, multiply(sum-nx, inverse-length)
+            save unit-y, multiply(sum-ny, inverse-length)
+            save unit-z, multiply(sum-nz, inverse-length)
+
+          output.push
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-x, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+          output.push
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-y, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+          output.push
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-z, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+          output.push(255)
+
+        case is-srgb
+          firm alpha-00, divide(to-decimal(source-rgba.get(add(offset-00, 3))), 255.0)
+          firm alpha-10, divide(to-decimal(source-rgba.get(add(offset-10, 3))), 255.0)
+          firm alpha-01, divide(to-decimal(source-rgba.get(add(offset-01, 3))), 255.0)
+          firm alpha-11, divide(to-decimal(source-rgba.get(add(offset-11, 3))), 255.0)
+
+          firm weight-00, maximum-mesh-float(alpha-00, 0.05)
+          firm weight-10, maximum-mesh-float(alpha-10, 0.05)
+          firm weight-01, maximum-mesh-float(alpha-01, 0.05)
+          firm weight-11, maximum-mesh-float(alpha-11, 0.05)
+          firm weight-sum, add(add(weight-00, weight-10), add(weight-01, weight-11))
+
+          firm red-sum
+            add
+              add
+                multiply(srgb-to-linear-channel(source-rgba.get(offset-00)), weight-00)
+                multiply(srgb-to-linear-channel(source-rgba.get(offset-10)), weight-10)
+              add
+                multiply(srgb-to-linear-channel(source-rgba.get(offset-01)), weight-01)
+                multiply(srgb-to-linear-channel(source-rgba.get(offset-11)), weight-11)
+          firm green-sum
+            add
+              add
+                multiply(srgb-to-linear-channel(source-rgba.get(add(offset-00, 1))), weight-00)
+                multiply(srgb-to-linear-channel(source-rgba.get(add(offset-10, 1))), weight-10)
+              add
+                multiply(srgb-to-linear-channel(source-rgba.get(add(offset-01, 1))), weight-01)
+                multiply(srgb-to-linear-channel(source-rgba.get(add(offset-11, 1))), weight-11)
+          firm blue-sum
+            add
+              add
+                multiply(srgb-to-linear-channel(source-rgba.get(add(offset-00, 2))), weight-00)
+                multiply(srgb-to-linear-channel(source-rgba.get(add(offset-10, 2))), weight-10)
+              add
+                multiply(srgb-to-linear-channel(source-rgba.get(add(offset-01, 2))), weight-01)
+                multiply(srgb-to-linear-channel(source-rgba.get(add(offset-11, 2))), weight-11)
+
+          firm average-alpha, multiply(add(add(alpha-00, alpha-10), add(alpha-01, alpha-11)), 0.25)
+          flex boosted-alpha, average-alpha
+
+          case and(is-above(average-alpha, 0.15), is-below(average-alpha, 0.99))
+            save boosted-alpha, minimum-mesh-float(multiply(average-alpha, 1.12), 1.0)
+
+          firm alpha-byte
+            to-number
+              round-down
+                clamp-float
+                  bind value, add(multiply(boosted-alpha, 255.0), 0.5)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          output.push(linear-to-srgb-channel(divide(red-sum, weight-sum)))
+          output.push(linear-to-srgb-channel(divide(green-sum, weight-sum)))
+          output.push(linear-to-srgb-channel(divide(blue-sum, weight-sum)))
+          output.push(alpha-byte)
+
+        miss
+          firm red-average
+            divide
+              add
+                add(source-rgba.get(offset-00), source-rgba.get(offset-10))
+                add(source-rgba.get(offset-01), source-rgba.get(offset-11))
+              4
+          firm green-average
+            divide
+              add
+                add(source-rgba.get(add(offset-00, 1)), source-rgba.get(add(offset-10, 1)))
+                add(source-rgba.get(add(offset-01, 1)), source-rgba.get(add(offset-11, 1)))
+              4
+          firm blue-average
+            divide
+              add
+                add(source-rgba.get(add(offset-00, 2)), source-rgba.get(add(offset-10, 2)))
+                add(source-rgba.get(add(offset-01, 2)), source-rgba.get(add(offset-11, 2)))
+              4
+          firm alpha-average
+            divide
+              add
+                add(source-rgba.get(add(offset-00, 3)), source-rgba.get(add(offset-10, 3)))
+                add(source-rgba.get(add(offset-01, 3)), source-rgba.get(add(offset-11, 3)))
+              4
+
+          output.push(red-average)
+          output.push(green-average)
+          output.push(blue-average)
+          output.push(alpha-average)
+
+      save target-x, add(target-x, 1)
+
+    save target-y, add(target-y, 1)
+
+  back output
+
+task build-meshlet-cluster-summary, mark private
+  take positions, like list, like float
+  take indices, like list, like number
+  take first-triangle, like number
+  take triangle-count, like number
+  like meshlet-cluster
+
+  flex minimum-x, 1000000000000000000000000000000.0
+  flex minimum-y, 1000000000000000000000000000000.0
+  flex minimum-z, 1000000000000000000000000000000.0
+  flex maximum-x, -1000000000000000000000000000000.0
+  flex maximum-y, -1000000000000000000000000000000.0
+  flex maximum-z, -1000000000000000000000000000000.0
+
+  flex normal-sum-x, 0.0
+  flex normal-sum-y, 0.0
+  flex normal-sum-z, 0.0
+
+  flex face-nx, like list, like float
+    make list
+  flex face-ny, like list, like float
+    make list
+  flex face-nz, like list, like float
+    make list
+
+  firm end-triangle, add(first-triangle, triangle-count)
+  flex triangle-index, first-triangle
+
+  walk case, is-below(triangle-index, end-triangle)
+    firm base-offset, multiply(triangle-index, 3)
+    firm p0, multiply(indices.get(base-offset), 3)
+    firm p1, multiply(indices.get(add(base-offset, 1)), 3)
+    firm p2, multiply(indices.get(add(base-offset, 2)), 3)
+
+    firm x0, positions.get(p0)
+    firm y0, positions.get(add(p0, 1))
+    firm z0, positions.get(add(p0, 2))
+    firm x1, positions.get(p1)
+    firm y1, positions.get(add(p1, 1))
+    firm z1, positions.get(add(p1, 2))
+    firm x2, positions.get(p2)
+    firm y2, positions.get(add(p2, 1))
+    firm z2, positions.get(add(p2, 2))
+
+    save minimum-x, minimum-mesh-float(minimum-x, minimum-mesh-float(x0, minimum-mesh-float(x1, x2)))
+    save minimum-y, minimum-mesh-float(minimum-y, minimum-mesh-float(y0, minimum-mesh-float(y1, y2)))
+    save minimum-z, minimum-mesh-float(minimum-z, minimum-mesh-float(z0, minimum-mesh-float(z1, z2)))
+    save maximum-x, maximum-mesh-float(maximum-x, maximum-mesh-float(x0, maximum-mesh-float(x1, x2)))
+    save maximum-y, maximum-mesh-float(maximum-y, maximum-mesh-float(y0, maximum-mesh-float(y1, y2)))
+    save maximum-z, maximum-mesh-float(maximum-z, maximum-mesh-float(z0, maximum-mesh-float(z1, z2)))
+
+    firm e1x, subtract(x1, x0)
+    firm e1y, subtract(y1, y0)
+    firm e1z, subtract(z1, z0)
+    firm e2x, subtract(x2, x0)
+    firm e2y, subtract(y2, y0)
+    firm e2z, subtract(z2, z0)
+    firm cross-x, subtract(multiply(e1y, e2z), multiply(e1z, e2y))
+    firm cross-y, subtract(multiply(e1z, e2x), multiply(e1x, e2z))
+    firm cross-z, subtract(multiply(e1x, e2y), multiply(e1y, e2x))
+    firm cross-length
+      square-root(add(add(multiply(cross-x, cross-x), multiply(cross-y, cross-y)), multiply(cross-z, cross-z)))
+
+    case is-above(cross-length, 0.000001)
+      firm inverse-cross, divide(1.0, cross-length)
+      firm unit-nx, multiply(cross-x, inverse-cross)
+      firm unit-ny, multiply(cross-y, inverse-cross)
+      firm unit-nz, multiply(cross-z, inverse-cross)
+
+      face-nx.push(unit-nx)
+      face-ny.push(unit-ny)
+      face-nz.push(unit-nz)
+      save normal-sum-x, add(normal-sum-x, unit-nx)
+      save normal-sum-y, add(normal-sum-y, unit-ny)
+      save normal-sum-z, add(normal-sum-z, unit-nz)
+
+    save triangle-index, add(triangle-index, 1)
+
+  firm center-x, multiply(add(minimum-x, maximum-x), 0.5)
+  firm center-y, multiply(add(minimum-y, maximum-y), 0.5)
+  firm center-z, multiply(add(minimum-z, maximum-z), 0.5)
+
+  flex radius-squared, 0.0
+  flex radius-triangle, first-triangle
+
+  walk case, is-below(radius-triangle, end-triangle)
+    firm base-offset, multiply(radius-triangle, 3)
+    flex corner, 0
+
+    walk case, is-below(corner, 3)
+      firm vertex-offset, multiply(indices.get(add(base-offset, corner)), 3)
+      firm dx, subtract(positions.get(vertex-offset), center-x)
+      firm dy, subtract(positions.get(add(vertex-offset, 1)), center-y)
+      firm dz, subtract(positions.get(add(vertex-offset, 2)), center-z)
+      firm distance-squared, add(add(multiply(dx, dx), multiply(dy, dy)), multiply(dz, dz))
+
+      save radius-squared, maximum-mesh-float(radius-squared, distance-squared)
+      save corner, add(corner, 1)
+
+    save radius-triangle, add(radius-triangle, 1)
+
+  firm axis-length
+    square-root
+      add
+        add(multiply(normal-sum-x, normal-sum-x), multiply(normal-sum-y, normal-sum-y))
+        multiply(normal-sum-z, normal-sum-z)
+
+  flex cone-axis-x, 0.0
+  flex cone-axis-y, 1.0
+  flex cone-axis-z, 0.0
+  flex cone-cutoff, 1.0
+
+  case is-above(axis-length, 0.000001)
+    firm inverse-axis, divide(1.0, axis-length)
+
+    save cone-axis-x, multiply(normal-sum-x, inverse-axis)
+    save cone-axis-y, multiply(normal-sum-y, inverse-axis)
+    save cone-axis-z, multiply(normal-sum-z, inverse-axis)
+
+    flex minimum-dot, 1.0
+    flex face-index, 0
+
+    walk case, is-below(face-index, face-nx.length)
+      firm dot-value
+        add
+          add
+            multiply(face-nx.get(face-index), cone-axis-x)
+            multiply(face-ny.get(face-index), cone-axis-y)
+          multiply(face-nz.get(face-index), cone-axis-z)
+
+      save minimum-dot, minimum-mesh-float(minimum-dot, dot-value)
+      save face-index, add(face-index, 1)
+
+    case is-above(minimum-dot, 0.01)
+      firm sine-half-angle
+        square-root(maximum-mesh-float(subtract(1.0, multiply(minimum-dot, minimum-dot)), 0.0))
+
+      save cone-cutoff, sine-half-angle
+
+  back
+    make meshlet-cluster
+      bind first-triangle, first-triangle
+      bind triangle-count, triangle-count
+      bind center-x, center-x
+      bind center-y, center-y
+      bind center-z, center-z
+      bind radius, square-root(radius-squared)
+      bind cone-axis-x, cone-axis-x
+      bind cone-axis-y, cone-axis-y
+      bind cone-axis-z, cone-axis-z
+      bind cone-cutoff, cone-cutoff
+
+# Partition a triangle mesh into bounded meshlet clusters respecting both
+# `maximum-vertices` and `maximum-triangles` in strict O(V + T) linear time.
+task partition-meshlets
+  take positions, like list, like float
+  take indices, like list, like number
+  take maximum-vertices, like number
+  take maximum-triangles, like number
+  like list, like meshlet-cluster
+
+  flex clusters, like list, like meshlet-cluster
+    make list
+
+  firm vertex-count, divide(positions.length, 3)
+  firm triangle-count, divide(indices.length, 3)
+
+  case or(is-maximum(vertex-count, 0), is-maximum(triangle-count, 0))
+    back clusters
+
+  firm vertex-limit, maximum-mesh-number(maximum-vertices, 3)
+  firm triangle-limit, maximum-mesh-number(maximum-triangles, 1)
+
+  # Stamp array tracks which cluster last included each vertex in O(1) time.
+  flex vertex-cluster-stamp, like list, like number
+    make list
+  flex stamp-init, 0
+
+  walk case, is-below(stamp-init, vertex-count)
+    vertex-cluster-stamp.push(-1)
+    save stamp-init, add(stamp-init, 1)
+
+  flex cluster-identifier, 0
+  flex cluster-first-triangle, 0
+  flex cluster-triangle-count, 0
+  flex cluster-vertex-count, 0
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm base-offset, multiply(triangle-index, 3)
+    firm v0, indices.get(base-offset)
+    firm v1, indices.get(add(base-offset, 1))
+    firm v2, indices.get(add(base-offset, 2))
+
+    flex new-vertices, 0
+
+    case is-different(vertex-cluster-stamp.get(v0), cluster-identifier)
+      save new-vertices, add(new-vertices, 1)
+
+    case and(is-different(v1, v0), is-different(vertex-cluster-stamp.get(v1), cluster-identifier))
+      save new-vertices, add(new-vertices, 1)
+
+    case
+      and
+        is-different(v2, v0)
+        is-different(v2, v1)
+        is-different(vertex-cluster-stamp.get(v2), cluster-identifier)
+
+      save new-vertices, add(new-vertices, 1)
+
+    firm exceeds-budget
+      and
+        is-above(cluster-triangle-count, 0)
+        or
+          is-minimum(cluster-triangle-count, triangle-limit)
+          is-above(add(cluster-vertex-count, new-vertices), vertex-limit)
+
+    case exceeds-budget
+      clusters.push
+        build-meshlet-cluster-summary
+          bind positions, positions
+          bind indices, indices
+          bind first-triangle, cluster-first-triangle
+          bind triangle-count, cluster-triangle-count
+
+      save cluster-identifier, add(cluster-identifier, 1)
+      save cluster-first-triangle, triangle-index
+      save cluster-triangle-count, 0
+      save cluster-vertex-count, 0
+
+    case is-different(vertex-cluster-stamp.get(v0), cluster-identifier)
+      vertex-cluster-stamp.set(v0, cluster-identifier)
+      save cluster-vertex-count, add(cluster-vertex-count, 1)
+
+    case is-different(vertex-cluster-stamp.get(v1), cluster-identifier)
+      vertex-cluster-stamp.set(v1, cluster-identifier)
+      save cluster-vertex-count, add(cluster-vertex-count, 1)
+
+    case is-different(vertex-cluster-stamp.get(v2), cluster-identifier)
+      vertex-cluster-stamp.set(v2, cluster-identifier)
+      save cluster-vertex-count, add(cluster-vertex-count, 1)
+
+    save cluster-triangle-count, add(cluster-triangle-count, 1)
+    save triangle-index, add(triangle-index, 1)
+
+  case is-above(cluster-triangle-count, 0)
+    clusters.push
+      build-meshlet-cluster-summary
+        bind positions, positions
+        bind indices, indices
+        bind first-triangle, cluster-first-triangle
+        bind triangle-count, cluster-triangle-count
+
+  back clusters

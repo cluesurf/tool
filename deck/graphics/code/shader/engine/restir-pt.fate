@@ -1,0 +1,774 @@
+# Pure-Fate spatiotemporal path-space ReSTIR PT reservoir resampling compute
+# shader (`cs_restir_pt_reuse`) with cross-LOD surface-point Jacobian weighting
+# and 3D spatial hash radiance cache lookup lowered via
+# `@tool/grammar/text/slang/lace`.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @fate/base/maybe
+  find maybe
+
+load @tool/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-numthreads
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-4
+  find call-5
+  find call-6
+  find decl-fn
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-plain
+  find grp
+  find id
+  find idx
+  find lit-float
+  find lit-int
+  find lit-raw-float
+  find lit-uint
+  find make-unit
+  find mem
+  find mul-e
+  find param-inout
+  find param-plain
+  find param-semantic
+  find stmt-add-assign
+  find stmt-for-int-inclusive
+  find stmt-if
+  find stmt-ret
+  find stmt-ret-void
+  find stmt-set
+  find stmt-var
+  find sub-e
+  find tern
+  find ty
+  find ty-gen
+
+# ---- Private AST Shorthands ----
+
+task make-float-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector2-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float2'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector3-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float3'
+      bind name, name
+      bind init-expr, expression
+
+task make-integer-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'int'
+      bind name, name
+      bind init-expr, expression
+
+task make-unsigned-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'uint'
+      bind name, name
+      bind init-expr, expression
+
+task make-boolean-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'bool'
+      bind name, name
+      bind init-expr, expression
+
+task make-vector2, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'float2'
+      bind a, first
+      bind b, second
+
+task make-vector3, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'float3'
+      bind a, first
+      bind b, second
+      bind c, third
+
+task make-vector4, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    call-4
+      bind callee, 'float4'
+      bind a, first
+      bind b, second
+      bind c, third
+      bind d, fourth
+
+task make-vector4-with-w, mark private
+  take source-vector, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    make-vector4
+      bind first, mem(source-vector, 'x')
+      bind second, mem(source-vector, 'y')
+      bind third, mem(source-vector, 'z')
+      bind fourth, fourth
+
+task clamp-int-index, mark private
+  take value, like slang-expression
+  take upper-bound, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'clamp'
+      bind a, value
+      bind b, lit-int(0)
+      bind c, sub-e(upper-bound, lit-int(1))
+
+task maximum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'max'
+      bind a, left
+      bind b, right
+
+task minimum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'min'
+      bind a, left
+      bind b, right
+
+task dot-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'dot'
+      bind a, left
+      bind b, right
+
+task less-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '<'
+      bind left, left
+      bind right, right
+
+task greater-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>'
+      bind left, left
+      bind right, right
+
+task greater-equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>='
+      bind left, left
+      bind right, right
+
+task logical-and-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '&&'
+      bind left, left
+      bind right, right
+
+task logical-or-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '||'
+      bind left, left
+      bind right, right
+
+task bit-xor-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '^'
+      bind left, left
+      bind right, right
+
+task shift-right-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>>'
+      bind left, left
+      bind right, right
+
+task remainder-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '%'
+      bind left, left
+      bind right, right
+
+# ---- Structs and Bindings ----
+
+task append-restir-pt-structs-and-bindings, mark private
+  take declarations, like list, like slang-declaration
+
+  flex uniform-fields, make list
+
+  uniform-fields.push(field-plain('uint4', 'viewport_frame'))
+  uniform-fields.push(field-plain('float4', 'reuse_params'))
+  uniform-fields.push(field-plain('float4', 'hash_grid_params'))
+  uniform-fields.push(field-plain('uint4', 'hash_table_size'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'RestirPtUniforms'
+      bind fields, uniform-fields
+
+  flex surface-fields, make list
+
+  surface-fields.push(field-plain('float4', 'pos_depth'))
+  surface-fields.push(field-plain('float4', 'norm_lod'))
+  surface-fields.push(field-plain('float4', 'motion_roughness'))
+  surface-fields.push(field-plain('float4', 'albedo_object'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'RestirPtSurface'
+      bind fields, surface-fields
+
+  flex reservoir-fields, make list
+
+  reservoir-fields.push(field-plain('float4', 'sample_pos_pdf'))
+  reservoir-fields.push(field-plain('float4', 'sample_norm_jacobian'))
+  reservoir-fields.push(field-plain('float4', 'radiance_weight'))
+  reservoir-fields.push(field-plain('float4', 'meta_m_age_lod'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'PathReservoir'
+      bind fields, reservoir-fields
+
+  flex cache-cell-fields, make list
+
+  cache-cell-fields.push(field-plain('float4', 'radiance_count'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'HashGridCell'
+      bind fields, cache-cell-fields
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 0
+      bind group-slot, 0
+      bind resource-type, ty-gen('ConstantBuffer', 'RestirPtUniforms')
+      bind name, 'u_pt'
+  declarations.push
+    decl-resource
+      bind binding-slot, 1
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'RestirPtSurface')
+      bind name, 'curr_surface'
+  declarations.push
+    decl-resource
+      bind binding-slot, 2
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'RestirPtSurface')
+      bind name, 'prev_surface'
+  declarations.push
+    decl-resource
+      bind binding-slot, 3
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'PathReservoir')
+      bind name, 'initial_reservoirs'
+  declarations.push
+    decl-resource
+      bind binding-slot, 4
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'PathReservoir')
+      bind name, 'prev_reservoirs'
+  declarations.push
+    decl-resource
+      bind binding-slot, 5
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'HashGridCell')
+      bind name, 'radiance_cache'
+  declarations.push
+    decl-resource
+      bind binding-slot, 6
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'PathReservoir')
+      bind name, 'out_reservoirs'
+
+# ---- Helpers: PRNG, Spatial Hash Cache, Shift Jacobian, Reservoir Merge ----
+
+task append-restir-pt-helpers, mark private
+  take declarations, like list, like slang-declaration
+
+  flex hash-parameters, make list
+
+  hash-parameters.push(param-plain(ty('uint'), 'seed'))
+
+  flex hash-statements, make list
+
+  hash-statements.push(make-unsigned-variable('state', add-e(mul-e(id('seed'), lit-uint(747796405)), lit-uint(2891336453))))
+  hash-statements.push
+    make-unsigned-variable
+      bind name, 'word'
+      bind expression
+        mul-e
+          grp
+            bit-xor-of
+              grp(shift-right-of(id('state'), grp(add-e(grp(shift-right-of(id('state'), lit-uint(28))), lit-uint(4)))))
+              id('state')
+          lit-uint(277803737)
+  hash-statements.push(stmt-ret(bit-xor-of(grp(shift-right-of(id('word'), lit-uint(22))), id('word'))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('uint')
+      bind name, 'pcg_hash'
+      bind parameters, hash-parameters
+      bind return-semantic, make none
+      bind body, hash-statements
+
+  flex random-parameters, make list
+
+  random-parameters.push(param-inout(ty('uint'), 'seed'))
+
+  flex random-statements, make list
+
+  random-statements.push(stmt-set(id('seed'), call-1('pcg_hash', id('seed'))))
+  random-statements.push(stmt-ret(mul-e(call-1('float', id('seed')), div-e(lit-float(1.0), lit-raw-float('4294967296.0')))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'rand_f32'
+      bind parameters, random-parameters
+      bind return-semantic, make none
+      bind body, random-statements
+
+  flex cache-parameters, make list
+
+  cache-parameters.push(param-plain(ty('float3'), 'world_pos'))
+  cache-parameters.push(param-plain(ty('float'), 'cell_size'))
+  cache-parameters.push(param-plain(ty('uint'), 'table_size'))
+
+  flex cache-statements, make list
+
+  cache-statements.push(make-float-variable('inv_cell', div-e(lit-float(1.0), maximum-of(id('cell_size'), lit-raw-float('0.01')))))
+  cache-statements.push(make-integer-variable('gx', call-1('int', call-1('floor', mul-e(mem(id('world_pos'), 'x'), id('inv_cell'))))))
+  cache-statements.push(make-integer-variable('gy', call-1('int', call-1('floor', mul-e(mem(id('world_pos'), 'y'), id('inv_cell'))))))
+  cache-statements.push(make-integer-variable('gz', call-1('int', call-1('floor', mul-e(mem(id('world_pos'), 'z'), id('inv_cell'))))))
+  cache-statements.push(make-unsigned-variable('hx', mul-e(call-1('uint', id('gx')), lit-uint(73856093))))
+  cache-statements.push(make-unsigned-variable('hy', mul-e(call-1('uint', id('gy')), lit-uint(19349663))))
+  cache-statements.push(make-unsigned-variable('hz', mul-e(call-1('uint', id('gz')), lit-uint(83492791))))
+  cache-statements.push(make-unsigned-variable('slot', remainder-of(call-1('pcg_hash', bit-xor-of(bit-xor-of(id('hx'), id('hy')), id('hz'))), maximum-of(id('table_size'), lit-uint(1)))))
+  cache-statements.push
+    stmt-var
+      bind type-name, 'HashGridCell'
+      bind name, 'cell'
+      bind init-expr, idx(id('radiance_cache'), id('slot'))
+  cache-statements.push(make-float-variable('cnt', maximum-of(mem(mem(id('cell'), 'radiance_count'), 'w'), lit-float(1.0))))
+  cache-statements.push(stmt-ret(div-e(mem(mem(id('cell'), 'radiance_count'), 'xyz'), id('cnt'))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'lookup_radiance_cache'
+      bind parameters, cache-parameters
+      bind return-semantic, make none
+      bind body, cache-statements
+
+  flex jacobian-parameters, make list
+
+  jacobian-parameters.push(param-plain(ty('float3'), 'target_pos'))
+  jacobian-parameters.push(param-plain(ty('float3'), 'source_pos'))
+  jacobian-parameters.push(param-plain(ty('float3'), 'sample_pos'))
+  jacobian-parameters.push(param-plain(ty('float3'), 'sample_norm'))
+  jacobian-parameters.push(param-plain(ty('float'), 'target_lod'))
+  jacobian-parameters.push(param-plain(ty('float'), 'source_lod'))
+
+  flex jacobian-statements, make list
+
+  jacobian-statements.push(make-vector3-variable('v_src', sub-e(id('source_pos'), id('sample_pos'))))
+  jacobian-statements.push(make-vector3-variable('v_dst', sub-e(id('target_pos'), id('sample_pos'))))
+  jacobian-statements.push(make-float-variable('d2_src', maximum-of(dot-of(id('v_src'), id('v_src')), lit-raw-float('1e-4'))))
+  jacobian-statements.push(make-float-variable('d2_dst', maximum-of(dot-of(id('v_dst'), id('v_dst')), lit-raw-float('1e-4'))))
+  jacobian-statements.push(make-float-variable('cos_src', maximum-of(call-1('abs', dot-of(call-1('normalize', id('v_src')), id('sample_norm'))), lit-raw-float('0.05'))))
+  jacobian-statements.push(make-float-variable('cos_dst', maximum-of(call-1('abs', dot-of(call-1('normalize', id('v_dst')), id('sample_norm'))), lit-raw-float('0.05'))))
+  jacobian-statements.push(make-float-variable('lod_delta', call-1('abs', sub-e(id('target_lod'), id('source_lod')))))
+  jacobian-statements.push(make-float-variable('lod_weight', div-e(lit-float(1.0), add-e(lit-float(1.0), mul-e(id('lod_delta'), lit-raw-float('0.35'))))))
+  jacobian-statements.push(make-float-variable('raw_j', mul-e(mul-e(div-e(id('cos_dst'), id('cos_src')), div-e(id('d2_src'), id('d2_dst'))), id('lod_weight'))))
+  jacobian-statements.push
+    stmt-ret
+      call-3
+        bind callee, 'clamp'
+        bind a, id('raw_j')
+        bind b, lit-float(0.0)
+        bind c, lit-float(4.0)
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'compute_lod_shift_jacobian'
+      bind parameters, jacobian-parameters
+      bind return-semantic, make none
+      bind body, jacobian-statements
+
+  flex luminance-parameters, make list
+
+  luminance-parameters.push(param-plain(ty('float3'), 'rad'))
+
+  flex luminance-statements, make list
+
+  luminance-statements.push
+    stmt-ret
+      maximum-of
+        dot-of
+          id('rad')
+          make-vector3
+            bind first, lit-raw-float('0.2126')
+            bind second, lit-raw-float('0.7152')
+            bind third, lit-raw-float('0.0722')
+        lit-raw-float('1e-5')
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'target_pdf_luminance'
+      bind parameters, luminance-parameters
+      bind return-semantic, make none
+      bind body, luminance-statements
+
+# ---- Compute Entry Point ----
+
+task append-restir-pt-kernel, mark private
+  take declarations, like list, like slang-declaration
+
+  flex attributes, make list
+
+  attributes.push(attr-shader('compute'))
+  attributes.push
+    attr-numthreads
+      bind x, 8
+      bind y, 8
+      bind z, 1
+
+  flex parameters, make list
+
+  parameters.push
+    param-semantic
+      bind type-spec, ty('uint3')
+      bind name, 'gid'
+      bind semantic-name, 'SV_DispatchThreadID'
+
+  flex bounds-return-statements, make list
+
+  bounds-return-statements.push(stmt-ret-void())
+
+  flex accept-temporal-statements, make list
+
+  accept-temporal-statements.push(stmt-set(mem(id('merged'), 'sample_pos_pdf'), mem(id('prev_r'), 'sample_pos_pdf')))
+  accept-temporal-statements.push(stmt-set(mem(id('merged'), 'sample_norm_jacobian'), make-vector4-with-w(mem(id('prev_r'), 'sample_norm_jacobian'), id('t_jac'))))
+  accept-temporal-statements.push(stmt-set(mem(id('merged'), 'radiance_weight'), make-vector4-with-w(mem(id('prev_r'), 'radiance_weight'), id('t_phat'))))
+
+  flex temporal-valid-statements, make list
+
+  temporal-valid-statements.push(make-integer-variable('px_i', clamp-int-index(call-1('int', mul-e(mem(id('prev_uv'), 'x'), call-1('float', id('width')))), call-1('int', id('width')))))
+  temporal-valid-statements.push(make-integer-variable('py_i', clamp-int-index(call-1('int', mul-e(mem(id('prev_uv'), 'y'), call-1('float', id('height')))), call-1('int', id('height')))))
+  temporal-valid-statements.push(make-unsigned-variable('pidx', add-e(mul-e(call-1('uint', id('py_i')), id('width')), call-1('uint', id('px_i')))))
+  temporal-valid-statements.push
+    stmt-var
+      bind type-name, 'RestirPtSurface'
+      bind name, 'ps'
+      bind init-expr, idx(id('prev_surface'), id('pidx'))
+  temporal-valid-statements.push
+    stmt-var
+      bind type-name, 'PathReservoir'
+      bind name, 'prev_r'
+      bind init-expr, idx(id('prev_reservoirs'), id('pidx'))
+  temporal-valid-statements.push(make-float-variable('n_dot', dot-of(mem(mem(id('surf'), 'norm_lod'), 'xyz'), mem(mem(id('ps'), 'norm_lod'), 'xyz'))))
+  temporal-valid-statements.push(make-float-variable('d_rel', div-e(call-1('abs', sub-e(mem(mem(id('surf'), 'pos_depth'), 'w'), mem(mem(id('ps'), 'pos_depth'), 'w'))), maximum-of(mem(mem(id('surf'), 'pos_depth'), 'w'), lit-raw-float('0.1')))))
+  temporal-valid-statements.push
+    make-float-variable
+      bind name, 't_jac'
+      bind expression
+        call-6
+          bind callee, 'compute_lod_shift_jacobian'
+          bind a, mem(mem(id('surf'), 'pos_depth'), 'xyz')
+          bind b, mem(mem(id('ps'), 'pos_depth'), 'xyz')
+          bind c, mem(mem(id('prev_r'), 'sample_pos_pdf'), 'xyz')
+          bind d, mem(mem(id('prev_r'), 'sample_norm_jacobian'), 'xyz')
+          bind e, mem(mem(id('surf'), 'norm_lod'), 'w')
+          bind f, mem(mem(id('ps'), 'norm_lod'), 'w')
+  temporal-valid-statements.push(make-float-variable('t_phat', call-1('target_pdf_luminance', mem(mem(id('prev_r'), 'radiance_weight'), 'xyz'))))
+  temporal-valid-statements.push(make-float-variable('prev_m', minimum-of(mem(mem(id('prev_r'), 'meta_m_age_lod'), 'x'), mem(mem(id('u_pt'), 'reuse_params'), 'x'))))
+  temporal-valid-statements.push(make-float-variable('t_weight', mul-e(mul-e(mul-e(id('t_phat'), id('t_jac')), mem(mem(id('prev_r'), 'radiance_weight'), 'w')), id('prev_m'))))
+  temporal-valid-statements.push
+    make-boolean-variable
+      bind name, 't_ok'
+      bind expression
+        logical-and-of
+          logical-and-of(greater-of(id('n_dot'), lit-raw-float('0.85')), less-of(id('d_rel'), lit-raw-float('0.12')))
+          greater-of(id('t_weight'), lit-float(0.0))
+
+  flex merge-temporal-statements, make list
+
+  merge-temporal-statements.push(stmt-add-assign(id('w_sum'), id('t_weight')))
+  merge-temporal-statements.push(stmt-add-assign(id('m_sum'), id('prev_m')))
+  merge-temporal-statements.push(stmt-if(less-of(mul-e(call-1('rand_f32', id('seed')), id('w_sum')), id('t_weight')), accept-temporal-statements))
+
+  temporal-valid-statements.push(stmt-if(id('t_ok'), merge-temporal-statements))
+
+  flex accept-spatial-statements, make list
+
+  accept-spatial-statements.push(stmt-set(mem(id('merged'), 'sample_pos_pdf'), mem(id('nr'), 'sample_pos_pdf')))
+  accept-spatial-statements.push(stmt-set(mem(id('merged'), 'sample_norm_jacobian'), make-vector4-with-w(mem(id('nr'), 'sample_norm_jacobian'), id('s_jac'))))
+  accept-spatial-statements.push(stmt-set(mem(id('merged'), 'radiance_weight'), make-vector4-with-w(mem(id('nr'), 'radiance_weight'), id('s_phat'))))
+
+  flex merge-spatial-statements, make list
+
+  merge-spatial-statements.push(stmt-add-assign(id('w_sum'), id('s_weight')))
+  merge-spatial-statements.push(stmt-add-assign(id('m_sum'), id('nm')))
+  merge-spatial-statements.push(stmt-if(less-of(mul-e(call-1('rand_f32', id('seed')), id('w_sum')), id('s_weight')), accept-spatial-statements))
+
+  flex spatial-loop-statements, make list
+
+  spatial-loop-statements.push(make-integer-variable('ox', sub-e(call-1('int', mul-e(call-1('rand_f32', id('seed')), lit-float(12.0))), lit-int(6))))
+  spatial-loop-statements.push(make-integer-variable('oy', sub-e(call-1('int', mul-e(call-1('rand_f32', id('seed')), lit-float(12.0))), lit-int(6))))
+  spatial-loop-statements.push(make-integer-variable('nx', clamp-int-index(add-e(call-1('int', mem(id('gid'), 'x')), id('ox')), call-1('int', id('width')))))
+  spatial-loop-statements.push(make-integer-variable('ny', clamp-int-index(add-e(call-1('int', mem(id('gid'), 'y')), id('oy')), call-1('int', id('height')))))
+  spatial-loop-statements.push(make-unsigned-variable('nidx', add-e(mul-e(call-1('uint', id('ny')), id('width')), call-1('uint', id('nx')))))
+  spatial-loop-statements.push
+    stmt-var
+      bind type-name, 'RestirPtSurface'
+      bind name, 'ns'
+      bind init-expr, idx(id('curr_surface'), id('nidx'))
+  spatial-loop-statements.push
+    stmt-var
+      bind type-name, 'PathReservoir'
+      bind name, 'nr'
+      bind init-expr, idx(id('initial_reservoirs'), id('nidx'))
+  spatial-loop-statements.push(make-float-variable('sn_dot', dot-of(mem(mem(id('surf'), 'norm_lod'), 'xyz'), mem(mem(id('ns'), 'norm_lod'), 'xyz'))))
+  spatial-loop-statements.push
+    make-float-variable
+      bind name, 's_jac'
+      bind expression
+        call-6
+          bind callee, 'compute_lod_shift_jacobian'
+          bind a, mem(mem(id('surf'), 'pos_depth'), 'xyz')
+          bind b, mem(mem(id('ns'), 'pos_depth'), 'xyz')
+          bind c, mem(mem(id('nr'), 'sample_pos_pdf'), 'xyz')
+          bind d, mem(mem(id('nr'), 'sample_norm_jacobian'), 'xyz')
+          bind e, mem(mem(id('surf'), 'norm_lod'), 'w')
+          bind f, mem(mem(id('ns'), 'norm_lod'), 'w')
+  spatial-loop-statements.push(make-float-variable('s_phat', call-1('target_pdf_luminance', mem(mem(id('nr'), 'radiance_weight'), 'xyz'))))
+  spatial-loop-statements.push(make-float-variable('nm', maximum-of(mem(mem(id('nr'), 'meta_m_age_lod'), 'x'), lit-float(1.0))))
+  spatial-loop-statements.push(make-float-variable('s_weight', mul-e(mul-e(mul-e(id('s_phat'), id('s_jac')), mem(mem(id('nr'), 'radiance_weight'), 'w')), id('nm'))))
+  spatial-loop-statements.push(stmt-if(logical-and-of(greater-of(id('sn_dot'), lit-raw-float('0.9')), greater-of(id('s_weight'), lit-float(0.0))), merge-spatial-statements))
+
+  flex statements, make list
+
+  statements.push(make-unsigned-variable('width', mem(mem(id('u_pt'), 'viewport_frame'), 'x')))
+  statements.push(make-unsigned-variable('height', mem(mem(id('u_pt'), 'viewport_frame'), 'y')))
+  statements.push(stmt-if(logical-or-of(greater-equal-of(mem(id('gid'), 'x'), id('width')), greater-equal-of(mem(id('gid'), 'y'), id('height'))), bounds-return-statements))
+  statements.push(make-unsigned-variable('pixel_index', add-e(mul-e(mem(id('gid'), 'y'), id('width')), mem(id('gid'), 'x'))))
+  statements.push(make-unsigned-variable('frame', mem(mem(id('u_pt'), 'viewport_frame'), 'z')))
+  statements.push(make-unsigned-variable('seed', call-1('pcg_hash', add-e(mul-e(id('pixel_index'), lit-uint(19)), mul-e(id('frame'), lit-uint(751))))))
+  statements.push
+    stmt-var
+      bind type-name, 'RestirPtSurface'
+      bind name, 'surf'
+      bind init-expr, idx(id('curr_surface'), id('pixel_index'))
+  statements.push
+    stmt-var
+      bind type-name, 'PathReservoir'
+      bind name, 'merged'
+      bind init-expr, idx(id('initial_reservoirs'), id('pixel_index'))
+  statements.push
+    make-vector3-variable
+      bind name, 'cache_rad'
+      bind expression
+        call-3
+          bind callee, 'lookup_radiance_cache'
+          bind a, mem(mem(id('surf'), 'pos_depth'), 'xyz')
+          bind b, mem(mem(id('u_pt'), 'hash_grid_params'), 'x')
+          bind c, mem(mem(id('u_pt'), 'hash_table_size'), 'x')
+  statements.push(make-float-variable('init_phat', call-1('target_pdf_luminance', add-e(mem(mem(id('merged'), 'radiance_weight'), 'xyz'), mul-e(id('cache_rad'), mem(mem(id('u_pt'), 'hash_grid_params'), 'y'))))))
+  statements.push(make-float-variable('m_sum', maximum-of(mem(mem(id('merged'), 'meta_m_age_lod'), 'x'), lit-float(1.0))))
+  statements.push(make-float-variable('w_sum', mul-e(mul-e(id('init_phat'), mem(mem(id('merged'), 'radiance_weight'), 'w')), id('m_sum'))))
+  statements.push
+    make-vector2-variable
+      bind name, 'uv'
+      bind expression
+        make-vector2
+          bind first, div-e(grp(add-e(call-1('float', mem(id('gid'), 'x')), lit-float(0.5))), call-1('float', id('width')))
+          bind second, div-e(grp(add-e(call-1('float', mem(id('gid'), 'y')), lit-float(0.5))), call-1('float', id('height')))
+  statements.push(make-vector2-variable('prev_uv', sub-e(id('uv'), mem(mem(id('surf'), 'motion_roughness'), 'xy'))))
+  statements.push
+    make-boolean-variable
+      bind name, 'in_bounds'
+      bind expression
+        logical-and-of
+          logical-and-of(greater-equal-of(mem(id('prev_uv'), 'x'), lit-float(0.0)), less-of(mem(id('prev_uv'), 'x'), lit-float(1.0)))
+          logical-and-of(greater-equal-of(mem(id('prev_uv'), 'y'), lit-float(0.0)), less-of(mem(id('prev_uv'), 'y'), lit-float(1.0)))
+  statements.push(stmt-if(id('in_bounds'), temporal-valid-statements))
+  statements.push
+    stmt-for-int-inclusive
+      bind counter, 'tap'
+      bind start-expr, lit-int(0)
+      bind end-expr, lit-int(2)
+      bind body-statements, spatial-loop-statements
+  statements.push(make-float-variable('final_phat', call-1('target_pdf_luminance', mem(mem(id('merged'), 'radiance_weight'), 'xyz'))))
+  statements.push(make-float-variable('final_w', div-e(id('w_sum'), maximum-of(mul-e(id('final_phat'), id('m_sum')), lit-raw-float('1e-5')))))
+  statements.push(make-vector3-variable('final_rad', add-e(mem(mem(id('merged'), 'radiance_weight'), 'xyz'), mul-e(id('cache_rad'), mem(mem(id('u_pt'), 'hash_grid_params'), 'y')))))
+  statements.push
+    stmt-set
+      bind target, mem(id('merged'), 'radiance_weight')
+      bind value
+        make-vector4
+          bind first, mem(id('final_rad'), 'x')
+          bind second, mem(id('final_rad'), 'y')
+          bind third, mem(id('final_rad'), 'z')
+          bind fourth, id('final_w')
+  statements.push
+    stmt-set
+      bind target, mem(id('merged'), 'meta_m_age_lod')
+      bind value
+        make-vector4
+          bind first, minimum-of(id('m_sum'), mem(mem(id('u_pt'), 'reuse_params'), 'y'))
+          bind second, add-e(mem(mem(id('merged'), 'meta_m_age_lod'), 'y'), lit-float(1.0))
+          bind third, mem(mem(id('surf'), 'norm_lod'), 'w')
+          bind fourth, lit-float(1.0)
+  statements.push(stmt-set(idx(id('out_reservoirs'), id('pixel_index')), id('merged')))
+  declarations.push
+    decl-fn
+      bind attributes, attributes
+      bind is-public, false
+      bind return-type, ty('void')
+      bind name, 'cs_restir_pt_reuse'
+      bind parameters, parameters
+      bind return-semantic, make none
+      bind body, statements
+
+task build-restir-pt-shader
+  like slang-unit
+
+  flex declarations, make list
+
+  append-restir-pt-structs-and-bindings(declarations)
+  append-restir-pt-helpers(declarations)
+  append-restir-pt-kernel(declarations)
+  back make-unit(declarations)

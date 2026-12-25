@@ -1,0 +1,363 @@
+# Pure-Fate meshlet cluster builder (64 vertices / 124 triangles), tight
+# bounding sphere computation, and backface normal-cone culling parameters
+# matching the GPU `cs_meshlet_cull` compute pass.
+mark stable
+
+load @fate/base/float
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find make-vector-3
+  find vector-3
+
+firm maximum-meshlet-vertices, 64
+firm maximum-meshlet-triangles, 124
+
+form meshlet-bounding-sphere
+  link center, like vector-3
+  link radius, like float
+
+form meshlet-normal-cone
+  link apex, like vector-3
+  link axis, like vector-3
+  link cutoff, like float
+
+form meshlet-cluster
+  link vertex-indices, like list, like number
+  link triangle-indices, like list, like number
+  link bounding-sphere, like meshlet-bounding-sphere
+  link normal-cone, like meshlet-normal-cone
+  link vertex-count, like number
+  link triangle-count, like number
+
+task find-local-vertex-slot, mark private
+  take local-vertices, like list, like number
+  take global-vertex-index, like number
+  like number
+
+  flex slot-index, 0
+
+  walk case, is-below(slot-index, local-vertices.length)
+    case is-same(local-vertices.get(slot-index), global-vertex-index)
+      back slot-index
+
+    save slot-index, add(slot-index, 1)
+
+  back -1
+
+# Compute a tight bounding sphere for a vertex index subset using centroid
+# initialization followed by Ritter-style iterative sphere expansion.
+task compute-meshlet-bounding-sphere
+  take positions, like list, like vector-3
+  take vertex-indices, like list, like number
+  like meshlet-bounding-sphere
+
+  case is-same(vertex-indices.length, 0)
+    back
+      make meshlet-bounding-sphere
+        bind center
+          make-vector-3
+            bind x, 0.0
+            bind y, 0.0
+            bind z, 0.0
+        bind radius, 0.0
+
+  flex sum-x, 0.0
+  flex sum-y, 0.0
+  flex sum-z, 0.0
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, vertex-indices.length)
+    firm point, positions.get(vertex-indices.get(sample-index))
+
+    save sum-x, add(sum-x, point.x)
+    save sum-y, add(sum-y, point.y)
+    save sum-z, add(sum-z, point.z)
+    save sample-index, add(sample-index, 1)
+
+  firm inverse-count, divide(1.0, to-decimal(vertex-indices.length))
+  flex center
+    make-vector-3
+      bind x, multiply(sum-x, inverse-count)
+      bind y, multiply(sum-y, inverse-count)
+      bind z, multiply(sum-z, inverse-count)
+
+  flex farthest-point, center
+  flex farthest-distance-squared, -1.0
+  flex first-pass, 0
+
+  walk case, is-below(first-pass, vertex-indices.length)
+    firm point, positions.get(vertex-indices.get(first-pass))
+    firm delta, point.subtract-vector(center)
+    firm distance-squared, delta.length-squared()
+
+    case is-above(distance-squared, farthest-distance-squared)
+      save farthest-distance-squared, distance-squared
+      save farthest-point, point
+
+    save first-pass, add(first-pass, 1)
+
+  flex opposite-point, farthest-point
+  flex diameter-squared, 0.0
+  flex second-pass, 0
+
+  walk case, is-below(second-pass, vertex-indices.length)
+    firm point, positions.get(vertex-indices.get(second-pass))
+    firm delta, point.subtract-vector(farthest-point)
+    firm distance-squared, delta.length-squared()
+
+    case is-above(distance-squared, diameter-squared)
+      save diameter-squared, distance-squared
+      save opposite-point, point
+
+    save second-pass, add(second-pass, 1)
+
+  save center, farthest-point.add-vector(opposite-point).scale(0.5)
+  flex radius, multiply(square-root(diameter-squared), 0.5)
+  flex refine-index, 0
+
+  walk case, is-below(refine-index, vertex-indices.length)
+    firm point, positions.get(vertex-indices.get(refine-index))
+    firm delta, point.subtract-vector(center)
+    firm distance-squared, delta.length-squared()
+
+    case is-above(distance-squared, multiply(radius, radius))
+      firm distance, square-root(distance-squared)
+      firm new-radius, multiply(add(radius, distance), 0.5)
+      firm shift-factor, divide(subtract(new-radius, radius), distance)
+
+      save center, center.add-vector(delta.scale(shift-factor))
+      save radius, new-radius
+
+    save refine-index, add(refine-index, 1)
+
+  back
+    make meshlet-bounding-sphere
+      bind center, center
+      bind radius, radius
+
+# Compute the backface normal cone (apex, unit axis, and sin(half-angle)
+# cutoff) for one meshlet cluster. Returns `cutoff = 1.0` when the normals
+# span more than a hemisphere so backface cone culling safely stays inactive.
+task compute-meshlet-normal-cone
+  take positions, like list, like vector-3
+  take local-vertices, like list, like number
+  take local-triangles, like list, like number
+  take sphere, like meshlet-bounding-sphere
+  like meshlet-normal-cone
+
+  flex face-normals, like list, like vector-3
+    make list
+  flex average-x, 0.0
+  flex average-y, 0.0
+  flex average-z, 0.0
+  flex triangle-offset, 0
+
+  walk case, is-below(add(triangle-offset, 2), local-triangles.length)
+    firm p0, positions.get(local-vertices.get(local-triangles.get(triangle-offset)))
+    firm p1, positions.get(local-vertices.get(local-triangles.get(add(triangle-offset, 1))))
+    firm p2, positions.get(local-vertices.get(local-triangles.get(add(triangle-offset, 2))))
+    firm edge-one, p1.subtract-vector(p0)
+    firm edge-two, p2.subtract-vector(p0)
+    firm cross-normal, edge-one.cross(edge-two)
+    firm normal-length, cross-normal.length()
+
+    case is-above(normal-length, 0.00000001)
+      firm unit-normal, cross-normal.scale(divide(1.0, normal-length))
+
+      face-normals.push(unit-normal)
+      save average-x, add(average-x, unit-normal.x)
+      save average-y, add(average-y, unit-normal.y)
+      save average-z, add(average-z, unit-normal.z)
+
+    save triangle-offset, add(triangle-offset, 3)
+
+  firm raw-axis
+    make-vector-3
+      bind x, average-x
+      bind y, average-y
+      bind z, average-z
+  firm axis-length, raw-axis.length()
+
+  case is-maximum(axis-length, 0.000001)
+    back
+      make meshlet-normal-cone
+        bind apex, sphere.center
+        bind axis
+          make-vector-3
+            bind x, 0.0
+            bind y, 1.0
+            bind z, 0.0
+        bind cutoff, 1.0
+
+  firm unit-axis, raw-axis.scale(divide(1.0, axis-length))
+  flex minimum-dot, 1.0
+  flex normal-index, 0
+
+  walk case, is-below(normal-index, face-normals.length)
+    firm dot-value, unit-axis.dot(face-normals.get(normal-index))
+
+    case is-below(dot-value, minimum-dot)
+      save minimum-dot, dot-value
+
+    save normal-index, add(normal-index, 1)
+
+  case is-maximum(minimum-dot, 0.05)
+    back
+      make meshlet-normal-cone
+        bind apex, sphere.center
+        bind axis, unit-axis
+        bind cutoff, 1.0
+
+  firm sine-half-angle, square-root(subtract(1.0, multiply(minimum-dot, minimum-dot)))
+
+  back
+    make meshlet-normal-cone
+      bind apex, sphere.center
+      bind axis, unit-axis
+      bind cutoff, sine-half-angle
+
+task finalize-meshlet-cluster, mark private
+  take positions, like list, like vector-3
+  take local-vertices, like list, like number
+  take local-triangles, like list, like number
+  like meshlet-cluster
+
+  firm sphere
+    compute-meshlet-bounding-sphere
+      bind positions, positions
+      bind vertex-indices, local-vertices
+  firm cone
+    compute-meshlet-normal-cone
+      bind positions, positions
+      bind local-vertices, local-vertices
+      bind local-triangles, local-triangles
+      bind sphere, sphere
+  firm triangle-count, divide(local-triangles.length, 3)
+
+  back
+    make meshlet-cluster
+      bind vertex-indices, local-vertices
+      bind triangle-indices, local-triangles
+      bind bounding-sphere, sphere
+      bind normal-cone, cone
+      bind vertex-count, local-vertices.length
+      bind triangle-count, triangle-count
+
+# Partition an indexed triangle mesh into GPU meshlet clusters bounded by at
+# most 64 unique vertices and 124 triangles per meshlet.
+task build-meshlet-clusters
+  take positions, like list, like vector-3
+  take indices, like list, like number
+  like list, like meshlet-cluster
+
+  flex clusters, like list, like meshlet-cluster
+    make list
+  flex current-vertices, like list, like number
+    make list
+  flex current-triangles, like list, like number
+    make list
+  flex triangle-offset, 0
+
+  walk case, is-below(add(triangle-offset, 2), indices.length)
+    firm global-i0, indices.get(triangle-offset)
+    firm global-i1, indices.get(add(triangle-offset, 1))
+    firm global-i2, indices.get(add(triangle-offset, 2))
+    firm existing-0, find-local-vertex-slot(current-vertices, global-i0)
+    firm existing-1, find-local-vertex-slot(current-vertices, global-i1)
+    firm existing-2, find-local-vertex-slot(current-vertices, global-i2)
+    flex added-vertices, 0
+
+    case is-below(existing-0, 0)
+      save added-vertices, add(added-vertices, 1)
+
+    case
+      and
+        is-below(existing-1, 0)
+        is-different(global-i1, global-i0)
+      save added-vertices, add(added-vertices, 1)
+
+    case
+      and
+        is-below(existing-2, 0)
+        is-different(global-i2, global-i0)
+        is-different(global-i2, global-i1)
+      save added-vertices, add(added-vertices, 1)
+
+    firm current-triangle-count, divide(current-triangles.length, 3)
+    firm exceeds-budget
+      or
+        is-above(add(current-vertices.length, added-vertices), maximum-meshlet-vertices)
+        is-minimum(current-triangle-count, maximum-meshlet-triangles)
+
+    case
+      and
+        exceeds-budget
+        is-above(current-triangles.length, 0)
+
+      clusters.push
+        finalize-meshlet-cluster
+          bind positions, positions
+          bind local-vertices, current-vertices
+          bind local-triangles, current-triangles
+      save current-vertices, make list
+      save current-triangles, make list
+
+    flex local-0, find-local-vertex-slot(current-vertices, global-i0)
+
+    case is-below(local-0, 0)
+      save local-0, current-vertices.length
+      current-vertices.push(global-i0)
+
+    flex local-1, find-local-vertex-slot(current-vertices, global-i1)
+
+    case is-below(local-1, 0)
+      save local-1, current-vertices.length
+      current-vertices.push(global-i1)
+
+    flex local-2, find-local-vertex-slot(current-vertices, global-i2)
+
+    case is-below(local-2, 0)
+      save local-2, current-vertices.length
+      current-vertices.push(global-i2)
+
+    current-triangles.push(local-0)
+    current-triangles.push(local-1)
+    current-triangles.push(local-2)
+    save triangle-offset, add(triangle-offset, 3)
+
+  case is-above(current-triangles.length, 0)
+    clusters.push
+      finalize-meshlet-cluster
+        bind positions, positions
+        bind local-vertices, current-vertices
+        bind local-triangles, current-triangles
+
+  back clusters
+
+# CPU reference backface cone culling test matching `cs_meshlet_cull`.
+task is-meshlet-backface-culled
+  take cluster, like meshlet-cluster
+  take camera-origin, like vector-3
+  like boolean
+
+  case is-minimum(cluster.normal-cone.cutoff, 0.999)
+    back false
+
+  firm view-offset, cluster.bounding-sphere.center.subtract-vector(camera-origin)
+  firm view-distance, view-offset.length()
+
+  case is-maximum(view-distance, cluster.bounding-sphere.radius)
+    back false
+
+  firm projection, view-offset.dot(cluster.normal-cone.axis)
+  firm limit
+    add
+      multiply(cluster.normal-cone.cutoff, view-distance)
+      cluster.bounding-sphere.radius
+
+  back is-minimum(projection, limit)

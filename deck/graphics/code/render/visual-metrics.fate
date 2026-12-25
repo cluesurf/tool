@@ -1,0 +1,336 @@
+# Pure-Fate quantitative visual verification metrics, temporal flicker
+# measurement, worst-error tile locator, ACES filmic tone mapping, and
+# Radiance RGBE HDR pixel encoding for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find logarithm-10
+  find logarithm-2
+  find power
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+load @tool/graphics/render/texture-pack
+  find linear-to-srgb-channel
+
+# Image-to-image error summary with NaN/Inf detection and PSNR in decibels.
+form image-error-metrics
+  link rms, like float
+  link psnr-db, like float
+  link maximum-absolute-error, like float
+  link nan-count, like number
+
+# Pixel origin and RMS error of the worst-matching rectangular error tile.
+form error-tile-report
+  link tile-x, like number
+  link tile-y, like number
+  link tile-rms, like float
+
+# 8-bit sRGB display pixel with integer channels in `[0, 255]`.
+form srgb-pixel
+  link red, like number
+  link green, like number
+  link blue, like number
+
+# Radiance HDR shared-exponent RGBE bytes in `[0, 255]`.
+form rgbe-bytes
+  link red, like number
+  link green, like number
+  link blue, like number
+  link exponent, like number
+
+task minimum-metric-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-metric-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task maximum-metric-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task aces-filmic-channel, mark private
+  take linear-value, like float
+  like float
+
+  firm positive, maximum-metric-float(linear-value, 0.0)
+  firm numerator, multiply(positive, add(multiply(2.51, positive), 0.03))
+  firm denominator, add(multiply(positive, add(multiply(2.43, positive), 0.59)), 0.14)
+
+  back
+    clamp-float
+      bind value, divide(numerator, maximum-metric-float(denominator, 0.000001))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+# Compute RMS error, PSNR (dB, capped at 99.0 for identical buffers), maximum
+# absolute channel error, and non-finite (NaN/Inf) sample count across two flat
+# RGB float buffers.
+task compute-image-rms-psnr
+  take reference-rgb, like list, like float
+  take candidate-rgb, like list, like float
+  like image-error-metrics
+
+  firm sample-count, minimum-metric-number(reference-rgb.length, candidate-rgb.length)
+
+  case is-maximum(sample-count, 0)
+    back
+      make image-error-metrics
+        bind rms, 0.0
+        bind psnr-db, 99.0
+        bind maximum-absolute-error, 0.0
+        bind nan-count, 0
+
+  flex squared-sum, 0.0
+  flex maximum-error, 0.0
+  flex valid-count, 0
+  flex non-finite-count, 0
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, sample-count)
+    firm reference-value, reference-rgb.get(sample-index)
+    firm candidate-value, candidate-rgb.get(sample-index)
+
+    fork
+      case and(is-finite(reference-value), is-finite(candidate-value))
+        firm difference, absolute(subtract(candidate-value, reference-value))
+
+        save squared-sum, add(squared-sum, multiply(difference, difference))
+        save maximum-error, maximum-metric-float(maximum-error, difference)
+        save valid-count, add(valid-count, 1)
+      miss
+        save non-finite-count, add(non-finite-count, 1)
+
+    save sample-index, add(sample-index, 1)
+
+  flex rms-value, 0.0
+
+  case is-above(valid-count, 0)
+    save rms-value, square-root(divide(squared-sum, to-decimal(valid-count)))
+
+  flex psnr-value, 99.0
+
+  case is-above(rms-value, 0.000000000001)
+    save psnr-value, multiply(20.0, logarithm-10(divide(1.0, rms-value)))
+
+  back
+    make image-error-metrics
+      bind rms, rms-value
+      bind psnr-db, psnr-value
+      bind maximum-absolute-error, maximum-error
+      bind nan-count, non-finite-count
+
+# Compute normalized second-difference temporal flicker across three
+# consecutive RGB frames: `mean(|I[t-1] - 2 * I[t] + I[t+1]|) / sqrt(6)`.
+task compute-temporal-flicker-metric
+  take previous-rgb, like list, like float
+  take current-rgb, like list, like float
+  take next-rgb, like list, like float
+  like float
+
+  firm pair-count, minimum-metric-number(previous-rgb.length, current-rgb.length)
+  firm sample-count, minimum-metric-number(pair-count, next-rgb.length)
+
+  case is-maximum(sample-count, 0)
+    back 0.0
+
+  flex difference-sum, 0.0
+  flex valid-count, 0
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, sample-count)
+    firm previous-value, previous-rgb.get(sample-index)
+    firm current-value, current-rgb.get(sample-index)
+    firm next-value, next-rgb.get(sample-index)
+
+    case and(is-finite(previous-value), is-finite(current-value), is-finite(next-value))
+      firm second-difference
+        subtract
+          add(previous-value, next-value)
+          multiply(2.0, current-value)
+
+      save difference-sum, add(difference-sum, absolute(second-difference))
+      save valid-count, add(valid-count, 1)
+
+    save sample-index, add(sample-index, 1)
+
+  case is-maximum(valid-count, 0)
+    back 0.0
+
+  firm mean-difference, divide(difference-sum, to-decimal(valid-count))
+
+  back divide(mean-difference, square-root(6.0))
+
+# Locate the `tile-size x tile-size` image region with the highest RMS error
+# between `reference-rgb` and `candidate-rgb`.
+task locate-worst-error-tile
+  take reference-rgb, like list, like float
+  take candidate-rgb, like list, like float
+  take width, like number
+  take height, like number
+  take tile-size, like number
+  like error-tile-report
+
+  firm expected-floats, multiply(multiply(width, height), 3)
+
+  case
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-maximum(tile-size, 0)
+      is-below(reference-rgb.length, expected-floats)
+      is-below(candidate-rgb.length, expected-floats)
+
+    back
+      make error-tile-report
+        bind tile-x, 0
+        bind tile-y, 0
+        bind tile-rms, 0.0
+
+  flex worst-tile-x, 0
+  flex worst-tile-y, 0
+  flex worst-rms, -1.0
+  flex origin-y, 0
+
+  walk case, is-below(origin-y, height)
+    firm end-y, minimum-metric-number(add(origin-y, tile-size), height)
+    flex origin-x, 0
+
+    walk case, is-below(origin-x, width)
+      firm end-x, minimum-metric-number(add(origin-x, tile-size), width)
+      flex squared-sum, 0.0
+      flex channel-count, 0
+      flex pixel-y, origin-y
+
+      walk case, is-below(pixel-y, end-y)
+        flex pixel-x, origin-x
+
+        walk case, is-below(pixel-x, end-x)
+          firm offset, multiply(add(multiply(pixel-y, width), pixel-x), 3)
+          flex channel, 0
+
+          walk case, is-below(channel, 3)
+            firm index, add(offset, channel)
+            firm ref-value, reference-rgb.get(index)
+            firm cand-value, candidate-rgb.get(index)
+
+            case and(is-finite(ref-value), is-finite(cand-value))
+              firm delta, subtract(cand-value, ref-value)
+
+              save squared-sum, add(squared-sum, multiply(delta, delta))
+              save channel-count, add(channel-count, 1)
+
+            save channel, add(channel, 1)
+
+          save pixel-x, add(pixel-x, 1)
+
+        save pixel-y, add(pixel-y, 1)
+
+      flex tile-rms, 0.0
+
+      case is-above(channel-count, 0)
+        save tile-rms, square-root(divide(squared-sum, to-decimal(channel-count)))
+
+      case is-above(tile-rms, worst-rms)
+        save worst-rms, tile-rms
+        save worst-tile-x, origin-x
+        save worst-tile-y, origin-y
+
+      save origin-x, add(origin-x, tile-size)
+
+    save origin-y, add(origin-y, tile-size)
+
+  back
+    make error-tile-report
+      bind tile-x, worst-tile-x
+      bind tile-y, worst-tile-y
+      bind tile-rms, maximum-metric-float(worst-rms, 0.0)
+
+# Apply exposure scaling, Narkowicz ACES filmic tone mapping, and sRGB display
+# encoding to one scene-linear RGB pixel.
+task tonemap-aces-filmic-rgb
+  take red, like float
+  take green, like float
+  take blue, like float
+  take exposure, like float
+  like srgb-pixel
+
+  firm safe-exposure, maximum-metric-float(exposure, 0.0)
+  firm mapped-red, aces-filmic-channel(multiply(red, safe-exposure))
+  firm mapped-green, aces-filmic-channel(multiply(green, safe-exposure))
+  firm mapped-blue, aces-filmic-channel(multiply(blue, safe-exposure))
+
+  back
+    make srgb-pixel
+      bind red, linear-to-srgb-channel(mapped-red)
+      bind green, linear-to-srgb-channel(mapped-green)
+      bind blue, linear-to-srgb-channel(mapped-blue)
+
+# Encode one non-negative scene-linear RGB radiance pixel into Greg Ward's
+# shared-exponent Radiance RGBE byte quadruple.
+task encode-radiance-rgbe-pixel
+  take red, like float
+  take green, like float
+  take blue, like float
+  like rgbe-bytes
+
+  firm clamped-red, maximum-metric-float(red, 0.0)
+  firm clamped-green, maximum-metric-float(green, 0.0)
+  firm clamped-blue, maximum-metric-float(blue, 0.0)
+  firm peak, maximum-metric-float(clamped-red, maximum-metric-float(clamped-green, clamped-blue))
+
+  case is-below(peak, 0.00000000000000000000000000000001)
+    back
+      make rgbe-bytes
+        bind red, 0
+        bind green, 0
+        bind blue, 0
+        bind exponent, 0
+
+  firm exponent-unbiased, add(round-down(logarithm-2(peak)), 1.0)
+  firm scale, divide(256.0, power(2.0, exponent-unbiased))
+  firm encoded-red
+    maximum-metric-number(0, minimum-metric-number(to-number(round-down(multiply(clamped-red, scale))), 255))
+  firm encoded-green
+    maximum-metric-number(0, minimum-metric-number(to-number(round-down(multiply(clamped-green, scale))), 255))
+  firm encoded-blue
+    maximum-metric-number(0, minimum-metric-number(to-number(round-down(multiply(clamped-blue, scale))), 255))
+  firm encoded-exponent
+    maximum-metric-number(0, minimum-metric-number(to-number(add(exponent-unbiased, 128.0)), 255))
+
+  back
+    make rgbe-bytes
+      bind red, encoded-red
+      bind green, encoded-green
+      bind blue, encoded-blue
+      bind exponent, encoded-exponent

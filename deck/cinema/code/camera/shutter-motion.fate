@@ -1,0 +1,169 @@
+# Continuous cinema shutter exposure integration for `@tool/cinema/camera`:
+# 180-degree rotary cinema shutter timing, time-stratified sub-frame exposure
+# weights normalized to sum strictly to `1.0`, and rolling-shutter scanline
+# readout time offsets.
+mark stable
+
+load @fate/base/float
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# Physical rotary and rolling-shutter exposure parameters.
+form shutter-configuration
+  link frames-per-second, like float
+  link shutter-angle-degrees, like float
+  link sub-frame-count, like number
+  link rolling-shutter-readout-milliseconds, like float
+  link sensor-scanline-count, like number
+  link shutter-efficiency, like float
+
+# Single stratified exposure sub-frame sample inside one camera frame interval.
+form sub-frame-sample
+  link sub-frame-index, like number
+  link normalized-time, like float
+  link absolute-time-seconds, like float
+  link integration-weight, like float
+
+# Standard 24 fps 180-degree cinema rotary shutter preset (`1/48 s` exposure).
+task make-cinema-180-shutter
+  take sub-frame-count, like number
+  like shutter-configuration
+
+  flex safe-count, sub-frame-count
+
+  case is-below(safe-count, 1)
+    save safe-count, 1
+
+  back
+    make shutter-configuration
+      bind frames-per-second, 24.0
+      bind shutter-angle-degrees, 180.0
+      bind sub-frame-count, safe-count
+      bind rolling-shutter-readout-milliseconds, 7.2
+      bind sensor-scanline-count, 2160
+      bind shutter-efficiency, 0.92
+
+# Compute exact shutter-open exposure duration in seconds (`angle / (360 * fps)`).
+task shutter-open-duration-seconds
+  take configuration, like shutter-configuration
+  like float
+
+  firm safe-frames-per-second
+    clamp-float
+      bind value, configuration.frames-per-second
+      bind minimum-value, 1.0
+      bind maximum-value, 1000.0
+  firm safe-angle
+    clamp-float
+      bind value, configuration.shutter-angle-degrees
+      bind minimum-value, 0.0
+      bind maximum-value, 360.0
+
+  back divide(safe-angle, multiply(360.0, safe-frames-per-second))
+
+# Evaluate trapezoidal mechanical shutter transmittance at normalized time `u` in `[0, 1]`.
+task shutter-trapezoid-profile, mark private
+  take normalized-time, like float
+  take efficiency, like float
+  like float
+
+  firm safe-efficiency
+    clamp-float
+      bind value, efficiency
+      bind minimum-value, 0.5
+      bind maximum-value, 1.0
+  firm ramp-width, multiply(subtract(1.0, safe-efficiency), 0.5)
+
+  case is-maximum(ramp-width, 0.0001)
+    back 1.0
+
+  case is-below(normalized-time, ramp-width)
+    back divide(normalized-time, ramp-width)
+
+  firm close-start, subtract(1.0, ramp-width)
+
+  case is-above(normalized-time, close-start)
+    back divide(subtract(1.0, normalized-time), ramp-width)
+
+  back 1.0
+
+# Generate time-stratified exposure sub-frame samples over `[frame-start, frame-start + exposure]`
+# with normalized integration weights guaranteed to sum to `1.0`.
+task generate-shutter-sub-frames
+  take configuration, like shutter-configuration
+  take frame-start-seconds, like float
+  like list sub-frame-sample
+
+  flex count, configuration.sub-frame-count
+
+  case is-below(count, 1)
+    save count, 1
+
+  firm exposure-duration, shutter-open-duration-seconds(configuration)
+  flex raw-weights, like list float
+    make list
+  flex weight-sum, 0.0
+  flex index, 0
+
+  walk case, is-below(index, count)
+    firm normalized-time, divide(add(to-decimal(index), 0.5), to-decimal(count))
+    firm raw-weight, shutter-trapezoid-profile(normalized-time, configuration.shutter-efficiency)
+
+    raw-weights.push(raw-weight)
+    save weight-sum, add(weight-sum, raw-weight)
+    save index, add(index, 1)
+
+  firm safe-weight-sum
+    clamp-float
+      bind value, weight-sum
+      bind minimum-value, 0.000001
+      bind maximum-value, 1000000.0
+
+  flex samples, like list sub-frame-sample
+    make list
+  flex cursor, 0
+
+  walk case, is-below(cursor, count)
+    firm normalized-time, divide(add(to-decimal(cursor), 0.5), to-decimal(count))
+    firm absolute-time, add(frame-start-seconds, multiply(normalized-time, exposure-duration))
+    firm normalized-weight, divide(raw-weights.get(cursor), safe-weight-sum)
+
+    samples.push
+      make sub-frame-sample
+        bind sub-frame-index, cursor
+        bind normalized-time
+        bind absolute-time-seconds, absolute-time
+        bind integration-weight, normalized-weight
+
+    save cursor, add(cursor, 1)
+
+  back samples
+
+# Compute the rolling-shutter readout time offset in seconds for `scanline-row`.
+task rolling-shutter-scanline-offset-seconds
+  take configuration, like shutter-configuration
+  take scanline-row, like number
+  like float
+
+  flex safe-rows, configuration.sensor-scanline-count
+
+  case is-below(safe-rows, 2)
+    save safe-rows, 2
+
+  firm clamped-row
+    clamp-float
+      bind value, to-decimal(scanline-row)
+      bind minimum-value, 0.0
+      bind maximum-value, to-decimal(subtract(safe-rows, 1))
+  firm readout-seconds
+    clamp-float
+      bind value, divide(configuration.rolling-shutter-readout-milliseconds, 1000.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back multiply(divide(clamped-row, to-decimal(subtract(safe-rows, 1))), readout-seconds)

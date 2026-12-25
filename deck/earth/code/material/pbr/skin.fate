@@ -1,0 +1,127 @@
+# Layered Biological Skin OpenPBR Material (`@tool/earth/material/pbr/skin`).
+#
+# Models epidermis and dermis optics directly from chromophore concentrations:
+#   - Melanin and hemoglobin layered spectral absorption albedo
+#   - Epidermis and dermis subsurface mean-free-path radii in millimeters
+#   - Sebum oil and sweat dual-lobe dielectric specular roughness response
+mark stable
+
+load @fate/base/float
+  find exponent
+
+load @tool/earth/material/pbr/types
+  find clamp-range
+  find clamp-unit
+  find mix-float
+  find openpbr-bsdf-response
+  find physical-surface-state
+
+# Chromophore and surface-oil parameters for biological skin tissue.
+form skin-material-parameters
+  link melanin-fraction, like float
+  link hemoglobin-fraction, like float
+  link oiliness-factor, like float
+  link pore-roughness, like float
+
+# Subsurface scattering mean-free-path radii across red, green, and blue channels.
+form skin-subsurface-profile
+  link radius-red-millimeters, like float
+  link radius-green-millimeters, like float
+  link radius-blue-millimeters, like float
+  link dermis-scatter-weight, like float
+
+# Calibrated medium-tone outdoor skin preset.
+task make-default-skin-parameters
+  like skin-material-parameters
+
+  back
+    make skin-material-parameters
+      bind melanin-fraction, 0.28
+      bind hemoglobin-fraction, 0.34
+      bind oiliness-factor, 0.32
+      bind pore-roughness, 0.42
+
+# Compute red/green/blue dermis and epidermis subsurface mean-free-path radii (mm).
+task compute-skin-subsurface-profile
+  take parameters, like skin-material-parameters
+  like skin-subsurface-profile
+
+  firm melanin, clamp-unit(parameters.melanin-fraction)
+  firm hemoglobin, clamp-unit(parameters.hemoglobin-fraction)
+
+  # Red photons penetrate deepest into vascular dermis (~3.6 mm); blue scatters shallowly (~0.45 mm).
+  firm melanin-attenuation, subtract(1.0, multiply(0.65, melanin))
+  firm red-radius, multiply(3.65, add(0.35, multiply(0.65, melanin-attenuation)))
+  firm green-radius, multiply(1.38, multiply(melanin-attenuation, subtract(1.0, multiply(0.35, hemoglobin))))
+  firm blue-radius, multiply(0.52, multiply(melanin-attenuation, subtract(1.0, multiply(0.45, hemoglobin))))
+  firm scatter-weight
+    clamp-range
+      bind value, subtract(0.88, multiply(0.42, melanin))
+      bind minimum-value, 0.25
+      bind maximum-value, 0.92
+
+  back
+    make skin-subsurface-profile
+      bind radius-red-millimeters, red-radius
+      bind radius-green-millimeters, green-radius
+      bind radius-blue-millimeters, blue-radius
+      bind dermis-scatter-weight, scatter-weight
+
+# Evaluate layered skin OpenPBR BSDF response with oil and sweat dual-lobe specular.
+task evaluate-skin-material
+  take parameters, like skin-material-parameters
+  take state, like physical-surface-state
+  like openpbr-bsdf-response
+
+  firm melanin, clamp-unit(parameters.melanin-fraction)
+  firm hemoglobin, clamp-unit(parameters.hemoglobin-fraction)
+  firm oiliness, clamp-unit(parameters.oiliness-factor)
+  firm sweat, clamp-unit(state.moisture)
+
+  # Melanin absorbs broadly (strongest in blue); hemoglobin absorbs strongly in green/blue giving warm red glow.
+  firm melanin-r, exponent(subtract(0.0, multiply(1.85, melanin)))
+  firm melanin-g, exponent(subtract(0.0, multiply(2.65, melanin)))
+  firm melanin-b, exponent(subtract(0.0, multiply(3.55, melanin)))
+
+  firm hemoglobin-r, exponent(subtract(0.0, multiply(0.22, hemoglobin)))
+  firm hemoglobin-g, exponent(subtract(0.0, multiply(1.25, hemoglobin)))
+  firm hemoglobin-b, exponent(subtract(0.0, multiply(1.55, hemoglobin)))
+
+  firm base-r, clamp-unit(multiply(0.76, multiply(melanin-r, hemoglobin-r)))
+  firm base-g, clamp-unit(multiply(0.68, multiply(melanin-g, hemoglobin-g)))
+  firm base-b, clamp-unit(multiply(0.62, multiply(melanin-b, hemoglobin-b)))
+
+  firm subsurface, compute-skin-subsurface-profile(parameters)
+
+  # Primary lobe models matte micro-rough epidermis; coat lobe models glossy sebum oil and sweat film.
+  firm primary-roughness
+    clamp-range
+      bind value, subtract(add(parameters.pore-roughness, multiply(0.08, state.weathering-age)), multiply(0.14, sweat))
+      bind minimum-value, 0.22
+      bind maximum-value, 0.72
+
+  firm coat-weight, clamp-unit(add(multiply(0.45, oiliness), multiply(0.65, sweat)))
+  firm coat-roughness-mix
+    mix-float
+      bind start-value, 0.24
+      bind end-value, 0.06
+      bind factor, clamp-unit(add(multiply(0.4, oiliness), multiply(0.6, sweat)))
+
+  back
+    make openpbr-bsdf-response
+      bind base-r
+      bind base-g
+      bind base-b
+      bind roughness, primary-roughness
+      bind metallic, 0.0
+      bind ior, 1.4
+      bind specular-weight, add(0.42, multiply(0.2, oiliness))
+      bind coat-weight
+      bind coat-roughness, coat-roughness-mix
+      bind transmission-weight, 0.0
+      bind subsurface-weight, subsurface.dermis-scatter-weight
+      bind sheen-weight, 0.12
+      bind anisotropy, 0.0
+      bind emission-r, 0.0
+      bind emission-g, 0.0
+      bind emission-b, 0.0

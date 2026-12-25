@@ -1,0 +1,267 @@
+# Spatial multiplayer world sync for `@tool/world/studio`:
+# H3 cell spatial interest-management subscriptions and declarative `lace, mark bytes`
+# compact `.beam` delta frame encoding for collaborative worldbuilding.
+mark stable
+
+load @fate/base/bytes
+  find bytes
+
+load @fate/base/float
+  find round-down
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Spatial interest subscription anchored to a peer's active H3 cell neighborhood.
+form peer-interest-subscription
+  link peer-identifier, like number
+  link focus-cell-x, like number
+  link focus-cell-z, like number
+  link focus-h3-cell, like number
+  link ring-radius-cells, like number
+  link subscribed-cells, like list number
+  link last-acknowledged-revision, like number
+
+# One quantized object delta targeted to a spatial H3 cell.
+form beam-delta-record
+  link object-identity, like number
+  link h3-cell, like number
+  link revision, like number
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link yaw, like float
+  link scale, like float
+
+# Encoded compact `.beam` binary wire frame ready for network transport.
+form beam-sync-frame
+  link frame-sequence, like number
+  link peer-identifier, like number
+  link cell-count, like number
+  link record-count, like number
+  link payload-bytes, like bytes
+
+form packed-beam-record, mark private
+  link object-identity, like number
+  link h3-cell, like number
+  link revision, like number
+  link quantized-x, like number
+  link quantized-y, like number
+  link quantized-z, like number
+  link quantized-yaw, like number
+  link quantized-scale, like number
+
+form packed-beam-document, mark private
+  link frame-sequence, like number
+  link peer-identifier, like number
+  link records, like list packed-beam-record
+
+# Quantize world coordinates `(position-x, position-z)` at `cell-size-meters`
+# into a stable non-negative H3-style spatial cell identifier.
+task quantize-coordinates-to-h3-cell
+  take cell-x, like number
+  take cell-z, like number
+  like number
+
+  firm biased-x, add(cell-x, 32768)
+  firm biased-z, add(cell-z, 32768)
+
+  back add(multiply(biased-x, 65536), biased-z)
+
+# Map a floating-point world position into its spatial H3 cell identifier.
+task quantize-world-to-h3-cell
+  take position-x, like float
+  take position-z, like float
+  take cell-size-meters, like float
+  like number
+
+  firm safe-cell
+    fork
+      case is-above(cell-size-meters, 0.1)
+        cell-size-meters
+      miss
+        16.0
+
+  firm cell-x, to-number(round-down(divide(position-x, safe-cell)))
+  firm cell-z, to-number(round-down(divide(position-z, safe-cell)))
+
+  back quantize-coordinates-to-h3-cell(cell-x, cell-z)
+
+# Build a peer's spatial interest subscription covering all cells within
+# `ring-radius-cells` around `(position-x, position-z)`.
+task build-peer-subscription
+  take peer-identifier, like number
+  take position-x, like float
+  take position-z, like float
+  take cell-size-meters, like float
+  take ring-radius-cells, like number
+  take last-acknowledged-revision, like number
+  like peer-interest-subscription
+
+  firm safe-cell
+    fork
+      case is-above(cell-size-meters, 0.1)
+        cell-size-meters
+      miss
+        16.0
+
+  firm focus-cell-x, to-number(round-down(divide(position-x, safe-cell)))
+  firm focus-cell-z, to-number(round-down(divide(position-z, safe-cell)))
+  firm focus-h3-cell, quantize-coordinates-to-h3-cell(focus-cell-x, focus-cell-z)
+  firm safe-radius
+    fork
+      case is-below(ring-radius-cells, 0)
+        0
+      miss
+        ring-radius-cells
+
+  flex subscribed-cells, like list number
+    make list
+  flex offset-z, subtract(0, safe-radius)
+
+  walk case, is-maximum(offset-z, safe-radius)
+    flex offset-x, subtract(0, safe-radius)
+
+    walk case, is-maximum(offset-x, safe-radius)
+      firm cell-identifier, quantize-coordinates-to-h3-cell(add(focus-cell-x, offset-x), add(focus-cell-z, offset-z))
+
+      subscribed-cells.push(cell-identifier)
+      save offset-x, add(offset-x, 1)
+
+    save offset-z, add(offset-z, 1)
+
+  back
+    make peer-interest-subscription
+      bind peer-identifier
+      bind focus-cell-x
+      bind focus-cell-z
+      bind focus-h3-cell
+      bind ring-radius-cells, safe-radius
+      bind subscribed-cells
+      bind last-acknowledged-revision
+
+task cell-is-subscribed, mark private
+  take subscribed-cells, like list number
+  take target-cell, like number
+  like boolean
+
+  flex cursor, 0
+
+  walk case, is-below(cursor, subscribed-cells.length)
+    case is-same(subscribed-cells.get(cursor), target-cell)
+      back true
+
+    save cursor, add(cursor, 1)
+
+  back false
+
+# Filter world deltas to only those inside the peer's subscribed H3 cells and
+# newer than `subscription.last-acknowledged-revision`.
+task filter-deltas-for-peer
+  take subscription, like peer-interest-subscription
+  take deltas, like list beam-delta-record
+  like list beam-delta-record
+
+  flex filtered, like list beam-delta-record
+    make list
+  flex index, 0
+
+  walk case, is-below(index, deltas.length)
+    firm delta, deltas.get(index)
+    firm is-newer, is-above(delta.revision, subscription.last-acknowledged-revision)
+    firm in-interest, cell-is-subscribed(subscription.subscribed-cells, delta.h3-cell)
+
+    case and(is-newer, in-interest)
+      filtered.push(delta)
+
+    save index, add(index, 1)
+
+  back filtered
+
+task quantize-millimeters-unsigned, mark private
+  take value-meters, like float
+  like number
+
+  firm scaled, to-number(round-down(add(multiply(value-meters, 1000.0), 0.5)))
+  firm biased, add(scaled, 1073741824)
+
+  case is-below(biased, 0)
+    back 0
+
+  back biased
+
+# Declarative binary `.beam` compact sync frame serializer.
+lace beam-sync-frame-bytes, mark bytes
+  take document, like packed-beam-document
+
+  # Magic header: 'BEAM' (0x42, 0x45, 0x41, 0x4D) + format version 1.
+  bytes 0x42, 0x45, 0x41, 0x4d
+  u16-le 1
+  u16-le document.records.length
+  u32-le document.frame-sequence
+  u32-le document.peer-identifier
+
+  walk document.records
+    take record
+
+    u32-le record.object-identity
+    u32-le record.h3-cell
+    u32-le record.revision
+    u32-le record.quantized-x
+    u32-le record.quantized-y
+    u32-le record.quantized-z
+    u16-le record.quantized-yaw
+    u16-le record.quantized-scale
+
+# Filter and encode a compact binary `.beam` sync frame for one peer.
+task encode-peer-beam-frame
+  take subscription, like peer-interest-subscription
+  take deltas, like list beam-delta-record
+  take frame-sequence, like number
+  like beam-sync-frame
+
+  firm relevant, filter-deltas-for-peer(subscription, deltas)
+  flex packed, like list packed-beam-record
+    make list
+  flex index, 0
+
+  walk case, is-below(index, relevant.length)
+    firm delta, relevant.get(index)
+    firm yaw-units, modulo(to-number(round-down(add(multiply(delta.yaw, 10000.0), 65536.0))), 65536)
+    firm scale-units, to-number(round-down(add(multiply(delta.scale, 1000.0), 0.5)))
+    firm safe-scale
+      fork
+        case is-below(scale-units, 1)
+          1
+        miss
+          scale-units
+
+    packed.push
+      make packed-beam-record
+        bind object-identity, delta.object-identity
+        bind h3-cell, delta.h3-cell
+        bind revision, delta.revision
+        bind quantized-x, quantize-millimeters-unsigned(delta.position-x)
+        bind quantized-y, quantize-millimeters-unsigned(delta.position-y)
+        bind quantized-z, quantize-millimeters-unsigned(delta.position-z)
+        bind quantized-yaw, yaw-units
+        bind quantized-scale, safe-scale
+
+    save index, add(index, 1)
+
+  firm document
+    make packed-beam-document
+      bind frame-sequence
+      bind peer-identifier, subscription.peer-identifier
+      bind records, packed
+
+  firm payload-bytes, lace beam-sync-frame-bytes(document)
+
+  back
+    make beam-sync-frame
+      bind frame-sequence
+      bind peer-identifier, subscription.peer-identifier
+      bind cell-count, subscription.subscribed-cells.length
+      bind record-count, relevant.length
+      bind payload-bytes

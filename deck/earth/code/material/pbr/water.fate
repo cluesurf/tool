@@ -1,0 +1,181 @@
+# Dielectric Water OpenPBR Material (`@tool/earth/material/pbr/water`).
+#
+# Models clear snowmelt creeks, alpine lakes, and turbulent streams with:
+#   - Exact dielectric Fresnel interface (`ior = 1.333`, rising steeply at grazing angles)
+#   - Beer-Lambert spectral absorption across red, green, and blue channels (Pope & Fry)
+#   - Suspended sediment turbidity scattering
+#   - Wind-driven capillary wave micro-roughness
+mark stable
+
+load @fate/base/float
+  find exponent
+  find square-root
+
+load @tool/earth/material/pbr/types
+  find clamp-range
+  find clamp-unit
+  find compute-dielectric-fresnel
+  find mix-float
+  find openpbr-bsdf-response
+  find physical-surface-state
+
+firm pure-water-ior, 1.333
+firm pure-water-absorption-red-per-meter, 0.43
+firm pure-water-absorption-green-per-meter, 0.068
+firm pure-water-absorption-blue-per-meter, 0.019
+
+# Water column optical depth, turbidity, and capillary wind forcing parameters.
+form water-material-parameters
+  link depth-meters, like float
+  link turbidity-ntu, like float
+  link wind-speed-meters-per-second, like float
+  link foam-fraction, like float
+
+# Calibrated clear glacial snowmelt creek preset.
+task make-snowmelt-creek-parameters
+  like water-material-parameters
+
+  back
+    make water-material-parameters
+      bind depth-meters, 0.65
+      bind turbidity-ntu, 1.2
+      bind wind-speed-meters-per-second, 2.4
+      bind foam-fraction, 0.05
+
+# Compute water dielectric Fresnel reflectance at view cosine angle (`ior = 1.333`).
+task compute-water-fresnel
+  take view-cosine, like float
+  like float
+
+  back
+    compute-dielectric-fresnel
+      bind index-of-refraction, pure-water-ior
+      bind cosine-theta, view-cosine
+
+# Compute Beer-Lambert spectral transmittance through water of specified depth in meters.
+task compute-water-channel-transmittance
+  take absorption-per-meter, like float
+  take depth-meters, like float
+  like float
+
+  firm safe-depth
+    clamp-range
+      bind value, depth-meters
+      bind minimum-value, 0.0
+      bind maximum-value, 50.0
+
+  back exponent(subtract(0.0, multiply(absorption-per-meter, safe-depth)))
+
+# Evaluate water surface OpenPBR BSDF response with spectral absorption and capillary roughness.
+task evaluate-water-material
+  take parameters, like water-material-parameters
+  take state, like physical-surface-state
+  like openpbr-bsdf-response
+
+  firm depth
+    clamp-range
+      bind value, parameters.depth-meters
+      bind minimum-value, 0.01
+      bind maximum-value, 50.0
+
+  firm turbidity
+    clamp-range
+      bind value, parameters.turbidity-ntu
+      bind minimum-value, 0.0
+      bind maximum-value, 100.0
+
+  firm wind
+    clamp-range
+      bind value, parameters.wind-speed-meters-per-second
+      bind minimum-value, 0.0
+      bind maximum-value, 35.0
+
+  firm foam, clamp-unit(parameters.foam-fraction)
+  firm sediment-absorption, multiply(0.018, turbidity)
+
+  firm transmittance-r
+    compute-water-channel-transmittance
+      bind absorption-per-meter, add(pure-water-absorption-red-per-meter, sediment-absorption)
+      bind depth-meters, depth
+
+  firm transmittance-g
+    compute-water-channel-transmittance
+      bind absorption-per-meter, add(pure-water-absorption-green-per-meter, multiply(0.75, sediment-absorption))
+      bind depth-meters, depth
+
+  firm transmittance-b
+    compute-water-channel-transmittance
+      bind absorption-per-meter, add(pure-water-absorption-blue-per-meter, multiply(1.1, sediment-absorption))
+      bind depth-meters, depth
+
+  # Turbidity backscatters muddy silt; foam adds aerated bright diffuse scattering.
+  firm turbidity-weight, clamp-unit(divide(turbidity, 28.0))
+  firm water-r
+    mix-float
+      bind start-value, transmittance-r
+      bind end-value, 0.38
+      bind factor, turbidity-weight
+
+  firm water-g
+    mix-float
+      bind start-value, transmittance-g
+      bind end-value, 0.34
+      bind factor, turbidity-weight
+
+  firm water-b
+    mix-float
+      bind start-value, transmittance-b
+      bind end-value, 0.24
+      bind factor, turbidity-weight
+
+  firm final-r
+    mix-float
+      bind start-value, water-r
+      bind end-value, 0.92
+      bind factor, foam
+
+  firm final-g
+    mix-float
+      bind start-value, water-g
+      bind end-value, 0.94
+      bind factor, foam
+
+  firm final-b
+    mix-float
+      bind start-value, water-b
+      bind end-value, 0.96
+      bind factor, foam
+
+  # Capillary wave slope variance grows roughly with sqrt(wind-speed).
+  firm capillary-roughness
+    clamp-range
+      bind value, add(0.012, multiply(0.038, square-root(wind)))
+      bind minimum-value, 0.01
+      bind maximum-value, 0.32
+
+  firm final-roughness
+    mix-float
+      bind start-value, capillary-roughness
+      bind end-value, 0.62
+      bind factor, foam
+
+  firm clarity, multiply(subtract(1.0, multiply(0.72, turbidity-weight)), subtract(1.0, foam))
+
+  back
+    make openpbr-bsdf-response
+      bind base-r, clamp-unit(final-r)
+      bind base-g, clamp-unit(final-g)
+      bind base-b, clamp-unit(final-b)
+      bind roughness, final-roughness
+      bind metallic, 0.0
+      bind ior, pure-water-ior
+      bind specular-weight, 1.0
+      bind coat-weight, multiply(0.25, clamp-unit(state.moisture))
+      bind coat-roughness, 0.02
+      bind transmission-weight, clamp-unit(clarity)
+      bind subsurface-weight, clamp-unit(add(multiply(0.35, turbidity-weight), multiply(0.55, foam)))
+      bind sheen-weight, 0.0
+      bind anisotropy, 0.0
+      bind emission-r, 0.0
+      bind emission-g, 0.0
+      bind emission-b, 0.0

@@ -1,0 +1,241 @@
+# Shared Physical Buoyant Combustion Solver (`@tool/physics/fields/combustion-solver`).
+#
+# Models wood and hydrocarbon combustion physics deterministically in pure Fate:
+#   1. Fuel depletion and stoichiometric oxygen mixing reaction rate
+#   2. Incandescent soot formation and radiative Stefan-Boltzmann cooling
+#   3. Physically grounded Planck blackbody RGB emission (650 / 550 / 450 nm)
+#   4. Ballistic rising ember spark kinematics with thermal buoyancy and drag
+mark stable
+
+load @fate/base/float
+  find exponent
+  find power
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+firm ignition-threshold-kelvin, 560.0
+firm combustion-heat-release-kelvin, 2150.0
+firm stefan-boltzmann-cooling-scale, 0.00000000018
+
+# Linear RGB blackbody radiant intensity triplet.
+form blackbody-rgb
+  link red, like float
+  link green, like float
+  link blue, like float
+
+# Thermochemical state of a single reacting combustion parcel.
+form combustion-parcel-state
+  link temperature-kelvin, like float
+  link fuel-fraction, like float
+  link oxygen-fraction, like float
+  link soot-fraction, like float
+  link vertical-velocity-meters-per-second, like float
+
+# Output state and blackbody emission after one buoyant combustion integration step.
+form combustion-step-output
+  link next-state, like combustion-parcel-state
+  link reaction-rate, like float
+  link radiative-cooling-kelvin, like float
+  link emission-rgb, like blackbody-rgb
+
+# Ballistic incandescent ember spark advected by wind and buoyant thermal updrafts.
+form ember-spark-state
+  link position, like vector-3
+  link velocity, like vector-3
+  link temperature-kelvin, like float
+  link radius-meters, like float
+  link age-seconds, like float
+  link emission-rgb, like blackbody-rgb
+
+task positive-floor, mark private
+  take value, like float
+  take minimum-floor, like float
+  like float
+
+  case is-below(value, minimum-floor)
+    back minimum-floor
+
+  back value
+
+task planck-band-radiance, mark private
+  take wavelength-micrometers, like float
+  take temperature-kelvin, like float
+  like float
+
+  case is-maximum(temperature-kelvin, 520.0)
+    back 0.0
+
+  firm second-radiation-constant, 14387.7688
+  firm lambda-fifth, power(wavelength-micrometers, 5.0)
+  firm exponent-argument, divide(second-radiation-constant, multiply(wavelength-micrometers, temperature-kelvin))
+
+  case is-above(exponent-argument, 60.0)
+    back 0.0
+
+  firm denominator, positive-floor(subtract(exponent(exponent-argument), 1.0), 0.000001)
+
+  back divide(1.0, multiply(lambda-fifth, denominator))
+
+# Compute monotonically brightening Planck blackbody RGB emission at 650/550/450 nm.
+task evaluate-planck-blackbody-rgb
+  take temperature-kelvin, like float
+  like blackbody-rgb
+
+  firm safe-kelvin, positive-floor(temperature-kelvin, 200.0)
+  firm raw-red, planck-band-radiance(0.65, safe-kelvin)
+  firm raw-green, planck-band-radiance(0.55, safe-kelvin)
+  firm raw-blue, planck-band-radiance(0.45, safe-kelvin)
+
+  # Calibrate scale so glowing coals (~1000 K) glow deep orange-red and 1800 K flames emit strong warm radiance.
+  firm radiance-gain, 42000.0
+
+  back
+    make blackbody-rgb
+      bind red, multiply(raw-red, radiance-gain)
+      bind green, multiply(raw-green, radiance-gain)
+      bind blue, multiply(raw-blue, radiance-gain)
+
+# Advance one buoyant combustion parcel with fuel burn, oxygen mixing, soot, and cooling.
+task step-combustion-parcel
+  take state, like combustion-parcel-state
+  take ambient-temperature-kelvin, like float
+  take oxygen-entrainment-rate, like float
+  take step-seconds, like float
+  like combustion-step-output
+
+  firm step-duration, positive-floor(step-seconds, 0.0)
+  firm safe-ambient, positive-floor(ambient-temperature-kelvin, 200.0)
+  firm fuel
+    clamp-float
+      bind value, state.fuel-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm oxygen
+    clamp-float
+      bind value, state.oxygen-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm soot
+    clamp-float
+      bind value, state.soot-fraction
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  # Arrhenius-style activation above wood ignition threshold.
+  flex activation, 0.0
+
+  case is-above(state.temperature-kelvin, ignition-threshold-kelvin)
+    firm excess, subtract(state.temperature-kelvin, ignition-threshold-kelvin)
+    save activation, subtract(1.0, exponent(subtract(0.0, divide(excess, 320.0))))
+
+  firm reaction-rate, multiply(multiply(1.45, activation), multiply(fuel, oxygen))
+  firm burned-fuel
+    clamp-float
+      bind value, multiply(reaction-rate, step-duration)
+      bind minimum-value, 0.0
+      bind maximum-value, fuel
+
+  firm next-fuel, positive-floor(subtract(fuel, burned-fuel), 0.0)
+  firm entrained-oxygen, multiply(positive-floor(oxygen-entrainment-rate, 0.0), multiply(subtract(0.21, oxygen), step-duration))
+  firm next-oxygen
+    clamp-float
+      bind value, add(subtract(oxygen, multiply(burned-fuel, 0.65)), entrained-oxygen)
+      bind minimum-value, 0.0
+      bind maximum-value, 0.21
+
+  # Incomplete rich combustion forms incandescent soot; hot oxygen-rich flow oxidizes soot.
+  firm soot-production, multiply(burned-fuel, add(0.18, multiply(0.55, subtract(0.21, oxygen))))
+  firm soot-oxidation, multiply(multiply(0.32, soot), multiply(oxygen, step-duration))
+  firm next-soot
+    clamp-float
+      bind value, subtract(add(soot, soot-production), soot-oxidation)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  # Radiative T^4 cooling toward ambient temperature plus convective mixing dilution.
+  firm temperature-fourth, power(positive-floor(state.temperature-kelvin, safe-ambient), 4.0)
+  firm ambient-fourth, power(safe-ambient, 4.0)
+  firm radiative-cooling, multiply(multiply(stefan-boltzmann-cooling-scale, add(0.25, multiply(1.8, next-soot))), multiply(subtract(temperature-fourth, ambient-fourth), step-duration))
+  firm convective-cooling, multiply(multiply(0.35, subtract(state.temperature-kelvin, safe-ambient)), step-duration)
+  firm heat-addition, multiply(burned-fuel, combustion-heat-release-kelvin)
+  firm next-temperature, positive-floor(subtract(add(state.temperature-kelvin, heat-addition), add(radiative-cooling, convective-cooling)), safe-ambient)
+
+  # Thermal buoyancy accelerates hot gas upward.
+  firm buoyancy-acceleration, multiply(9.80665, divide(subtract(next-temperature, safe-ambient), safe-ambient))
+  firm drag-damping, exponent(subtract(0.0, multiply(0.85, step-duration)))
+  firm next-vertical-velocity, multiply(add(state.vertical-velocity-meters-per-second, multiply(buoyancy-acceleration, step-duration)), drag-damping)
+
+  firm raw-emission, evaluate-planck-blackbody-rgb(next-temperature)
+  firm emissivity, add(0.12, multiply(0.88, next-soot))
+  firm scaled-emission
+    make blackbody-rgb
+      bind red, multiply(raw-emission.red, emissivity)
+      bind green, multiply(raw-emission.green, emissivity)
+      bind blue, multiply(raw-emission.blue, emissivity)
+
+  firm next-state
+    make combustion-parcel-state
+      bind temperature-kelvin, next-temperature
+      bind fuel-fraction, next-fuel
+      bind oxygen-fraction, next-oxygen
+      bind soot-fraction, next-soot
+      bind vertical-velocity-meters-per-second, next-vertical-velocity
+
+  back
+    make combustion-step-output
+      bind next-state
+      bind reaction-rate
+      bind radiative-cooling-kelvin, radiative-cooling
+      bind emission-rgb, scaled-emission
+
+# Advance a ballistic rising ember spark through ambient wind and thermal plume updraft.
+task step-ember-spark
+  take ember, like ember-spark-state
+  take wind-velocity, like vector-3
+  take plume-updraft-meters-per-second, like float
+  take ambient-temperature-kelvin, like float
+  take step-seconds, like float
+  like ember-spark-state
+
+  firm step-duration, positive-floor(step-seconds, 0.0)
+  firm safe-ambient, positive-floor(ambient-temperature-kelvin, 200.0)
+  firm safe-radius, positive-floor(ember.radius-meters, 0.0005)
+
+  # Target air flow combines horizontal wind and vertical thermal plume updraft.
+  firm air-velocity
+    make-vector-3
+      bind x, wind-velocity.x
+      bind y, add(wind-velocity.y, plume-updraft-meters-per-second)
+      bind z, wind-velocity.z
+
+  # Stokes-like aerodynamic drag couples light embers strongly to rising hot plumes.
+  firm drag-rate, divide(0.0045, safe-radius)
+  firm relative-velocity, air-velocity.subtract-vector(ember.velocity)
+  firm drag-acceleration, relative-velocity.scale(drag-rate)
+  firm net-acceleration
+    make-vector-3
+      bind x, drag-acceleration.x
+      bind y, subtract(drag-acceleration.y, 1.85)
+      bind z, drag-acceleration.z
+
+  firm next-velocity, ember.velocity.add-vector(net-acceleration.scale(step-duration))
+  firm next-position, ember.position.add-vector(next-velocity.scale(step-duration))
+
+  # Small embers cool rapidly by radiation and forced convection as they loft skyward.
+  firm cooling-rate, add(0.28, divide(0.00055, safe-radius))
+  firm next-temperature, add(safe-ambient, multiply(subtract(ember.temperature-kelvin, safe-ambient), exponent(subtract(0.0, multiply(cooling-rate, step-duration)))))
+  firm next-emission, evaluate-planck-blackbody-rgb(next-temperature)
+
+  back
+    make ember-spark-state
+      bind position, next-position
+      bind velocity, next-velocity
+      bind temperature-kelvin, next-temperature
+      bind radius-meters, safe-radius
+      bind age-seconds, add(ember.age-seconds, step-duration)
+      bind emission-rgb, next-emission

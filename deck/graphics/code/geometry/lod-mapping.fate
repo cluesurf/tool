@@ -1,0 +1,284 @@
+# Pure-Fate cross-LOD surface-point correspondence mapper computing exact
+# closest-point triangle barycentric projections and normal-deviation
+# confidence scores so ReSTIR PT can reuse path reservoirs cleanly across
+# changing mesh topologies and LOD switches.
+mark stable
+
+load @fate/base/float
+  find exponent
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+  find make-vector-3
+  find vector-3
+
+form lod-surface-triangle
+  link vertex-0, like vector-3
+  link vertex-1, like vector-3
+  link vertex-2, like vector-3
+  link normal-0, like vector-3
+  link normal-1, like vector-3
+  link normal-2, like vector-3
+  link triangle-index, like number
+
+form triangle-projection-result
+  link projected-position, like vector-3
+  link interpolated-normal, like vector-3
+  link barycentric-u, like float
+  link barycentric-v, like float
+  link barycentric-w, like float
+  link distance, like float
+
+form lod-surface-correspondence
+  link matched, like boolean
+  link target-triangle-index, like number
+  link projected-position, like vector-3
+  link interpolated-normal, like vector-3
+  link barycentric-u, like float
+  link barycentric-v, like float
+  link barycentric-w, like float
+  link distance, like float
+  link normal-alignment, like float
+  link confidence, like float
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task build-projection-from-barycentrics, mark private
+  take triangle, like lod-surface-triangle
+  take query-point, like vector-3
+  take weight-0, like float
+  take weight-1, like float
+  take weight-2, like float
+  like triangle-projection-result
+
+  firm projected-01, triangle.vertex-0.scale(weight-0).add-vector(triangle.vertex-1.scale(weight-1))
+  firm projected, projected-01.add-vector(triangle.vertex-2.scale(weight-2))
+  firm normal-01, triangle.normal-0.scale(weight-0).add-vector(triangle.normal-1.scale(weight-1))
+  firm raw-normal, normal-01.add-vector(triangle.normal-2.scale(weight-2))
+  firm unit-normal, raw-normal.normalize()
+  firm distance, query-point.subtract-vector(projected).length()
+
+  back
+    make triangle-projection-result
+      bind projected-position, projected
+      bind interpolated-normal, unit-normal
+      bind barycentric-u, weight-1
+      bind barycentric-v, weight-2
+      bind barycentric-w, weight-0
+      bind distance, distance
+
+# Project `query-point` onto the closest point on `triangle` (Ericson Voronoi
+# region classification), returning exact barycentrics `(w, u, v)` summing to
+# `1.0`, interpolated shading normal, and Euclidean surface distance.
+task project-point-onto-triangle
+  take triangle, like lod-surface-triangle
+  take query-point, like vector-3
+  like triangle-projection-result
+
+  firm edge-ab, triangle.vertex-1.subtract-vector(triangle.vertex-0)
+  firm edge-ac, triangle.vertex-2.subtract-vector(triangle.vertex-0)
+  firm offset-ap, query-point.subtract-vector(triangle.vertex-0)
+  firm d1, edge-ab.dot(offset-ap)
+  firm d2, edge-ac.dot(offset-ap)
+
+  case
+    and
+      is-maximum(d1, 0.0)
+      is-maximum(d2, 0.0)
+    back
+      build-projection-from-barycentrics
+        bind triangle, triangle
+        bind query-point, query-point
+        bind weight-0, 1.0
+        bind weight-1, 0.0
+        bind weight-2, 0.0
+
+  firm offset-bp, query-point.subtract-vector(triangle.vertex-1)
+  firm d3, edge-ab.dot(offset-bp)
+  firm d4, edge-ac.dot(offset-bp)
+
+  case
+    and
+      is-minimum(d3, 0.0)
+      is-maximum(d4, d3)
+    back
+      build-projection-from-barycentrics
+        bind triangle, triangle
+        bind query-point, query-point
+        bind weight-0, 0.0
+        bind weight-1, 1.0
+        bind weight-2, 0.0
+
+  firm vc, subtract(multiply(d1, d4), multiply(d3, d2))
+
+  case
+    and
+      is-maximum(vc, 0.0)
+      is-minimum(d1, 0.0)
+      is-maximum(d3, 0.0)
+    firm edge-v, divide(d1, maximum-float(subtract(d1, d3), 0.000001))
+
+    back
+      build-projection-from-barycentrics
+        bind triangle, triangle
+        bind query-point, query-point
+        bind weight-0, subtract(1.0, edge-v)
+        bind weight-1, edge-v
+        bind weight-2, 0.0
+
+  firm offset-cp, query-point.subtract-vector(triangle.vertex-2)
+  firm d5, edge-ab.dot(offset-cp)
+  firm d6, edge-ac.dot(offset-cp)
+
+  case
+    and
+      is-minimum(d6, 0.0)
+      is-maximum(d5, d6)
+    back
+      build-projection-from-barycentrics
+        bind triangle, triangle
+        bind query-point, query-point
+        bind weight-0, 0.0
+        bind weight-1, 0.0
+        bind weight-2, 1.0
+
+  firm vb, subtract(multiply(d5, d2), multiply(d1, d6))
+
+  case
+    and
+      is-maximum(vb, 0.0)
+      is-minimum(d2, 0.0)
+      is-maximum(d6, 0.0)
+    firm edge-w, divide(d2, maximum-float(subtract(d2, d6), 0.000001))
+
+    back
+      build-projection-from-barycentrics
+        bind triangle, triangle
+        bind query-point, query-point
+        bind weight-0, subtract(1.0, edge-w)
+        bind weight-1, 0.0
+        bind weight-2, edge-w
+
+  firm va, subtract(multiply(d3, d6), multiply(d5, d4))
+
+  case
+    and
+      is-maximum(va, 0.0)
+      is-minimum(subtract(d4, d3), 0.0)
+      is-minimum(subtract(d5, d6), 0.0)
+    firm denom, maximum-float(add(subtract(d4, d3), subtract(d5, d6)), 0.000001)
+    firm edge-w, divide(subtract(d4, d3), denom)
+
+    back
+      build-projection-from-barycentrics
+        bind triangle, triangle
+        bind query-point, query-point
+        bind weight-0, 0.0
+        bind weight-1, subtract(1.0, edge-w)
+        bind weight-2, edge-w
+
+  firm denom, maximum-float(add(add(va, vb), vc), 0.000001)
+  firm interior-v, divide(vb, denom)
+  firm interior-w, divide(vc, denom)
+  firm interior-u, subtract(subtract(1.0, interior-v), interior-w)
+
+  back
+    build-projection-from-barycentrics
+      bind triangle, triangle
+      bind query-point, query-point
+      bind weight-0, interior-u
+      bind weight-1, interior-v
+      bind weight-2, interior-w
+
+# Map a source-LOD surface point `(source-position, source-normal)` onto the
+# best matching triangle in a target-LOD triangle list, computing a combined
+# distance + normal-deviation confidence score in `[0, 1]`.
+task map-surface-point-across-lod
+  take source-position, like vector-3
+  take source-normal, like vector-3
+  take target-triangles, like list, like lod-surface-triangle
+  take distance-tolerance, like float
+  like lod-surface-correspondence
+
+  firm safe-tolerance, maximum-float(distance-tolerance, 0.0001)
+  firm unit-source-normal, source-normal.normalize()
+
+  case is-same(target-triangles.length, 0)
+    back
+      make lod-surface-correspondence
+        bind matched, false
+        bind target-triangle-index, -1
+        bind projected-position, source-position
+        bind interpolated-normal, unit-source-normal
+        bind barycentric-u, 0.0
+        bind barycentric-v, 0.0
+        bind barycentric-w, 0.0
+        bind distance, 1000000.0
+        bind normal-alignment, 0.0
+        bind confidence, 0.0
+
+  flex best-confidence, -1.0
+  flex best-triangle-index, -1
+  flex best-position, source-position
+  flex best-normal, unit-source-normal
+  flex best-u, 0.0
+  flex best-v, 0.0
+  flex best-w, 0.0
+  flex best-distance, 1000000.0
+  flex best-alignment, 0.0
+  flex candidate-index, 0
+
+  walk case, is-below(candidate-index, target-triangles.length)
+    firm candidate, target-triangles.get(candidate-index)
+    firm projection
+      project-point-onto-triangle
+        bind triangle, candidate
+        bind query-point, source-position
+    firm alignment
+      clamp-float
+        bind value, unit-source-normal.dot(projection.interpolated-normal)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+    firm distance-ratio, divide(projection.distance, safe-tolerance)
+    firm distance-weight, exponent(multiply(-1.0, multiply(distance-ratio, distance-ratio)))
+    firm normal-weight, multiply(alignment, alignment)
+    firm confidence, multiply(distance-weight, normal-weight)
+
+    case is-above(confidence, best-confidence)
+      save best-confidence, confidence
+      save best-triangle-index, candidate.triangle-index
+      save best-position, projection.projected-position
+      save best-normal, projection.interpolated-normal
+      save best-u, projection.barycentric-u
+      save best-v, projection.barycentric-v
+      save best-w, projection.barycentric-w
+      save best-distance, projection.distance
+      save best-alignment, alignment
+
+    save candidate-index, add(candidate-index, 1)
+
+  firm matched, is-above(best-confidence, 0.1)
+
+  back
+    make lod-surface-correspondence
+      bind matched, matched
+      bind target-triangle-index, best-triangle-index
+      bind projected-position, best-position
+      bind interpolated-normal, best-normal
+      bind barycentric-u, best-u
+      bind barycentric-v, best-v
+      bind barycentric-w, best-w
+      bind distance, best-distance
+      bind normal-alignment, best-alignment
+      bind confidence, maximum-float(best-confidence, 0.0)

@@ -1,0 +1,342 @@
+# Pure-Fate live-session dirty-region AABB projection, immutable mutation undo
+# stack, and daemon protocol command classification for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find round-down
+  find round-up
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find starts-with
+  find to-lower-case
+  find trim
+
+# Integer viewport dirty rectangle `(x, y, width, height)` for surgical partial re-render.
+form dirty-pixel-rect
+  link x, like number
+  link y, like number
+  link width, like number
+  link height, like number
+  link visible, like boolean
+
+# One reversible live-session scene field mutation.
+form session-mutation-entry
+  link object-name, like text
+  link field-name, like text
+  link old-value, like text
+  link new-value, like text
+
+# Immutable LIFO stack of live-session scene mutations.
+form session-undo-stack
+  link entries, like list, like session-mutation-entry
+
+# Outcome of popping the latest mutation from a `session-undo-stack`.
+form session-undo-pop-result
+  link found, like boolean
+  link entry, like session-mutation-entry
+  link stack, like session-undo-stack
+
+# Classified verb for one incoming live-session daemon command line.
+form daemon-command-kind
+  case command-open
+  case command-list
+  case command-render
+  case command-set
+  case command-strip
+  case command-undo
+  case command-close
+  case command-unknown
+
+task minimum-protocol-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-protocol-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-protocol-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-protocol-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task matches-command-word, mark private
+  take normalized, like text
+  take command-word, like text
+  like boolean
+
+  case is-same(normalized, command-word)
+    back true
+
+  back starts-with(normalized, '{command-word} ')
+
+# Project a 3D world AABB through a 16-float column-major WebGPU view-projection
+# matrix into a padded, viewport-clamped integer `dirty-pixel-rect`.
+task project-world-aabb-to-dirty-rect
+  take view-projection-columns, like list, like float
+  take minimum-x, like float
+  take minimum-y, like float
+  take minimum-z, like float
+  take maximum-x, like float
+  take maximum-y, like float
+  take maximum-z, like float
+  take screen-width, like number
+  take screen-height, like number
+  take pad-pixels, like number
+  like dirty-pixel-rect
+
+  firm hidden-rect
+    make dirty-pixel-rect
+      bind x, 0
+      bind y, 0
+      bind width, 0
+      bind height, 0
+      bind visible, false
+
+  case
+    or
+      is-below(view-projection-columns.length, 16)
+      is-maximum(screen-width, 0)
+      is-maximum(screen-height, 0)
+
+    back hidden-rect
+
+  firm m0, view-projection-columns.get(0)
+  firm m1, view-projection-columns.get(1)
+  firm m2, view-projection-columns.get(2)
+  firm m3, view-projection-columns.get(3)
+  firm m4, view-projection-columns.get(4)
+  firm m5, view-projection-columns.get(5)
+  firm m6, view-projection-columns.get(6)
+  firm m7, view-projection-columns.get(7)
+  firm m8, view-projection-columns.get(8)
+  firm m9, view-projection-columns.get(9)
+  firm m10, view-projection-columns.get(10)
+  firm m11, view-projection-columns.get(11)
+  firm m12, view-projection-columns.get(12)
+  firm m13, view-projection-columns.get(13)
+  firm m14, view-projection-columns.get(14)
+  firm m15, view-projection-columns.get(15)
+
+  firm width-float, to-decimal(screen-width)
+  firm height-float, to-decimal(screen-height)
+
+  flex pixel-min-x, width-float
+  flex pixel-min-y, height-float
+  flex pixel-max-x, 0.0
+  flex pixel-max-y, 0.0
+  flex has-front-corner, false
+  flex has-in-depth-corner, false
+  flex corner-index, 0
+
+  walk case, is-below(corner-index, 8)
+    flex corner-x, minimum-x
+    flex corner-y, minimum-y
+    flex corner-z, minimum-z
+
+    case is-same(modulo(corner-index, 2), 1)
+      save corner-x, maximum-x
+
+    case is-same(modulo(divide(corner-index, 2), 2), 1)
+      save corner-y, maximum-y
+
+    case is-minimum(corner-index, 4)
+      save corner-z, maximum-z
+
+    firm clip-x
+      add
+        add(multiply(m0, corner-x), multiply(m4, corner-y))
+        add(multiply(m8, corner-z), m12)
+    firm clip-y
+      add
+        add(multiply(m1, corner-x), multiply(m5, corner-y))
+        add(multiply(m9, corner-z), m13)
+    firm clip-z
+      add
+        add(multiply(m2, corner-x), multiply(m6, corner-y))
+        add(multiply(m10, corner-z), m14)
+    firm clip-w
+      add
+        add(multiply(m3, corner-x), multiply(m7, corner-y))
+        add(multiply(m11, corner-z), m15)
+
+    case is-above(clip-w, 0.0001)
+      save has-front-corner, true
+
+      firm inverse-w, divide(1.0, clip-w)
+      firm ndc-x, multiply(clip-x, inverse-w)
+      firm ndc-y, multiply(clip-y, inverse-w)
+      firm ndc-z, multiply(clip-z, inverse-w)
+
+      case and(is-minimum(ndc-z, 0.0), is-maximum(ndc-z, 1.0))
+        save has-in-depth-corner, true
+
+      firm pixel-x, multiply(add(multiply(ndc-x, 0.5), 0.5), width-float)
+      firm pixel-y, multiply(subtract(0.5, multiply(ndc-y, 0.5)), height-float)
+
+      save pixel-min-x, minimum-protocol-float(pixel-min-x, pixel-x)
+      save pixel-min-y, minimum-protocol-float(pixel-min-y, pixel-y)
+      save pixel-max-x, maximum-protocol-float(pixel-max-x, pixel-x)
+      save pixel-max-y, maximum-protocol-float(pixel-max-y, pixel-y)
+
+    save corner-index, add(corner-index, 1)
+
+  case or(not(has-front-corner), not(has-in-depth-corner))
+    back hidden-rect
+
+  firm safe-pad, maximum-protocol-number(pad-pixels, 0)
+  firm left-pixel
+    maximum-protocol-number(0, subtract(to-number(round-down(pixel-min-x)), safe-pad))
+  firm top-pixel
+    maximum-protocol-number(0, subtract(to-number(round-down(pixel-min-y)), safe-pad))
+  firm right-pixel
+    minimum-protocol-number(screen-width, add(to-number(round-up(pixel-max-x)), safe-pad))
+  firm bottom-pixel
+    minimum-protocol-number(screen-height, add(to-number(round-up(pixel-max-y)), safe-pad))
+
+  firm rect-width, subtract(right-pixel, left-pixel)
+  firm rect-height, subtract(bottom-pixel, top-pixel)
+
+  case or(is-maximum(rect-width, 0), is-maximum(rect-height, 0))
+    back hidden-rect
+
+  back
+    make dirty-pixel-rect
+      bind x, left-pixel
+      bind y, top-pixel
+      bind width, rect-width
+      bind height, rect-height
+      bind visible, true
+
+# Create an empty live-session mutation undo stack.
+task make-session-undo-stack
+  like session-undo-stack
+
+  flex entries, like list, like session-mutation-entry
+    make list
+
+  back
+    make session-undo-stack
+      bind entries, entries
+
+# Push a reversible field mutation onto `stack`, returning the updated stack.
+task push-session-mutation
+  take stack, like session-undo-stack
+  take object-name, like text
+  take field-name, like text
+  take old-value, like text
+  take new-value, like text
+  like session-undo-stack
+
+  flex next-entries, like list, like session-mutation-entry
+    make list
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, stack.entries.length)
+    next-entries.push(stack.entries.get(copy-index))
+    save copy-index, add(copy-index, 1)
+
+  next-entries.push
+    make session-mutation-entry
+      bind object-name, object-name
+      bind field-name, field-name
+      bind old-value, old-value
+      bind new-value, new-value
+
+  back
+    make session-undo-stack
+      bind entries, next-entries
+
+# Pop the most recent mutation from `stack`, returning `found = false` when empty.
+task pop-session-mutation
+  take stack, like session-undo-stack
+  like session-undo-pop-result
+
+  firm empty-entry
+    make session-mutation-entry
+      bind object-name, ''
+      bind field-name, ''
+      bind old-value, ''
+      bind new-value, ''
+
+  case is-maximum(stack.entries.length, 0)
+    back
+      make session-undo-pop-result
+        bind found, false
+        bind entry, empty-entry
+        bind stack, make-session-undo-stack()
+
+  firm last-index, subtract(stack.entries.length, 1)
+  firm popped-entry, stack.entries.get(last-index)
+  flex remaining, like list, like session-mutation-entry
+    make list
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, last-index)
+    remaining.push(stack.entries.get(copy-index))
+    save copy-index, add(copy-index, 1)
+
+  back
+    make session-undo-pop-result
+      bind found, true
+      bind entry, popped-entry
+      bind stack
+        make session-undo-stack
+          bind entries, remaining
+
+# Classify a raw daemon protocol command line into its canonical `daemon-command-kind`.
+task classify-daemon-command
+  take line, like text
+  like daemon-command-kind
+
+  firm normalized, to-lower-case(trim(line))
+
+  fork
+    case matches-command-word(normalized, 'open')
+      back make command-open
+    case matches-command-word(normalized, 'list')
+      back make command-list
+    case matches-command-word(normalized, 'render')
+      back make command-render
+    case matches-command-word(normalized, 'set')
+      back make command-set
+    case matches-command-word(normalized, 'strip')
+      back make command-strip
+    case matches-command-word(normalized, 'undo')
+      back make command-undo
+    case matches-command-word(normalized, 'close')
+      back make command-close
+    miss
+      back make command-unknown

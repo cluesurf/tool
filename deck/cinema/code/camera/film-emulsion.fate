@@ -1,0 +1,225 @@
+# Physical silver-halide motion-picture film emulsion model for `@tool/cinema/camera`:
+# log-exposure modulated deterministic film grain and red-channel optical
+# halation backscatter glow around high-radiance light sources (campfires, stars).
+mark stable
+
+load @fate/base/float
+  find absolute
+  find exponent
+  find natural-logarithm
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# Characterized motion-picture negative film stock profile.
+form film-emulsion-profile
+  link stock-name, like text
+  link grain-strength, like float
+  link grain-size-pixels, like float
+  link halation-threshold, like float
+  link halation-intensity, like float
+  link halation-spread-radius, like number
+  link toe-strength, like float
+  link shoulder-strength, like float
+
+# Linear RGB pixel processed by the film emulsion stage.
+form film-rgb-pixel
+  link red, like float
+  link green, like float
+  link blue, like float
+
+# Construct a linear film RGB pixel.
+task make-film-rgb-pixel
+  take red, like float
+  take green, like float
+  take blue, like float
+  like film-rgb-pixel
+
+  back
+    make film-rgb-pixel
+      bind red
+      bind green
+      bind blue
+
+# 500T tungsten motion-picture negative stock profile tuned for twilight campfires.
+task make-cinema-500t-emulsion
+  like film-emulsion-profile
+
+  back
+    make film-emulsion-profile
+      bind stock-name, 'Motion Picture 500T Negative'
+      bind grain-strength, 0.022
+      bind grain-size-pixels, 1.35
+      bind halation-threshold, 1.25
+      bind halation-intensity, 0.34
+      bind halation-spread-radius, 4
+      bind toe-strength, 0.14
+      bind shoulder-strength, 0.22
+
+task emulsion-hash-unit, mark private
+  take pixel-x, like number
+  take pixel-y, like number
+  take channel, like number
+  take frame-seed, like number
+  like float
+
+  firm mixed-a, modulo(add(multiply(add(pixel-x, 17), 374761393), multiply(add(pixel-y, 29), 668265263)), 2147483647)
+  firm mixed-b, modulo(add(mixed-a, multiply(add(channel, 5), 2246822519)), 2147483647)
+  firm mixed-c, modulo(add(mixed-b, multiply(add(frame-seed, 13), 3266489917)), 2147483647)
+  flex non-negative, mixed-c
+
+  case is-below(non-negative, 0)
+    save non-negative, subtract(0, non-negative)
+
+  back divide(to-decimal(modulo(non-negative, 1000000)), 1000000.0)
+
+task emulsion-grain-envelope, mark private
+  take luminance, like float
+  like float
+
+  firm safe-luminance
+    clamp-float
+      bind value, luminance
+      bind minimum-value, 0.0001
+      bind maximum-value, 1000.0
+  # Silver-halide grain peaks in mid-density log exposure and tapers in toe/shoulder.
+  firm log-exposure, natural-logarithm(add(1.0, multiply(safe-luminance, 4.0)))
+  firm centered, subtract(log-exposure, 1.2)
+
+  back exponent(subtract(0.0, multiply(0.45, multiply(centered, centered))))
+
+# Apply log-exposure modulated deterministic silver-halide grain to one pixel.
+task apply-silver-halide-grain
+  take profile, like film-emulsion-profile
+  take pixel, like film-rgb-pixel
+  take pixel-x, like number
+  take pixel-y, like number
+  take frame-seed, like number
+  like film-rgb-pixel
+
+  firm luminance
+    add
+      add(multiply(0.2126, pixel.red), multiply(0.7152, pixel.green))
+      multiply(0.0722, pixel.blue)
+  firm envelope, emulsion-grain-envelope(luminance)
+  firm amplitude, multiply(profile.grain-strength, envelope)
+
+  firm grain-red
+    subtract
+      multiply
+        emulsion-hash-unit
+          bind pixel-x, pixel-x
+          bind pixel-y, pixel-y
+          bind channel, 0
+          bind frame-seed, frame-seed
+        2.0
+      1.0
+  firm grain-green
+    subtract
+      multiply
+        emulsion-hash-unit
+          bind pixel-x, pixel-x
+          bind pixel-y, pixel-y
+          bind channel, 1
+          bind frame-seed, frame-seed
+        2.0
+      1.0
+  firm grain-blue
+    subtract
+      multiply
+        emulsion-hash-unit
+          bind pixel-x, pixel-x
+          bind pixel-y, pixel-y
+          bind channel, 2
+          bind frame-seed, frame-seed
+        2.0
+      1.0
+
+  firm out-red
+    clamp-float
+      bind value, add(pixel.red, multiply(grain-red, amplitude))
+      bind minimum-value, 0.0
+      bind maximum-value, 100000.0
+  firm out-green
+    clamp-float
+      bind value, add(pixel.green, multiply(grain-green, amplitude))
+      bind minimum-value, 0.0
+      bind maximum-value, 100000.0
+  firm out-blue
+    clamp-float
+      bind value, add(pixel.blue, multiply(grain-blue, multiply(amplitude, 1.12)))
+      bind minimum-value, 0.0
+      bind maximum-value, 100000.0
+
+  back
+    make film-rgb-pixel
+      bind red, out-red
+      bind green, out-green
+      bind blue, out-blue
+
+# Apply 1D red-dominant optical halation scatter across a scanline row,
+# creating warm red-orange halo glow around bright highlights exceeding
+# `profile.halation-threshold` (such as campfire flames or stars).
+task apply-optical-halation-row
+  take profile, like film-emulsion-profile
+  take row, like list film-rgb-pixel
+  like list film-rgb-pixel
+
+  firm width, row.length
+  flex radius, profile.halation-spread-radius
+
+  case is-below(radius, 1)
+    save radius, 1
+
+  firm decay-scale, divide(2.2, to-decimal(radius))
+  flex output, like list film-rgb-pixel
+    make list
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, width)
+    firm center-pixel, row.get(pixel-index)
+    flex halo-energy, 0.0
+    flex weight-sum, 0.0
+    flex offset, subtract(0, radius)
+
+    walk case, is-maximum(offset, radius)
+      firm neighbor-index, add(pixel-index, offset)
+
+      case and(is-minimum(neighbor-index, 0), is-below(neighbor-index, width))
+        firm neighbor, row.get(neighbor-index)
+        firm peak-luminance
+          add
+            add(multiply(0.2722, neighbor.red), multiply(0.6741, neighbor.green))
+            multiply(0.0537, neighbor.blue)
+        firm excess, subtract(peak-luminance, profile.halation-threshold)
+        firm distance, absolute(to-decimal(offset))
+        firm kernel-weight, exponent(subtract(0.0, multiply(distance, decay-scale)))
+
+        save weight-sum, add(weight-sum, kernel-weight)
+
+        case is-above(excess, 0.0)
+          save halo-energy, add(halo-energy, multiply(excess, kernel-weight))
+
+      save offset, add(offset, 1)
+
+    firm safe-weight
+      clamp-float
+        bind value, weight-sum
+        bind minimum-value, 0.0001
+        bind maximum-value, 1000000.0
+    firm scattered, multiply(profile.halation-intensity, divide(halo-energy, safe-weight))
+
+    # Halation scatters strongly into the deep red emulsion layer, weakly into green.
+    output.push
+      make film-rgb-pixel
+        bind red, add(center-pixel.red, scattered)
+        bind green, add(center-pixel.green, multiply(scattered, 0.18))
+        bind blue, add(center-pixel.blue, multiply(scattered, 0.03))
+
+    save pixel-index, add(pixel-index, 1)
+
+  back output
