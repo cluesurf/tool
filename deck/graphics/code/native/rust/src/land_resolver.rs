@@ -17,21 +17,15 @@ pub struct LandResolverConfig {
 
 impl Default for LandResolverConfig {
     fn default() -> Self {
-        let local_cache_dir = std::env::var("CLUESURF_LAND_CACHE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(".base/land"));
-        let nas_override_dir = std::env::var("CLUESURF_NAS_BAKED_WORLDS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/Volumes/Data/datasets/baked-worlds"));
+        let local_cache_dir = std::env::var("CLUESURF_LAND_CACHE").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(".base/land"));
+        let nas_override_dir = std::env::var("CLUESURF_NAS_BAKED_WORLDS").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/Volumes/Data/datasets/baked-worlds"));
         let enable_nas_override = nas_override_dir.exists();
         Self {
             local_cache_dir,
             nas_override_dir,
             enable_nas_override,
-            r2_origin: std::env::var("CLUESURF_LAND_R2_ORIGIN")
-                .unwrap_or_else(|_| "https://land.term.surf".to_string()),
-            huggingface_origin: std::env::var("CLUESURF_LAND_HF_ORIGIN")
-                .unwrap_or_else(|_| "https://huggingface.co/datasets/cluesurf".to_string()),
+            r2_origin: std::env::var("CLUESURF_LAND_R2_ORIGIN").unwrap_or_else(|_| "https://land.term.surf".to_string()),
+            huggingface_origin: std::env::var("CLUESURF_LAND_HF_ORIGIN").unwrap_or_else(|_| "https://huggingface.co/datasets/cluesurf".to_string()),
         }
     }
 }
@@ -80,24 +74,12 @@ pub fn resolve_land_uri(
     };
     let local_cache_path = config.local_cache_dir.join(&cache_name);
     if local_cache_path.exists() {
-        return Ok(ResolvedLandAsset {
-            tier: "local-cache",
-            path: local_cache_path,
-            r2_url,
-            huggingface_url,
-        });
+        return Ok(ResolvedLandAsset { tier: "local-cache", path: local_cache_path, r2_url, huggingface_url });
     }
-
-    // Tier 2: NAS dev override (`/Volumes/Data/datasets/baked-worlds/<pack>/<version>/<file>`)
     if config.enable_nas_override {
         let nas_path = config.nas_override_dir.join(pack).join(version).join(&file_name);
         if nas_path.exists() {
-            return Ok(ResolvedLandAsset {
-                tier: "nas-override",
-                path: nas_path,
-                r2_url,
-                huggingface_url,
-            });
+            return Ok(ResolvedLandAsset { tier: "nas-override", path: nas_path, r2_url, huggingface_url });
         }
     }
 
@@ -131,12 +113,23 @@ pub fn resolve_land_uri(
     )
 }
 
-/// Convenience helper resolving either a `land://...` URI or local path to a `PathBuf`.
+/// Resolve either a `land://` URI or local/remapped asset path via pure-Fate `build_asset_path_candidates`.
 pub fn resolve_asset_path(raw: &str) -> Result<PathBuf> {
     if raw.starts_with("land://") {
-        let cfg = LandResolverConfig::default();
-        Ok(resolve_land_uri(&cfg, raw, None)?.path)
-    } else {
-        Ok(Path::new(raw).to_path_buf())
+        return Ok(resolve_land_uri(&LandResolverConfig::default(), raw, None)?.path);
     }
+    let direct = Path::new(raw);
+    if direct.exists() {
+        return Ok(direct.to_path_buf());
+    }
+    let asset_root = std::env::var("CLUESURF_SHASTA_ASSET_DIR").ok().map(PathBuf::from).filter(|p| p.exists())
+        .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join("Desktop/term/shasta-assets")).filter(|p| p.exists()));
+    if let Some(root) = asset_root {
+        let candidates = crate::build_asset_path_candidates(raw.to_string(), root.to_string_lossy().into_owned());
+        for cand in candidates.borrow().iter() {
+            let mapped = PathBuf::from(cand);
+            if mapped.exists() { return Ok(mapped); }
+        }
+    }
+    Ok(direct.to_path_buf())
 }

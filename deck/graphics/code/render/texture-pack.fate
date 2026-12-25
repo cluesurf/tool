@@ -1,0 +1,430 @@
+# Pure-Fate sRGB transfer, alpha-coverage-preserving RGBA tile resampling,
+# and normal/metallic/roughness channel packing for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find power
+  find round-down
+  find round-up
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Convert one 8-bit sRGB channel (`0..255`) into scene-linear reflectance.
+task srgb-to-linear-channel
+  take byte-value, like number
+  like float
+
+  firm normalized
+    clamp-float
+      bind value, divide(to-decimal(byte-value), 255.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  case is-maximum(normalized, 0.04045)
+    back divide(normalized, 12.92)
+
+  back power(divide(add(normalized, 0.055), 1.055), 2.4)
+
+# Convert one scene-linear reflectance value into an 8-bit sRGB byte (`0..255`).
+task linear-to-srgb-channel
+  take linear-value, like float
+  like number
+
+  firm clamped
+    clamp-float
+      bind value, linear-value
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  flex encoded, 0.0
+
+  fork
+    case is-maximum(clamped, 0.0031308)
+      save encoded, multiply(clamped, 12.92)
+    miss
+      save encoded
+        subtract
+          multiply(1.055, power(clamped, divide(1.0, 2.4)))
+          0.055
+
+  firm bounded
+    clamp-float
+      bind value, encoded
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm scaled, add(multiply(bounded, 255.0), 0.5)
+  firm quantized, to-number(round-down(scaled))
+
+  back maximum-number(0, minimum-number(quantized, 255))
+
+# Resample an RGBA8 image into a square `destination-size x destination-size`
+# tile. Preserves foliage alpha coverage on sRGB cutout maps and re-normalizes
+# tangent-space normal maps.
+task resample-rgba-tile
+  take source-width, like number
+  take source-height, like number
+  take source-bytes, like list, like number
+  take destination-size, like number
+  take is-srgb, like boolean
+  take is-normal, like boolean
+  like list, like number
+
+  flex output, like list, like number
+    make list
+
+  case
+    or
+      is-maximum(source-width, 0)
+      is-maximum(source-height, 0)
+      is-maximum(destination-size, 0)
+
+    back output
+
+  firm expected-length
+    multiply(multiply(destination-size, destination-size), 4)
+
+  case
+    and
+      is-same(source-width, destination-size)
+      is-same(source-height, destination-size)
+      is-same(source-bytes.length, expected-length)
+
+    flex copy-index, 0
+
+    walk case, is-below(copy-index, expected-length)
+      output.push(source-bytes.get(copy-index))
+      save copy-index, add(copy-index, 1)
+
+    back output
+
+  firm scale-x, divide(to-decimal(source-width), to-decimal(destination-size))
+  firm scale-y, divide(to-decimal(source-height), to-decimal(destination-size))
+  flex destination-y, 0
+
+  walk case, is-below(destination-y, destination-size)
+    firm y-start
+      to-number(round-down(multiply(to-decimal(destination-y), scale-y)))
+    firm y-end-raw
+      to-number(round-up(multiply(to-decimal(add(destination-y, 1)), scale-y)))
+    firm y-end
+      minimum-number(maximum-number(y-end-raw, add(y-start, 1)), source-height)
+
+    flex destination-x, 0
+
+    walk case, is-below(destination-x, destination-size)
+      firm x-start
+        to-number(round-down(multiply(to-decimal(destination-x), scale-x)))
+      firm x-end-raw
+        to-number(round-up(multiply(to-decimal(add(destination-x, 1)), scale-x)))
+      firm x-end
+        minimum-number(maximum-number(x-end-raw, add(x-start, 1)), source-width)
+
+      fork
+        case is-normal
+          flex normal-x, 0.0
+          flex normal-y, 0.0
+          flex normal-z, 0.0
+          flex sample-y, y-start
+
+          walk case, is-below(sample-y, y-end)
+            flex sample-x, x-start
+
+            walk case, is-below(sample-x, x-end)
+              firm offset
+                multiply(add(multiply(sample-y, source-width), sample-x), 4)
+
+              save normal-x
+                add
+                  normal-x
+                  subtract(divide(to-decimal(source-bytes.get(offset)), 127.5), 1.0)
+              save normal-y
+                add
+                  normal-y
+                  subtract
+                    divide(to-decimal(source-bytes.get(add(offset, 1))), 127.5)
+                    1.0
+              save normal-z
+                add
+                  normal-z
+                  subtract
+                    divide(to-decimal(source-bytes.get(add(offset, 2))), 127.5)
+                    1.0
+              save sample-x, add(sample-x, 1)
+
+            save sample-y, add(sample-y, 1)
+
+          firm length-squared
+            add
+              add(multiply(normal-x, normal-x), multiply(normal-y, normal-y))
+              multiply(normal-z, normal-z)
+
+          flex unit-x, 0.0
+          flex unit-y, 0.0
+          flex unit-z, 1.0
+
+          case is-above(length-squared, 0.000001)
+            firm inverse-length, divide(1.0, square-root(length-squared))
+            firm candidate-x, multiply(normal-x, inverse-length)
+            firm candidate-y, multiply(normal-y, inverse-length)
+            firm candidate-z, multiply(normal-z, inverse-length)
+            firm normalized-squared
+              add
+                add(multiply(candidate-x, candidate-x), multiply(candidate-y, candidate-y))
+                multiply(candidate-z, candidate-z)
+
+            case is-above(normalized-squared, 0.1)
+              save unit-x, candidate-x
+              save unit-y, candidate-y
+              save unit-z, candidate-z
+
+          firm encoded-x
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-x, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          firm encoded-y
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-y, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          firm encoded-z
+            to-number
+              round-down
+                clamp-float
+                  bind value, multiply(add(multiply(unit-z, 0.5), 0.5), 255.0)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          output.push(encoded-x)
+          output.push(encoded-y)
+          output.push(encoded-z)
+          output.push(255)
+
+        case is-srgb
+          flex red-sum, 0.0
+          flex green-sum, 0.0
+          flex blue-sum, 0.0
+          flex alpha-sum, 0.0
+          flex weight-sum, 0.0
+          flex sample-count, 0.0
+          flex sample-y, y-start
+
+          walk case, is-below(sample-y, y-end)
+            flex sample-x, x-start
+
+            walk case, is-below(sample-x, x-end)
+              firm offset
+                multiply(add(multiply(sample-y, source-width), sample-x), 4)
+              firm alpha, divide(to-decimal(source-bytes.get(add(offset, 3))), 255.0)
+              firm weight, maximum-float(alpha, 0.05)
+
+              save red-sum
+                add
+                  red-sum
+                  multiply(srgb-to-linear-channel(source-bytes.get(offset)), weight)
+              save green-sum
+                add
+                  green-sum
+                  multiply
+                    srgb-to-linear-channel(source-bytes.get(add(offset, 1)))
+                    weight
+              save blue-sum
+                add
+                  blue-sum
+                  multiply
+                    srgb-to-linear-channel(source-bytes.get(add(offset, 2)))
+                    weight
+              save alpha-sum, add(alpha-sum, alpha)
+              save weight-sum, add(weight-sum, weight)
+              save sample-count, add(sample-count, 1.0)
+              save sample-x, add(sample-x, 1)
+
+            save sample-y, add(sample-y, 1)
+
+          firm safe-weight, maximum-float(weight-sum, 0.00001)
+          firm average-alpha, divide(alpha-sum, maximum-float(sample-count, 1.0))
+          flex boosted-alpha, average-alpha
+
+          case and(is-above(average-alpha, 0.12), is-below(average-alpha, 0.99))
+            save boosted-alpha, minimum-float(multiply(average-alpha, 1.1), 1.0)
+
+          firm alpha-byte
+            to-number
+              round-down
+                clamp-float
+                  bind value, add(multiply(boosted-alpha, 255.0), 0.5)
+                  bind minimum-value, 0.0
+                  bind maximum-value, 255.0
+
+          output.push(linear-to-srgb-channel(divide(red-sum, safe-weight)))
+          output.push(linear-to-srgb-channel(divide(green-sum, safe-weight)))
+          output.push(linear-to-srgb-channel(divide(blue-sum, safe-weight)))
+          output.push(alpha-byte)
+
+        miss
+          flex channel-0, 0
+          flex channel-1, 0
+          flex channel-2, 0
+          flex channel-3, 0
+          flex sample-count, 0
+          flex sample-y, y-start
+
+          walk case, is-below(sample-y, y-end)
+            flex sample-x, x-start
+
+            walk case, is-below(sample-x, x-end)
+              firm offset
+                multiply(add(multiply(sample-y, source-width), sample-x), 4)
+
+              save channel-0, add(channel-0, source-bytes.get(offset))
+              save channel-1, add(channel-1, source-bytes.get(add(offset, 1)))
+              save channel-2, add(channel-2, source-bytes.get(add(offset, 2)))
+              save channel-3, add(channel-3, source-bytes.get(add(offset, 3)))
+              save sample-count, add(sample-count, 1)
+              save sample-x, add(sample-x, 1)
+
+            save sample-y, add(sample-y, 1)
+
+          firm safe-count, maximum-number(sample-count, 1)
+
+          output.push(divide(channel-0, safe-count))
+          output.push(divide(channel-1, safe-count))
+          output.push(divide(channel-2, safe-count))
+          output.push(divide(channel-3, safe-count))
+
+      save destination-x, add(destination-x, 1)
+
+    save destination-y, add(destination-y, 1)
+
+  back output
+
+# Pack tangent-space normal XY plus glTF metallicRoughness (G=roughness,
+# B=metallic) into one RGBA8 tile (`[Nx, Ny, roughness, metallic]`).
+task pack-normal-metallic-roughness-tile
+  take has-normal, like boolean
+  take normal-tile, like list, like number
+  take has-metallic-roughness, like boolean
+  take metallic-roughness-tile, like list, like number
+  take tile-size, like number
+  like list, like number
+
+  flex output, like list, like number
+    make list
+
+  firm pixel-count, multiply(tile-size, tile-size)
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 4)
+
+    fork
+      case has-normal
+        output.push(normal-tile.get(offset))
+        output.push(normal-tile.get(add(offset, 1)))
+      miss
+        output.push(128)
+        output.push(128)
+
+    fork
+      case has-metallic-roughness
+        output.push(metallic-roughness-tile.get(add(offset, 1)))
+        output.push(metallic-roughness-tile.get(add(offset, 2)))
+      miss
+        output.push(255)
+        output.push(0)
+
+    save pixel-index, add(pixel-index, 1)
+
+  back output
+
+# Pack tangent-space normal XY plus single-channel roughness into one RGBA8
+# tile (`[Nx, Ny, roughness, 0]`).
+task pack-normal-roughness-tile
+  take has-normal, like boolean
+  take normal-tile, like list, like number
+  take has-roughness, like boolean
+  take roughness-tile, like list, like number
+  take tile-size, like number
+  like list, like number
+
+  flex output, like list, like number
+    make list
+
+  firm pixel-count, multiply(tile-size, tile-size)
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 4)
+
+    fork
+      case has-normal
+        output.push(normal-tile.get(offset))
+        output.push(normal-tile.get(add(offset, 1)))
+      miss
+        output.push(128)
+        output.push(128)
+
+    fork
+      case has-roughness
+        output.push(roughness-tile.get(offset))
+      miss
+        output.push(255)
+
+    output.push(0)
+    save pixel-index, add(pixel-index, 1)
+
+  back output

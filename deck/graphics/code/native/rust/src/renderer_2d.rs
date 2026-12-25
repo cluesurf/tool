@@ -145,7 +145,7 @@ impl VelloOverlayRenderer {
         );
 
         let stats = format!(
-            "{:.0} FPS ({:.1} ms)  ·  {}x{}  ·  Term -> Slang -> wgpu + Vello",
+            "{:.0} FPS ({:.1} ms)  ·  {}x{}  ·  Fate -> Slang -> wgpu + Vello",
             telemetry.fps, telemetry.frame_ms, telemetry.width, telemetry.height
         );
         self.draw_text_line(

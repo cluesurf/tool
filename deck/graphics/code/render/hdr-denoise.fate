@@ -1,0 +1,210 @@
+# Pure-Fate star- and spark-preserving 5x5 edge-stopping bilateral filter on
+# scene-linear HDR buffers (`[r0, g0, b0, ...]`). Smooths Monte Carlo grain
+# while leaving pinpoint Milky Way stars, sparks, and bright flame cores intact.
+mark stable
+
+load @fate/base/float
+  find exponent
+
+load @fate/base/list
+  find list
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task kernel-weight, mark private
+  take tap-index, like number
+  like float
+
+  case is-same(tap-index, 0)
+    back 0.0625
+
+  case is-same(tap-index, 1)
+    back 0.25
+
+  case is-same(tap-index, 2)
+    back 0.375
+
+  case is-same(tap-index, 3)
+    back 0.25
+
+  back 0.0625
+
+# Apply the 5x5 star- and spark-preserving edge-stopping bilateral filter to a
+# flat `[r0, g0, b0, ...]` scene-linear HDR buffer of dimensions `width x height`.
+task denoise-hdr-buffer
+  take source-rgb, like list, like float
+  take width, like number
+  take height, like number
+  like list, like float
+
+  flex output, like list, like float
+    make list
+
+  firm total-floats, multiply(multiply(width, height), 3)
+
+  case
+    or
+      is-below(width, 5)
+      is-below(height, 5)
+      is-below(source-rgb.length, total-floats)
+
+    flex copy-index, 0
+
+    walk case, is-below(copy-index, source-rgb.length)
+      output.push(source-rgb.get(copy-index))
+      save copy-index, add(copy-index, 1)
+
+    back output
+
+  firm row-stride, multiply(width, 3)
+  firm y-inner-end, subtract(height, 2)
+  firm x-inner-end, subtract(width, 2)
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm center-offset, multiply(add(multiply(pixel-y, width), pixel-x), 3)
+      firm center-red, source-rgb.get(center-offset)
+      firm center-green, source-rgb.get(add(center-offset, 1))
+      firm center-blue, source-rgb.get(add(center-offset, 2))
+
+      firm is-border
+        or
+          is-below(pixel-y, 2)
+          is-minimum(pixel-y, y-inner-end)
+          is-below(pixel-x, 2)
+          is-minimum(pixel-x, x-inner-end)
+
+      fork
+        case is-border
+          output.push(center-red)
+          output.push(center-green)
+          output.push(center-blue)
+
+        miss
+          firm center-luminance
+            add
+              add(multiply(0.2126, center-red), multiply(0.7152, center-green))
+              multiply(0.0722, center-blue)
+
+          firm is-bright-or-dark
+            or
+              is-above(center-luminance, 1.85)
+              is-below(center-luminance, 0.0005)
+
+          fork
+            case is-bright-or-dark
+              output.push(center-red)
+              output.push(center-green)
+              output.push(center-blue)
+
+            miss
+              firm left-offset, subtract(center-offset, 3)
+              firm right-offset, add(center-offset, 3)
+              firm up-offset, subtract(center-offset, row-stride)
+              firm down-offset, add(center-offset, row-stride)
+
+              firm neighbor-red-sum
+                add
+                  add(source-rgb.get(left-offset), source-rgb.get(right-offset))
+                  add(source-rgb.get(up-offset), source-rgb.get(down-offset))
+
+              firm neighbor-green-sum
+                add
+                  add
+                    source-rgb.get(add(left-offset, 1))
+                    source-rgb.get(add(right-offset, 1))
+                  add
+                    source-rgb.get(add(up-offset, 1))
+                    source-rgb.get(add(down-offset, 1))
+
+              firm neighbor-average
+                multiply
+                  multiply(0.25, add(neighbor-red-sum, neighbor-green-sum))
+                  0.5
+
+              firm star-threshold, add(multiply(neighbor-average, 2.8), 0.04)
+
+              fork
+                case is-above(center-luminance, star-threshold)
+                  output.push(center-red)
+                  output.push(center-green)
+                  output.push(center-blue)
+
+                miss
+                  firm sigma
+                    maximum-float
+                      add(multiply(0.28, center-luminance), 0.018)
+                      0.012
+                  firm inverse-two-sigma-squared
+                    divide(0.5, multiply(sigma, sigma))
+
+                  flex sum-red, 0.0
+                  flex sum-green, 0.0
+                  flex sum-blue, 0.0
+                  flex weight-sum, 0.0
+                  flex kernel-y, 0
+
+                  walk case, is-below(kernel-y, 5)
+                    firm sample-y, subtract(add(pixel-y, kernel-y), 2)
+                    firm sample-row, multiply(sample-y, width)
+                    firm weight-y, kernel-weight(kernel-y)
+                    flex kernel-x, 0
+
+                    walk case, is-below(kernel-x, 5)
+                      firm sample-x, subtract(add(pixel-x, kernel-x), 2)
+                      firm sample-offset, multiply(add(sample-row, sample-x), 3)
+                      firm sample-red, source-rgb.get(sample-offset)
+                      firm sample-green, source-rgb.get(add(sample-offset, 1))
+                      firm sample-blue, source-rgb.get(add(sample-offset, 2))
+                      firm delta-red, subtract(sample-red, center-red)
+                      firm delta-green, subtract(sample-green, center-green)
+                      firm delta-blue, subtract(sample-blue, center-blue)
+                      firm distance-squared
+                        add
+                          add
+                            multiply(delta-red, delta-red)
+                            multiply(delta-green, delta-green)
+                          multiply(delta-blue, delta-blue)
+
+                      firm spatial-weight, multiply(weight-y, kernel-weight(kernel-x))
+                      firm range-weight
+                        exponent
+                          multiply
+                            subtract(0.0, distance-squared)
+                            inverse-two-sigma-squared
+                      firm total-weight, multiply(spatial-weight, range-weight)
+
+                      save sum-red, add(sum-red, multiply(sample-red, total-weight))
+                      save sum-green, add(sum-green, multiply(sample-green, total-weight))
+                      save sum-blue, add(sum-blue, multiply(sample-blue, total-weight))
+                      save weight-sum, add(weight-sum, total-weight)
+                      save kernel-x, add(kernel-x, 1)
+
+                    save kernel-y, add(kernel-y, 1)
+
+                  fork
+                    case is-above(weight-sum, 0.00001)
+                      output.push(divide(sum-red, weight-sum))
+                      output.push(divide(sum-green, weight-sum))
+                      output.push(divide(sum-blue, weight-sum))
+                    miss
+                      output.push(center-red)
+                      output.push(center-green)
+                      output.push(center-blue)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  back output

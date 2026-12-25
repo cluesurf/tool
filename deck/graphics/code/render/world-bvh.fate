@@ -1,0 +1,659 @@
+# Pure-Fate 12-bin Surface Area Heuristic (SAH) flat BVH builder for
+# `@tool/graphics`. Uses an iterative worklist stack, reused 12-bin scratch
+# buffers, and an in-place 3-way quickselect median fallback for strict
+# O(N log N) scaling across every backend.
+mark stable
+
+load @fate/base/float
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Flat 32-byte-equivalent bounding volume hierarchy node matching GPU layout.
+form world-bvh-node
+  link min-x, like float
+  link min-y, like float
+  link min-z, like float
+  link left-first, like number
+  link max-x, like float
+  link max-y, like float
+  link max-z, like float
+  link primitive-count, like number
+
+# Complete flat BVH output with root index, flat nodes, and reordered
+# primitive indices.
+form world-bvh-result
+  link root-node, like number
+  link nodes, like list, like world-bvh-node
+  link primitive-indices, like list, like number
+
+firm sah-bin-count, 12
+firm sah-split-count, 11
+firm leaf-maximum-primitives, 4
+firm maximum-bvh-depth, 44
+firm empty-bound-positive, 1000000000000000000000000000000.0
+firm empty-bound-negative, -1000000000000000000000000000000.0
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task box-surface-area, mark private
+  take min-x, like float
+  take min-y, like float
+  take min-z, like float
+  take max-x, like float
+  take max-y, like float
+  take max-z, like float
+  like float
+
+  case
+    or
+      is-above(min-x, max-x)
+      is-above(min-y, max-y)
+      is-above(min-z, max-z)
+
+    back 0.0
+
+  firm span-x, subtract(max-x, min-x)
+  firm span-y, subtract(max-y, min-y)
+  firm span-z, subtract(max-z, min-z)
+
+  back
+    multiply
+      2.0
+      add
+        add(multiply(span-x, span-y), multiply(span-y, span-z))
+        multiply(span-z, span-x)
+
+task median-of-three-float, mark private
+  take first, like float
+  take second, like float
+  take third, like float
+  like float
+
+  case is-below(first, second)
+    case is-below(second, third)
+      back second
+
+    case is-below(first, third)
+      back third
+
+    back first
+
+  case is-below(first, third)
+    back first
+
+  case is-below(second, third)
+    back third
+
+  back second
+
+task make-empty-bvh-node, mark private
+  like world-bvh-node
+
+  back
+    make world-bvh-node
+      bind min-x, 0.0
+      bind min-y, 0.0
+      bind min-z, 0.0
+      bind left-first, 0
+      bind max-x, 0.0
+      bind max-y, 0.0
+      bind max-z, 0.0
+      bind primitive-count, 0
+
+# Build a 12-bin SAH flat BVH over axis-aligned primitive bounds.
+task build-sah-world-bvh
+  take item-indices, like list, like number
+  take min-x, like list, like float
+  take min-y, like list, like float
+  take min-z, like list, like float
+  take max-x, like list, like float
+  take max-y, like list, like float
+  take max-z, like list, like float
+  like world-bvh-result
+
+  firm item-count, item-indices.length
+  flex nodes, like list, like world-bvh-node
+    make list
+  flex primitive-indices, like list, like number
+    make list
+
+  case is-maximum(item-count, 0)
+    nodes.push(make-empty-bvh-node())
+
+    back
+      make world-bvh-result
+        bind root-node, 0
+        bind nodes, nodes
+        bind primitive-indices, primitive-indices
+
+  flex order, like list, like number
+    make list
+  flex centroid-x, like list, like float
+    make list
+  flex centroid-y, like list, like float
+    make list
+  flex centroid-z, like list, like float
+    make list
+  flex initial-index, 0
+
+  walk case, is-below(initial-index, item-count)
+    order.push(initial-index)
+    centroid-x.push(multiply(add(min-x.get(initial-index), max-x.get(initial-index)), 0.5))
+    centroid-y.push(multiply(add(min-y.get(initial-index), max-y.get(initial-index)), 0.5))
+    centroid-z.push(multiply(add(min-z.get(initial-index), max-z.get(initial-index)), 0.5))
+    save initial-index, add(initial-index, 1)
+
+  # Pre-allocate reusable 12-bin SAH scratch arrays once for zero per-node churn.
+  flex bin-count, like list, like number
+    make list
+  flex bin-min-x, like list, like float
+    make list
+  flex bin-min-y, like list, like float
+    make list
+  flex bin-min-z, like list, like float
+    make list
+  flex bin-max-x, like list, like float
+    make list
+  flex bin-max-y, like list, like float
+    make list
+  flex bin-max-z, like list, like float
+    make list
+  flex bin-initial-index, 0
+
+  walk case, is-below(bin-initial-index, sah-bin-count)
+    bin-count.push(0)
+    bin-min-x.push(empty-bound-positive)
+    bin-min-y.push(empty-bound-positive)
+    bin-min-z.push(empty-bound-positive)
+    bin-max-x.push(empty-bound-negative)
+    bin-max-y.push(empty-bound-negative)
+    bin-max-z.push(empty-bound-negative)
+    save bin-initial-index, add(bin-initial-index, 1)
+
+  flex left-area, like list, like float
+    make list
+  flex left-count, like list, like number
+    make list
+  flex right-area, like list, like float
+    make list
+  flex right-count, like list, like number
+    make list
+  flex split-initial-index, 0
+
+  walk case, is-below(split-initial-index, sah-split-count)
+    left-area.push(0.0)
+    left-count.push(0)
+    right-area.push(0.0)
+    right-count.push(0)
+    save split-initial-index, add(split-initial-index, 1)
+
+  nodes.push(make-empty-bvh-node())
+
+  # Explicit worklist stack storing pending ranges `(node-index, start, count, depth)`.
+  flex work-node, like list, like number
+    make list
+  flex work-start, like list, like number
+    make list
+  flex work-count, like list, like number
+    make list
+  flex work-depth, like list, like number
+    make list
+
+  work-node.push(0)
+  work-start.push(0)
+  work-count.push(item-count)
+  work-depth.push(0)
+
+  walk case, is-above(work-node.length, 0)
+    firm node-index, work-node.pop()
+    firm range-start, work-start.pop()
+    firm range-count, work-count.pop()
+    firm depth, work-depth.pop()
+    firm range-end, add(range-start, range-count)
+
+    flex node-min-x, empty-bound-positive
+    flex node-min-y, empty-bound-positive
+    flex node-min-z, empty-bound-positive
+    flex node-max-x, empty-bound-negative
+    flex node-max-y, empty-bound-negative
+    flex node-max-z, empty-bound-negative
+    flex centroid-min-x, empty-bound-positive
+    flex centroid-min-y, empty-bound-positive
+    flex centroid-min-z, empty-bound-positive
+    flex centroid-max-x, empty-bound-negative
+    flex centroid-max-y, empty-bound-negative
+    flex centroid-max-z, empty-bound-negative
+    flex scan-position, range-start
+
+    walk case, is-below(scan-position, range-end)
+      firm item-slot, order.get(scan-position)
+
+      save node-min-x, minimum-float(node-min-x, min-x.get(item-slot))
+      save node-min-y, minimum-float(node-min-y, min-y.get(item-slot))
+      save node-min-z, minimum-float(node-min-z, min-z.get(item-slot))
+      save node-max-x, maximum-float(node-max-x, max-x.get(item-slot))
+      save node-max-y, maximum-float(node-max-y, max-y.get(item-slot))
+      save node-max-z, maximum-float(node-max-z, max-z.get(item-slot))
+
+      firm item-centroid-x, centroid-x.get(item-slot)
+      firm item-centroid-y, centroid-y.get(item-slot)
+      firm item-centroid-z, centroid-z.get(item-slot)
+
+      save centroid-min-x, minimum-float(centroid-min-x, item-centroid-x)
+      save centroid-min-y, minimum-float(centroid-min-y, item-centroid-y)
+      save centroid-min-z, minimum-float(centroid-min-z, item-centroid-z)
+      save centroid-max-x, maximum-float(centroid-max-x, item-centroid-x)
+      save centroid-max-y, maximum-float(centroid-max-y, item-centroid-y)
+      save centroid-max-z, maximum-float(centroid-max-z, item-centroid-z)
+      save scan-position, add(scan-position, 1)
+
+    firm leaf-node
+      make world-bvh-node
+        bind min-x, node-min-x
+        bind min-y, node-min-y
+        bind min-z, node-min-z
+        bind left-first, range-start
+        bind max-x, node-max-x
+        bind max-y, node-max-y
+        bind max-z, node-max-z
+        bind primitive-count, range-count
+
+    nodes.set(node-index, leaf-node)
+
+    firm should-split
+      and
+        is-above(range-count, leaf-maximum-primitives)
+        is-below(depth, maximum-bvh-depth)
+
+    case should-split
+      firm parent-area
+        box-surface-area
+          bind min-x, node-min-x
+          bind min-y, node-min-y
+          bind min-z, node-min-z
+          bind max-x, node-max-x
+          bind max-y, node-max-y
+          bind max-z, node-max-z
+
+      firm safe-parent-area, maximum-float(parent-area, 0.000000001)
+      firm leaf-cost, to-decimal(range-count)
+      firm extent-x, maximum-float(subtract(centroid-max-x, centroid-min-x), 0.0)
+      firm extent-y, maximum-float(subtract(centroid-max-y, centroid-min-y), 0.0)
+      firm extent-z, maximum-float(subtract(centroid-max-z, centroid-min-z), 0.0)
+
+      flex has-best-split, false
+      flex best-axis, 0
+      flex best-split, 0.0
+      flex best-cost, empty-bound-positive
+      flex axis, 0
+
+      walk case, is-below(axis, 3)
+        flex axis-length, extent-z
+        flex axis-minimum, centroid-min-z
+
+        case is-same(axis, 0)
+          save axis-length, extent-x
+          save axis-minimum, centroid-min-x
+
+        case is-same(axis, 1)
+          save axis-length, extent-y
+          save axis-minimum, centroid-min-y
+
+        case is-minimum(axis-length, 0.000001)
+          flex clear-bin, 0
+
+          walk case, is-below(clear-bin, sah-bin-count)
+            bin-count.set(clear-bin, 0)
+            bin-min-x.set(clear-bin, empty-bound-positive)
+            bin-min-y.set(clear-bin, empty-bound-positive)
+            bin-min-z.set(clear-bin, empty-bound-positive)
+            bin-max-x.set(clear-bin, empty-bound-negative)
+            bin-max-y.set(clear-bin, empty-bound-negative)
+            bin-max-z.set(clear-bin, empty-bound-negative)
+            save clear-bin, add(clear-bin, 1)
+
+          firm scale, divide(to-decimal(sah-bin-count), axis-length)
+          flex fill-position, range-start
+
+          walk case, is-below(fill-position, range-end)
+            firm item-slot, order.get(fill-position)
+            flex item-coordinate, centroid-z.get(item-slot)
+
+            case is-same(axis, 0)
+              save item-coordinate, centroid-x.get(item-slot)
+
+            case is-same(axis, 1)
+              save item-coordinate, centroid-y.get(item-slot)
+
+            firm raw-bin
+              to-number(round-down(multiply(subtract(item-coordinate, axis-minimum), scale)))
+            firm clamped-bin
+              maximum-number(0, minimum-number(raw-bin, sah-split-count))
+
+            firm next-bin-count, add(bin-count.get(clamped-bin), 1)
+            firm next-bin-min-x, minimum-float(bin-min-x.get(clamped-bin), min-x.get(item-slot))
+            firm next-bin-min-y, minimum-float(bin-min-y.get(clamped-bin), min-y.get(item-slot))
+            firm next-bin-min-z, minimum-float(bin-min-z.get(clamped-bin), min-z.get(item-slot))
+            firm next-bin-max-x, maximum-float(bin-max-x.get(clamped-bin), max-x.get(item-slot))
+            firm next-bin-max-y, maximum-float(bin-max-y.get(clamped-bin), max-y.get(item-slot))
+            firm next-bin-max-z, maximum-float(bin-max-z.get(clamped-bin), max-z.get(item-slot))
+
+            bin-count.set(clamped-bin, next-bin-count)
+            bin-min-x.set(clamped-bin, next-bin-min-x)
+            bin-min-y.set(clamped-bin, next-bin-min-y)
+            bin-min-z.set(clamped-bin, next-bin-min-z)
+            bin-max-x.set(clamped-bin, next-bin-max-x)
+            bin-max-y.set(clamped-bin, next-bin-max-y)
+            bin-max-z.set(clamped-bin, next-bin-max-z)
+            save fill-position, add(fill-position, 1)
+
+          # Prefix sweep from left to right across the 11 split planes.
+          flex accumulated-left-min-x, empty-bound-positive
+          flex accumulated-left-min-y, empty-bound-positive
+          flex accumulated-left-min-z, empty-bound-positive
+          flex accumulated-left-max-x, empty-bound-negative
+          flex accumulated-left-max-y, empty-bound-negative
+          flex accumulated-left-max-z, empty-bound-negative
+          flex accumulated-left-count, 0
+          flex left-bin, 0
+
+          walk case, is-below(left-bin, sah-split-count)
+            firm count-in-bin, bin-count.get(left-bin)
+
+            save accumulated-left-count, add(accumulated-left-count, count-in-bin)
+
+            case is-above(count-in-bin, 0)
+              save accumulated-left-min-x, minimum-float(accumulated-left-min-x, bin-min-x.get(left-bin))
+              save accumulated-left-min-y, minimum-float(accumulated-left-min-y, bin-min-y.get(left-bin))
+              save accumulated-left-min-z, minimum-float(accumulated-left-min-z, bin-min-z.get(left-bin))
+              save accumulated-left-max-x, maximum-float(accumulated-left-max-x, bin-max-x.get(left-bin))
+              save accumulated-left-max-y, maximum-float(accumulated-left-max-y, bin-max-y.get(left-bin))
+              save accumulated-left-max-z, maximum-float(accumulated-left-max-z, bin-max-z.get(left-bin))
+
+            firm sweep-left-area
+              box-surface-area
+                bind min-x, accumulated-left-min-x
+                bind min-y, accumulated-left-min-y
+                bind min-z, accumulated-left-min-z
+                bind max-x, accumulated-left-max-x
+                bind max-y, accumulated-left-max-y
+                bind max-z, accumulated-left-max-z
+
+            left-count.set(left-bin, accumulated-left-count)
+            left-area.set(left-bin, sweep-left-area)
+            save left-bin, add(left-bin, 1)
+
+          # Suffix sweep from right to left across the 11 split planes.
+          flex accumulated-right-min-x, empty-bound-positive
+          flex accumulated-right-min-y, empty-bound-positive
+          flex accumulated-right-min-z, empty-bound-positive
+          flex accumulated-right-max-x, empty-bound-negative
+          flex accumulated-right-max-y, empty-bound-negative
+          flex accumulated-right-max-z, empty-bound-negative
+          flex accumulated-right-count, 0
+          flex right-bin, subtract(sah-bin-count, 1)
+
+          walk case, is-above(right-bin, 0)
+            firm count-in-bin, bin-count.get(right-bin)
+
+            save accumulated-right-count, add(accumulated-right-count, count-in-bin)
+
+            case is-above(count-in-bin, 0)
+              save accumulated-right-min-x, minimum-float(accumulated-right-min-x, bin-min-x.get(right-bin))
+              save accumulated-right-min-y, minimum-float(accumulated-right-min-y, bin-min-y.get(right-bin))
+              save accumulated-right-min-z, minimum-float(accumulated-right-min-z, bin-min-z.get(right-bin))
+              save accumulated-right-max-x, maximum-float(accumulated-right-max-x, bin-max-x.get(right-bin))
+              save accumulated-right-max-y, maximum-float(accumulated-right-max-y, bin-max-y.get(right-bin))
+              save accumulated-right-max-z, maximum-float(accumulated-right-max-z, bin-max-z.get(right-bin))
+
+            firm target-split, subtract(right-bin, 1)
+            firm sweep-right-area
+              box-surface-area
+                bind min-x, accumulated-right-min-x
+                bind min-y, accumulated-right-min-y
+                bind min-z, accumulated-right-min-z
+                bind max-x, accumulated-right-max-x
+                bind max-y, accumulated-right-max-y
+                bind max-z, accumulated-right-max-z
+
+            right-count.set(target-split, accumulated-right-count)
+            right-area.set(target-split, sweep-right-area)
+            save right-bin, subtract(right-bin, 1)
+
+          firm bin-step, divide(axis-length, to-decimal(sah-bin-count))
+          flex split-index, 0
+
+          walk case, is-below(split-index, sah-split-count)
+            firm split-left-count, left-count.get(split-index)
+            firm split-right-count, right-count.get(split-index)
+
+            case and(is-above(split-left-count, 0), is-above(split-right-count, 0))
+              firm split-cost
+                add
+                  0.5
+                  divide
+                    add
+                      multiply(to-decimal(split-left-count), left-area.get(split-index))
+                      multiply(to-decimal(split-right-count), right-area.get(split-index))
+                    safe-parent-area
+
+              case or(not(has-best-split), is-below(split-cost, best-cost))
+                save has-best-split, true
+                save best-cost, split-cost
+                save best-axis, axis
+                save best-split
+                  add(axis-minimum, multiply(to-decimal(add(split-index, 1)), bin-step))
+
+            save split-index, add(split-index, 1)
+
+        save axis, add(axis, 1)
+
+      firm keep-as-leaf
+        and
+          has-best-split
+          is-minimum(best-cost, leaf-cost)
+          is-maximum(range-count, 10)
+
+      case not(keep-as-leaf)
+        flex middle-position, range-start
+
+        case has-best-split
+          flex left-cursor, range-start
+          flex right-cursor, range-end
+
+          walk case, is-below(left-cursor, right-cursor)
+            firm item-slot, order.get(left-cursor)
+            flex item-coordinate, centroid-z.get(item-slot)
+
+            case is-same(best-axis, 0)
+              save item-coordinate, centroid-x.get(item-slot)
+
+            case is-same(best-axis, 1)
+              save item-coordinate, centroid-y.get(item-slot)
+
+            fork
+              case is-below(item-coordinate, best-split)
+                save left-cursor, add(left-cursor, 1)
+              miss
+                save right-cursor, subtract(right-cursor, 1)
+                firm right-slot, order.get(right-cursor)
+
+                order.set(left-cursor, right-slot)
+                order.set(right-cursor, item-slot)
+
+          save middle-position, left-cursor
+
+        # Fallback: longest-axis in-place 3-way quickselect median partition.
+        case or(is-same(middle-position, range-start), is-same(middle-position, range-end))
+          flex fallback-axis, 2
+
+          fork
+            case and(is-minimum(extent-x, extent-y), is-minimum(extent-x, extent-z))
+              save fallback-axis, 0
+            case is-minimum(extent-y, extent-z)
+              save fallback-axis, 1
+            miss
+              save fallback-axis, 2
+
+          firm half-count, divide(range-count, 2)
+          firm target-index, add(range-start, half-count)
+          flex select-low, range-start
+          flex select-high, range-end
+
+          walk case, is-below(add(select-low, 1), select-high)
+            firm select-middle
+              add(select-low, divide(subtract(select-high, select-low), 2))
+            firm select-last, subtract(select-high, 1)
+            firm slot-low, order.get(select-low)
+            firm slot-middle, order.get(select-middle)
+            firm slot-last, order.get(select-last)
+
+            flex value-low, centroid-z.get(slot-low)
+            flex value-middle, centroid-z.get(slot-middle)
+            flex value-last, centroid-z.get(slot-last)
+
+            case is-same(fallback-axis, 0)
+              save value-low, centroid-x.get(slot-low)
+              save value-middle, centroid-x.get(slot-middle)
+              save value-last, centroid-x.get(slot-last)
+
+            case is-same(fallback-axis, 1)
+              save value-low, centroid-y.get(slot-low)
+              save value-middle, centroid-y.get(slot-middle)
+              save value-last, centroid-y.get(slot-last)
+
+            firm pivot-value
+              median-of-three-float
+                bind first, value-low
+                bind second, value-middle
+                bind third, value-last
+
+            flex less-end, select-low
+            flex scan-index, select-low
+            flex greater-start, select-high
+
+            walk case, is-below(scan-index, greater-start)
+              firm current-slot, order.get(scan-index)
+              flex current-value, centroid-z.get(current-slot)
+
+              case is-same(fallback-axis, 0)
+                save current-value, centroid-x.get(current-slot)
+
+              case is-same(fallback-axis, 1)
+                save current-value, centroid-y.get(current-slot)
+
+              fork
+                case is-below(current-value, pivot-value)
+                  firm less-slot, order.get(less-end)
+
+                  order.set(less-end, current-slot)
+                  order.set(scan-index, less-slot)
+                  save less-end, add(less-end, 1)
+                  save scan-index, add(scan-index, 1)
+                case is-above(current-value, pivot-value)
+                  save greater-start, subtract(greater-start, 1)
+                  firm greater-slot, order.get(greater-start)
+
+                  order.set(scan-index, greater-slot)
+                  order.set(greater-start, current-slot)
+                miss
+                  save scan-index, add(scan-index, 1)
+
+            fork
+              case is-below(target-index, less-end)
+                save select-high, less-end
+              case is-minimum(target-index, greater-start)
+                save select-low, greater-start
+              miss
+                halt
+
+          save middle-position, target-index
+
+        firm left-subcount, subtract(middle-position, range-start)
+        firm right-subcount, subtract(range-count, left-subcount)
+
+        case and(is-above(left-subcount, 0), is-above(right-subcount, 0))
+          firm left-child, nodes.length
+
+          nodes.push(make-empty-bvh-node())
+          nodes.push(make-empty-bvh-node())
+
+          firm internal-node
+            make world-bvh-node
+              bind min-x, node-min-x
+              bind min-y, node-min-y
+              bind min-z, node-min-z
+              bind left-first, left-child
+              bind max-x, node-max-x
+              bind max-y, node-max-y
+              bind max-z, node-max-z
+              bind primitive-count, 0
+
+          nodes.set(node-index, internal-node)
+
+          firm next-depth, add(depth, 1)
+
+          # Push right child first so left child is popped and processed first.
+          work-node.push(add(left-child, 1))
+          work-start.push(middle-position)
+          work-count.push(right-subcount)
+          work-depth.push(next-depth)
+
+          work-node.push(left-child)
+          work-start.push(range-start)
+          work-count.push(left-subcount)
+          work-depth.push(next-depth)
+
+  flex emit-index, 0
+
+  walk case, is-below(emit-index, item-count)
+    primitive-indices.push(item-indices.get(order.get(emit-index)))
+    save emit-index, add(emit-index, 1)
+
+  back
+    make world-bvh-result
+      bind root-node, 0
+      bind nodes, nodes
+      bind primitive-indices, primitive-indices
