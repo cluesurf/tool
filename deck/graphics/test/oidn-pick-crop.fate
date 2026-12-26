@@ -1,0 +1,295 @@
+# Pure-Fate unit tests for OIDN 2.x library discovery, planar
+# alpha-safe packing, ROI crop dispatch with denoiser halos,
+# declarative `lace` pick-probe JSON serialization,
+# `csPickProbe` Slang compute shader lowering, and
+# `scene-protocol` pick/crop/ visibility extensions.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find exponent
+  find is-finite
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/grammar/text/slang/lace
+  find render-slang
+
+load @tool/graphics/render/oidn-policy
+  find build-oidn-denoise-plan
+  find compute-roi-crop-dispatch
+  find oidn-candidate-library-paths
+  find pack-rgba-for-oidn
+  find pick-probe-result
+  find render-pick-probe-json
+  find unpack-oidn-rgb-with-alpha
+
+load @tool/graphics/render/scene-protocol
+  find clamp-crop-region
+  find classify-daemon-command
+
+load @tool/graphics/shader/engine/pick-probe
+  find make-pick-probe-shader-unit
+
+test 'oidn-candidate-library-paths puts override first and keeps Homebrew and Blender'
+  firm override-path, '/custom/oidn/libOpenImageDenoise.dylib'
+
+  firm blender-path
+    '/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib'
+
+  firm paths, oidn-candidate-library-paths(override-path)
+
+  want is-minimum(paths.length, 6)
+  want is-same(paths.get(0), override-path)
+  want paths.contains('/opt/homebrew/lib/libOpenImageDenoise.dylib')
+  want paths.contains('/usr/local/lib/libOpenImageDenoise.dylib')
+  want paths.contains(blender-path)
+  want paths.contains('libOpenImageDenoise.so.2')
+  want paths.contains('OpenImageDenoise.dll')
+
+  firm default-paths, oidn-candidate-library-paths('   ')
+
+  want
+    is-same default-paths.get(0)
+      '/opt/homebrew/lib/libOpenImageDenoise.dylib'
+
+  firm active-plan
+    build-oidn-denoise-plan
+      bind oidn-available, true
+      bind width, 640
+      bind height, 360
+      bind prefilter-auxiliary, true
+      bind high-dynamic-range, true
+      bind halo-pixels, 24
+
+  want active-plan.use-oidn
+  want active-plan.disable-spatial-atrous
+  want active-plan.prefilter-aux
+  want active-plan.hdr-mode
+  want is-same(active-plan.pixel-count, 230400)
+  want is-same(active-plan.rgb-float-count, 691200)
+  want is-same(active-plan.alpha-float-count, 230400)
+  want is-same(active-plan.halo-pixels, 24)
+
+test 'pack-rgba-for-oidn and unpack preserve alpha bit-for-bit and sanitize non-finite'
+  firm not-a-number, square-root(-1.0)
+  firm positive-infinity, exponent(1000.0)
+  firm negative-infinity, subtract(0.0, positive-infinity)
+
+  firm source-rgba, like list float
+    make list
+      0.5
+      not-a-number
+      0.25
+      0.875
+      positive-infinity
+      0.75
+      negative-infinity
+      0.125
+
+  firm packed
+    pack-rgba-for-oidn
+      bind rgba-floats, source-rgba
+      bind width, 2
+      bind height, 1
+
+  want is-same(packed.rgb-floats.length, 6)
+  want is-same(packed.alpha-floats.length, 2)
+  want is-same(packed.sanitized-count, 3)
+  want is-finite(packed.rgb-floats.get(0))
+  want is-finite(packed.rgb-floats.get(1))
+  want is-finite(packed.rgb-floats.get(3))
+  want is-finite(packed.rgb-floats.get(5))
+  want
+    is-below(absolute(subtract(packed.rgb-floats.get(0), 0.5)), 0.000001)
+  want is-below(absolute(packed.rgb-floats.get(1)), 0.000001)
+  want
+    is-below(absolute(subtract(packed.rgb-floats.get(2), 0.25)), 0.000001)
+  want is-below(absolute(packed.rgb-floats.get(3)), 0.000001)
+  want
+    is-below(absolute(subtract(packed.rgb-floats.get(4), 0.75)), 0.000001)
+  want is-below(absolute(packed.rgb-floats.get(5)), 0.000001)
+  want is-same(packed.alpha-floats.get(0), 0.875)
+  want is-same(packed.alpha-floats.get(1), 0.125)
+
+  firm denoised-rgb, like list float
+    make list, 0.48, 0.12, 0.24, 0.1, 0.72, 0.05
+
+  firm reunited
+    unpack-oidn-rgb-with-alpha(denoised-rgb, packed.alpha-floats)
+
+  want is-same(reunited.length, 8)
+  want is-below(absolute(subtract(reunited.get(0), 0.48)), 0.000001)
+  want is-below(absolute(subtract(reunited.get(4), 0.1)), 0.000001)
+  want is-same(reunited.get(3), 0.875)
+  want is-same(reunited.get(7), 0.125)
+
+test 'compute-roi-crop-dispatch clamps crops and expands halo inside viewport'
+  firm corner-crop
+    compute-roi-crop-dispatch
+      bind crop-x, -12
+      bind crop-y, 8
+      bind crop-width, 100
+      bind crop-height, 64
+      bind full-width, 320
+      bind full-height, 180
+      bind halo-pixels, 16
+
+  want corner-crop.valid
+  want is-same(corner-crop.full-width, 320)
+  want is-same(corner-crop.full-height, 180)
+  want is-same(corner-crop.crop-x, 0)
+  want is-same(corner-crop.crop-y, 8)
+  want is-same(corner-crop.crop-width, 88)
+  want is-same(corner-crop.crop-height, 64)
+  want is-same(corner-crop.dispatch-x, 0)
+  want is-same(corner-crop.dispatch-y, 0)
+  want is-same(corner-crop.dispatch-width, 104)
+  want is-same(corner-crop.dispatch-height, 88)
+  want is-same(corner-crop.halo-left, 0)
+  want is-same(corner-crop.halo-top, 8)
+  want is-same(corner-crop.halo-right, 16)
+  want is-same(corner-crop.halo-bottom, 16)
+
+  firm edge-crop
+    compute-roi-crop-dispatch
+      bind crop-x, 280
+      bind crop-y, 150
+      bind crop-width, 80
+      bind crop-height, 60
+      bind full-width, 320
+      bind full-height, 180
+      bind halo-pixels, 24
+
+  want edge-crop.valid
+  want is-same(edge-crop.crop-x, 280)
+  want is-same(edge-crop.crop-y, 150)
+  want is-same(edge-crop.crop-width, 40)
+  want is-same(edge-crop.crop-height, 30)
+  want is-same(edge-crop.dispatch-x, 256)
+  want is-same(edge-crop.dispatch-y, 126)
+  want is-same(edge-crop.dispatch-width, 64)
+  want is-same(edge-crop.dispatch-height, 54)
+  want is-same(edge-crop.halo-right, 0)
+  want is-same(edge-crop.halo-bottom, 0)
+
+  firm offscreen-crop
+    compute-roi-crop-dispatch
+      bind crop-x, 400
+      bind crop-y, 20
+      bind crop-width, 64
+      bind crop-height, 64
+      bind full-width, 320
+      bind full-height, 180
+      bind halo-pixels, 16
+
+  want not(offscreen-crop.valid)
+
+test 'render-pick-probe-json emits valid machine-readable JSON via declarative lace'
+  firm probe
+    make pick-probe-result
+      bind pixel-x, 320
+      bind pixel-y, 240
+      bind hit, true
+      bind distance, 4.25
+      bind world-x, 1.5
+      bind world-y, 0.75
+      bind world-z, -2.0
+      bind shading-normal-x, 0.0
+      bind shading-normal-y, 1.0
+      bind shading-normal-z, 0.0
+      bind geometric-normal-x, 0.0
+      bind geometric-normal-y, 1.0
+      bind geometric-normal-z, 0.0
+      bind primitive-index, 17
+      bind material-index, 3
+      bind albedo-r, 0.42
+      bind albedo-g, 0.36
+      bind albedo-b, 0.28
+      bind roughness, 0.65
+      bind metallic, 0.0
+      bind direct-luminance, 1.85
+      bind sky-luminance, 0.45
+      bind recommended-key-light-x, 1.5
+      bind recommended-key-light-y, 2.75
+      bind recommended-key-light-z, -2.0
+
+  firm payload, render-pick-probe-json(probe)
+
+  want contains(payload, '{"pixel":[320,240],"hit":true')
+  want contains(payload, '"distance":4.25')
+  want contains(payload, '"primitive_index":17')
+  want contains(payload, '"material_index":3')
+  want contains(payload, '"recommended_key_light":[1.5,2.75,-2')
+  want contains(payload, '"sky_luminance":0.45')
+
+test 'make-pick-probe-shader-unit lowers to Slang with csPickProbe and 1x1x1'
+  firm slang-source, render-slang(make-pick-probe-shader-unit())
+
+  want contains(slang-source, 'struct GpuBvhNode')
+  want contains(slang-source, 'struct GpuTriangle')
+  want contains(slang-source, 'struct GpuAnalyticPrim')
+  want contains(slang-source, 'struct GpuMaterial')
+  want contains(slang-source, 'struct PathTracerUniforms')
+  want contains(slang-source, 'RWStructuredBuffer<float4> outPick')
+  want contains(slang-source, '[shader("compute")]')
+  want contains(slang-source, '[numthreads(1, 1, 1)]')
+  want contains(slang-source, 'void csPickProbe')
+  want contains(slang-source, 'aim_highlight')
+
+test 'scene-protocol classifies pick, crop, and visibility and clamps crop regions'
+  flex saw-pick, false
+
+  sift classify-daemon-command('pick 320 240')
+    case command-pick
+      save saw-pick, true
+    miss save saw-pick, false
+
+  flex saw-crop, false
+
+  sift classify-daemon-command('crop 10 20 128 128')
+    case command-crop
+      save saw-crop, true
+    miss save saw-crop, false
+
+  flex saw-visibility, false
+
+  sift classify-daemon-command('visibility')
+    case command-visibility
+      save saw-visibility, true
+    miss save saw-visibility, false
+
+  want saw-pick
+  want saw-crop
+  want saw-visibility
+
+  firm clamped-rect
+    clamp-crop-region
+      bind x, -10
+      bind y, 20
+      bind width, 150
+      bind height, 200
+      bind screen-width, 128
+      bind screen-height, 180
+
+  want clamped-rect.visible
+  want is-same(clamped-rect.x, 0)
+  want is-same(clamped-rect.y, 20)
+  want is-same(clamped-rect.width, 128)
+  want is-same(clamped-rect.height, 160)
+
+  firm empty-rect
+    clamp-crop-region
+      bind x, 200
+      bind y, 20
+      bind width, 64
+      bind height, 64
+      bind screen-width, 128
+      bind screen-height, 180
+
+  want not(empty-rect.visible)

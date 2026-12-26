@@ -1,0 +1,815 @@
+# Analytical Blender 5.2.2 LTS OpenColorIO `AgX Base Rec.1886`
+# forward tone-mapping transform, exact `f64` inverse solver,
+# and round-trip error verifier for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find logarithm-2
+  find power
+  find round-down
+  find square-root
+
+load @tool/graphics/math
+  find clamp-float
+  find interpolate-float
+
+# Three-channel floating-point RGB color triplet in scene-linear
+# Rec.709 or display sRGB space.
+form agx-rgb
+  link red, like float
+  link green, like float
+  link blue, like float
+
+firm agx-ocio-log2-floor, 0.0000000001
+
+firm agx-ocio-log2-offset, 12.473931188332412
+
+firm agx-ocio-log2-range, 16.5
+
+firm agx-ocio-log2-clamp, 10.0
+
+firm agx-ocio-pivot-x, 0.6060606060606061
+
+firm agx-ocio-pivot-y, 0.4894370895738783
+
+firm agx-ocio-toe-scale, -0.5656756066543746
+
+firm agx-ocio-shoulder-scale, 0.7151982862790444
+
+firm agx-ocio-gamma, 2.4
+
+firm agx-ocio-hue-keep, 0.4
+
+firm agx-ocio-guard-power, 0.08
+
+firm agx-ocio-luminance-red, 0.210351141
+
+firm agx-ocio-luminance-green, 0.649797770
+
+firm agx-ocio-luminance-blue, 0.139851089
+
+firm srgb-linear-knee, 0.0031308
+
+firm srgb-signal-knee, 0.04045
+
+task sanitize-non-negative, mark private
+  take value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, 0.0))
+    back 0.0
+
+  back value
+
+task sanitize-unit-float, mark private
+  take value, like float
+  like float
+
+  case not(is-finite(value))
+    back 0.0
+
+  back
+    clamp-float
+      bind value
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task maximum-three-float, mark private
+  take first, like float
+  take second, like float
+  take third, like float
+  like float
+
+  flex largest, first
+
+  case is-above(second, largest)
+    save largest, second
+
+  case is-above(third, largest)
+    save largest, third
+
+  back largest
+
+task minimum-three-float, mark private
+  take first, like float
+  take second, like float
+  take third, like float
+  like float
+
+  flex smallest, first
+
+  case is-below(second, smallest)
+    save smallest, second
+
+  case is-below(third, smallest)
+    save smallest, third
+
+  back smallest
+
+task encode-srgb-channel, mark private
+  take linear-value, like float
+  like float
+
+  firm clamped, sanitize-unit-float(linear-value)
+
+  case is-maximum(clamped, srgb-linear-knee)
+    back multiply(clamped, 12.92)
+
+  firm encoded
+    subtract(multiply(1.055, power(clamped, divide(1.0, 2.4))), 0.055)
+
+  back
+    clamp-float
+      bind value, encoded
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task decode-srgb-channel, mark private
+  take signal-value, like float
+  like float
+
+  firm clamped, sanitize-unit-float(signal-value)
+
+  case is-maximum(clamped, srgb-signal-knee)
+    back divide(clamped, 12.92)
+
+  firm decoded, power(divide(add(clamped, 0.055), 1.055), 2.4)
+
+  back
+    clamp-float
+      bind value, decoded
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task apply-ocio-inset-matrix, mark private
+  take red, like float
+  take green, like float
+  take blue, like float
+  like agx-rgb
+
+  firm mapped-red
+    add add(multiply(0.544812996, red), multiply(0.373796137, green))
+      multiply(0.081390866, blue)
+
+  firm mapped-green
+    add add(multiply(0.140415538, red), multiply(0.754143246, green))
+      multiply(0.105441215, blue)
+
+  firm mapped-blue
+    add add(multiply(0.088811903, red), multiply(0.178885106, green))
+      multiply(0.732302991, blue)
+
+  back
+    make agx-rgb
+      bind red, mapped-red
+      bind green, mapped-green
+      bind blue, mapped-blue
+
+task apply-ocio-outset-matrix, mark private
+  take red, like float
+  take green, like float
+  take blue, like float
+  like agx-rgb
+
+  firm mapped-red
+    add add(multiply(1.964894029, red), multiply(-0.856007909, green))
+      multiply(-0.108886120, blue)
+
+  firm mapped-green
+    add add(multiply(-0.299309079, red), multiply(1.326391892, green))
+      multiply(-0.027082813, blue)
+
+  firm mapped-blue
+    add add(multiply(-0.164356444, red), multiply(-0.238207402, green))
+      multiply(1.402563846, blue)
+
+  back
+    make agx-rgb
+      bind red, mapped-red
+      bind green, mapped-green
+      bind blue, mapped-blue
+
+task apply-ocio-inset-inverse-matrix, mark private
+  take red, like float
+  take green, like float
+  take blue, like float
+  like agx-rgb
+
+  firm mapped-red
+    add
+      add multiply(2.1144811711429803, red)
+        multiply(-1.0274010399783795, green)
+      multiply(-0.08708013007752073, blue)
+
+  firm mapped-green
+    add
+      add multiply(-0.3704994881445313, red)
+        multiply(1.5529190617062902, green)
+      multiply(-0.18241957237933917, blue)
+
+  firm mapped-blue
+    add
+      add multiply(-0.16593439867186965, red)
+        multiply(-0.25474243824041853, green)
+      multiply(1.4206768364916116, blue)
+
+  back
+    make agx-rgb
+      bind red, mapped-red
+      bind green, mapped-green
+      bind blue, mapped-blue
+
+task apply-ocio-outset-inverse-matrix, mark private
+  take red, like float
+  take green, like float
+  take blue, like float
+  like agx-rgb
+
+  firm mapped-red
+    add
+      add multiply(0.5707726167897899, red)
+        multiply(0.37762449229025985, green)
+      multiply(0.05160289091995042, blue)
+
+  firm mapped-green
+    add
+      add multiply(0.1306172412286373, red)
+        multiply(0.8429652275261693, green)
+      multiply(0.0264175312451937, blue)
+
+  firm mapped-blue
+    add
+      add multiply(0.08906842399645423, red)
+        multiply(0.18741790350232665, green)
+      multiply(0.7235136725012192, blue)
+
+  back
+    make agx-rgb
+      bind red, mapped-red
+      bind green, mapped-green
+      bind blue, mapped-blue
+
+task compute-ocio-hue, mark private
+  take red, like float
+  take green, like float
+  take blue, like float
+  like float
+
+  firm maximum-channel
+    maximum-three-float
+      bind first, red
+      bind second, green
+      bind third, blue
+
+  firm minimum-channel
+    minimum-three-float
+      bind first, red
+      bind second, green
+      bind third, blue
+
+  firm delta, subtract(maximum-channel, minimum-channel)
+
+  case is-maximum(delta, 0.0)
+    back 0.0
+
+  flex raw-hue, 0.0
+
+  fork
+    case is-same(maximum-channel, red)
+      save raw-hue, divide(subtract(green, blue), delta)
+    case is-same(maximum-channel, green)
+      save raw-hue, add(divide(subtract(blue, red), delta), 2.0)
+    miss
+      save raw-hue, add(divide(subtract(red, green), delta), 4.0)
+
+  firm normalized-hue, divide(raw-hue, 6.0)
+
+  case is-below(normalized-hue, 0.0)
+    back add(normalized-hue, 1.0)
+
+  back normalized-hue
+
+task evaluate-ocio-triangle, mark private
+  take hue-six, like float
+  take offset, like float
+  like float
+
+  firm shifted, add(hue-six, offset)
+
+  firm wrapped
+    subtract(shifted, multiply(round-down(divide(shifted, 6.0)), 6.0))
+
+  back
+    clamp-float
+      bind value, subtract(absolute(subtract(wrapped, 3.0)), 1.0)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task evaluate-ocio-curve, mark private
+  take log-position, like float
+  like float
+
+  flex scale, agx-ocio-shoulder-scale
+
+  case is-below(log-position, agx-ocio-pivot-x)
+    save scale, agx-ocio-toe-scale
+
+  firm raw-parameter
+    divide(multiply(2.4, subtract(log-position, agx-ocio-pivot-x)), scale)
+
+  firm parameter
+    clamp-float
+      bind value, raw-parameter
+      bind minimum-value, 0.0
+      bind maximum-value, 1000000000000.0
+
+  firm denominator
+    power add(1.0, multiply(parameter, square-root(parameter)))
+      divide(2.0, 3.0)
+
+  back
+    add(multiply(scale, divide(parameter, denominator)), agx-ocio-pivot-y)
+
+task invert-ocio-curve, mark private
+  take curve-value, like float
+  like float
+
+  flex scale, agx-ocio-shoulder-scale
+
+  case is-below(curve-value, agx-ocio-pivot-y)
+    save scale, agx-ocio-toe-scale
+
+  firm ratio, divide(subtract(curve-value, agx-ocio-pivot-y), scale)
+
+  case not(is-above(ratio, 0.0))
+    back agx-ocio-pivot-x
+
+  firm ratio-three-halves, multiply(ratio, square-root(ratio))
+
+  case is-minimum(ratio-three-halves, subtract(1.0, 0.000000000000001))
+    case is-below(curve-value, agx-ocio-pivot-y)
+      back multiply(-1.0, agx-ocio-log2-clamp)
+
+    back agx-ocio-log2-clamp
+
+  firm denominator
+    power(subtract(1.0, ratio-three-halves), divide(2.0, 3.0))
+
+  firm parameter, divide(ratio, denominator)
+  back add(agx-ocio-pivot-x, divide(multiply(scale, parameter), 2.4))
+
+task evaluate-ocio-channel, mark private
+  take inset-value, like float
+  like float
+
+  flex safe-value, agx-ocio-log2-floor
+
+  case is-above(inset-value, agx-ocio-log2-floor)
+    save safe-value, inset-value
+
+  firm normalized-log
+    divide add(logarithm-2(safe-value), agx-ocio-log2-offset)
+      agx-ocio-log2-range
+
+  firm clamped-log
+    clamp-float
+      bind value, normalized-log
+      bind minimum-value, multiply(-1.0, agx-ocio-log2-clamp)
+      bind maximum-value, agx-ocio-log2-clamp
+
+  firm curved, evaluate-ocio-curve(clamped-log)
+
+  case is-above(curved, 0.0)
+    back power(curved, agx-ocio-gamma)
+
+  back 0.0
+
+task invert-ocio-channel, mark private
+  take post-curve-value, like float
+  like float
+
+  flex signal, 0.0
+
+  case is-above(post-curve-value, 0.0)
+    save signal, power(post-curve-value, divide(1.0, agx-ocio-gamma))
+
+  firm clamped-log
+    clamp-float
+      bind value, invert-ocio-curve(signal)
+      bind minimum-value, multiply(-1.0, agx-ocio-log2-clamp)
+      bind maximum-value, agx-ocio-log2-clamp
+
+  firm raw-exponent
+    subtract multiply(clamped-log, agx-ocio-log2-range)
+      agx-ocio-log2-offset
+
+  firm clamped-exponent
+    clamp-float
+      bind value, raw-exponent
+      bind minimum-value, -100.0
+      bind maximum-value, 100.0
+
+  back power(2.0, clamped-exponent)
+
+task evaluate-ocio-d65-luminance, mark private
+  take red, like float
+  take green, like float
+  take blue, like float
+  like float
+
+  back
+    add
+      add multiply(red, agx-ocio-luminance-red)
+        multiply(green, agx-ocio-luminance-green)
+      multiply(blue, agx-ocio-luminance-blue)
+
+task read-rgb-channel, mark private
+  take color, like agx-rgb
+  take channel-index, like number
+  like float
+
+  sift channel-index
+    case 0
+      back color.red
+    case 1
+      back color.green
+    miss back color.blue
+
+# Apply the exact analytical Blender 5.2.2 LTS OCIO
+# `AgX Base Rec.1886` forward view transform from scene-linear
+# Rec.709 radiance to display-linear Rec.709 `[0, 1]`.
+task tonemap-agx-ocio-linear-rgb
+  take red, like float
+  take green, like float
+  take blue, like float
+  like agx-rgb
+
+  firm safe-red, sanitize-non-negative(red)
+  firm safe-green, sanitize-non-negative(green)
+  firm safe-blue, sanitize-non-negative(blue)
+
+  firm inset
+    apply-ocio-inset-matrix
+      bind red, safe-red
+      bind green, safe-green
+      bind blue, safe-blue
+
+  firm pre-hue
+    compute-ocio-hue
+      bind red, inset.red
+      bind green, inset.green
+      bind blue, inset.blue
+
+  flex formed-red, evaluate-ocio-channel(inset.red)
+  flex formed-green, evaluate-ocio-channel(inset.green)
+  flex formed-blue, evaluate-ocio-channel(inset.blue)
+
+  firm maximum-formed
+    maximum-three-float
+      bind first, formed-red
+      bind second, formed-green
+      bind third, formed-blue
+
+  firm minimum-formed
+    minimum-three-float
+      bind first, formed-red
+      bind second, formed-green
+      bind third, formed-blue
+
+  firm chroma-span, subtract(maximum-formed, minimum-formed)
+
+  case
+    and
+      is-above(chroma-span, 0.000000000001)
+      is-above(maximum-formed, 0.0)
+
+    flex post-hue
+      compute-ocio-hue
+        bind red, formed-red
+        bind green, formed-green
+        bind blue, formed-blue
+
+    firm hue-difference, subtract(post-hue, pre-hue)
+
+    case is-above(hue-difference, 0.5)
+      save post-hue, subtract(post-hue, 1.0)
+
+    case is-below(hue-difference, -0.5)
+      save post-hue, add(post-hue, 1.0)
+
+    firm blended-hue
+      add(pre-hue, multiply(agx-ocio-hue-keep, subtract(post-hue, pre-hue)))
+
+    firm wrapped-hue, subtract(blended-hue, round-down(blended-hue))
+    firm hue-six, multiply(wrapped-hue, 6.0)
+
+    save formed-red
+      add minimum-formed
+        multiply(evaluate-ocio-triangle(hue-six, 0.0), chroma-span)
+
+    save formed-green
+      add minimum-formed
+        multiply(evaluate-ocio-triangle(hue-six, 4.0), chroma-span)
+
+    save formed-blue
+      add minimum-formed
+        multiply(evaluate-ocio-triangle(hue-six, 2.0), chroma-span)
+
+  firm outset
+    apply-ocio-outset-matrix
+      bind red, formed-red
+      bind green, formed-green
+      bind blue, formed-blue
+
+  flex display-red, outset.red
+  flex display-green, outset.green
+  flex display-blue, outset.blue
+
+  firm minimum-display
+    minimum-three-float
+      bind first, display-red
+      bind second, display-green
+      bind third, display-blue
+
+  case is-below(minimum-display, 0.0)
+    firm raw-luminance
+      evaluate-ocio-d65-luminance
+        bind red, display-red
+        bind green, display-green
+        bind blue, display-blue
+
+    flex guard-alpha, 0.0
+
+    case is-above(raw-luminance, 0.0)
+      save guard-alpha
+        clamp-float
+          bind value, power(raw-luminance, agx-ocio-guard-power)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+    firm adjusted-luminance
+      interpolate-float
+        bind start, subtract(multiply(2.0, raw-luminance), minimum-display)
+        bind finish, raw-luminance
+        bind progress, guard-alpha
+
+    firm shifted-red, subtract(display-red, minimum-display)
+    firm shifted-green, subtract(display-green, minimum-display)
+    firm shifted-blue, subtract(display-blue, minimum-display)
+
+    firm shifted-luminance
+      evaluate-ocio-d65-luminance
+        bind red, shifted-red
+        bind green, shifted-green
+        bind blue, shifted-blue
+
+    flex shifted-alpha, 0.0
+
+    case is-above(shifted-luminance, 0.0)
+      save shifted-alpha
+        clamp-float
+          bind value, power(shifted-luminance, agx-ocio-guard-power)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+    firm adjusted-shifted-luminance
+      interpolate-float
+        bind start, multiply(2.0, shifted-luminance)
+        bind finish, shifted-luminance
+        bind progress, shifted-alpha
+
+    flex scale-ratio, 1.0
+
+    case is-above(adjusted-shifted-luminance, adjusted-luminance)
+      flex safe-denominator, 0.000000000001
+
+      case is-above(adjusted-shifted-luminance, safe-denominator)
+        save safe-denominator, adjusted-shifted-luminance
+
+      save scale-ratio, divide(adjusted-luminance, safe-denominator)
+
+    save display-red, multiply(shifted-red, scale-ratio)
+    save display-green, multiply(shifted-green, scale-ratio)
+    save display-blue, multiply(shifted-blue, scale-ratio)
+
+  back
+    make agx-rgb
+      bind red, sanitize-unit-float(display-red)
+      bind green, sanitize-unit-float(display-green)
+      bind blue, sanitize-unit-float(display-blue)
+
+# Apply the exact analytical Blender 5.2.2 LTS OCIO
+# `AgX Base Rec.1886` forward view transform followed by the
+# sRGB OETF, returning display-ready `[0, 1]` sRGB.
+task tonemap-agx-ocio-rgb
+  take red, like float
+  take green, like float
+  take blue, like float
+  like agx-rgb
+
+  firm display-linear
+    tonemap-agx-ocio-linear-rgb
+      bind red
+      bind green
+      bind blue
+
+  back
+    make agx-rgb
+      bind red, encode-srgb-channel(display-linear.red)
+      bind green, encode-srgb-channel(display-linear.green)
+      bind blue, encode-srgb-channel(display-linear.blue)
+
+# Invert `tonemap-agx-ocio-linear-rgb` in `f64` from a
+# display-linear Rec.709 `[0, 1]` target back to scene-linear
+# Rec.709 radiance using the closed-form curve inverse and a
+# 56-step monotone bisection on the middle channel.
+task invert-agx-ocio-linear-rgb
+  take red, like float
+  take green, like float
+  take blue, like float
+  like agx-rgb
+
+  firm target-red, sanitize-unit-float(red)
+  firm target-green, sanitize-unit-float(green)
+  firm target-blue, sanitize-unit-float(blue)
+
+  case
+    and
+      is-maximum(target-red, 0.0)
+      is-maximum(target-green, 0.0)
+      is-maximum(target-blue, 0.0)
+
+    back
+      make agx-rgb
+        bind red, 0.0
+        bind green, 0.0
+        bind blue, 0.0
+
+  firm post-curve
+    apply-ocio-outset-inverse-matrix
+      bind red, target-red
+      bind green, target-green
+      bind blue, target-blue
+
+  flex low-index, 0
+  flex middle-index, 1
+  flex high-index, 2
+
+  case
+    is-above read-rgb-channel(post-curve, low-index)
+      read-rgb-channel(post-curve, middle-index)
+
+    firm swap-first, low-index
+    save low-index, middle-index
+    save middle-index, swap-first
+
+  case
+    is-above read-rgb-channel(post-curve, middle-index)
+      read-rgb-channel(post-curve, high-index)
+
+    firm swap-second, middle-index
+    save middle-index, high-index
+    save high-index, swap-second
+
+  case
+    is-above read-rgb-channel(post-curve, low-index)
+      read-rgb-channel(post-curve, middle-index)
+
+    firm swap-third, low-index
+    save low-index, middle-index
+    save middle-index, swap-third
+
+  firm y-minimum, read-rgb-channel(post-curve, low-index)
+  firm y-middle, read-rgb-channel(post-curve, middle-index)
+  firm y-maximum, read-rgb-channel(post-curve, high-index)
+  firm c-minimum, invert-ocio-channel(y-minimum)
+  firm c-maximum, invert-ocio-channel(y-maximum)
+  firm y-span, subtract(y-maximum, y-minimum)
+  flex c-middle, invert-ocio-channel(y-middle)
+
+  case
+    and
+      is-above(y-span, 0.000000000001)
+      is-above(y-maximum, 0.0)
+      is-above(c-maximum, c-minimum)
+
+    firm target-fraction
+      clamp-float
+        bind value, divide(subtract(y-middle, y-minimum), y-span)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    firm inverse-c-span, divide(1.0, subtract(c-maximum, c-minimum))
+    firm inverse-y-span, divide(1.0, y-span)
+    firm pre-weight, subtract(1.0, agx-ocio-hue-keep)
+    flex lower-bound, c-minimum
+    flex upper-bound, c-maximum
+    flex iteration, 0
+
+    walk case, is-below(iteration, 56)
+      firm midpoint, multiply(0.5, add(lower-bound, upper-bound))
+
+      firm pre-fraction
+        multiply(subtract(midpoint, c-minimum), inverse-c-span)
+
+      firm post-fraction
+        multiply subtract(evaluate-ocio-channel(midpoint), y-minimum)
+          inverse-y-span
+
+      firm blended-fraction
+        add multiply(pre-weight, pre-fraction)
+          multiply(agx-ocio-hue-keep, post-fraction)
+
+      fork
+        case is-below(blended-fraction, target-fraction)
+          save lower-bound, midpoint
+        miss
+          save upper-bound, midpoint
+
+      save iteration, add(iteration, 1)
+
+    save c-middle, multiply(0.5, add(lower-bound, upper-bound))
+
+  flex inset-red, 0.0
+  flex inset-green, 0.0
+  flex inset-blue, 0.0
+
+  sift low-index
+    case 0
+      save inset-red, c-minimum
+    case 1
+      save inset-green, c-minimum
+    miss save inset-blue, c-minimum
+
+  sift middle-index
+    case 0
+      save inset-red, c-middle
+    case 1
+      save inset-green, c-middle
+    miss save inset-blue, c-middle
+
+  sift high-index
+    case 0
+      save inset-red, c-maximum
+    case 1
+      save inset-green, c-maximum
+    miss save inset-blue, c-maximum
+
+  firm recovered
+    apply-ocio-inset-inverse-matrix
+      bind red, inset-red
+      bind green, inset-green
+      bind blue, inset-blue
+
+  back
+    make agx-rgb
+      bind red, sanitize-non-negative(recovered.red)
+      bind green, sanitize-non-negative(recovered.green)
+      bind blue, sanitize-non-negative(recovered.blue)
+
+# Invert `tonemap-agx-ocio-rgb` in `f64` from a display sRGB
+# `[0, 1]` target back to scene-linear Rec.709 radiance.
+task invert-agx-ocio-rgb
+  take red, like float
+  take green, like float
+  take blue, like float
+  like agx-rgb
+
+  back
+    invert-agx-ocio-linear-rgb
+      bind red, decode-srgb-channel(red)
+      bind green, decode-srgb-channel(green)
+      bind blue, decode-srgb-channel(blue)
+
+# Run a forward-then-inverse OCIO AgX round-trip on one
+# scene-linear Rec.709 color and return the maximum channel
+# absolute error.
+task verify-agx-ocio-roundtrip
+  take red, like float
+  take green, like float
+  take blue, like float
+  like float
+
+  firm encoded
+    tonemap-agx-ocio-rgb
+      bind red
+      bind green
+      bind blue
+
+  firm recovered
+    invert-agx-ocio-rgb
+      bind red, encoded.red
+      bind green, encoded.green
+      bind blue, encoded.blue
+
+  firm red-error, absolute(subtract(recovered.red, red))
+  firm green-error, absolute(subtract(recovered.green, green))
+  firm blue-error, absolute(subtract(recovered.blue, blue))
+
+  back
+    maximum-three-float
+      bind first, red-error
+      bind second, green-error
+      bind third, blue-error

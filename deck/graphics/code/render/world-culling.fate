@@ -776,3 +776,285 @@ task cull-world-instances-60fps
     save instance-index, add(instance-index, 1)
 
   back results
+
+# Select the 60 FPS clearing LOD tier for one visible instance:
+# `-1` (culled), `0..3` (mesh LOD0..LOD3), or `4` (Tree64 /
+# octahedral canopy impostor proxy). Aggressively culls far tiny
+# ground-cover clutter (`projected-pixels < minimum-pixels
+#
+# * 1.4` beyond `18 m`) and promotes distant canopy trees
+# beyond `impostor-distance` or below `42 px` projected diameter
+# to tier `4`.
+task select-clearing-60fps-budget
+  take is-foliage, like boolean
+  take is-ground-cover, like boolean
+  take distance, like float
+  take projected-pixels, like float
+  take lod0-maximum-distance, like float
+  take lod1-maximum-distance, like float
+  take lod2-maximum-distance, like float
+  take impostor-distance, like float
+  take minimum-pixels, like float
+  like number
+
+  firm far-ground-cover-threshold, multiply(minimum-pixels, 1.4)
+
+  firm cull-far-ground-cover
+    and
+      is-ground-cover
+      is-above(distance, 18.0)
+      is-below(projected-pixels, far-ground-cover-threshold)
+
+  case cull-far-ground-cover
+    back -1
+  case is-below(projected-pixels, minimum-pixels)
+    back -1
+
+  firm is-canopy-tree, and(is-foliage, not(is-ground-cover))
+
+  firm promote-canopy-impostor
+    and
+      is-canopy-tree
+      is-above(impostor-distance, 0.0)
+      or
+        is-minimum(distance, impostor-distance)
+        is-below(projected-pixels, 42.0)
+
+  case promote-canopy-impostor
+    back 4
+  case is-below(distance, lod0-maximum-distance)
+    back 0
+  case is-below(distance, lod1-maximum-distance)
+    back 1
+  case is-below(distance, lod2-maximum-distance)
+    back 2
+
+  back 3
+
+# Frustum-cull world instances for 60 FPS clearing overviews
+# with aggressive distant ground-cover pruning and automatic
+# octahedral impostor promotion (tier `4`) for distant canopy
+# trees.
+task cull-world-instances-octahedral-60fps
+  take view-projection-columns, like list float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take tan-half-fov, like float
+  take viewport-height, like float
+  take center-x, like list float
+  take center-y, like list float
+  take center-z, like list float
+  take radius, like list float
+  take is-foliage, like list boolean
+  take is-ground-cover, like list boolean
+  take lod0-maximum-distance, like float
+  take lod1-maximum-distance, like float
+  take lod2-maximum-distance, like float
+  take impostor-distance, like float
+  take maximum-distance, like float
+  take minimum-pixels, like float
+  like list number
+
+  flex results, like list number
+    make list
+
+  firm count-xy, minimum-culling-number(center-x.length, center-y.length)
+  firm count-zr, minimum-culling-number(center-z.length, radius.length)
+
+  firm count-flags
+    minimum-culling-number(is-foliage.length, is-ground-cover.length)
+
+  firm count-geometry, minimum-culling-number(count-xy, count-zr)
+  firm instance-count, minimum-culling-number(count-geometry, count-flags)
+
+  case is-maximum(instance-count, 0)
+    back results
+
+  firm planes, extract-frustum-planes(view-projection-columns)
+
+  case is-below(planes.length, 24)
+    flex invalid-index, 0
+
+    walk case, is-below(invalid-index, instance-count)
+      results.push(-1)
+
+      save invalid-index, add(invalid-index, 1)
+
+    back results
+
+  firm fov-denominator
+    maximum-culling-float(multiply(2.0, tan-half-fov), 0.0001)
+
+  firm pixel-scale, divide(viewport-height, fov-denominator)
+  flex instance-index, 0
+
+  walk case, is-below(instance-index, instance-count)
+    firm sphere-x, center-x.get(instance-index)
+    firm sphere-y, center-y.get(instance-index)
+    firm sphere-z, center-z.get(instance-index)
+
+    firm sphere-radius
+      maximum-culling-float(radius.get(instance-index), 0.0)
+
+    firm visible
+      is-sphere-inside-planes
+        bind planes
+        bind sphere-x
+        bind sphere-y
+        bind sphere-z
+        bind sphere-radius
+
+    fork
+      case visible
+        firm delta-x, subtract(sphere-x, camera-x)
+        firm delta-y, subtract(sphere-y, camera-y)
+        firm delta-z, subtract(sphere-z, camera-z)
+
+        firm distance-squared
+          add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+            multiply(delta-z, delta-z)
+
+        firm distance, square-root(distance-squared)
+        firm surface-distance, subtract(distance, sphere-radius)
+        firm effective-distance, maximum-culling-float(surface-distance, 0.25)
+
+        firm projected-pixels
+          multiply divide(multiply(2.0, sphere-radius), effective-distance)
+            pixel-scale
+
+        firm beyond-maximum
+          and
+            is-above(maximum-distance, 0.0)
+            is-above(surface-distance, maximum-distance)
+
+        fork
+          case beyond-maximum
+            results.push(-1)
+          miss
+            firm selected-tier
+              select-clearing-60fps-budget
+                bind is-foliage, is-foliage.get(instance-index)
+                bind is-ground-cover, is-ground-cover.get(instance-index)
+                bind distance, effective-distance
+                bind projected-pixels
+                bind lod0-maximum-distance
+                bind lod1-maximum-distance
+                bind lod2-maximum-distance
+                bind impostor-distance
+                bind minimum-pixels
+
+            results.push(selected-tier)
+      miss
+        results.push(-1)
+
+    save instance-index, add(instance-index, 1)
+
+  back results
+
+# Tight near-shadow cascade caster culling that enforces a
+# `0.38 m` minimum bounding radius floor (dropping tiny twigs
+# and flowers) plus projected camera pixel-diameter culling and
+# orthographic light-frustum clipping so near shadow map
+# rasterization stays under `2 ms`.
+task cull-shadow-cascade-tight
+  take light-view-projection-columns, like list float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take tan-half-fov, like float
+  take viewport-height, like float
+  take maximum-distance, like float
+  take minimum-radius, like float
+  take minimum-projected-pixels, like float
+  take center-x, like list float
+  take center-y, like list float
+  take center-z, like list float
+  take radius, like list float
+  like list number
+
+  flex visibility, like list number
+    make list
+
+  firm count-xy, minimum-culling-number(center-x.length, center-y.length)
+  firm count-zr, minimum-culling-number(center-z.length, radius.length)
+  firm instance-count, minimum-culling-number(count-xy, count-zr)
+
+  case is-maximum(instance-count, 0)
+    back visibility
+
+  firm planes, extract-frustum-planes(light-view-projection-columns)
+
+  case is-below(planes.length, 24)
+    flex invalid-index, 0
+
+    walk case, is-below(invalid-index, instance-count)
+      visibility.push(0)
+
+      save invalid-index, add(invalid-index, 1)
+
+    back visibility
+
+  firm effective-minimum-radius
+    maximum-culling-float(minimum-radius, 0.38)
+
+  firm fov-denominator
+    maximum-culling-float(multiply(2.0, tan-half-fov), 0.0001)
+
+  firm pixel-scale, divide(viewport-height, fov-denominator)
+  flex instance-index, 0
+
+  walk case, is-below(instance-index, instance-count)
+    firm sphere-radius, radius.get(instance-index)
+
+    fork
+      case is-below(sphere-radius, effective-minimum-radius)
+        visibility.push(0)
+      miss
+        firm sphere-x, center-x.get(instance-index)
+        firm sphere-y, center-y.get(instance-index)
+        firm sphere-z, center-z.get(instance-index)
+        firm delta-x, subtract(sphere-x, camera-x)
+        firm delta-y, subtract(sphere-y, camera-y)
+        firm delta-z, subtract(sphere-z, camera-z)
+
+        firm distance-squared
+          add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+            multiply(delta-z, delta-z)
+
+        firm distance, square-root(distance-squared)
+        firm surface-distance, subtract(distance, sphere-radius)
+        firm effective-distance, maximum-culling-float(surface-distance, 0.25)
+
+        firm projected-pixels
+          multiply divide(multiply(2.0, sphere-radius), effective-distance)
+            pixel-scale
+
+        firm beyond-maximum
+          and
+            is-above(maximum-distance, 0.0)
+            is-above(surface-distance, maximum-distance)
+
+        fork
+          case beyond-maximum
+            visibility.push(0)
+          case is-below(projected-pixels, minimum-projected-pixels)
+            visibility.push(0)
+          miss
+            firm inside-light
+              is-sphere-inside-planes
+                bind planes
+                bind sphere-x
+                bind sphere-y
+                bind sphere-z
+                bind sphere-radius
+
+            fork
+              case inside-light
+                visibility.push(1)
+              miss
+                visibility.push(0)
+
+    save instance-index, add(instance-index, 1)
+
+  back visibility

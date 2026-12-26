@@ -1,0 +1,909 @@
+# Pure-Fate deterministic scene telemetry for agentic visual
+# inspection: single-pass per-object visibility statistics,
+# floating/sunken/almost-touch contact clearance auditing, O(N)
+# bucket-indexed mesh watertightness and leak location
+# (`open_at`) detection, and declarative `lace` JSON reporting.
+mark stable
+
+load @fate/base/float
+  find square-root
+  find to-decimal
+
+load @fate/base/json
+  find format, name format-json-value
+  find from-text
+
+load @fate/base/list
+  find list
+
+# Per-object screen visibility bounds, coverage, and viewport
+# border clip telemetry from an integer object-identifier
+# buffer.
+form object-visibility-entry
+  link identifier, like number
+  link visible-pixels, like number
+  link minimum-x, like number
+  link minimum-y, like number
+  link maximum-x, like number
+  link maximum-y, like number
+  link coverage-fraction, like float
+  link clipped-at-border, like boolean
+
+# Complete frame visibility summary across all scene objects.
+form object-visibility-report
+  link width, like number
+  link height, like number
+  link total-pixels, like number
+  link background-pixels, like number
+  link entries, like list object-visibility-entry
+
+# World-space axis-aligned bounding box and expected terrain
+# ground elevation beneath one placed scene object.
+form scene-object-bounds
+  link name, like text
+  link minimum-x, like float
+  link minimum-y, like float
+  link minimum-z, like float
+  link maximum-x, like float
+  link maximum-y, like float
+  link maximum-z, like float
+  link ground-y, like float
+  link expect-grounded, like boolean
+
+# One grounding or near-contact placement anomaly detected in a
+# scene (`floating`, `sunken`, or `almost-touch`).
+form contact-gap-warning
+  link kind, like text
+  link primary-object, like text
+  link secondary-object, like text
+  link meters, like float
+
+# Aggregated grounding and pairwise near-contact clearance
+# audit.
+form scene-contact-audit
+  link checked-objects, like number
+  link floating-count, like number
+  link sunken-count, like number
+  link almost-touch-count, like number
+  link warnings, like list contact-gap-warning
+
+# Deterministic O(N) manifold watertightness and first open-edge
+# leak location (`open_at`) report for a triangle mesh.
+form mesh-watertightness-report
+  link watertight, like boolean
+  link directed-edge-count, like number
+  link open-edge-count, like number
+  link doubled-edge-count, like number
+  link has-open-location, like boolean
+  link leak-x, like float
+  link leak-y, like float
+  link leak-z, like float
+
+# Combined telemetry bundle rendered as structured JSON for
+# automated agents and visual diagnostic tools.
+form scene-telemetry-bundle
+  link visibility, like object-visibility-report
+  link contact-audit, like scene-contact-audit
+  link watertightness, like mesh-watertightness-report
+
+task minimum-telemetry-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-telemetry-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-telemetry-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-telemetry-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task absolute-telemetry-number, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back subtract(0, value)
+
+  back value
+
+# Encode a text value as an RFC 8259 JSON string literal.
+task quote-telemetry-json
+  take value, like text
+  like text
+
+  back format-json-value(from-text(value))
+
+task compute-bounds-diagonal, mark private
+  take bounds, like scene-object-bounds
+  like float
+
+  firm span-x
+    maximum-telemetry-float subtract(bounds.maximum-x, bounds.minimum-x)
+      0.0
+
+  firm span-y
+    maximum-telemetry-float subtract(bounds.maximum-y, bounds.minimum-y)
+      0.0
+
+  firm span-z
+    maximum-telemetry-float subtract(bounds.maximum-z, bounds.minimum-z)
+      0.0
+
+  firm squared-length
+    add multiply(span-x, span-x)
+      add(multiply(span-y, span-y), multiply(span-z, span-z))
+
+  back square-root(squared-length)
+
+task compute-axis-gap, mark private
+  take first-minimum, like float
+  take first-maximum, like float
+  take second-minimum, like float
+  take second-maximum, like float
+  like float
+
+  firm left-gap, subtract(first-minimum, second-maximum)
+  firm right-gap, subtract(second-minimum, first-maximum)
+
+  back
+    maximum-telemetry-float 0.0
+      maximum-telemetry-float(left-gap, right-gap)
+
+task compute-bounds-gap-meters, mark private
+  take first-bounds, like scene-object-bounds
+  take second-bounds, like scene-object-bounds
+  like float
+
+  firm gap-x
+    compute-axis-gap
+      bind first-minimum, first-bounds.minimum-x
+      bind first-maximum, first-bounds.maximum-x
+      bind second-minimum, second-bounds.minimum-x
+      bind second-maximum, second-bounds.maximum-x
+
+  firm gap-y
+    compute-axis-gap
+      bind first-minimum, first-bounds.minimum-y
+      bind first-maximum, first-bounds.maximum-y
+      bind second-minimum, second-bounds.minimum-y
+      bind second-maximum, second-bounds.maximum-y
+
+  firm gap-z
+    compute-axis-gap
+      bind first-minimum, first-bounds.minimum-z
+      bind first-maximum, first-bounds.maximum-z
+      bind second-minimum, second-bounds.minimum-z
+      bind second-maximum, second-bounds.maximum-z
+
+  firm squared-gap
+    add multiply(gap-x, gap-x)
+      add(multiply(gap-y, gap-y), multiply(gap-z, gap-z))
+
+  back square-root(squared-gap)
+
+task hash-directed-edge, mark private
+  take start-vertex, like number
+  take end-vertex, like number
+  take bucket-count, like number
+  like number
+
+  firm start-key, modulo(absolute-telemetry-number(start-vertex), 1048576)
+  firm end-key, modulo(absolute-telemetry-number(end-vertex), 1048576)
+
+  firm mixed
+    add(multiply(start-key, 73856093), multiply(end-key, 19349663))
+
+  back modulo(mixed, bucket-count)
+
+# Proof-carrying prefix-offset table (`starts`) converting
+# per-bucket counts into contiguous `[start, end)` ranges in
+# `O(bucket-count)` time.
+task compute-bucket-starts, mark private
+  take bucket-counts, like list number
+  like list number
+
+  flex starts, like list number
+    make list
+
+  flex running-offset, 0
+
+  starts.push(0)
+
+  flex bucket-index, 0
+
+  walk case, is-below(bucket-index, bucket-counts.length)
+    save running-offset
+      add(running-offset, bucket-counts.get(bucket-index))
+
+    starts.push(running-offset)
+
+    save bucket-index, add(bucket-index, 1)
+
+  back starts
+
+# Bounded bucket probe (`meets`) counting exact occurrences of
+# directed edge `(target-start, target-end)` inside one hash
+# bucket range `[bucket-start, bucket-end)`.
+task count-bucket-edge-matches, mark private
+  take sorted-starts, like list number
+  take sorted-ends, like list number
+  take bucket-start, like number
+  take bucket-end, like number
+  take target-start, like number
+  take target-end, like number
+  like number
+
+  flex match-count, 0
+  flex slot-index, bucket-start
+
+  walk case, is-below(slot-index, bucket-end)
+    firm slot-start, sorted-starts.get(slot-index)
+    firm slot-end, sorted-ends.get(slot-index)
+
+    case
+      and
+        is-same(slot-start, target-start)
+        is-same(slot-end, target-end)
+
+      save match-count, add(match-count, 1)
+
+    save slot-index, add(slot-index, 1)
+
+  back match-count
+
+task has-earlier-edge-in-bucket, mark private
+  take sorted-starts, like list number
+  take sorted-ends, like list number
+  take bucket-start, like number
+  take current-slot, like number
+  take target-start, like number
+  take target-end, like number
+  like boolean
+
+  flex probe-slot, bucket-start
+
+  walk case, is-below(probe-slot, current-slot)
+    case
+      and
+        is-same(sorted-starts.get(probe-slot), target-start)
+        is-same(sorted-ends.get(probe-slot), target-end)
+
+      back true
+
+    save probe-slot, add(probe-slot, 1)
+
+  back false
+
+# Compute per-object visible pixel count, screen-space bounding
+# box, fractional coverage, and border clipping in a single
+# `O(width * height + object-count)` pass over an integer object
+# identifier buffer (`-1` denotes sky or background).
+task compute-object-visibility
+  take object-identifier-buffer, like list number
+  take width, like number
+  take height, like number
+  take object-count, like number
+  like object-visibility-report
+
+  flex empty-entries, like list object-visibility-entry
+    make list
+
+  case
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-below(object-count, 0)
+
+    back
+      make object-visibility-report
+        bind width, 0
+        bind height, 0
+        bind total-pixels, 0
+        bind background-pixels, 0
+        bind entries, empty-entries
+
+  firm total-pixels, multiply(width, height)
+
+  flex pixel-counts, like list number
+    make list
+
+  flex minimum-x-list, like list number
+    make list
+
+  flex minimum-y-list, like list number
+    make list
+
+  flex maximum-x-list, like list number
+    make list
+
+  flex maximum-y-list, like list number
+    make list
+
+  flex initialize-index, 0
+
+  walk case, is-below(initialize-index, object-count)
+    pixel-counts.push(0)
+    minimum-x-list.push(width)
+    minimum-y-list.push(height)
+    maximum-x-list.push(-1)
+    maximum-y-list.push(-1)
+
+    save initialize-index, add(initialize-index, 1)
+
+  flex background-pixels, 0
+  firm buffer-length, object-identifier-buffer.length
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    firm row-offset, multiply(pixel-y, width)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm pixel-index, add(row-offset, pixel-x)
+
+      case is-below(pixel-index, buffer-length)
+        firm object-identifier, object-identifier-buffer.get(pixel-index)
+
+        fork
+          case
+            and
+              is-minimum(object-identifier, 0)
+              is-below(object-identifier, object-count)
+
+            pixel-counts.set
+              bind index, object-identifier
+              bind value, add(pixel-counts.get(object-identifier), 1)
+
+            minimum-x-list.set
+              bind index, object-identifier
+              bind value
+                minimum-telemetry-number(minimum-x-list.get(object-identifier), pixel-x)
+
+            minimum-y-list.set
+              bind index, object-identifier
+              bind value
+                minimum-telemetry-number(minimum-y-list.get(object-identifier), pixel-y)
+
+            maximum-x-list.set
+              bind index, object-identifier
+              bind value
+                maximum-telemetry-number(maximum-x-list.get(object-identifier), pixel-x)
+
+            maximum-y-list.set
+              bind index, object-identifier
+              bind value
+                maximum-telemetry-number(maximum-y-list.get(object-identifier), pixel-y)
+          miss
+            save background-pixels, add(background-pixels, 1)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  firm last-x, subtract(width, 1)
+  firm last-y, subtract(height, 1)
+  firm total-pixels-float, to-decimal(total-pixels)
+
+  flex entries, like list object-visibility-entry
+    make list
+
+  flex object-index, 0
+
+  walk case, is-below(object-index, object-count)
+    firm visible-pixels, pixel-counts.get(object-index)
+
+    fork
+      case is-above(visible-pixels, 0)
+        firm minimum-x, minimum-x-list.get(object-index)
+        firm minimum-y, minimum-y-list.get(object-index)
+        firm maximum-x, maximum-x-list.get(object-index)
+        firm maximum-y, maximum-y-list.get(object-index)
+
+        firm coverage-fraction
+          divide(to-decimal(visible-pixels), total-pixels-float)
+
+        firm clipped-at-border
+          or
+            is-same(minimum-x, 0)
+            is-same(minimum-y, 0)
+            is-same(maximum-x, last-x)
+            is-same(maximum-y, last-y)
+
+        entries.push
+          make object-visibility-entry
+            bind identifier, object-index
+            bind visible-pixels
+            bind minimum-x
+            bind minimum-y
+            bind maximum-x
+            bind maximum-y
+            bind coverage-fraction
+            bind clipped-at-border
+      miss
+        entries.push
+          make object-visibility-entry
+            bind identifier, object-index
+            bind visible-pixels, 0
+            bind minimum-x, -1
+            bind minimum-y, -1
+            bind maximum-x, -1
+            bind maximum-y, -1
+            bind coverage-fraction, 0.0
+            bind clipped-at-border, false
+
+    save object-index, add(object-index, 1)
+
+  back
+    make object-visibility-report
+      bind width
+      bind height
+      bind total-pixels
+      bind background-pixels
+      bind entries
+
+# Audit placed scene objects for floating gaps
+# (`min-y - ground-y
+# > 0.015 m`), underground sinking (`max-y < ground-y`), and
+# pairwise almost-touch gaps
+# (`0 < gap < 0.02 * min(diagA, diagB)`).
+task audit-scene-contact-gaps
+  take objects, like list scene-object-bounds
+  like scene-contact-audit
+
+  firm object-count, objects.length
+  firm floating-threshold-meters, 0.015
+  firm almost-touch-ratio, 0.02
+
+  flex warnings, like list contact-gap-warning
+    make list
+
+  flex diagonals, like list float
+    make list
+
+  flex floating-count, 0
+  flex sunken-count, 0
+  flex almost-touch-count, 0
+  flex object-index, 0
+
+  walk case, is-below(object-index, object-count)
+    firm bounds, objects.get(object-index)
+
+    diagonals.push(compute-bounds-diagonal(bounds))
+
+    firm clearance, subtract(bounds.minimum-y, bounds.ground-y)
+
+    case
+      and
+        bounds.expect-grounded
+        is-above(clearance, floating-threshold-meters)
+
+      save floating-count, add(floating-count, 1)
+
+      warnings.push
+        make contact-gap-warning
+          bind kind, 'floating'
+          bind primary-object, bounds.name
+          bind secondary-object, ''
+          bind meters, clearance
+
+    case is-below(bounds.maximum-y, bounds.ground-y)
+      save sunken-count, add(sunken-count, 1)
+
+      warnings.push
+        make contact-gap-warning
+          bind kind, 'sunken'
+          bind primary-object, bounds.name
+          bind secondary-object, ''
+          bind meters, subtract(bounds.ground-y, bounds.maximum-y)
+
+    save object-index, add(object-index, 1)
+
+  flex first-index, 0
+
+  walk case, is-below(first-index, object-count)
+    firm first-bounds, objects.get(first-index)
+    firm first-diagonal, diagonals.get(first-index)
+    flex second-index, add(first-index, 1)
+
+    walk case, is-below(second-index, object-count)
+      firm second-bounds, objects.get(second-index)
+      firm second-diagonal, diagonals.get(second-index)
+      firm gap-meters, compute-bounds-gap-meters(first-bounds, second-bounds)
+
+      firm minimum-diagonal
+        minimum-telemetry-float(first-diagonal, second-diagonal)
+
+      firm near-threshold, multiply(almost-touch-ratio, minimum-diagonal)
+
+      case
+        and
+          is-above(gap-meters, 0.0)
+          is-below(gap-meters, near-threshold)
+
+        save almost-touch-count, add(almost-touch-count, 1)
+
+        warnings.push
+          make contact-gap-warning
+            bind kind, 'almost-touch'
+            bind primary-object, first-bounds.name
+            bind secondary-object, second-bounds.name
+            bind meters, gap-meters
+
+      save second-index, add(second-index, 1)
+
+    save first-index, add(first-index, 1)
+
+  back
+    make scene-contact-audit
+      bind checked-objects, object-count
+      bind floating-count
+      bind sunken-count
+      bind almost-touch-count
+      bind warnings
+
+# Verify triangle-mesh manifold watertightness in expected
+# `O(E)` time using bucket-counted directed edge hashing, prefix
+# `starts` offsets, and bounded bucket probes (`meets`),
+# reporting open boundary edges, doubled directed edges, and the
+# world coordinates (`leak-x`, `leak-y`, `leak-z`) of the first
+# open boundary edge midpoint.
+task audit-mesh-watertightness
+  take vertices-x, like list float
+  take vertices-y, like list float
+  take vertices-z, like list float
+  take triangle-indices, like list number
+  like mesh-watertightness-report
+
+  firm triangle-count, divide(triangle-indices.length, 3)
+  firm edge-count, multiply(triangle-count, 3)
+
+  case is-maximum(edge-count, 0)
+    back
+      make mesh-watertightness-report
+        bind watertight, false
+        bind directed-edge-count, 0
+        bind open-edge-count, 0
+        bind doubled-edge-count, 0
+        bind has-open-location, false
+        bind leak-x, 0.0
+        bind leak-y, 0.0
+        bind leak-z, 0.0
+
+  firm bucket-count, maximum-telemetry-number(16, multiply(edge-count, 2))
+
+  flex edge-starts, like list number
+    make list
+
+  flex edge-ends, like list number
+    make list
+
+  flex edge-buckets, like list number
+    make list
+
+  flex bucket-counts, like list number
+    make list
+
+  flex bucket-initial, 0
+
+  walk case, is-below(bucket-initial, bucket-count)
+    bucket-counts.push(0)
+
+    save bucket-initial, add(bucket-initial, 1)
+
+  # Pass 1: Extract all directed triangle edges and count bucket
+  # occupancies in O(E).
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm base-index, multiply(triangle-index, 3)
+    firm vertex-a, triangle-indices.get(base-index)
+    firm vertex-b, triangle-indices.get(add(base-index, 1))
+    firm vertex-c, triangle-indices.get(add(base-index, 2))
+
+    firm bucket-ab
+      hash-directed-edge
+        bind start-vertex, vertex-a
+        bind end-vertex, vertex-b
+        bind bucket-count
+
+    firm bucket-bc
+      hash-directed-edge
+        bind start-vertex, vertex-b
+        bind end-vertex, vertex-c
+        bind bucket-count
+
+    firm bucket-ca
+      hash-directed-edge
+        bind start-vertex, vertex-c
+        bind end-vertex, vertex-a
+        bind bucket-count
+
+    edge-starts.push(vertex-a)
+    edge-ends.push(vertex-b)
+    edge-buckets.push(bucket-ab)
+
+    bucket-counts.set
+      bind index, bucket-ab
+      bind value, add(bucket-counts.get(bucket-ab), 1)
+
+    edge-starts.push(vertex-b)
+    edge-ends.push(vertex-c)
+    edge-buckets.push(bucket-bc)
+
+    bucket-counts.set
+      bind index, bucket-bc
+      bind value, add(bucket-counts.get(bucket-bc), 1)
+
+    edge-starts.push(vertex-c)
+    edge-ends.push(vertex-a)
+    edge-buckets.push(bucket-ca)
+
+    bucket-counts.set
+      bind index, bucket-ca
+      bind value, add(bucket-counts.get(bucket-ca), 1)
+
+    save triangle-index, add(triangle-index, 1)
+
+  # Pass 2: Compute contiguous prefix `starts` offsets and write
+  # cursors in O(bucket-count).
+  firm bucket-starts, compute-bucket-starts(bucket-counts)
+
+  flex write-cursors, like list number
+    make list
+
+  flex cursor-initial, 0
+
+  walk case, is-below(cursor-initial, bucket-count)
+    write-cursors.push(bucket-starts.get(cursor-initial))
+
+    save cursor-initial, add(cursor-initial, 1)
+
+  flex sorted-starts, like list number
+    make list
+
+  flex sorted-ends, like list number
+    make list
+
+  flex scatter-initial, 0
+
+  walk case, is-below(scatter-initial, edge-count)
+    sorted-starts.push(0)
+    sorted-ends.push(0)
+
+    save scatter-initial, add(scatter-initial, 1)
+
+  # Pass 3: Scatter directed edges into bucket-sorted arrays in
+  # O(E).
+  flex scatter-index, 0
+
+  walk case, is-below(scatter-index, edge-count)
+    firm bucket, edge-buckets.get(scatter-index)
+    firm destination, write-cursors.get(bucket)
+
+    sorted-starts.set
+      bind index, destination
+      bind value, edge-starts.get(scatter-index)
+
+    sorted-ends.set
+      bind index, destination
+      bind value, edge-ends.get(scatter-index)
+
+    write-cursors.set
+      bind index, bucket
+      bind value, add(destination, 1)
+
+    save scatter-index, add(scatter-index, 1)
+
+  # Pass 4a: Detect doubled directed edges within each small
+  # hash bucket in O(E) expected time.
+  flex doubled-edge-count, 0
+  flex bucket-index, 0
+
+  walk case, is-below(bucket-index, bucket-count)
+    firm range-start, bucket-starts.get(bucket-index)
+    firm range-end, bucket-starts.get(add(bucket-index, 1))
+    flex slot-index, range-start
+
+    walk case, is-below(slot-index, range-end)
+      firm slot-start, sorted-starts.get(slot-index)
+      firm slot-end, sorted-ends.get(slot-index)
+
+      firm is-duplicate
+        has-earlier-edge-in-bucket
+          bind sorted-starts
+          bind sorted-ends
+          bind bucket-start, range-start
+          bind current-slot, slot-index
+          bind target-start, slot-start
+          bind target-end, slot-end
+
+      case is-duplicate
+        save doubled-edge-count, add(doubled-edge-count, 1)
+
+      save slot-index, add(slot-index, 1)
+
+    save bucket-index, add(bucket-index, 1)
+
+  # Pass 4b: Verify every directed edge `(a, b)` meets an
+  # opposite directed edge `(b, a)` in deterministic triangle
+  # edge order.
+  firm vertex-count
+    minimum-telemetry-number vertices-x.length
+      minimum-telemetry-number(vertices-y.length, vertices-z.length)
+
+  flex open-edge-count, 0
+  flex has-open-location, false
+  flex leak-x, 0.0
+  flex leak-y, 0.0
+  flex leak-z, 0.0
+  flex edge-index, 0
+
+  walk case, is-below(edge-index, edge-count)
+    firm start-vertex, edge-starts.get(edge-index)
+    firm end-vertex, edge-ends.get(edge-index)
+
+    firm opposite-bucket
+      hash-directed-edge
+        bind start-vertex, end-vertex
+        bind end-vertex, start-vertex
+        bind bucket-count
+
+    firm opposite-matches
+      count-bucket-edge-matches
+        bind sorted-starts
+        bind sorted-ends
+        bind bucket-start, bucket-starts.get(opposite-bucket)
+        bind bucket-end, bucket-starts.get(add(opposite-bucket, 1))
+        bind target-start, end-vertex
+        bind target-end, start-vertex
+
+    case is-same(opposite-matches, 0)
+      save open-edge-count, add(open-edge-count, 1)
+
+      case not(has-open-location)
+        save has-open-location, true
+
+        case
+          and
+            is-minimum(start-vertex, 0)
+            is-below(start-vertex, vertex-count)
+            is-minimum(end-vertex, 0)
+            is-below(end-vertex, vertex-count)
+
+          save leak-x
+            multiply 0.5
+              add(vertices-x.get(start-vertex), vertices-x.get(end-vertex))
+
+          save leak-y
+            multiply 0.5
+              add(vertices-y.get(start-vertex), vertices-y.get(end-vertex))
+
+          save leak-z
+            multiply 0.5
+              add(vertices-z.get(start-vertex), vertices-z.get(end-vertex))
+
+    save edge-index, add(edge-index, 1)
+
+  firm watertight
+    and
+      is-same(open-edge-count, 0)
+      is-same(doubled-edge-count, 0)
+
+  back
+    make mesh-watertightness-report
+      bind watertight
+      bind directed-edge-count, edge-count
+      bind open-edge-count
+      bind doubled-edge-count
+      bind has-open-location
+      bind leak-x
+      bind leak-y
+      bind leak-z
+
+# ---- Declarative `lace` JSON Reporter ----
+
+lace object-visibility-entry-json
+  mark braces, 2
+  take entry, like object-visibility-entry
+
+  '{"object_id":{{entry.identifier}},'
+  '"visible_pixels":{{entry.visible-pixels}},'
+  '"min_x":{{entry.minimum-x}},'
+  '"min_y":{{entry.minimum-y}},'
+  '"max_x":{{entry.maximum-x}},'
+  '"max_y":{{entry.maximum-y}},'
+  '"coverage_fraction":{{entry.coverage-fraction}},'
+  '"clipped_at_border":{{entry.clipped-at-border}}'
+  '}'
+
+lace contact-gap-warning-json
+  mark braces, 2
+  take warning, like contact-gap-warning
+
+  firm quoted-kind, quote-telemetry-json(warning.kind)
+  firm quoted-primary, quote-telemetry-json(warning.primary-object)
+  firm quoted-secondary, quote-telemetry-json(warning.secondary-object)
+  '{"kind":{{quoted-kind}},'
+  '"primary_object":{{quoted-primary}},'
+  '"secondary_object":{{quoted-secondary}},'
+  '"gap_meters":{{warning.meters}}'
+  '}'
+
+lace scene-telemetry-json-template
+  mark braces, 2
+  take bundle, like scene-telemetry-bundle
+
+  '{"visibility":{'
+  '"width":{{bundle.visibility.width}},'
+  '"height":{{bundle.visibility.height}},'
+  '"total_pixels":{{bundle.visibility.total-pixels}},'
+  '"background_pixels":{{bundle.visibility.background-pixels}},'
+  '"objects":['
+  walk bundle.visibility.entries
+    take entry
+
+    join ','
+
+    lace
+      object-visibility-entry-json(entry)
+  ']},"contact_audit":{'
+  '"checked_objects":{{bundle.contact-audit.checked-objects}},'
+  '"floating_count":{{bundle.contact-audit.floating-count}},'
+  '"sunken_count":{{bundle.contact-audit.sunken-count}},'
+  '"almost_touch_count":{{bundle.contact-audit.almost-touch-count}},'
+  '"warnings":['
+  walk bundle.contact-audit.warnings
+    take warning
+
+    join ','
+
+    lace
+      contact-gap-warning-json(warning)
+  ']},"watertightness":{'
+  '"watertight":{{bundle.watertightness.watertight}},'
+  '"directed_edge_count":{{bundle.watertightness.directed-edge-count}},'
+  '"open_edge_count":{{bundle.watertightness.open-edge-count}},'
+  '"doubled_edge_count":{{bundle.watertightness.doubled-edge-count}},'
+  '"has_open_location":{{bundle.watertightness.has-open-location}},'
+  '"open_at":[{{bundle.watertightness.leak-x}},'
+  '{{bundle.watertightness.leak-y}},'
+  '{{bundle.watertightness.leak-z}}]}}'
+
+# Render a complete `scene-telemetry-bundle` as compact
+# structured JSON using Fate's declarative streaming `lace` DSL.
+task render-scene-telemetry-json
+  take bundle, like scene-telemetry-bundle
+  like text
+
+  back
+    lace
+      scene-telemetry-json-template(bundle)

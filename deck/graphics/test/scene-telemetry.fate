@@ -1,0 +1,397 @@
+# Pure-Fate verification suite for deterministic agentic scene
+# telemetry (object visibility, grounding and almost-touch
+# contact audit, O(N) watertightness with `open_at` leak
+# coordinates, declarative `lace` JSON output) and live
+# CPU-to-GPU Slang struct parity checks.
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/grammar/text/slang/lace
+  find render-slang
+
+load @tool/graphics/render/scene-telemetry
+  find audit-mesh-watertightness
+  find audit-scene-contact-gaps
+  find compute-object-visibility
+  find render-scene-telemetry-json
+  find scene-object-bounds
+  find scene-telemetry-bundle
+
+load @tool/graphics/render/struct-parity-gate
+  find build-composite-uniform-specification
+  find gpu-struct-field
+  find gpu-struct-specification
+  find validate-gpu-struct-parity
+  find verify-all-engine-struct-parities
+
+load @tool/graphics/shader/engine/common
+  find make-common-shader-unit
+
+load @tool/graphics/shader/engine/composite
+  find make-composite-shader-unit
+
+load @tool/graphics/shader/engine/reference-path-tracer
+  find make-reference-path-tracer-shader-unit
+
+load @tool/graphics/shader/engine/world-path-tracer
+  find make-world-path-tracer-shader-unit
+
+test 'compute-object-visibility measures exact counts, bounds, and border clip'
+  # Synthetic 8x6 object-identifier buffer:
+  #   - object 0 occupies x in [2..4], y in [1..3] (9 px)
+  #   - object 1 touches border at (0, 0) and (1, 0) (2 px)
+  #   - object 2 is occluded (0 px)
+  #   - remaining 37 pixels are sky/background (-1)
+  flex identifier-buffer, like list number
+    make list
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, 6)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, 8)
+      flex identifier, -1
+
+      case
+        and
+          is-minimum(pixel-x, 2)
+          is-maximum(pixel-x, 4)
+          is-minimum(pixel-y, 1)
+          is-maximum(pixel-y, 3)
+
+        save identifier, 0
+
+      case and(is-same(pixel-y, 0), is-maximum(pixel-x, 1))
+        save identifier, 1
+
+      identifier-buffer.push(identifier)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  firm report
+    compute-object-visibility
+      bind object-identifier-buffer, identifier-buffer
+      bind width, 8
+      bind height, 6
+      bind object-count, 3
+
+  want is-same(report.width, 8)
+  want is-same(report.height, 6)
+  want is-same(report.total-pixels, 48)
+  want is-same(report.background-pixels, 37)
+  want is-same(report.entries.length, 3)
+
+  firm first-entry, report.entries.get(0)
+
+  want is-same(first-entry.identifier, 0)
+  want is-same(first-entry.visible-pixels, 9)
+  want is-same(first-entry.minimum-x, 2)
+  want is-same(first-entry.minimum-y, 1)
+  want is-same(first-entry.maximum-x, 4)
+  want is-same(first-entry.maximum-y, 3)
+  want
+    is-below absolute(subtract(first-entry.coverage-fraction, 0.1875))
+      0.0001
+  want not(first-entry.clipped-at-border)
+
+  firm second-entry, report.entries.get(1)
+
+  want is-same(second-entry.identifier, 1)
+  want is-same(second-entry.visible-pixels, 2)
+  want is-same(second-entry.minimum-x, 0)
+  want is-same(second-entry.minimum-y, 0)
+  want is-same(second-entry.maximum-x, 1)
+  want is-same(second-entry.maximum-y, 0)
+  want second-entry.clipped-at-border
+
+  firm hidden-entry, report.entries.get(2)
+
+  want is-same(hidden-entry.identifier, 2)
+  want is-same(hidden-entry.visible-pixels, 0)
+  want is-same(hidden-entry.minimum-x, -1)
+  want is-same(hidden-entry.maximum-x, -1)
+  want is-below(absolute(hidden-entry.coverage-fraction), 0.0001)
+  want not(hidden-entry.clipped-at-border)
+
+test 'audit-scene-contact-gaps flags almost-touch and floating boulders'
+  # Case 1: Problematic scene with a 0.005 m almost-touching
+  # pair and a 0.12 m floating boulder.
+  flex problem-objects, like list scene-object-bounds
+    make list
+      make scene-object-bounds
+        bind name, 'moss-boulder-west'
+        bind minimum-x, 0.0
+        bind minimum-y, 0.0
+        bind minimum-z, 0.0
+        bind maximum-x, 1.0
+        bind maximum-y, 1.0
+        bind maximum-z, 1.0
+        bind ground-y, 0.0
+        bind expect-grounded, true
+      make scene-object-bounds
+        bind name, 'moss-boulder-east'
+        bind minimum-x, 1.005
+        bind minimum-y, 0.0
+        bind minimum-z, 0.0
+        bind maximum-x, 2.005
+        bind maximum-y, 1.0
+        bind maximum-z, 1.0
+        bind ground-y, 0.0
+        bind expect-grounded, true
+
+  # Add a boulder floating 0.12 m above terrain ground.
+  problem-objects.push
+    make scene-object-bounds
+      bind name, 'floating-granite'
+      bind minimum-x, 6.0
+      bind minimum-y, 0.12
+      bind minimum-z, 0.0
+      bind maximum-x, 7.0
+      bind maximum-y, 1.12
+      bind maximum-z, 1.0
+      bind ground-y, 0.0
+      bind expect-grounded, true
+
+  firm problem-audit, audit-scene-contact-gaps(problem-objects)
+
+  want is-same(problem-audit.checked-objects, 3)
+  want is-same(problem-audit.floating-count, 1)
+  want is-same(problem-audit.sunken-count, 0)
+  want is-same(problem-audit.almost-touch-count, 1)
+  want is-same(problem-audit.warnings.length, 2)
+
+  firm floating-warning, problem-audit.warnings.get(0)
+
+  want is-same(floating-warning.kind, 'floating')
+  want is-same(floating-warning.primary-object, 'floating-granite')
+  want is-below(absolute(subtract(floating-warning.meters, 0.12)), 0.0001)
+
+  firm near-warning, problem-audit.warnings.get(1)
+
+  want is-same(near-warning.kind, 'almost-touch')
+  want is-same(near-warning.primary-object, 'moss-boulder-west')
+  want is-same(near-warning.secondary-object, 'moss-boulder-east')
+  want is-below(absolute(subtract(near-warning.meters, 0.005)), 0.0001)
+
+  # Case 2: Properly grounded and cleanly separated scene yields
+  # zero warnings.
+  firm clean-objects, like list scene-object-bounds
+    make list
+      make scene-object-bounds
+        bind name, 'cedar-stump'
+        bind minimum-x, 0.0
+        bind minimum-y, 0.0
+        bind minimum-z, 0.0
+        bind maximum-x, 0.8
+        bind maximum-y, 0.9
+        bind maximum-z, 0.8
+        bind ground-y, 0.0
+        bind expect-grounded, true
+      make scene-object-bounds
+        bind name, 'river-stone'
+        bind minimum-x, 2.5
+        bind minimum-y, 0.0
+        bind minimum-z, 0.0
+        bind maximum-x, 3.2
+        bind maximum-y, 0.4
+        bind maximum-z, 0.7
+        bind ground-y, 0.0
+        bind expect-grounded, true
+
+  firm clean-audit, audit-scene-contact-gaps(clean-objects)
+
+  want is-same(clean-audit.checked-objects, 2)
+  want is-same(clean-audit.floating-count, 0)
+  want is-same(clean-audit.sunken-count, 0)
+  want is-same(clean-audit.almost-touch-count, 0)
+  want is-absent(clean-audit.warnings)
+
+test 'audit-mesh-watertightness verifies tetrahedron and pinpoints leak'
+  # Four vertices of a tetrahedron:
+  #   v0 = (0, 0, 0), v1 = (2, 0, 0), v2 = (0, 0, 2), v3 = (0, 2, 0)
+  flex vertices-x, like list float
+    make list
+
+  flex vertices-y, like list float
+    make list
+
+  flex vertices-z, like list float
+    make list
+
+  vertices-x.push(0.0)
+  vertices-y.push(0.0)
+  vertices-z.push(0.0)
+  vertices-x.push(2.0)
+  vertices-y.push(0.0)
+  vertices-z.push(0.0)
+  vertices-x.push(0.0)
+  vertices-y.push(0.0)
+  vertices-z.push(2.0)
+  vertices-x.push(0.0)
+  vertices-y.push(2.0)
+  vertices-z.push(0.0)
+
+  # Consistently wound closed tetrahedron (4 triangles, 12
+  # directed edges).
+  flex closed-indices, like list number
+    make list
+
+  # Face 0: (0, 2, 1)
+  closed-indices.push(0)
+  closed-indices.push(2)
+  closed-indices.push(1)
+
+  # Face 1: (0, 1, 3)
+  closed-indices.push(0)
+  closed-indices.push(1)
+  closed-indices.push(3)
+
+  # Face 2: (1, 2, 3)
+  closed-indices.push(1)
+  closed-indices.push(2)
+  closed-indices.push(3)
+
+  # Face 3: (2, 0, 3)
+  closed-indices.push(2)
+  closed-indices.push(0)
+  closed-indices.push(3)
+
+  firm closed-report
+    audit-mesh-watertightness
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind triangle-indices, closed-indices
+
+  want closed-report.watertight
+  want is-same(closed-report.directed-edge-count, 12)
+  want is-same(closed-report.open-edge-count, 0)
+  want is-same(closed-report.doubled-edge-count, 0)
+  want not(closed-report.has-open-location)
+
+  # Remove Face 3 (2, 0, 3): edges (0, 2), (3, 0), (2, 3) become
+  # open boundary edges, with first open edge (0, 2) midpoint at
+  # (0.0, 0.0, 1.0).
+  firm open-indices, like list number
+    make list
+      0, 2, 1, 0
+      1, 3, 1, 2
+      3
+
+  firm open-report
+    audit-mesh-watertightness
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind triangle-indices, open-indices
+
+  want not(open-report.watertight)
+  want is-same(open-report.directed-edge-count, 9)
+  want is-same(open-report.open-edge-count, 3)
+  want is-same(open-report.doubled-edge-count, 0)
+  want open-report.has-open-location
+  want is-below(absolute(subtract(open-report.leak-x, 0.0)), 0.0001)
+  want is-below(absolute(subtract(open-report.leak-y, 0.0)), 0.0001)
+  want is-below(absolute(subtract(open-report.leak-z, 1.0)), 0.0001)
+
+  # Confirm declarative `lace` JSON output renders all sections.
+  firm pixel-identifiers, like list number
+    make list, 0, -1
+
+  firm mini-visibility
+    compute-object-visibility
+      bind object-identifier-buffer, pixel-identifiers
+      bind width, 2
+      bind height, 1
+      bind object-count, 1
+
+  flex no-objects, like list scene-object-bounds
+    make list
+
+  firm empty-contact, audit-scene-contact-gaps(no-objects)
+
+  firm rendered-json
+    render-scene-telemetry-json
+      make scene-telemetry-bundle
+        bind visibility, mini-visibility
+        bind contact-audit, empty-contact
+        bind watertightness, open-report
+
+  want contains(rendered-json, '"visibility":{')
+  want contains(rendered-json, '"contact_audit":{')
+  want contains(rendered-json, '"watertightness":{"watertight":false')
+  want contains(rendered-json, '"open_edge_count":3')
+  want
+    or
+      contains(rendered-json, '"open_at":[0,0,1]')
+      contains(rendered-json, '"open_at":[0.0,0.0,1.0]')
+
+test 'verify-all-engine-struct-parities passes on live Slang shaders'
+  firm common-slang, render-slang(make-common-shader-unit())
+  firm composite-slang, render-slang(make-composite-shader-unit())
+
+  firm reference-path-tracer-slang
+    render-slang(make-reference-path-tracer-shader-unit())
+
+  firm world-path-tracer-slang
+    render-slang(make-world-path-tracer-shader-unit())
+
+  firm parity-report
+    verify-all-engine-struct-parities
+      bind common-slang
+      bind composite-slang
+      bind reference-path-tracer-slang
+      bind world-path-tracer-slang
+
+  want parity-report.passed
+  want is-same(parity-report.checked-structs, 7)
+  want is-same(parity-report.checked-fields, 60)
+  want is-absent(parity-report.violations)
+
+  # Negative control: a missing shader field or misaligned
+  # struct must be rejected deterministically.
+  flex drifted-fields, like list gpu-struct-field
+    make list
+
+  drifted-fields.push
+    make gpu-struct-field
+      bind name, 'missingUniformField'
+      bind byte-size, 12
+      bind offset, 0
+      bind consumed-by-shader, true
+      bind exempt-reason, ''
+
+  firm drifted-specification
+    make gpu-struct-specification
+      bind name, 'CompositeUniform'
+      bind shader-struct-name, 'CompositeUniform'
+      bind expected-total-bytes, 12
+      bind fields, drifted-fields
+
+  firm drift-report
+    validate-gpu-struct-parity
+      bind specification, drifted-specification
+      bind shader-source, composite-slang
+
+  want not(drift-report.passed)
+  want is-minimum(drift-report.violations.length, 2)
+
+  # Confirm canonical composite specification passes on its own.
+  firm composite-only
+    validate-gpu-struct-parity
+      bind specification, build-composite-uniform-specification()
+      bind shader-source, composite-slang
+
+  want composite-only.passed
+  want is-absent(composite-only.violations)

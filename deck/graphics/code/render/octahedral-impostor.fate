@@ -1,0 +1,546 @@
+# Pure-Fate multi-view hemispherical octahedral impostor math,
+# barycentric 3-view atlas blending, O(grid^2) directional
+# canopy atlas baking, and 2-triangle impostor billboard quad
+# generation for distant Ponderosa pine and Douglas-fir
+# canopies.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find exponent
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Upper-hemisphere octahedral texture coordinates in `[0, 1]^2`.
+form octahedral-uv
+  link u, like float
+  link v, like float
+
+# Normalized 3D upper-hemisphere direction vector (`y >= 0`).
+form octahedral-direction
+  link x, like float
+  link y, like float
+  link z, like float
+
+# Three surrounding octahedral atlas tiles and exact barycentric
+# blend weights summing to `1.0` for smooth view transitions.
+form octahedral-blend-sample
+  link tile-a-x, like number
+  link tile-a-y, like number
+  link tile-b-x, like number
+  link tile-b-y, like number
+  link tile-c-x, like number
+  link tile-c-y, like number
+  link weight-a, like float
+  link weight-b, like float
+  link weight-c, like float
+
+# Multi-view baked directional canopy atlas across `grid * grid`
+# upper-hemisphere octahedral directions.
+form octahedral-canopy-atlas
+  link grid-size, like number
+  link cell-count, like number
+  link albedo-data, like list float
+  link normal-data, like list float
+  link thickness-data, like list float
+  link opacity-data, like list float
+
+# Screen-facing 2-triangle (4-vertex, 6-index) impostor quad.
+form impostor-billboard-quad
+  link positions, like list float
+  link normals, like list float
+  link uvs, like list float
+  link indices, like list number
+  link vertex-count, like number
+  link index-count, like number
+
+task maximum-impostor-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-impostor-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-impostor-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Encode a Y-up upper-hemisphere direction (`direction-y >= 0`)
+# into octahedral atlas coordinates `(u, v)` in `[0, 1]^2`.
+task encode-hemi-octahedron-uv
+  take direction-x, like float
+  take direction-y, like float
+  take direction-z, like float
+  like octahedral-uv
+
+  firm clamped-y, maximum-impostor-float(direction-y, 0.0)
+
+  firm length-squared
+    add
+      add(multiply(direction-x, direction-x), multiply(clamped-y, clamped-y))
+      multiply(direction-z, direction-z)
+
+  flex unit-x, 0.0
+  flex unit-y, 1.0
+  flex unit-z, 0.0
+
+  case is-above(length-squared, 0.0000000001)
+    firm inverse-length, divide(1.0, square-root(length-squared))
+    save unit-x, multiply(direction-x, inverse-length)
+    save unit-y, multiply(clamped-y, inverse-length)
+    save unit-z, multiply(direction-z, inverse-length)
+
+  firm l1-norm
+    maximum-impostor-float
+      add(add(absolute(unit-x), unit-y), absolute(unit-z))
+      0.000001
+
+  firm projected-x, divide(unit-x, l1-norm)
+  firm projected-z, divide(unit-z, l1-norm)
+  firm rotated-x, add(projected-x, projected-z)
+  firm rotated-z, subtract(projected-x, projected-z)
+
+  firm u
+    clamp-impostor-float
+      bind value, add(multiply(rotated-x, 0.5), 0.5)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm v
+    clamp-impostor-float
+      bind value, add(multiply(rotated-z, 0.5), 0.5)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make octahedral-uv
+      bind u
+      bind v
+
+# Decode octahedral atlas coordinates `(u, v)` in `[0, 1]^2`
+# back to a normalized Y-up upper-hemisphere direction vector.
+task decode-hemi-octahedron-direction
+  take u, like float
+  take v, like float
+  like octahedral-direction
+
+  firm clamped-u
+    clamp-impostor-float
+      bind value, u
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-v
+    clamp-impostor-float
+      bind value, v
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm rotated-x, subtract(multiply(clamped-u, 2.0), 1.0)
+  firm rotated-z, subtract(multiply(clamped-v, 2.0), 1.0)
+  firm projected-x, multiply(add(rotated-x, rotated-z), 0.5)
+  firm projected-z, multiply(subtract(rotated-x, rotated-z), 0.5)
+
+  firm projected-y
+    maximum-impostor-float
+      subtract(subtract(1.0, absolute(projected-x)), absolute(projected-z))
+      0.0
+
+  firm length-squared
+    add
+      add multiply(projected-x, projected-x)
+        multiply(projected-y, projected-y)
+      multiply(projected-z, projected-z)
+
+  firm inverse-length
+    divide 1.0
+      maximum-impostor-float(square-root(length-squared), 0.000001)
+
+  back
+    make octahedral-direction
+      bind x, multiply(projected-x, inverse-length)
+      bind y, multiply(projected-y, inverse-length)
+      bind z, multiply(projected-z, inverse-length)
+
+# Compute the 3 surrounding octahedral atlas tile coordinates
+# and exact barycentric blend weights summing to `1.0` for a
+# viewing direction on a `grid-size x grid-size` atlas.
+task compute-octahedral-blend-weights
+  take direction-x, like float
+  take direction-y, like float
+  take direction-z, like float
+  take grid-size, like number
+  like octahedral-blend-sample
+
+  case is-maximum(grid-size, 1)
+    back
+      make octahedral-blend-sample
+        bind tile-a-x, 0
+        bind tile-a-y, 0
+        bind tile-b-x, 0
+        bind tile-b-y, 0
+        bind tile-c-x, 0
+        bind tile-c-y, 0
+        bind weight-a, 1.0
+        bind weight-b, 0.0
+        bind weight-c, 0.0
+
+  firm encoded
+    encode-hemi-octahedron-uv
+      bind direction-x
+      bind direction-y
+      bind direction-z
+
+  firm maximum-index, subtract(grid-size, 1)
+  firm maximum-cell, subtract(grid-size, 2)
+  firm span-float, to-decimal(maximum-index)
+  firm grid-u, multiply(encoded.u, span-float)
+  firm grid-v, multiply(encoded.v, span-float)
+
+  firm cell-x
+    clamp-impostor-number
+      bind value, to-number(round-down(grid-u))
+      bind minimum-value, 0
+      bind maximum-value, maximum-cell
+
+  firm cell-y
+    clamp-impostor-number
+      bind value, to-number(round-down(grid-v))
+      bind minimum-value, 0
+      bind maximum-value, maximum-cell
+
+  firm fractional-u
+    clamp-impostor-float
+      bind value, subtract(grid-u, to-decimal(cell-x))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm fractional-v
+    clamp-impostor-float
+      bind value, subtract(grid-v, to-decimal(cell-y))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm next-x, add(cell-x, 1)
+  firm next-y, add(cell-y, 1)
+
+  case is-minimum(fractional-u, fractional-v)
+    back
+      make octahedral-blend-sample
+        bind tile-a-x, cell-x
+        bind tile-a-y, cell-y
+        bind tile-b-x, next-x
+        bind tile-b-y, cell-y
+        bind tile-c-x, next-x
+        bind tile-c-y, next-y
+        bind weight-a, subtract(1.0, fractional-u)
+        bind weight-b, subtract(fractional-u, fractional-v)
+        bind weight-c, fractional-v
+
+  back
+    make octahedral-blend-sample
+      bind tile-a-x, cell-x
+      bind tile-a-y, cell-y
+      bind tile-b-x, cell-x
+      bind tile-b-y, next-y
+      bind tile-c-x, next-x
+      bind tile-c-y, next-y
+      bind weight-a, subtract(1.0, fractional-v)
+      bind weight-b, subtract(fractional-v, fractional-u)
+      bind weight-c, fractional-u
+
+# Bake per-view directional albedo, bent canopy unit normal,
+# depth-encoded chord thickness, and Beer-Lambert directional
+# opacity across all `grid-size * grid-size` hemisphere views in
+# `O(grid-size^2)` time.
+task bake-canopy-octahedral-atlas
+  take crown-radius, like float
+  take crown-height, like float
+  take base-albedo-red, like float
+  take base-albedo-green, like float
+  take base-albedo-blue, like float
+  take foliage-density, like float
+  take grid-size, like number
+  like octahedral-canopy-atlas
+
+  flex effective-grid, grid-size
+
+  case is-below(effective-grid, 1)
+    save effective-grid, 1
+
+  firm safe-radius, maximum-impostor-float(crown-radius, 0.1)
+  firm safe-height, maximum-impostor-float(crown-height, 0.2)
+  firm half-height, multiply(safe-height, 0.5)
+
+  firm inverse-radius-squared
+    divide(1.0, multiply(safe-radius, safe-radius))
+
+  firm inverse-height-squared
+    divide(1.0, multiply(half-height, half-height))
+
+  firm mean-diameter
+    maximum-impostor-float(add(safe-radius, half-height), 0.2)
+
+  firm clamped-density
+    clamp-impostor-float
+      bind value, foliage-density
+      bind minimum-value, 0.05
+      bind maximum-value, 1.0
+
+  firm clamped-red
+    clamp-impostor-float
+      bind value, base-albedo-red
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-green
+    clamp-impostor-float
+      bind value, base-albedo-green
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-blue
+    clamp-impostor-float
+      bind value, base-albedo-blue
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm density-occlusion
+    add(0.88, multiply(0.12, subtract(1.0, clamped-density)))
+
+  flex albedo-data, like list float
+    make list
+
+  flex normal-data, like list float
+    make list
+
+  flex thickness-data, like list float
+    make list
+
+  flex opacity-data, like list float
+    make list
+
+  firm span-float
+    maximum-impostor-float(to-decimal(subtract(effective-grid, 1)), 1.0)
+
+  flex tile-y, 0
+
+  walk case, is-below(tile-y, effective-grid)
+    flex coordinate-v, 0.5
+
+    case is-above(effective-grid, 1)
+      save coordinate-v, divide(to-decimal(tile-y), span-float)
+
+    flex tile-x, 0
+
+    walk case, is-below(tile-x, effective-grid)
+      flex coordinate-u, 0.5
+
+      case is-above(effective-grid, 1)
+        save coordinate-u, divide(to-decimal(tile-x), span-float)
+
+      firm view-direction
+        decode-hemi-octahedron-direction
+          bind u, coordinate-u
+          bind v, coordinate-v
+
+      # Exact ellipsoid chord thickness along the viewing ray.
+      firm horizontal-squared
+        add multiply(view-direction.x, view-direction.x)
+          multiply(view-direction.z, view-direction.z)
+
+      firm vertical-squared, multiply(view-direction.y, view-direction.y)
+
+      firm chord-denominator
+        square-root
+          add multiply(horizontal-squared, inverse-radius-squared)
+            multiply(vertical-squared, inverse-height-squared)
+
+      firm chord-thickness
+        divide(2.0, maximum-impostor-float(chord-denominator, 0.0001))
+
+      firm normalized-path, divide(chord-thickness, mean-diameter)
+
+      firm optical-depth
+        multiply(multiply(2.4, clamped-density), normalized-path)
+
+      firm directional-opacity
+        clamp-impostor-float
+          bind value, subtract(1.0, exponent(subtract(0.0, optical-depth)))
+          bind minimum-value, 0.12
+          bind maximum-value, 0.99
+
+      # Zenith-bent canopy unit normal for natural sky dome
+      # wrap.
+      firm raw-normal-x, multiply(view-direction.x, 0.65)
+      firm raw-normal-y, add(multiply(view-direction.y, 0.65), 0.45)
+      firm raw-normal-z, multiply(view-direction.z, 0.65)
+
+      firm normal-length
+        square-root
+          add
+            add multiply(raw-normal-x, raw-normal-x)
+              multiply(raw-normal-y, raw-normal-y)
+            multiply(raw-normal-z, raw-normal-z)
+
+      firm inverse-normal
+        divide(1.0, maximum-impostor-float(normal-length, 0.000001))
+
+      firm unit-normal-x, multiply(raw-normal-x, inverse-normal)
+      firm unit-normal-y, multiply(raw-normal-y, inverse-normal)
+      firm unit-normal-z, multiply(raw-normal-z, inverse-normal)
+
+      # Elevation-modulated directional canopy albedo.
+      firm elevation-lift
+        multiply(add(0.82, multiply(0.26, view-direction.y)), density-occlusion)
+
+      firm cell-red
+        clamp-impostor-float
+          bind value, multiply(clamped-red, elevation-lift)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm cell-green
+        clamp-impostor-float
+          bind value, multiply(clamped-green, elevation-lift)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm cell-blue
+        clamp-impostor-float
+          bind value, multiply(clamped-blue, elevation-lift)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      albedo-data.push(cell-red)
+      albedo-data.push(cell-green)
+      albedo-data.push(cell-blue)
+      normal-data.push(unit-normal-x)
+      normal-data.push(unit-normal-y)
+      normal-data.push(unit-normal-z)
+      thickness-data.push(chord-thickness)
+      opacity-data.push(directional-opacity)
+
+      save tile-x, add(tile-x, 1)
+
+    save tile-y, add(tile-y, 1)
+
+  back
+    make octahedral-canopy-atlas
+      bind grid-size, effective-grid
+      bind cell-count, multiply(effective-grid, effective-grid)
+      bind albedo-data
+      bind normal-data
+      bind thickness-data
+      bind opacity-data
+
+# Build a 2-triangle (4-vertex, 6-index) screen-facing impostor
+# quad anchored at `y = 0.0` with half-width `radius` and
+# vertical span `height`.
+task build-impostor-billboard-quad
+  take radius, like float
+  take height, like float
+  like impostor-billboard-quad
+
+  firm half-width, maximum-impostor-float(radius, 0.05)
+  firm negative-half-width, subtract(0.0, half-width)
+  firm quad-height, maximum-impostor-float(height, 0.1)
+
+  flex positions, like list float
+    make list
+
+  flex normals, like list float
+    make list
+
+  flex uvs, like list float
+    make list
+
+  flex indices, like list number
+    make list
+
+  # Bottom-left vertex (0).
+  positions.push(negative-half-width)
+  positions.push(0.0)
+  positions.push(0.0)
+  normals.push(0.0)
+  normals.push(0.0)
+  normals.push(1.0)
+  uvs.push(0.0)
+  uvs.push(1.0)
+
+  # Bottom-right vertex (1).
+  positions.push(half-width)
+  positions.push(0.0)
+  positions.push(0.0)
+  normals.push(0.0)
+  normals.push(0.0)
+  normals.push(1.0)
+  uvs.push(1.0)
+  uvs.push(1.0)
+
+  # Top-right vertex (2).
+  positions.push(half-width)
+  positions.push(quad-height)
+  positions.push(0.0)
+  normals.push(0.0)
+  normals.push(0.0)
+  normals.push(1.0)
+  uvs.push(1.0)
+  uvs.push(0.0)
+
+  # Top-left vertex (3).
+  positions.push(negative-half-width)
+  positions.push(quad-height)
+  positions.push(0.0)
+  normals.push(0.0)
+  normals.push(0.0)
+  normals.push(1.0)
+  uvs.push(0.0)
+  uvs.push(0.0)
+
+  # Two counter-clockwise triangles.
+  indices.push(0)
+  indices.push(1)
+  indices.push(2)
+  indices.push(0)
+  indices.push(2)
+  indices.push(3)
+
+  back
+    make impostor-billboard-quad
+      bind positions
+      bind normals
+      bind uvs
+      bind indices
+      bind vertex-count, 4
+      bind index-count, 6
