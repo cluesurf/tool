@@ -8,8 +8,10 @@ mark stable
 load @fate/base/float
   find absolute
   find arc-cosine
+  find arc-sine
   find arc-tangent-of
   find cosine
+  find is-finite
   find pi
   find power
   find round-down
@@ -73,6 +75,25 @@ form packed-hdri-data
   link downsampled-rgb, like list float
   link sample-width, like number
   link sample-height, like number
+
+# Pre-clipping daylight sun/sky separation derived from an
+# unclipped equirectangular HDR float buffer before half-float
+# GPU upload.
+form daylight-sun-sky-split
+  link sun-direction-x, like float
+  link sun-direction-y, like float
+  link sun-direction-z, like float
+  link sun-beam-red, like float
+  link sun-beam-green, like float
+  link sun-beam-blue, like float
+  link sun-solid-angle-steradians, like float
+  link sun-angular-radius-radians, like float
+  link sky-fill-red, like float
+  link sky-fill-green, like float
+  link sky-fill-blue, like float
+  link grey-card-exposure-scale, like float
+  link clipped-pixel-count, like number
+  link cleaned-sky-rgb, like list float
 
 task maximum-ibl-float, mark private
   take left, like float
@@ -710,3 +731,566 @@ task pack-hdri-float-pixels
       bind downsampled-rgb
       bind sample-width
       bind sample-height
+
+task sanitize-hdri-channel, mark private
+  take value, like float
+  like float
+
+  case or(not(is-finite(value)), is-below(value, 0.0))
+    back 0.0
+
+  back value
+
+task compute-rec709-luminance, mark private
+  take red, like float
+  take green, like float
+  take blue, like float
+  like float
+
+  back
+    add add(multiply(red, 0.2126), multiply(green, 0.7152))
+      multiply(blue, 0.0722)
+
+task has-solar-neighbor, mark private
+  take solar-mask, like list number
+  take width, like number
+  take height, like number
+  take pixel-x, like number
+  take pixel-y, like number
+  like boolean
+
+  flex offset-y, -1
+
+  walk case, is-maximum(offset-y, 1)
+    firm neighbor-y, add(pixel-y, offset-y)
+
+    case
+      and
+        is-minimum(neighbor-y, 0)
+        is-below(neighbor-y, height)
+
+      firm row-base, multiply(neighbor-y, width)
+      flex offset-x, -1
+
+      walk case, is-maximum(offset-x, 1)
+        case
+          or
+            is-different(offset-x, 0)
+            is-different(offset-y, 0)
+
+          firm wrapped-x, modulo(add(add(pixel-x, offset-x), width), width)
+          firm neighbor-index, add(row-base, wrapped-x)
+
+          case is-same(solar-mask.get(neighbor-index), 1)
+            back true
+
+        save offset-x, add(offset-x, 1)
+
+    save offset-y, add(offset-y, 1)
+
+  back false
+
+# Integrate solid-angle-weighted radiance over an unclipped
+# equirectangular HDR float buffer before half-float GPU upload,
+# isolate solar disk pixels above `clip-luminance-threshold` (or
+# top solid-angle sun peak), replace solar pixels in
+# `cleaned-sky-rgb` with their local ring sky average capped
+# below half-float overflow, and return exact sun direction,
+# solar beam irradiance, angular radius, sky fill, and 18%
+# grey-card exposure scale.
+task separate-daylight-rgbe-sun-sky
+  take hdr-rgb, like list float
+  take width, like number
+  take height, like number
+  take clip-luminance-threshold, like float
+  like daylight-sun-sky-split
+
+  flex cleaned-sky-rgb, like list float
+    make list
+
+  firm expected-floats, multiply(multiply(width, height), 3)
+
+  case
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-below(hdr-rgb.length, expected-floats)
+
+    back
+      make daylight-sun-sky-split
+        bind sun-direction-x, 0.0
+        bind sun-direction-y, 1.0
+        bind sun-direction-z, 0.0
+        bind sun-beam-red, 0.0
+        bind sun-beam-green, 0.0
+        bind sun-beam-blue, 0.0
+        bind sun-solid-angle-steradians, 0.0
+        bind sun-angular-radius-radians, 0.0
+        bind sky-fill-red, 0.0
+        bind sky-fill-green, 0.0
+        bind sky-fill-blue, 0.0
+        bind grey-card-exposure-scale, 1.0
+        bind clipped-pixel-count, 0
+        bind cleaned-sky-rgb
+
+  firm width-float, to-decimal(width)
+  firm height-float, to-decimal(height)
+  firm delta-theta, divide(pi(), height-float)
+  firm delta-phi, divide(tau(), width-float)
+  firm half-float-ceiling, 65000.0
+
+  # Pass 1: integrate unclipped upper-hemisphere horizontal
+  # irradiance and locate the brightest upper-hemisphere solar
+  # peak.
+  flex total-irradiance-red, 0.0
+  flex total-irradiance-green, 0.0
+  flex total-irradiance-blue, 0.0
+  flex peak-luminance, 0.0
+  flex peak-direction-x, 0.0
+  flex peak-direction-y, 1.0
+  flex peak-direction-z, 0.0
+  flex scan-y, 0
+
+  walk case, is-below(scan-y, height)
+    firm theta-top, multiply(to-decimal(scan-y), delta-theta)
+    firm theta-bottom, multiply(to-decimal(add(scan-y, 1)), delta-theta)
+    firm cosine-top, maximum-ibl-float(cosine(theta-top), 0.0)
+    firm cosine-bottom, maximum-ibl-float(cosine(theta-bottom), 0.0)
+    firm cosine-top-squared, multiply(cosine-top, cosine-top)
+    firm cosine-bottom-squared, multiply(cosine-bottom, cosine-bottom)
+
+    firm projected-weight
+      multiply multiply(0.5, delta-phi)
+        subtract(cosine-top-squared, cosine-bottom-squared)
+
+    case is-above(projected-weight, 0.0)
+      firm theta-center, multiply(add(to-decimal(scan-y), 0.5), delta-theta)
+      firm sine-theta, sine(theta-center)
+      firm cosine-theta, cosine(theta-center)
+      firm row-base, multiply(scan-y, width)
+      flex scan-x, 0
+
+      walk case, is-below(scan-x, width)
+        firm offset, multiply(add(row-base, scan-x), 3)
+        firm red, sanitize-hdri-channel(hdr-rgb.get(offset))
+        firm green, sanitize-hdri-channel(hdr-rgb.get(add(offset, 1)))
+        firm blue, sanitize-hdri-channel(hdr-rgb.get(add(offset, 2)))
+
+        save total-irradiance-red
+          add(total-irradiance-red, multiply(red, projected-weight))
+
+        save total-irradiance-green
+          add(total-irradiance-green, multiply(green, projected-weight))
+
+        save total-irradiance-blue
+          add(total-irradiance-blue, multiply(blue, projected-weight))
+
+        firm pixel-luminance
+          compute-rec709-luminance
+            bind red
+            bind green
+            bind blue
+
+        case is-above(pixel-luminance, peak-luminance)
+          save peak-luminance, pixel-luminance
+
+          firm phi
+            multiply
+              subtract(divide(add(to-decimal(scan-x), 0.5), width-float), 0.5)
+              tau()
+
+          save peak-direction-x, multiply(sine-theta, cosine(phi))
+          save peak-direction-y, cosine-theta
+          save peak-direction-z, multiply(sine-theta, sine(phi))
+
+        save scan-x, add(scan-x, 1)
+
+    save scan-y, add(scan-y, 1)
+
+  firm mean-sky-luminance
+    divide
+      compute-rec709-luminance
+        bind red, total-irradiance-red
+        bind green, total-irradiance-green
+        bind blue, total-irradiance-blue
+      pi()
+
+  flex use-threshold-mode, false
+  flex use-peak-cone-mode, false
+  flex isolation-threshold, clip-luminance-threshold
+
+  fork
+    case
+      and
+        is-above(clip-luminance-threshold, 0.0)
+        is-above(peak-luminance, clip-luminance-threshold)
+
+      save use-threshold-mode, true
+      save isolation-threshold, clip-luminance-threshold
+    case
+      is-above peak-luminance
+        maximum-ibl-float(multiply(96.0, mean-sky-luminance), 16.0)
+
+      save use-peak-cone-mode, true
+
+      save isolation-threshold
+        maximum-ibl-float multiply(16.0, mean-sky-luminance)
+          divide(peak-luminance, 1024.0)
+    miss
+      save use-threshold-mode, false
+
+  firm cone-cosine
+    cosine
+      maximum-ibl-float(multiply(2.0, divide(pi(), 180.0)), multiply(1.5, delta-theta))
+
+  # Pass 2: classify solar disk pixels in the upper hemisphere
+  # and gather fallback non-solar sky averages.
+  flex solar-mask, like list number
+    make list
+
+  flex non-solar-red, 0.0
+  flex non-solar-green, 0.0
+  flex non-solar-blue, 0.0
+  flex non-solar-count, 0.0
+  flex mask-y, 0
+
+  walk case, is-below(mask-y, height)
+    firm theta-center, multiply(add(to-decimal(mask-y), 0.5), delta-theta)
+    firm sine-theta, sine(theta-center)
+    firm cosine-theta, cosine(theta-center)
+    firm is-upper-hemisphere, is-above(cosine-theta, 0.0)
+    firm row-base, multiply(mask-y, width)
+    flex mask-x, 0
+
+    walk case, is-below(mask-x, width)
+      firm offset, multiply(add(row-base, mask-x), 3)
+      firm red, sanitize-hdri-channel(hdr-rgb.get(offset))
+      firm green, sanitize-hdri-channel(hdr-rgb.get(add(offset, 1)))
+      firm blue, sanitize-hdri-channel(hdr-rgb.get(add(offset, 2)))
+
+      firm pixel-luminance
+        compute-rec709-luminance
+          bind red
+          bind green
+          bind blue
+
+      firm maximum-channel
+        maximum-ibl-float(red, maximum-ibl-float(green, blue))
+
+      flex is-solar, 0
+
+      case is-upper-hemisphere
+        fork
+          case
+            and
+              use-threshold-mode
+              or
+                is-minimum(pixel-luminance, isolation-threshold)
+                is-above(maximum-channel, half-float-ceiling)
+
+            save is-solar, 1
+          case
+            and
+              use-peak-cone-mode
+              is-minimum(pixel-luminance, isolation-threshold)
+
+            firm phi
+              multiply
+                subtract(divide(add(to-decimal(mask-x), 0.5), width-float), 0.5)
+                tau()
+
+            firm direction-x, multiply(sine-theta, cosine(phi))
+            firm direction-y, cosine-theta
+            firm direction-z, multiply(sine-theta, sine(phi))
+
+            firm dot-peak
+              add
+                add multiply(direction-x, peak-direction-x)
+                  multiply(direction-y, peak-direction-y)
+                multiply(direction-z, peak-direction-z)
+
+            case is-minimum(dot-peak, cone-cosine)
+              save is-solar, 1
+          miss
+            save is-solar, 0
+
+      solar-mask.push(is-solar)
+
+      case and(is-upper-hemisphere, is-same(is-solar, 0))
+        save non-solar-red
+          add(non-solar-red, minimum-ibl-float(red, half-float-ceiling))
+
+        save non-solar-green
+          add(non-solar-green, minimum-ibl-float(green, half-float-ceiling))
+
+        save non-solar-blue
+          add(non-solar-blue, minimum-ibl-float(blue, half-float-ceiling))
+
+        save non-solar-count, add(non-solar-count, 1.0)
+
+      save mask-x, add(mask-x, 1)
+
+    save mask-y, add(mask-y, 1)
+
+  # Pass 3: compute the local ring/neighbor sky average directly
+  # surrounding the isolated solar disk (wrapped in azimuth).
+  flex ring-red-sum, 0.0
+  flex ring-green-sum, 0.0
+  flex ring-blue-sum, 0.0
+  flex ring-count, 0.0
+  flex ring-y, 0
+
+  walk case, is-below(ring-y, height)
+    firm row-base, multiply(ring-y, width)
+    flex ring-x, 0
+
+    walk case, is-below(ring-x, width)
+      firm pixel-index, add(row-base, ring-x)
+
+      case is-same(solar-mask.get(pixel-index), 0)
+        firm touches-sun
+          has-solar-neighbor
+            bind solar-mask
+            bind width
+            bind height
+            bind pixel-x, ring-x
+            bind pixel-y, ring-y
+
+        case touches-sun
+          firm offset, multiply(pixel-index, 3)
+
+          firm red
+            minimum-ibl-float sanitize-hdri-channel(hdr-rgb.get(offset))
+              half-float-ceiling
+
+          firm green
+            minimum-ibl-float sanitize-hdri-channel(hdr-rgb.get(add(offset, 1)))
+              half-float-ceiling
+
+          firm blue
+            minimum-ibl-float sanitize-hdri-channel(hdr-rgb.get(add(offset, 2)))
+              half-float-ceiling
+
+          save ring-red-sum, add(ring-red-sum, red)
+          save ring-green-sum, add(ring-green-sum, green)
+          save ring-blue-sum, add(ring-blue-sum, blue)
+          save ring-count, add(ring-count, 1.0)
+
+      save ring-x, add(ring-x, 1)
+
+    save ring-y, add(ring-y, 1)
+
+  flex replacement-red, 0.0
+  flex replacement-green, 0.0
+  flex replacement-blue, 0.0
+
+  fork
+    case is-above(ring-count, 0.0)
+      save replacement-red, divide(ring-red-sum, ring-count)
+      save replacement-green, divide(ring-green-sum, ring-count)
+      save replacement-blue, divide(ring-blue-sum, ring-count)
+    case is-above(non-solar-count, 0.0)
+      save replacement-red, divide(non-solar-red, non-solar-count)
+      save replacement-green, divide(non-solar-green, non-solar-count)
+      save replacement-blue, divide(non-solar-blue, non-solar-count)
+    miss
+      save replacement-red, 0.0
+
+  # Pass 4: build cleaned unclipped sky buffer, integrate excess
+  # solar beam irradiance and direction centroid, and measure
+  # horizontal sky fill irradiance.
+  flex sun-beam-red, 0.0
+  flex sun-beam-green, 0.0
+  flex sun-beam-blue, 0.0
+  flex sun-moment-x, 0.0
+  flex sun-moment-y, 0.0
+  flex sun-moment-z, 0.0
+  flex sun-pixel-solid-angle, 0.0
+  flex peak-excess-luminance, 0.0
+  flex sky-fill-red, 0.0
+  flex sky-fill-green, 0.0
+  flex sky-fill-blue, 0.0
+  flex clipped-pixel-count, 0
+  flex emit-y, 0
+
+  walk case, is-below(emit-y, height)
+    firm theta-top, multiply(to-decimal(emit-y), delta-theta)
+    firm theta-bottom, multiply(to-decimal(add(emit-y, 1)), delta-theta)
+
+    firm solid-angle
+      multiply(delta-phi, subtract(cosine(theta-top), cosine(theta-bottom)))
+
+    firm cosine-top, maximum-ibl-float(cosine(theta-top), 0.0)
+    firm cosine-bottom, maximum-ibl-float(cosine(theta-bottom), 0.0)
+    firm cosine-top-squared, multiply(cosine-top, cosine-top)
+    firm cosine-bottom-squared, multiply(cosine-bottom, cosine-bottom)
+
+    firm projected-weight
+      multiply multiply(0.5, delta-phi)
+        subtract(cosine-top-squared, cosine-bottom-squared)
+
+    firm theta-center, multiply(add(to-decimal(emit-y), 0.5), delta-theta)
+    firm sine-theta, sine(theta-center)
+    firm cosine-theta, cosine(theta-center)
+    firm row-base, multiply(emit-y, width)
+    flex emit-x, 0
+
+    walk case, is-below(emit-x, width)
+      firm pixel-index, add(row-base, emit-x)
+      firm offset, multiply(pixel-index, 3)
+      firm red, sanitize-hdri-channel(hdr-rgb.get(offset))
+      firm green, sanitize-hdri-channel(hdr-rgb.get(add(offset, 1)))
+      firm blue, sanitize-hdri-channel(hdr-rgb.get(add(offset, 2)))
+      flex cleaned-red, minimum-ibl-float(red, half-float-ceiling)
+      flex cleaned-green, minimum-ibl-float(green, half-float-ceiling)
+      flex cleaned-blue, minimum-ibl-float(blue, half-float-ceiling)
+
+      fork
+        case is-same(solar-mask.get(pixel-index), 1)
+          save clipped-pixel-count, add(clipped-pixel-count, 1)
+          save cleaned-red, minimum-ibl-float(replacement-red, red)
+          save cleaned-green, minimum-ibl-float(replacement-green, green)
+          save cleaned-blue, minimum-ibl-float(replacement-blue, blue)
+          firm excess-red, subtract(red, cleaned-red)
+          firm excess-green, subtract(green, cleaned-green)
+          firm excess-blue, subtract(blue, cleaned-blue)
+          save sun-beam-red, add(sun-beam-red, multiply(excess-red, solid-angle))
+
+          save sun-beam-green
+            add(sun-beam-green, multiply(excess-green, solid-angle))
+
+          save sun-beam-blue
+            add(sun-beam-blue, multiply(excess-blue, solid-angle))
+
+          save sun-pixel-solid-angle, add(sun-pixel-solid-angle, solid-angle)
+
+          firm excess-luminance
+            compute-rec709-luminance
+              bind red, excess-red
+              bind green, excess-green
+              bind blue, excess-blue
+
+          case is-above(excess-luminance, peak-excess-luminance)
+            save peak-excess-luminance, excess-luminance
+
+          firm phi
+            multiply
+              subtract(divide(add(to-decimal(emit-x), 0.5), width-float), 0.5)
+              tau()
+
+          firm direction-x, multiply(sine-theta, cosine(phi))
+          firm direction-y, cosine-theta
+          firm direction-z, multiply(sine-theta, sine(phi))
+          firm moment-weight, multiply(excess-luminance, solid-angle)
+
+          save sun-moment-x
+            add(sun-moment-x, multiply(direction-x, moment-weight))
+
+          save sun-moment-y
+            add(sun-moment-y, multiply(direction-y, moment-weight))
+
+          save sun-moment-z
+            add(sun-moment-z, multiply(direction-z, moment-weight))
+        miss
+          case
+            or
+              is-above(red, half-float-ceiling)
+              is-above(green, half-float-ceiling)
+              is-above(blue, half-float-ceiling)
+
+            save clipped-pixel-count, add(clipped-pixel-count, 1)
+
+      cleaned-sky-rgb.push(cleaned-red)
+      cleaned-sky-rgb.push(cleaned-green)
+      cleaned-sky-rgb.push(cleaned-blue)
+
+      case is-above(projected-weight, 0.0)
+        save sky-fill-red
+          add(sky-fill-red, multiply(cleaned-red, projected-weight))
+
+        save sky-fill-green
+          add(sky-fill-green, multiply(cleaned-green, projected-weight))
+
+        save sky-fill-blue
+          add(sky-fill-blue, multiply(cleaned-blue, projected-weight))
+
+      save emit-x, add(emit-x, 1)
+
+    save emit-y, add(emit-y, 1)
+
+  flex sun-direction-x, peak-direction-x
+  flex sun-direction-y, peak-direction-y
+  flex sun-direction-z, peak-direction-z
+
+  firm moment-length
+    square-root
+      add
+        add(multiply(sun-moment-x, sun-moment-x), multiply(sun-moment-y, sun-moment-y))
+        multiply(sun-moment-z, sun-moment-z)
+
+  case is-above(moment-length, 0.000000000001)
+    firm inverse-moment, divide(1.0, moment-length)
+    save sun-direction-x, multiply(sun-moment-x, inverse-moment)
+    save sun-direction-y, multiply(sun-moment-y, inverse-moment)
+    save sun-direction-z, multiply(sun-moment-z, inverse-moment)
+
+  flex effective-solid-angle, 0.0
+
+  case is-above(peak-excess-luminance, 0.000000000001)
+    firm beam-luminance
+      compute-rec709-luminance
+        bind red, sun-beam-red
+        bind green, sun-beam-green
+        bind blue, sun-beam-blue
+
+    save effective-solid-angle
+      minimum-ibl-float sun-pixel-solid-angle
+        divide(beam-luminance, peak-excess-luminance)
+
+  firm clamped-disk-fraction
+    clamp-float
+      bind value, divide(effective-solid-angle, pi())
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm sun-angular-radius-radians
+    arc-sine(square-root(clamped-disk-fraction))
+
+  firm sun-cosine, maximum-ibl-float(sun-direction-y, 0.0)
+
+  firm total-horizontal-red
+    add(sky-fill-red, multiply(sun-beam-red, sun-cosine))
+
+  firm total-horizontal-green
+    add(sky-fill-green, multiply(sun-beam-green, sun-cosine))
+
+  firm total-horizontal-blue
+    add(sky-fill-blue, multiply(sun-beam-blue, sun-cosine))
+
+  firm total-horizontal-luminance
+    compute-rec709-luminance
+      bind red, total-horizontal-red
+      bind green, total-horizontal-green
+      bind blue, total-horizontal-blue
+
+  flex grey-card-exposure-scale, 1.0
+
+  case is-above(total-horizontal-luminance, 0.000000000001)
+    save grey-card-exposure-scale, divide(pi(), total-horizontal-luminance)
+
+  back
+    make daylight-sun-sky-split
+      bind sun-direction-x
+      bind sun-direction-y
+      bind sun-direction-z
+      bind sun-beam-red
+      bind sun-beam-green
+      bind sun-beam-blue
+      bind sun-solid-angle-steradians, effective-solid-angle
+      bind sun-angular-radius-radians
+      bind sky-fill-red
+      bind sky-fill-green
+      bind sky-fill-blue
+      bind grey-card-exposure-scale
+      bind clipped-pixel-count
+      bind cleaned-sky-rgb

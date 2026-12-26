@@ -1,0 +1,449 @@
+# Pure-Fate unit tests for hemispherical octahedral impostor
+# projection, exact 3-view barycentric blend weights, O(grid^2)
+# directional canopy atlas baking, 2-triangle impostor quads, 60
+# FPS clearing overview culling, tight near-shadow cascade
+# culling, and octahedral Slang shader lowering.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/grammar/text/slang/lace
+  find render-slang
+
+load @tool/graphics/render/camera-math
+  find build-perspective-matrix-webgpu
+
+load @tool/graphics/render/octahedral-impostor
+  find bake-canopy-octahedral-atlas
+  find build-impostor-billboard-quad
+  find compute-octahedral-blend-weights
+  find decode-hemi-octahedron-direction
+  find encode-hemi-octahedron-uv
+
+load @tool/graphics/render/world-culling
+  find cull-shadow-cascade-tight
+  find cull-world-instances-octahedral-60fps
+  find select-clearing-60fps-budget
+
+load @tool/graphics/shader/engine/tree64-agg
+  find build-tree64-agg-shader
+  find make-tree64-agg-shader-unit
+
+task verify-roundtrip-direction, mark private
+  take raw-x, like float
+  take raw-y, like float
+  take raw-z, like float
+  like boolean
+
+  firm length
+    square-root
+      add add(multiply(raw-x, raw-x), multiply(raw-y, raw-y))
+        multiply(raw-z, raw-z)
+
+  firm unit-x, divide(raw-x, length)
+  firm unit-y, divide(raw-y, length)
+  firm unit-z, divide(raw-z, length)
+
+  firm encoded
+    encode-hemi-octahedron-uv
+      bind direction-x, unit-x
+      bind direction-y, unit-y
+      bind direction-z, unit-z
+
+  case
+    or
+      is-below(encoded.u, 0.0)
+      is-above(encoded.u, 1.0)
+      is-below(encoded.v, 0.0)
+      is-above(encoded.v, 1.0)
+
+    back false
+
+  firm decoded
+    decode-hemi-octahedron-direction
+      bind u, encoded.u
+      bind v, encoded.v
+
+  firm delta-x, subtract(decoded.x, unit-x)
+  firm delta-y, subtract(decoded.y, unit-y)
+  firm delta-z, subtract(decoded.z, unit-z)
+
+  firm angular-error
+    square-root
+      add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+        multiply(delta-z, delta-z)
+
+  back is-below(angular-error, 0.00001)
+
+test 'round-trips 6 upper-hemisphere directions through octahedral uv within 1e-5'
+  # 1. Zenith (+Y).
+  want
+    verify-roundtrip-direction
+      bind raw-x, 0.0
+      bind raw-y, 1.0
+      bind raw-z, 0.0
+
+  # 2. Horizon (+X).
+  want
+    verify-roundtrip-direction
+      bind raw-x, 1.0
+      bind raw-y, 0.0
+      bind raw-z, 0.0
+
+  # 3. Horizon (+Z).
+  want
+    verify-roundtrip-direction
+      bind raw-x, 0.0
+      bind raw-y, 0.0
+      bind raw-z, 1.0
+
+  # 4. Horizon (-X).
+  want
+    verify-roundtrip-direction
+      bind raw-x, -1.0
+      bind raw-y, 0.0
+      bind raw-z, 0.0
+
+  # 5. Oblique front-right elevated view.
+  want
+    verify-roundtrip-direction
+      bind raw-x, 0.45
+      bind raw-y, 0.80
+      bind raw-z, 0.38
+
+  # 6. Oblique back-left shallow view.
+  want
+    verify-roundtrip-direction
+      bind raw-x, -0.62
+      bind raw-y, 0.35
+      bind raw-z, -0.70
+
+test 'computes barycentric octahedral blend weights summing to 1.0'
+  firm grid-size, 8
+
+  flex test-x, like list float
+    make list
+
+  flex test-y, like list float
+    make list
+
+  flex test-z, like list float
+    make list
+
+  # Cover zenith, lower-right triangle, upper-left triangle, and
+  # horizon boundaries.
+  test-x.push(0.0)
+  test-y.push(1.0)
+  test-z.push(0.0)
+  test-x.push(0.72)
+  test-y.push(0.55)
+  test-z.push(0.18)
+  test-x.push(-0.24)
+  test-y.push(0.60)
+  test-z.push(0.76)
+  test-x.push(1.0)
+  test-y.push(0.0)
+  test-z.push(0.0)
+  test-x.push(-0.80)
+  test-y.push(0.15)
+  test-z.push(-0.58)
+
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, test-x.length)
+    firm blend
+      compute-octahedral-blend-weights
+        bind direction-x, test-x.get(sample-index)
+        bind direction-y, test-y.get(sample-index)
+        bind direction-z, test-z.get(sample-index)
+        bind grid-size
+
+    want is-minimum(blend.weight-a, 0.0)
+    want is-minimum(blend.weight-b, 0.0)
+    want is-minimum(blend.weight-c, 0.0)
+
+    firm weight-sum
+      add(add(blend.weight-a, blend.weight-b), blend.weight-c)
+
+    want is-below(absolute(subtract(weight-sum, 1.0)), 0.000001)
+    want is-minimum(blend.tile-a-x, 0)
+    want is-below(blend.tile-a-x, grid-size)
+    want is-minimum(blend.tile-a-y, 0)
+    want is-below(blend.tile-a-y, grid-size)
+    want is-minimum(blend.tile-b-x, 0)
+    want is-below(blend.tile-b-x, grid-size)
+    want is-minimum(blend.tile-b-y, 0)
+    want is-below(blend.tile-b-y, grid-size)
+    want is-minimum(blend.tile-c-x, 0)
+    want is-below(blend.tile-c-x, grid-size)
+    want is-minimum(blend.tile-c-y, 0)
+    want is-below(blend.tile-c-y, grid-size)
+
+    save sample-index, add(sample-index, 1)
+
+test 'bakes octahedral canopy atlas with unit normals and 4-vertex billboard quad'
+  firm atlas
+    bake-canopy-octahedral-atlas
+      bind crown-radius, 3.2
+      bind crown-height, 14.0
+      bind base-albedo-red, 0.14
+      bind base-albedo-green, 0.28
+      bind base-albedo-blue, 0.11
+      bind foliage-density, 0.74
+      bind grid-size, 6
+
+  want is-same(atlas.grid-size, 6)
+  want is-same(atlas.cell-count, 36)
+  want is-same(atlas.albedo-data.length, 108)
+  want is-same(atlas.normal-data.length, 108)
+  want is-same(atlas.thickness-data.length, 36)
+  want is-same(atlas.opacity-data.length, 36)
+
+  flex cell-index, 0
+
+  walk case, is-below(cell-index, atlas.cell-count)
+    firm vector-offset, multiply(cell-index, 3)
+    firm normal-x, atlas.normal-data.get(vector-offset)
+    firm normal-y, atlas.normal-data.get(add(vector-offset, 1))
+    firm normal-z, atlas.normal-data.get(add(vector-offset, 2))
+
+    firm normal-length
+      square-root
+        add add(multiply(normal-x, normal-x), multiply(normal-y, normal-y))
+          multiply(normal-z, normal-z)
+
+    want is-below(absolute(subtract(normal-length, 1.0)), 0.0001)
+    want is-above(normal-y, 0.0)
+    want is-above(atlas.thickness-data.get(cell-index), 0.0)
+    want is-above(atlas.opacity-data.get(cell-index), 0.0)
+    want is-maximum(atlas.opacity-data.get(cell-index), 1.0)
+
+    save cell-index, add(cell-index, 1)
+
+  # Denser canopy produces strictly higher directional opacity.
+  firm sparse-atlas
+    bake-canopy-octahedral-atlas
+      bind crown-radius, 3.2
+      bind crown-height, 14.0
+      bind base-albedo-red, 0.14
+      bind base-albedo-green, 0.28
+      bind base-albedo-blue, 0.11
+      bind foliage-density, 0.20
+      bind grid-size, 6
+
+  want
+    is-above(atlas.opacity-data.get(0), sparse-atlas.opacity-data.get(0))
+
+  firm quad
+    build-impostor-billboard-quad
+      bind radius, 3.2
+      bind height, 14.0
+
+  want is-same(quad.vertex-count, 4)
+  want is-same(quad.index-count, 6)
+  want is-same(quad.positions.length, 12)
+  want is-same(quad.normals.length, 12)
+  want is-same(quad.uvs.length, 8)
+  want is-same(quad.indices.length, 6)
+
+test 'culls far ground cover, promotes distant trees to tier 4, and filters shadows'
+  firm view-projection
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, 90.0
+      bind aspect-ratio, 1.0
+      bind near-plane, 1.0
+      bind far-plane, 300.0
+
+  flex center-x, like list float
+    make list
+
+  flex center-y, like list float
+    make list
+
+  flex center-z, like list float
+    make list
+
+  flex radius, like list float
+    make list
+
+  flex is-foliage, like list boolean
+    make list
+
+  flex is-ground-cover, like list boolean
+    make list
+
+  # 0: Hero foreground Ponderosa pine at z=-9, radius=2.5 ->
+  # effective-distance=6.5, projected ~384 px -> tier 0 (LOD0).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-9.0)
+  radius.push(2.5)
+  is-foliage.push(true)
+  is-ground-cover.push(false)
+
+  # 1: Mid-foreground hero tree at z=-19, radius=2.5 ->
+  # effective-distance=16.5, projected ~151 px -> tier 1 (LOD1).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-19.0)
+  radius.push(2.5)
+  is-foliage.push(true)
+  is-ground-cover.push(false)
+
+  # 2: Distant canopy tree beyond impostor-distance (z=-85,
+  # radius=3.5 -> effective-distance=81.5 >= 65.0) -> tier 4.
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-85.0)
+  radius.push(3.5)
+  is-foliage.push(true)
+  is-ground-cover.push(false)
+
+  # 3: Mid-distant small canopy tree below 42 px projected
+  # diameter (z=-42, radius=1.2 -> effective-distance=40.8,
+  # projected ~29.4 px < 42 px) -> tier 4.
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-42.0)
+  radius.push(1.2)
+  is-foliage.push(true)
+  is-ground-cover.push(false)
+
+  # 4: Far tiny ground-cover clutter beyond 18 m (z=-26,
+  # radius=0.12 -> effective-distance=25.88, projected ~4.6 px <
+  # 4.0 * 1.4 = 5.6 px) -> culled (-1).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-26.0)
+  radius.push(0.12)
+  is-foliage.push(true)
+  is-ground-cover.push(true)
+
+  # 5: Close foreground fern ground cover (z=-6, radius=0.5 ->
+  # effective-distance=5.5 <= 18 m, projected ~90.9 px) -> tier
+  # 0 (kept).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-6.0)
+  radius.push(0.5)
+  is-foliage.push(true)
+  is-ground-cover.push(true)
+
+  firm tiers
+    cull-world-instances-octahedral-60fps
+      bind view-projection-columns, view-projection
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind tan-half-fov, 1.0
+      bind viewport-height, 1000.0
+      bind center-x
+      bind center-y
+      bind center-z
+      bind radius
+      bind is-foliage
+      bind is-ground-cover
+      bind lod0-maximum-distance, 12.0
+      bind lod1-maximum-distance, 28.0
+      bind lod2-maximum-distance, 48.0
+      bind impostor-distance, 65.0
+      bind maximum-distance, 200.0
+      bind minimum-pixels, 4.0
+
+  want is-same(tiers.length, 6)
+  want is-same(tiers.get(0), 0)
+  want is-same(tiers.get(1), 1)
+  want is-same(tiers.get(2), 4)
+  want is-same(tiers.get(3), 4)
+  want is-same(tiers.get(4), -1)
+  want is-same(tiers.get(5), 0)
+
+  # Direct budget helper verifies ground cover vs canopy rule.
+  firm clutter-tier
+    select-clearing-60fps-budget
+      bind is-foliage, true
+      bind is-ground-cover, true
+      bind distance, 24.0
+      bind projected-pixels, 5.0
+      bind lod0-maximum-distance, 12.0
+      bind lod1-maximum-distance, 28.0
+      bind lod2-maximum-distance, 48.0
+      bind impostor-distance, 65.0
+      bind minimum-pixels, 4.0
+
+  want is-same(clutter-tier, -1)
+
+  # Tight near-shadow cascade drops tiny twigs/flowers (< 0.38
+  # m) even when caller passes a smaller radius threshold.
+  flex shadow-x, like list float
+    make list
+
+  flex shadow-y, like list float
+    make list
+
+  flex shadow-z, like list float
+    make list
+
+  flex shadow-radius, like list float
+    make list
+
+  # 0: Tiny wildflower (radius 0.18 m < 0.38 m) -> culled (0).
+  shadow-x.push(0.0)
+  shadow-y.push(0.0)
+  shadow-z.push(-8.0)
+  shadow-radius.push(0.18)
+
+  # 1: Small twig cluster (radius 0.35 m < 0.38 m) -> culled
+  # (0).
+  shadow-x.push(0.0)
+  shadow-y.push(0.0)
+  shadow-z.push(-10.0)
+  shadow-radius.push(0.35)
+
+  # 2: Hero pine trunk/canopy (radius 2.2 m >= 0.38 m) ->
+  # visible (1).
+  shadow-x.push(0.0)
+  shadow-y.push(0.0)
+  shadow-z.push(-15.0)
+  shadow-radius.push(2.2)
+
+  firm shadow-visibility
+    cull-shadow-cascade-tight
+      bind light-view-projection-columns, view-projection
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind tan-half-fov, 1.0
+      bind viewport-height, 1000.0
+      bind maximum-distance, 80.0
+      bind minimum-radius, 0.10
+      bind minimum-projected-pixels, 6.0
+      bind center-x, shadow-x
+      bind center-y, shadow-y
+      bind center-z, shadow-z
+      bind radius, shadow-radius
+
+  want is-same(shadow-visibility.length, 3)
+  want is-same(shadow-visibility.get(0), 0)
+  want is-same(shadow-visibility.get(1), 0)
+  want is-same(shadow-visibility.get(2), 1)
+
+test 'make-tree64-agg-shader-unit emits octahedral Slang functions and compute entry'
+  firm shader-source, render-slang(make-tree64-agg-shader-unit())
+  firm compat-source, render-slang(build-tree64-agg-shader())
+
+  want contains(shader-source, 'hemiOctahedronEncode')
+  want contains(shader-source, 'hemiOctahedronDecode')
+  want contains(shader-source, 'blendOctahedralCanopy')
+  want contains(shader-source, 'sggx_projected_area')
+  want contains(shader-source, 'cs_tree64_foliage')
+  want contains(shader-source, '[shader("compute")]')
+  want is-same(shader-source, compat-source)

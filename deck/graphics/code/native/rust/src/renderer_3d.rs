@@ -494,7 +494,9 @@ impl Renderer3d {
         let mut tmp_inst: Vec<InstanceRaw> = Vec::new();
         for batch in &scene.batches {
             bx.push(batch.batch_center.x as f64); by.push(batch.batch_center.y as f64); bz.push(batch.batch_center.z as f64);
-            let codes = crate::host_cull_world_60fps(&plan.view_projection, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, 5.0, 11.0, 20.0, 95.0, 7.0, 0.0);
+            let is_fol = scene.assets[batch.asset_index].materials[scene.assets[batch.asset_index].primitives[batch.primitive_index].material_index].is_alpha_masked;
+            let (fol_flags, gcov_flags): (Vec<bool>, Vec<bool>) = (vec![is_fol; batch.sphere_r.len()], batch.sphere_r.iter().map(|&r| r < 1.25).collect());
+            let codes = crate::host_cull_world_octahedral_60fps(&plan.view_projection, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, &fol_flags, &gcov_flags, 4.5, 10.0, 18.0, 22.0, 95.0, 8.0);
             tmp_inst.clear();
             let mut ranges = [(0u32, 0u32); 5];
             for lod in 0..5usize {
@@ -505,9 +507,9 @@ impl Renderer3d {
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.instance_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
             main_lod_ranges.push(ranges);
 
-            let vis0 = crate::cull_shadow_cascade_instances(&*c0_cols, cx, cy, cz, 8.0, 0.60, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
+            let vis0 = crate::host_cull_shadow_cascade_tight(&*c0_cols, cx, cy, cz, tan_hf, vh, 8.0, 0.55, 10.0, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
             tmp_inst.clear();
-            for (idx, &v) in vis0.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
+            for (idx, &v) in vis0.borrow().iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c0_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
             c0_counts.push(tmp_inst.len() as u32);
 

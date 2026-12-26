@@ -1,0 +1,1419 @@
+# Pure-Fate GPU single-pixel pick-probe compute shader
+# (`csPickProbe`) lowered deterministically through
+# `@tool/grammar/text/slang/lace` for Khronos
+# `slangc -target wgsl`. Reuses the exact `GpuBvhNode`,
+# `GpuPrimitiveRef`, `GpuTriangle`, `GpuAnalyticPrim`,
+# `GpuMaterial`, and `PathTracerUniforms` binary layouts from
+# `reference-path-tracer-types.fate` so it binds directly to
+# existing GPU scene buffers with zero extra scene buffers.
+mark stable
+
+load @fate/base/list
+  find list
+
+load @tool/grammar/text/slang/form
+  find slang-attribute
+  find slang-declaration
+  find slang-expression
+  find slang-parameter
+  find slang-statement
+  find slang-struct-field
+  find slang-unit
+
+load ./ast
+  find add-e
+  find attr-numthreads
+  find attr-shader
+  find bin
+  find call-1
+  find call-2
+  find call-3
+  find call-4
+  find call-6
+  find decl-const
+  find decl-fn
+  find decl-resource
+  find decl-struct
+  find div-e
+  find field-plain
+  find grp
+  find id
+  find idx
+  find lit-float
+  find lit-int
+  find lit-raw-float
+  find lit-uint
+  find make-unit
+  find mem
+  find mul-e
+  find param-plain
+  find param-semantic
+  find stmt-array-uninit
+  find stmt-continue
+  find stmt-for-uint
+  find stmt-if
+  find stmt-if-else
+  find stmt-ret
+  find stmt-ret-void
+  find stmt-set
+  find stmt-var
+  find stmt-var-uninit
+  find stmt-while
+  find sub-e
+  find tern
+  find ty
+  find ty-gen
+  find un
+
+# ---- Private AST Shorthands ----
+
+task make-float-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float'
+      bind name
+      bind init-expr, expression
+
+task make-vector3-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'float3'
+      bind name
+      bind init-expr, expression
+
+task make-unsigned-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'uint'
+      bind name
+      bind init-expr, expression
+
+task make-boolean-variable, mark private
+  take name, like text
+  take expression, like slang-expression
+  like slang-statement
+
+  back
+    stmt-var
+      bind type-name, 'bool'
+      bind name
+      bind init-expr, expression
+
+task maximum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'max'
+      bind a, left
+      bind b, right
+
+task minimum-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'min'
+      bind a, left
+      bind b, right
+
+task dot-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'dot'
+      bind a, left
+      bind b, right
+
+task cross-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    call-2
+      bind callee, 'cross'
+      bind a, left
+      bind b, right
+
+task equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '=='
+      bind left
+      bind right
+
+task not-equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '!='
+      bind left
+      bind right
+
+task less-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '<'
+      bind left
+      bind right
+
+task less-equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '<='
+      bind left
+      bind right
+
+task greater-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>'
+      bind left
+      bind right
+
+task greater-equal-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '>='
+      bind left
+      bind right
+
+task logical-and-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '&&'
+      bind left
+      bind right
+
+task logical-or-of, mark private
+  take left, like slang-expression
+  take right, like slang-expression
+  like slang-expression
+
+  back
+    bin
+      bind operator, '||'
+      bind left
+      bind right
+
+task make-vector3, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'float3'
+      bind a, first
+      bind b, second
+      bind c, third
+
+task make-vector4, mark private
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-expression
+
+  back
+    call-4
+      bind callee, 'float4'
+      bind a, first
+      bind b, second
+      bind c, third
+      bind d, fourth
+
+task clamp-unit, mark private
+  take value, like slang-expression
+  like slang-expression
+
+  back
+    call-3
+      bind callee, 'clamp'
+      bind a, value
+      bind b, lit-float(0.0)
+      bind c, lit-float(1.0)
+
+task make-safe-inverse-component, mark private
+  take direction, like slang-expression
+  take axis, like text
+  like slang-expression
+
+  firm component, mem(direction, axis)
+
+  back
+    tern
+      bind condition
+        greater-of(call-1('abs', component), lit-raw-float('1e-9'))
+      bind when-true, div-e(lit-float(1.0), component)
+      bind when-false, lit-raw-float('1e12')
+
+task make-safe-inverse-direction, mark private
+  take direction-name, like text
+  like slang-expression
+
+  firm direction, id(direction-name)
+
+  back
+    make-vector3
+      bind first, make-safe-inverse-component(direction, 'x')
+      bind second, make-safe-inverse-component(direction, 'y')
+      bind third, make-safe-inverse-component(direction, 'z')
+
+task make-luminance-expression, mark private
+  take rgb-expression, like slang-expression
+  like slang-expression
+
+  back
+    dot-of rgb-expression
+      make-vector3
+        bind first, lit-raw-float('0.2126')
+        bind second, lit-raw-float('0.7152')
+        bind third, lit-raw-float('0.0722')
+
+# ---- Shared Binary-Compatible Scene Structs and Bindings ----
+
+task append-pick-structs-and-bindings, mark private
+  take declarations, like list slang-declaration
+  like list slang-declaration
+
+  declarations.push
+    decl-const
+      bind type-name, 'float'
+      bind name, 'INV_PI'
+      bind init-expr, lit-raw-float('0.31830988618')
+
+  firm bvh-node-fields, like list slang-struct-field
+    make list
+      field-plain('float3', 'bounds_min')
+      field-plain('uint', 'left_first')
+      field-plain('float3', 'bounds_max')
+      field-plain('uint', 'prim_count')
+
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuBvhNode'
+      bind fields, bvh-node-fields
+
+  firm primitive-reference-fields, like list slang-struct-field
+    make list
+      field-plain('uint', 'prim_type')
+      field-plain('uint', 'prim_index')
+      field-plain('uint', 'object_id')
+      field-plain('uint', 'material_index')
+
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuPrimitiveRef'
+      bind fields, primitive-reference-fields
+
+  firm triangle-fields, like list slang-struct-field
+    make list
+      field-plain('float3', 'v0')
+      field-plain('uint', 'material_index')
+      field-plain('float3', 'v1')
+      field-plain('uint', 'object_id')
+      field-plain('float3', 'v2')
+      field-plain('float', 'area')
+      field-plain('float3', 'n0')
+      field-plain('float', 'u0')
+      field-plain('float3', 'n1')
+      field-plain('float', 'v0_uv')
+      field-plain('float3', 'n2')
+      field-plain('uint', 'flags')
+
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuTriangle'
+      bind fields, triangle-fields
+
+  firm analytic-primitive-fields, like list slang-struct-field
+    make list
+      field-plain('float3', 'p0')
+      field-plain('float', 'r0')
+      field-plain('float3', 'p1')
+      field-plain('float', 'r1')
+      field-plain('uint', 'material_index')
+      field-plain('uint', 'object_id')
+      field-plain('uint', 'prim_type')
+      field-plain('float', 'segment_t')
+
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuAnalyticPrim'
+      bind fields, analytic-primitive-fields
+
+  firm material-fields, like list slang-struct-field
+    make list
+      field-plain('float4', 'base_color_roughness')
+      field-plain('float4', 'emission_metallic')
+      field-plain('float4', 'optics')
+      field-plain('float4', 'environment_state')
+      field-plain('float4', 'flags_and_extra')
+
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GpuMaterial'
+      bind fields, material-fields
+
+  firm uniform-fields, like list slang-struct-field
+    make list
+      field-plain('float4', 'cam_origin_fov')
+      field-plain('float4', 'cam_forward_aspect')
+      field-plain('float4', 'cam_right_aperture')
+      field-plain('float4', 'cam_up_focus')
+      field-plain('uint4', 'viewport_samples')
+      field-plain('uint4', 'region_bounds')
+      field-plain('uint4', 'counts_flags')
+      field-plain('float4', 'sky_color_sun_rad')
+      field-plain('float4', 'ground_color_clamp')
+      field-plain('float4', 'sun_dir_enabled')
+      field-plain('float4', 'sun_color_exposure')
+      field-plain('float4', 'vol_min_majorant')
+      field-plain('float4', 'vol_max_phase_g')
+      field-plain('uint4', 'vol_dims_pad')
+      field-plain('float4', 'vol_albedo_emit')
+
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'PathTracerUniforms'
+      bind fields, uniform-fields
+
+  firm hit-fields, like list slang-struct-field
+    make list
+      field-plain('float', 't')
+      field-plain('float3', 'normal')
+      field-plain('float3', 'geo_normal')
+      field-plain('uint', 'material_index')
+      field-plain('uint', 'prim_index')
+      field-plain('uint', 'object_id')
+      field-plain('uint', 'prim_type')
+      field-plain('uint', 'hit')
+
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'PickHitInfo'
+      bind fields, hit-fields
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 0
+      bind group-slot, 0
+      bind resource-type, ty-gen('ConstantBuffer', 'PathTracerUniforms')
+      bind name, 'u'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 1
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'GpuBvhNode')
+      bind name, 'bvh_nodes'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 2
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'GpuPrimitiveRef')
+      bind name, 'prim_refs'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 3
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'GpuTriangle')
+      bind name, 'triangles'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 4
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'GpuAnalyticPrim')
+      bind name, 'analytic_prims'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 5
+      bind group-slot, 0
+      bind resource-type, ty-gen('StructuredBuffer', 'GpuMaterial')
+      bind name, 'materials'
+
+  declarations.push
+    decl-resource
+      bind binding-slot, 6
+      bind group-slot, 0
+      bind resource-type, ty-gen('RWStructuredBuffer', 'float4')
+      bind name, 'outPick'
+
+  back declarations
+
+# ---- BVH and Primitive Intersection ----
+
+task append-pick-intersect-aabb, mark private
+  take declarations, like list slang-declaration
+  like list slang-declaration
+
+  firm parameters, like list slang-parameter
+    make list
+      param-plain(ty('float3'), 'ro')
+      param-plain(ty('float3'), 'inv_rd')
+      param-plain(ty('float3'), 'bmin')
+      param-plain(ty('float3'), 'bmax')
+      param-plain(ty('float'), 't_min')
+      param-plain(ty('float'), 't_max')
+
+  flex hit-return, like list slang-statement
+    make list
+
+  hit-return.push(stmt-ret(id('enter')))
+
+  firm body, like list slang-statement
+    make list
+      make-vector3-variable 't0'
+        mul-e(grp(sub-e(id('bmin'), id('ro'))), id('inv_rd'))
+      make-vector3-variable 't1'
+        mul-e(grp(sub-e(id('bmax'), id('ro'))), id('inv_rd'))
+      make-vector3-variable('tn', minimum-of(id('t0'), id('t1')))
+      make-vector3-variable('tf', maximum-of(id('t0'), id('t1')))
+      make-float-variable 'enter'
+        maximum-of maximum-of(mem(id('tn'), 'x'), mem(id('tn'), 'y'))
+          maximum-of(mem(id('tn'), 'z'), id('t_min'))
+      make-float-variable 'exit'
+        minimum-of minimum-of(mem(id('tf'), 'x'), mem(id('tf'), 'y'))
+          minimum-of(mem(id('tf'), 'z'), id('t_max'))
+      stmt-if(greater-equal-of(id('exit'), id('enter')), hit-return)
+      stmt-ret(lit-raw-float('1e30'))
+
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'intersect_aabb'
+      bind parameters
+      bind return-semantic, make none
+      bind body
+
+  back declarations
+
+task build-pick-triangle-statements, mark private
+  like list slang-statement
+
+  firm hit-statements, like list slang-statement
+    make list
+      make-float-variable 'w_b'
+        maximum-of lit-float(0.0)
+          sub-e(sub-e(lit-float(1.0), id('u_b')), id('v_b'))
+      make-vector3-variable 'sn'
+        call-1 'normalize'
+          add-e
+            add-e mul-e(mem(id('tri'), 'n0'), id('w_b'))
+              mul-e(mem(id('tri'), 'n1'), maximum-of(id('u_b'), lit-float(0.0)))
+            mul-e(mem(id('tri'), 'n2'), maximum-of(id('v_b'), lit-float(0.0)))
+      make-vector3-variable 'gn'
+        call-1('normalize', cross-of(id('e1'), id('e2')))
+      stmt-set(mem(id('best'), 't'), id('t'))
+      stmt-set(mem(id('best'), 'normal'), id('sn'))
+      stmt-set(mem(id('best'), 'geo_normal'), id('gn'))
+      stmt-set mem(id('best'), 'material_index')
+        mem(id('tri'), 'material_index')
+      stmt-set(mem(id('best'), 'prim_index'), mem(id('pref'), 'prim_index'))
+      stmt-set(mem(id('best'), 'object_id'), mem(id('tri'), 'object_id'))
+      stmt-set(mem(id('best'), 'prim_type'), lit-uint(0))
+      stmt-set(mem(id('best'), 'hit'), lit-uint(1))
+
+  firm v-valid-statements, like list slang-statement
+    make list
+      make-float-variable 't'
+        mul-e(dot-of(id('e2'), id('qvec')), id('inv_det'))
+      stmt-if
+        bind condition
+          logical-and-of greater-equal-of(id('t'), id('t_min'))
+            less-of(id('t'), mem(id('best'), 't'))
+        bind then-stmts, hit-statements
+
+  firm u-valid-statements, like list slang-statement
+    make list
+      make-vector3-variable('qvec', cross-of(id('tvec'), id('e1')))
+      make-float-variable 'v_b'
+        mul-e(dot-of(id('rd'), id('qvec')), id('inv_det'))
+      stmt-if
+        bind condition
+          logical-and-of greater-equal-of(id('v_b'), lit-raw-float('-1e-5'))
+            less-equal-of(grp(add-e(id('u_b'), id('v_b'))), lit-raw-float('1.00001'))
+        bind then-stmts, v-valid-statements
+
+  firm det-valid-statements, like list slang-statement
+    make list
+      make-float-variable('inv_det', div-e(lit-float(1.0), id('det')))
+      make-vector3-variable('tvec', sub-e(id('ro'), mem(id('tri'), 'v0')))
+      make-float-variable 'u_b'
+        mul-e(dot-of(id('tvec'), id('pvec')), id('inv_det'))
+      stmt-if
+        bind condition
+          logical-and-of greater-equal-of(id('u_b'), lit-raw-float('-1e-5'))
+            less-equal-of(id('u_b'), lit-raw-float('1.00001'))
+        bind then-stmts, u-valid-statements
+
+  back
+    make list
+      stmt-var
+        bind type-name, 'GpuTriangle'
+        bind name, 'tri'
+        bind init-expr, idx(id('triangles'), mem(id('pref'), 'prim_index'))
+      make-vector3-variable 'e1'
+        sub-e(mem(id('tri'), 'v1'), mem(id('tri'), 'v0'))
+      make-vector3-variable 'e2'
+        sub-e(mem(id('tri'), 'v2'), mem(id('tri'), 'v0'))
+      make-vector3-variable('pvec', cross-of(id('rd'), id('e2')))
+      make-float-variable('det', dot-of(id('e1'), id('pvec')))
+      stmt-if
+        bind condition
+          greater-of(call-1('abs', id('det')), lit-raw-float('1e-8'))
+        bind then-stmts, det-valid-statements
+
+task build-pick-sphere-statements, mark private
+  like list slang-statement
+
+  flex far-root-statements, like list slang-statement
+    make list
+
+  far-root-statements.push
+    stmt-set(id('t'), add-e(un('-', id('b')), id('sq')))
+
+  firm hit-statements, like list slang-statement
+    make list
+      make-vector3-variable('p', add-e(id('ro'), mul-e(id('rd'), id('t'))))
+      make-vector3-variable 'n'
+        call-1('normalize', sub-e(id('p'), mem(id('sp_p'), 'p0')))
+      stmt-set(mem(id('best'), 't'), id('t'))
+      stmt-set(mem(id('best'), 'normal'), id('n'))
+      stmt-set(mem(id('best'), 'geo_normal'), id('n'))
+      stmt-set mem(id('best'), 'material_index')
+        mem(id('sp_p'), 'material_index')
+      stmt-set(mem(id('best'), 'prim_index'), mem(id('pref'), 'prim_index'))
+      stmt-set(mem(id('best'), 'object_id'), mem(id('sp_p'), 'object_id'))
+      stmt-set(mem(id('best'), 'prim_type'), lit-uint(1))
+      stmt-set(mem(id('best'), 'hit'), lit-uint(1))
+
+  firm disc-statements, like list slang-statement
+    make list
+      make-float-variable('sq', call-1('sqrt', id('disc')))
+      make-float-variable('t', sub-e(un('-', id('b')), id('sq')))
+      stmt-if
+        bind condition
+          logical-or-of less-of(id('t'), id('t_min'))
+            greater-equal-of(id('t'), mem(id('best'), 't'))
+        bind then-stmts, far-root-statements
+      stmt-if
+        bind condition
+          logical-and-of greater-equal-of(id('t'), id('t_min'))
+            less-of(id('t'), mem(id('best'), 't'))
+        bind then-stmts, hit-statements
+
+  back
+    make list
+      stmt-var
+        bind type-name, 'GpuAnalyticPrim'
+        bind name, 'sp_p'
+        bind init-expr, idx(id('analytic_prims'), mem(id('pref'), 'prim_index'))
+      make-vector3-variable('oc', sub-e(id('ro'), mem(id('sp_p'), 'p0')))
+      make-float-variable('b', dot-of(id('oc'), id('rd')))
+      make-float-variable 'c'
+        sub-e dot-of(id('oc'), id('oc'))
+          mul-e(mem(id('sp_p'), 'r0'), mem(id('sp_p'), 'r0'))
+      make-float-variable('disc', sub-e(mul-e(id('b'), id('b')), id('c')))
+      stmt-if(greater-equal-of(id('disc'), lit-float(0.0)), disc-statements)
+
+task build-pick-curve-statements, mark private
+  like list slang-statement
+
+  firm segment-valid-statements, like list slang-statement
+    make list
+      make-float-variable('s', clamp-unit(div-e(id('y'), id('baba'))))
+      make-vector3-variable 'axis_pt'
+        add-e(mem(id('cv'), 'p0'), mul-e(id('ba'), id('s')))
+      make-vector3-variable 'hit_pt'
+        add-e(id('ro'), mul-e(id('rd'), id('t')))
+      make-vector3-variable 'n'
+        call-1('normalize', sub-e(id('hit_pt'), id('axis_pt')))
+      stmt-set(mem(id('best'), 't'), id('t'))
+      stmt-set(mem(id('best'), 'normal'), id('n'))
+      stmt-set(mem(id('best'), 'geo_normal'), id('n'))
+      stmt-set mem(id('best'), 'material_index')
+        mem(id('cv'), 'material_index')
+      stmt-set(mem(id('best'), 'prim_index'), mem(id('pref'), 'prim_index'))
+      stmt-set(mem(id('best'), 'object_id'), mem(id('cv'), 'object_id'))
+      stmt-set(mem(id('best'), 'prim_type'), lit-uint(2))
+      stmt-set(mem(id('best'), 'hit'), lit-uint(1))
+
+  firm distance-valid-statements, like list slang-statement
+    make list
+      make-float-variable('y', add-e(id('baoa'), mul-e(id('t'), id('bard'))))
+      stmt-if
+        bind condition
+          logical-and-of greater-equal-of(id('y'), lit-float(0.0))
+            less-equal-of(id('y'), id('baba'))
+        bind then-stmts, segment-valid-statements
+
+  firm quadratic-valid-statements, like list slang-statement
+    make list
+      make-float-variable 't'
+        div-e(grp(sub-e(un('-', id('qb')), call-1('sqrt', id('disc')))), id('qa'))
+      stmt-if
+        bind condition
+          logical-and-of greater-equal-of(id('t'), id('t_min'))
+            less-of(id('t'), mem(id('best'), 't'))
+        bind then-stmts, distance-valid-statements
+
+  firm axis-valid-statements, like list slang-statement
+    make list
+      make-vector3-variable('oa', sub-e(id('ro'), mem(id('cv'), 'p0')))
+      make-float-variable('bard', dot-of(id('ba'), id('rd')))
+      make-float-variable('baoa', dot-of(id('ba'), id('oa')))
+      make-float-variable('rdoa', dot-of(id('rd'), id('oa')))
+      make-float-variable('oaoa', dot-of(id('oa'), id('oa')))
+      make-float-variable 'r_mid'
+        mul-e(lit-float(0.5), grp(add-e(mem(id('cv'), 'r0'), mem(id('cv'), 'r1'))))
+      make-float-variable 'qa'
+        sub-e(id('baba'), mul-e(id('bard'), id('bard')))
+      make-float-variable 'qb'
+        sub-e(mul-e(id('baba'), id('rdoa')), mul-e(id('baoa'), id('bard')))
+      make-float-variable 'qc'
+        sub-e
+          sub-e(mul-e(id('baba'), id('oaoa')), mul-e(id('baoa'), id('baoa')))
+          mul-e(mul-e(id('r_mid'), id('r_mid')), id('baba'))
+      make-float-variable 'disc'
+        sub-e(mul-e(id('qb'), id('qb')), mul-e(id('qa'), id('qc')))
+      stmt-if
+        bind condition
+          logical-and-of greater-equal-of(id('disc'), lit-float(0.0))
+            greater-of(call-1('abs', id('qa')), lit-raw-float('1e-8'))
+        bind then-stmts, quadratic-valid-statements
+
+  back
+    make list
+      stmt-var
+        bind type-name, 'GpuAnalyticPrim'
+        bind name, 'cv'
+        bind init-expr, idx(id('analytic_prims'), mem(id('pref'), 'prim_index'))
+      make-vector3-variable 'ba'
+        sub-e(mem(id('cv'), 'p1'), mem(id('cv'), 'p0'))
+      make-float-variable('baba', dot-of(id('ba'), id('ba')))
+      stmt-if
+        bind condition, greater-of(id('baba'), lit-raw-float('1e-8'))
+        bind then-stmts, axis-valid-statements
+
+task append-pick-intersect-scene, mark private
+  take declarations, like list slang-declaration
+  like list slang-declaration
+
+  firm parameters, like list slang-parameter
+    make list
+      param-plain(ty('float3'), 'ro')
+      param-plain(ty('float3'), 'rd')
+      param-plain(ty('float'), 't_min')
+      param-plain(ty('float'), 't_max')
+
+  flex non-triangle-statements, like list slang-statement
+    make list
+
+  non-triangle-statements.push
+    stmt-if-else
+      bind condition, equal-of(mem(id('pref'), 'prim_type'), lit-uint(1))
+      bind then-stmts, build-pick-sphere-statements()
+      bind else-stmts, build-pick-curve-statements()
+
+  firm primitive-loop-statements, like list slang-statement
+    make list
+      stmt-var
+        bind type-name, 'GpuPrimitiveRef'
+        bind name, 'pref'
+        bind init-expr, idx(id('prim_refs'), add-e(id('first'), id('i')))
+      stmt-if-else
+        bind condition, equal-of(mem(id('pref'), 'prim_type'), lit-uint(0))
+        bind then-stmts, build-pick-triangle-statements()
+        bind else-stmts, non-triangle-statements
+
+  firm leaf-statements, like list slang-statement
+    make list
+      make-unsigned-variable('first', mem(id('node'), 'left_first'))
+      make-unsigned-variable('count', mem(id('node'), 'prim_count'))
+      stmt-for-uint
+        bind counter, 'i'
+        bind limit-expr, id('count')
+        bind body-stmts, primitive-loop-statements
+
+  firm left-near-statements, like list slang-statement
+    make list
+      stmt-set(idx(id('stack'), id('sp')), id('right'))
+      stmt-set(idx(id('stack'), add-e(id('sp'), lit-uint(1))), id('left'))
+
+  firm right-near-statements, like list slang-statement
+    make list
+      stmt-set(idx(id('stack'), id('sp')), id('left'))
+      stmt-set(idx(id('stack'), add-e(id('sp'), lit-uint(1))), id('right'))
+
+  firm both-push-statements, like list slang-statement
+    make list
+      stmt-if-else
+        bind condition, less-of(id('tl'), id('tr'))
+        bind then-stmts, left-near-statements
+        bind else-stmts, right-near-statements
+      stmt-set(id('sp'), add-e(id('sp'), lit-uint(2)))
+
+  flex both-hit-statements, like list slang-statement
+    make list
+
+  both-hit-statements.push
+    stmt-if
+      bind condition
+        less-equal-of(add-e(id('sp'), lit-uint(2)), lit-uint(64))
+      bind then-stmts, both-push-statements
+
+  firm left-push-statements, like list slang-statement
+    make list
+      stmt-set(idx(id('stack'), id('sp')), id('left'))
+      stmt-set(id('sp'), add-e(id('sp'), lit-uint(1)))
+
+  flex left-hit-statements, like list slang-statement
+    make list
+
+  left-hit-statements.push
+    stmt-if(less-of(id('sp'), lit-uint(64)), left-push-statements)
+
+  firm right-push-statements, like list slang-statement
+    make list
+      stmt-set(idx(id('stack'), id('sp')), id('right'))
+      stmt-set(id('sp'), add-e(id('sp'), lit-uint(1)))
+
+  flex right-hit-statements, like list slang-statement
+    make list
+
+  right-hit-statements.push
+    stmt-if(less-of(id('sp'), lit-uint(64)), right-push-statements)
+
+  flex right-only-branch, like list slang-statement
+    make list
+
+  right-only-branch.push(stmt-if(id('hit_r'), right-hit-statements))
+
+  flex single-child-branch, like list slang-statement
+    make list
+
+  single-child-branch.push
+    stmt-if-else
+      bind condition, id('hit_l')
+      bind then-stmts, left-hit-statements
+      bind else-stmts, right-only-branch
+
+  firm left-aabb-distance
+    call-6
+      bind callee, 'intersect_aabb'
+      bind a, id('ro')
+      bind b, id('inv_rd')
+      bind c, mem(idx(id('bvh_nodes'), id('left')), 'bounds_min')
+      bind d, mem(idx(id('bvh_nodes'), id('left')), 'bounds_max')
+      bind e, id('t_min')
+      bind f, mem(id('best'), 't')
+
+  firm right-aabb-distance
+    call-6
+      bind callee, 'intersect_aabb'
+      bind a, id('ro')
+      bind b, id('inv_rd')
+      bind c, mem(idx(id('bvh_nodes'), id('right')), 'bounds_min')
+      bind d, mem(idx(id('bvh_nodes'), id('right')), 'bounds_max')
+      bind e, id('t_min')
+      bind f, mem(id('best'), 't')
+
+  firm internal-statements, like list slang-statement
+    make list
+      make-unsigned-variable('left', mem(id('node'), 'left_first'))
+      make-unsigned-variable('right', add-e(id('left'), lit-uint(1)))
+      make-float-variable('tl', left-aabb-distance)
+      make-float-variable('tr', right-aabb-distance)
+      make-boolean-variable('hit_l', less-of(id('tl'), lit-raw-float('1e29')))
+      make-boolean-variable('hit_r', less-of(id('tr'), lit-raw-float('1e29')))
+      stmt-if-else
+        bind condition, logical-and-of(id('hit_l'), id('hit_r'))
+        bind then-stmts, both-hit-statements
+        bind else-stmts, single-child-branch
+
+  flex skip-node-statements, like list slang-statement
+    make list
+
+  skip-node-statements.push(stmt-continue())
+
+  firm while-statements, like list slang-statement
+    make list
+      stmt-set(id('sp'), sub-e(id('sp'), lit-uint(1)))
+      make-unsigned-variable('node_idx', idx(id('stack'), id('sp')))
+      stmt-var
+        bind type-name, 'GpuBvhNode'
+        bind name, 'node'
+        bind init-expr, idx(id('bvh_nodes'), id('node_idx'))
+      make-float-variable
+        bind name, 'box_t'
+        bind expression
+          call-6
+            bind callee, 'intersect_aabb'
+            bind a, id('ro')
+            bind b, id('inv_rd')
+            bind c, mem(id('node'), 'bounds_min')
+            bind d, mem(id('node'), 'bounds_max')
+            bind e, id('t_min')
+            bind f, mem(id('best'), 't')
+      stmt-if
+        bind condition, greater-equal-of(id('box_t'), lit-raw-float('1e29'))
+        bind then-stmts, skip-node-statements
+      stmt-if-else
+        bind condition, greater-of(mem(id('node'), 'prim_count'), lit-uint(0))
+        bind then-stmts, leaf-statements
+        bind else-stmts, internal-statements
+
+  firm up-vector
+    make-vector3
+      bind first, lit-float(0.0)
+      bind second, lit-float(1.0)
+      bind third, lit-float(0.0)
+
+  firm body, like list slang-statement
+    make list
+      stmt-var-uninit('PickHitInfo', 'best')
+      stmt-set(mem(id('best'), 't'), id('t_max'))
+      stmt-set(mem(id('best'), 'normal'), up-vector)
+      stmt-set(mem(id('best'), 'geo_normal'), up-vector)
+      stmt-set(mem(id('best'), 'material_index'), lit-uint(0))
+      stmt-set(mem(id('best'), 'prim_index'), lit-uint(0))
+      stmt-set(mem(id('best'), 'object_id'), lit-uint(0))
+      stmt-set(mem(id('best'), 'prim_type'), lit-uint(0))
+      stmt-set(mem(id('best'), 'hit'), lit-uint(0))
+      make-vector3-variable('inv_rd', make-safe-inverse-direction('rd'))
+      stmt-array-uninit
+        bind type-name, 'uint'
+        bind name, 'stack'
+        bind count, 64
+      make-unsigned-variable('sp', lit-uint(0))
+      stmt-set(idx(id('stack'), lit-int(0)), lit-uint(0))
+      stmt-set(id('sp'), lit-uint(1))
+      stmt-while(greater-of(id('sp'), lit-uint(0)), while-statements)
+      stmt-ret(id('best'))
+
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('PickHitInfo')
+      bind name, 'intersect_scene'
+      bind parameters
+      bind return-semantic, make none
+      bind body
+
+  # Shadow occlusion query reusing `intersect_scene`.
+  firm occluded-parameters, like list slang-parameter
+    make list
+      param-plain(ty('float3'), 'ro')
+      param-plain(ty('float3'), 'rd')
+      param-plain(ty('float'), 't_min')
+      param-plain(ty('float'), 't_max')
+
+  firm occluded-body, like list slang-statement
+    make list
+      stmt-var
+        bind type-name, 'PickHitInfo'
+        bind name, 'h'
+        bind init-expr
+          call-4
+            bind callee, 'intersect_scene'
+            bind a, id('ro')
+            bind b, id('rd')
+            bind c, id('t_min')
+            bind d, id('t_max')
+      stmt-ret(not-equal-of(mem(id('h'), 'hit'), lit-uint(0)))
+
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('bool')
+      bind name, 'is_occluded'
+      bind parameters, occluded-parameters
+      bind return-semantic, make none
+      bind body, occluded-body
+
+  back declarations
+
+# ---- Compute Kernel (`csPickProbe`) ----
+
+task make-output-pick-write, mark private
+  take slot-index, like number
+  take first, like slang-expression
+  take second, like slang-expression
+  take third, like slang-expression
+  take fourth, like slang-expression
+  like slang-statement
+
+  back
+    stmt-set
+      bind target, idx(id('outPick'), lit-uint(slot-index))
+      bind value
+        make-vector4
+          bind first
+          bind second
+          bind third
+          bind fourth
+
+task build-pick-miss-statements, mark private
+  like list slang-statement
+
+  firm sky-elevation
+    mul-e(lit-float(0.5), grp(add-e(mem(id('rd'), 'y'), lit-float(1.0))))
+
+  firm miss-sky-expression
+    call-3
+      bind callee, 'lerp'
+      bind a, mem(mem(id('u'), 'ground_color_clamp'), 'xyz')
+      bind b, mem(mem(id('u'), 'sky_color_sun_rad'), 'xyz')
+      bind c, id('sky_t')
+
+  firm write-slot-0
+    make-output-pick-write
+      bind slot-index, 0
+      bind first, lit-float(0.0)
+      bind second, lit-float(0.0)
+      bind third, lit-float(0.0)
+      bind fourth, lit-float(-1.0)
+
+  firm write-slot-1
+    make-output-pick-write
+      bind slot-index, 1
+      bind first, lit-float(0.0)
+      bind second, lit-float(0.0)
+      bind third, lit-float(0.0)
+      bind fourth, lit-float(0.0)
+
+  firm write-slot-2
+    make-output-pick-write
+      bind slot-index, 2
+      bind first, lit-float(0.0)
+      bind second, lit-float(0.0)
+      bind third, lit-float(0.0)
+      bind fourth, lit-float(0.0)
+
+  firm write-slot-3
+    make-output-pick-write
+      bind slot-index, 3
+      bind first, lit-float(0.0)
+      bind second, lit-float(0.0)
+      bind third, lit-float(0.0)
+      bind fourth, id('miss_luma')
+
+  back
+    make list
+      make-float-variable('sky_t', clamp-unit(sky-elevation))
+      make-vector3-variable('miss_sky', miss-sky-expression)
+      make-float-variable 'miss_luma'
+        make-luminance-expression(id('miss_sky'))
+      write-slot-0
+      write-slot-1
+      write-slot-2
+      write-slot-3
+      stmt-ret-void()
+
+task append-pick-primary-ray-statements, mark private
+  take statements, like list slang-statement
+  like list slang-statement
+
+  flex early-return, like list slang-statement
+    make list
+
+  early-return.push(stmt-ret-void())
+
+  firm thread-guard
+    logical-or-of
+      logical-or-of greater-of(mem(id('gid'), 'x'), lit-uint(0))
+        greater-of(mem(id('gid'), 'y'), lit-uint(0))
+      greater-of(mem(id('gid'), 'z'), lit-uint(0))
+
+  firm clamped-pixel-x
+    minimum-of mem(mem(id('u'), 'region_bounds'), 'x')
+      sub-e(id('width'), lit-uint(1))
+
+  firm clamped-pixel-y
+    minimum-of mem(mem(id('u'), 'region_bounds'), 'y')
+      sub-e(id('height'), lit-uint(1))
+
+  firm ndc-x-expression
+    sub-e
+      mul-e
+        grp
+          div-e grp(add-e(call-1('float', id('px')), lit-float(0.5)))
+            call-1('float', id('width'))
+        lit-float(2.0)
+      lit-float(1.0)
+
+  firm ndc-y-expression
+    sub-e lit-float(1.0)
+      mul-e
+        grp
+          div-e grp(add-e(call-1('float', id('py')), lit-float(0.5)))
+            call-1('float', id('height'))
+        lit-float(2.0)
+
+  firm ray-direction-expression
+    call-1 'normalize'
+      add-e
+        add-e mem(mem(id('u'), 'cam_forward_aspect'), 'xyz')
+          mul-e mem(mem(id('u'), 'cam_right_aperture'), 'xyz')
+            grp(mul-e(mul-e(id('ndc_x'), id('aspect')), id('tan_half_fov')))
+        mul-e mem(mem(id('u'), 'cam_up_focus'), 'xyz')
+          grp(mul-e(id('ndc_y'), id('tan_half_fov')))
+
+  statements.push(stmt-if(thread-guard, early-return))
+
+  statements.push
+    make-unsigned-variable 'width'
+      maximum-of(mem(mem(id('u'), 'viewport_samples'), 'x'), lit-uint(1))
+
+  statements.push
+    make-unsigned-variable 'height'
+      maximum-of(mem(mem(id('u'), 'viewport_samples'), 'y'), lit-uint(1))
+
+  statements.push(make-unsigned-variable('px', clamped-pixel-x))
+  statements.push(make-unsigned-variable('py', clamped-pixel-y))
+  statements.push(make-float-variable('ndc_x', ndc-x-expression))
+  statements.push(make-float-variable('ndc_y', ndc-y-expression))
+
+  statements.push
+    make-float-variable('tan_half_fov', mem(mem(id('u'), 'cam_origin_fov'), 'w'))
+
+  statements.push
+    make-float-variable('aspect', mem(mem(id('u'), 'cam_forward_aspect'), 'w'))
+
+  statements.push
+    make-vector3-variable('ro', mem(mem(id('u'), 'cam_origin_fov'), 'xyz'))
+
+  statements.push(make-vector3-variable('rd', ray-direction-expression))
+  back statements
+
+task append-pick-shading-statements, mark private
+  take statements, like list slang-statement
+  like list slang-statement
+
+  firm sun-visible-statements, like list slang-statement
+    make list
+      make-vector3-variable 'sun_rgb'
+        mul-e
+          mul-e(mem(mem(id('u'), 'sun_color_exposure'), 'xyz'), id('albedo'))
+          mul-e(id('ndl'), id('INV_PI'))
+      stmt-set(id('direct_luma'), make-luminance-expression(id('sun_rgb')))
+
+  firm sun-check-statements, like list slang-statement
+    make list
+      make-vector3-variable 'sun_dir'
+        call-1('normalize', mem(mem(id('u'), 'sun_dir_enabled'), 'xyz'))
+      make-float-variable 'ndl'
+        maximum-of(dot-of(id('n'), id('sun_dir')), lit-float(0.0))
+      stmt-if
+        bind condition
+          logical-and-of greater-of(id('ndl'), lit-float(0.0))
+            un '!'
+              call-4
+                bind callee, 'is_occluded'
+                bind a, id('shadow_origin')
+                bind b, id('sun_dir')
+                bind c, lit-raw-float('1e-3')
+                bind d, lit-raw-float('1e5')
+        bind then-stmts, sun-visible-statements
+
+  flex flip-reflection-statements, like list slang-statement
+    make list
+
+  flip-reflection-statements.push
+    stmt-set(id('refl_dir'), un('-', id('refl_dir')))
+
+  firm darken-expression
+    sub-e lit-float(1.0)
+      mul-e(mul-e(lit-float(0.55), id('wetness')), id('porosity'))
+
+  firm roughness-expression
+    call-3
+      bind callee, 'clamp'
+      bind a
+        mul-e mem(mem(id('mat'), 'base_color_roughness'), 'w')
+          grp(sub-e(lit-float(1.0), mul-e(lit-float(0.65), id('wetness'))))
+      bind b, lit-float(0.02)
+      bind c, lit-float(1.0)
+
+  firm sky-visibility-expression
+    tern
+      bind condition
+        call-4
+          bind callee, 'is_occluded'
+          bind a, id('shadow_origin')
+          bind b, id('sky_dir')
+          bind c, lit-raw-float('1e-3')
+          bind d, lit-raw-float('1e5')
+      bind when-true, lit-float(0.0)
+      bind when-false, lit-float(1.0)
+
+  firm sky-rgb-expression
+    mul-e mul-e(mem(mem(id('u'), 'sky_color_sun_rad'), 'xyz'), id('albedo'))
+      id('sky_vis')
+
+  statements.push
+    make-vector3-variable 'hit_p'
+      add-e(id('ro'), mul-e(id('rd'), mem(id('hit'), 't')))
+
+  statements.push
+    make-boolean-variable 'front_face'
+      less-of(dot-of(id('rd'), mem(id('hit'), 'geo_normal')), lit-float(0.0))
+
+  statements.push
+    make-vector3-variable
+      bind name, 'n'
+      bind expression
+        tern
+          bind condition, id('front_face')
+          bind when-true, mem(id('hit'), 'normal')
+          bind when-false, un('-', mem(id('hit'), 'normal'))
+
+  statements.push
+    make-vector3-variable
+      bind name, 'gn'
+      bind expression
+        tern
+          bind condition, id('front_face')
+          bind when-true, mem(id('hit'), 'geo_normal')
+          bind when-false, un('-', mem(id('hit'), 'geo_normal'))
+
+  statements.push
+    stmt-var
+      bind type-name, 'GpuMaterial'
+      bind name, 'mat'
+      bind init-expr, idx(id('materials'), mem(id('hit'), 'material_index'))
+
+  statements.push
+    make-float-variable 'wetness'
+      clamp-unit(mem(mem(id('mat'), 'environment_state'), 'x'))
+
+  statements.push
+    make-float-variable 'porosity'
+      clamp-unit(mem(mem(id('mat'), 'environment_state'), 'y'))
+
+  statements.push(make-float-variable('darken', darken-expression))
+
+  statements.push
+    make-vector3-variable 'albedo'
+      mul-e(mem(mem(id('mat'), 'base_color_roughness'), 'xyz'), id('darken'))
+
+  statements.push(make-float-variable('roughness', roughness-expression))
+
+  statements.push
+    make-float-variable 'metallic'
+      clamp-unit(mem(mem(id('mat'), 'emission_metallic'), 'w'))
+
+  statements.push
+    make-vector3-variable 'shadow_origin'
+      add-e(id('hit_p'), mul-e(id('gn'), lit-raw-float('2e-4')))
+
+  statements.push(make-float-variable('direct_luma', lit-float(0.0)))
+
+  statements.push
+    stmt-if
+      bind condition
+        greater-of(mem(mem(id('u'), 'sun_dir_enabled'), 'w'), lit-float(0.5))
+      bind then-stmts, sun-check-statements
+
+  statements.push
+    make-vector3-variable 'sky_dir'
+      call-1 'normalize'
+        add-e id('n')
+          make-vector3
+            bind first, lit-float(0.0)
+            bind second, lit-float(0.35)
+            bind third, lit-float(0.0)
+
+  statements.push
+    make-float-variable('sky_vis', sky-visibility-expression)
+
+  statements.push(make-vector3-variable('sky_rgb', sky-rgb-expression))
+
+  statements.push
+    make-float-variable('sky_luma', make-luminance-expression(id('sky_rgb')))
+
+  statements.push(make-vector3-variable('wo', un('-', id('rd'))))
+
+  statements.push
+    make-vector3-variable 'refl_dir'
+      call-1 'normalize'
+        call-2
+          bind callee, 'reflect'
+          bind a, un('-', id('wo'))
+          bind b, id('n')
+
+  statements.push
+    stmt-if less-of(dot-of(id('refl_dir'), id('n')), lit-float(0.0))
+      flip-reflection-statements
+
+  statements.push
+    make-vector3-variable 'aim_highlight'
+      add-e(id('hit_p'), mul-e(id('refl_dir'), lit-float(2.0)))
+
+  statements.push
+    make-output-pick-write
+      bind slot-index, 0
+      bind first, mem(id('hit_p'), 'x')
+      bind second, mem(id('hit_p'), 'y')
+      bind third, mem(id('hit_p'), 'z')
+      bind fourth, mem(id('hit'), 't')
+
+  statements.push
+    make-output-pick-write
+      bind slot-index, 1
+      bind first, mem(id('n'), 'x')
+      bind second, mem(id('n'), 'y')
+      bind third, mem(id('n'), 'z')
+      bind fourth, call-1('float', mem(id('hit'), 'prim_index'))
+
+  statements.push
+    make-output-pick-write
+      bind slot-index, 2
+      bind first, call-1('float', mem(id('hit'), 'material_index'))
+      bind second, id('roughness')
+      bind third, id('metallic')
+      bind fourth, id('direct_luma')
+
+  statements.push
+    make-output-pick-write
+      bind slot-index, 3
+      bind first, mem(id('aim_highlight'), 'x')
+      bind second, mem(id('aim_highlight'), 'y')
+      bind third, mem(id('aim_highlight'), 'z')
+      bind fourth, id('sky_luma')
+
+  back statements
+
+task append-pick-probe-kernel, mark private
+  take declarations, like list slang-declaration
+  like list slang-declaration
+
+  firm attributes, like list slang-attribute
+    make list
+      attr-shader('compute')
+      attr-numthreads
+        bind x, 1
+        bind y, 1
+        bind z, 1
+
+  firm parameters, like list slang-parameter
+    make list
+      param-semantic
+        bind type-spec, ty('uint3')
+        bind name, 'gid'
+        bind semantic-name, 'SV_DispatchThreadID'
+
+  flex body, like list slang-statement
+    make list
+
+  save body, append-pick-primary-ray-statements(body)
+
+  body.push
+    stmt-var
+      bind type-name, 'PickHitInfo'
+      bind name, 'hit'
+      bind init-expr
+        call-4
+          bind callee, 'intersect_scene'
+          bind a, id('ro')
+          bind b, id('rd')
+          bind c, lit-raw-float('1e-4')
+          bind d, lit-raw-float('1e6')
+
+  body.push
+    stmt-if
+      bind condition, equal-of(mem(id('hit'), 'hit'), lit-uint(0))
+      bind then-stmts, build-pick-miss-statements()
+
+  save body, append-pick-shading-statements(body)
+
+  declarations.push
+    decl-fn
+      bind attributes
+      bind is-public, false
+      bind return-type, ty('void')
+      bind name, 'csPickProbe'
+      bind parameters
+      bind return-semantic, make none
+      bind body
+
+  back declarations
+
+# Build the complete pure-Fate Slang AST for `csPickProbe`.
+task make-pick-probe-shader-unit
+  like slang-unit
+
+  flex declarations, like list slang-declaration
+    make list
+
+  save declarations, append-pick-structs-and-bindings(declarations)
+  save declarations, append-pick-intersect-aabb(declarations)
+  save declarations, append-pick-intersect-scene(declarations)
+  save declarations, append-pick-probe-kernel(declarations)
+
+  back make-unit(declarations)

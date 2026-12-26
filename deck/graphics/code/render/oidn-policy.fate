@@ -1,0 +1,451 @@
+# Pure-Fate OIDN 2.x runtime discovery policy, alpha-safe planar
+# RGBA/RGB3+A1 buffer packing, full-frame ROI crop dispatch with
+# denoiser halo bounds, and declarative `lace` pick-probe JSON
+# serialization for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find is-finite
+
+load @fate/base/list
+  find list
+
+# Denoise dispatch policy and planar buffer sizing for one
+# frame.
+form oidn-denoise-plan
+  link use-oidn, like boolean
+  link disable-spatial-atrous, like boolean
+  link prefilter-aux, like boolean
+  link hdr-mode, like boolean
+  link pixel-count, like number
+  link rgb-float-count, like number
+  link alpha-float-count, like number
+  link halo-pixels, like number
+
+# Planar RGB3 + dedicated A1 buffers split from interleaved RGBA
+# so in-place OIDN auxiliary prefiltering never clobbers alpha.
+form oidn-packed-buffers
+  link rgb-floats, like list float
+  link alpha-floats, like list float
+  link width, like number
+  link height, like number
+  link sanitized-count, like number
+
+# Clamped full-frame scissor crop rectangle and denoiser halo
+# dispatch bounds preserving full-frame camera UV projection and
+# per-pixel Halton seed coordinates.
+form roi-crop-dispatch
+  link full-width, like number
+  link full-height, like number
+  link crop-x, like number
+  link crop-y, like number
+  link crop-width, like number
+  link crop-height, like number
+  link dispatch-x, like number
+  link dispatch-y, like number
+  link dispatch-width, like number
+  link dispatch-height, like number
+  link halo-left, like number
+  link halo-top, like number
+  link halo-right, like number
+  link halo-bottom, like number
+  link valid, like boolean
+
+# Single-pixel GPU ray pick probe result with surface normals,
+# material state, direct/sky visibility luminance, and specular
+# highlight key-light target.
+form pick-probe-result
+  link pixel-x, like number
+  link pixel-y, like number
+  link hit, like boolean
+  link distance, like float
+  link world-x, like float
+  link world-y, like float
+  link world-z, like float
+  link shading-normal-x, like float
+  link shading-normal-y, like float
+  link shading-normal-z, like float
+  link geometric-normal-x, like float
+  link geometric-normal-y, like float
+  link geometric-normal-z, like float
+  link primitive-index, like number
+  link material-index, like number
+  link albedo-r, like float
+  link albedo-g, like float
+  link albedo-b, like float
+  link roughness, like float
+  link metallic, like float
+  link direct-luminance, like float
+  link sky-luminance, like float
+  link recommended-key-light-x, like float
+  link recommended-key-light-y, like float
+  link recommended-key-light-z, like float
+
+task minimum-policy-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-policy-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-policy-number, mark private
+  take value, like number
+  take minimum-value, like number
+  take maximum-value, like number
+  like number
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task has-library-path, mark private
+  take paths, like list text
+  take candidate, like text
+  like boolean
+
+  flex index, 0
+
+  walk case, is-below(index, paths.length)
+    case is-same(paths.get(index), candidate)
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+# Return prioritized macOS, Linux, and Windows dynamic library
+# search paths for OIDN 2.x, putting a non-empty override first.
+task oidn-candidate-library-paths
+  take environment-override, like text
+  like list text
+
+  flex paths, like list text
+    make list
+
+  firm trimmed, environment-override.trim()
+
+  case is-present(trimmed)
+    paths.push(trimmed)
+
+  firm standard-paths, like list text
+    make list
+      '/opt/homebrew/lib/libOpenImageDenoise.dylib'
+      '/usr/local/lib/libOpenImageDenoise.dylib'
+      '/Applications/Blender.app/Contents/Resources/lib/libOpenImageDenoise.dylib'
+      'libOpenImageDenoise.so.2'
+      'OpenImageDenoise.dll'
+
+  walk standard-paths
+    take candidate
+
+    case not(has-library-path(paths, candidate))
+      paths.push(candidate)
+
+  back paths
+
+# Compute alpha-safe planar buffer sizes and double-filtering
+# guards for one OIDN denoise pass.
+task build-oidn-denoise-plan
+  take oidn-available, like boolean
+  take width, like number
+  take height, like number
+  take prefilter-auxiliary, like boolean
+  take high-dynamic-range, like boolean
+  take halo-pixels, like number
+  like oidn-denoise-plan
+
+  firm safe-width, maximum-policy-number(width, 0)
+  firm safe-height, maximum-policy-number(height, 0)
+  firm pixel-count, multiply(safe-width, safe-height)
+  firm use-oidn, and(oidn-available, is-above(pixel-count, 0))
+  firm safe-halo, maximum-policy-number(halo-pixels, 0)
+
+  back
+    make oidn-denoise-plan
+      bind use-oidn
+      bind disable-spatial-atrous, use-oidn
+      bind prefilter-aux, and(use-oidn, prefilter-auxiliary)
+      bind hdr-mode, high-dynamic-range
+      bind pixel-count
+      bind rgb-float-count, multiply(pixel-count, 3)
+      bind alpha-float-count, pixel-count
+      bind halo-pixels, safe-halo
+
+# Split interleaved RGBA floats into planar RGB3 + dedicated A1
+# buffers in O(N), sanitizing NaN and Inf channels to 0.0 before
+# OIDN execution.
+task pack-rgba-for-oidn
+  take rgba-floats, like list float
+  take width, like number
+  take height, like number
+  like oidn-packed-buffers
+
+  firm safe-width, maximum-policy-number(width, 0)
+  firm safe-height, maximum-policy-number(height, 0)
+  firm requested-pixels, multiply(safe-width, safe-height)
+  firm available-pixels, divide(rgba-floats.length, 4)
+
+  firm pixel-count
+    minimum-policy-number(requested-pixels, available-pixels)
+
+  flex rgb-floats, like list float
+    make list
+
+  flex alpha-floats, like list float
+    make list
+
+  flex sanitized-count, 0
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm base-offset, multiply(pixel-index, 4)
+    firm raw-red, rgba-floats.get(base-offset)
+    firm raw-green, rgba-floats.get(add(base-offset, 1))
+    firm raw-blue, rgba-floats.get(add(base-offset, 2))
+    firm raw-alpha, rgba-floats.get(add(base-offset, 3))
+
+    fork
+      case is-finite(raw-red)
+        rgb-floats.push(raw-red)
+      miss
+        rgb-floats.push(0.0)
+
+        save sanitized-count, add(sanitized-count, 1)
+
+    fork
+      case is-finite(raw-green)
+        rgb-floats.push(raw-green)
+      miss
+        rgb-floats.push(0.0)
+
+        save sanitized-count, add(sanitized-count, 1)
+
+    fork
+      case is-finite(raw-blue)
+        rgb-floats.push(raw-blue)
+      miss
+        rgb-floats.push(0.0)
+
+        save sanitized-count, add(sanitized-count, 1)
+
+    fork
+      case is-finite(raw-alpha)
+        alpha-floats.push(raw-alpha)
+      miss
+        alpha-floats.push(0.0)
+
+        save sanitized-count, add(sanitized-count, 1)
+
+    save pixel-index, add(pixel-index, 1)
+
+  back
+    make oidn-packed-buffers
+      bind rgb-floats
+      bind alpha-floats
+      bind width, safe-width
+      bind height, safe-height
+      bind sanitized-count
+
+# Recombine denoised planar RGB3 floats with saved A1 floats
+# into interleaved RGBA in O(N), preserving finite alpha
+# bit-for-bit.
+task unpack-oidn-rgb-with-alpha
+  take denoised-rgb, like list float
+  take saved-alpha, like list float
+  like list float
+
+  firm rgb-pixels, divide(denoised-rgb.length, 3)
+  firm pixel-count, minimum-policy-number(rgb-pixels, saved-alpha.length)
+
+  flex output-rgba, like list float
+    make list
+
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm base-offset, multiply(pixel-index, 3)
+    firm raw-red, denoised-rgb.get(base-offset)
+    firm raw-green, denoised-rgb.get(add(base-offset, 1))
+    firm raw-blue, denoised-rgb.get(add(base-offset, 2))
+    firm alpha, saved-alpha.get(pixel-index)
+
+    fork
+      case is-finite(raw-red)
+        output-rgba.push(raw-red)
+      miss
+        output-rgba.push(0.0)
+
+    fork
+      case is-finite(raw-green)
+        output-rgba.push(raw-green)
+      miss
+        output-rgba.push(0.0)
+
+    fork
+      case is-finite(raw-blue)
+        output-rgba.push(raw-blue)
+      miss
+        output-rgba.push(0.0)
+
+    output-rgba.push(alpha)
+
+    save pixel-index, add(pixel-index, 1)
+
+  back output-rgba
+
+# Compute clamped scissor bounds and expanded denoiser halo
+# dispatch bounds inside `[0, full-width] x [0, full-height]`.
+task compute-roi-crop-dispatch
+  take crop-x, like number
+  take crop-y, like number
+  take crop-width, like number
+  take crop-height, like number
+  take full-width, like number
+  take full-height, like number
+  take halo-pixels, like number
+  like roi-crop-dispatch
+
+  firm safe-full-width, maximum-policy-number(full-width, 0)
+  firm safe-full-height, maximum-policy-number(full-height, 0)
+  firm safe-halo, maximum-policy-number(halo-pixels, 0)
+
+  firm invalid-dispatch
+    make roi-crop-dispatch
+      bind full-width, safe-full-width
+      bind full-height, safe-full-height
+      bind crop-x, 0
+      bind crop-y, 0
+      bind crop-width, 0
+      bind crop-height, 0
+      bind dispatch-x, 0
+      bind dispatch-y, 0
+      bind dispatch-width, 0
+      bind dispatch-height, 0
+      bind halo-left, 0
+      bind halo-top, 0
+      bind halo-right, 0
+      bind halo-bottom, 0
+      bind valid, false
+
+  case
+    or
+      is-maximum(safe-full-width, 0)
+      is-maximum(safe-full-height, 0)
+      is-maximum(crop-width, 0)
+      is-maximum(crop-height, 0)
+
+    back invalid-dispatch
+
+  firm raw-end-x, add(crop-x, crop-width)
+  firm raw-end-y, add(crop-y, crop-height)
+
+  firm clamped-x
+    clamp-policy-number
+      bind value, crop-x
+      bind minimum-value, 0
+      bind maximum-value, safe-full-width
+
+  firm clamped-y
+    clamp-policy-number
+      bind value, crop-y
+      bind minimum-value, 0
+      bind maximum-value, safe-full-height
+
+  firm clamped-end-x
+    clamp-policy-number
+      bind value, raw-end-x
+      bind minimum-value, clamped-x
+      bind maximum-value, safe-full-width
+
+  firm clamped-end-y
+    clamp-policy-number
+      bind value, raw-end-y
+      bind minimum-value, clamped-y
+      bind maximum-value, safe-full-height
+
+  firm clamped-width, subtract(clamped-end-x, clamped-x)
+  firm clamped-height, subtract(clamped-end-y, clamped-y)
+
+  case
+    or
+      is-maximum(clamped-width, 0)
+      is-maximum(clamped-height, 0)
+
+    back invalid-dispatch
+
+  firm dispatch-x
+    maximum-policy-number(0, subtract(clamped-x, safe-halo))
+
+  firm dispatch-y
+    maximum-policy-number(0, subtract(clamped-y, safe-halo))
+
+  firm dispatch-end-x
+    minimum-policy-number(safe-full-width, add(clamped-end-x, safe-halo))
+
+  firm dispatch-end-y
+    minimum-policy-number(safe-full-height, add(clamped-end-y, safe-halo))
+
+  back
+    make roi-crop-dispatch
+      bind full-width, safe-full-width
+      bind full-height, safe-full-height
+      bind crop-x, clamped-x
+      bind crop-y, clamped-y
+      bind crop-width, clamped-width
+      bind crop-height, clamped-height
+      bind dispatch-x
+      bind dispatch-y
+      bind dispatch-width, subtract(dispatch-end-x, dispatch-x)
+      bind dispatch-height, subtract(dispatch-end-y, dispatch-y)
+      bind halo-left, subtract(clamped-x, dispatch-x)
+      bind halo-top, subtract(clamped-y, dispatch-y)
+      bind halo-right, subtract(dispatch-end-x, clamped-end-x)
+      bind halo-bottom, subtract(dispatch-end-y, clamped-end-y)
+      bind valid, true
+
+# Emit one compact machine-readable JSON object for a GPU
+# `pick-probe-result` via declarative `lace`.
+lace render-pick-probe-json
+  mark braces, 2
+  take result, like pick-probe-result
+
+  '{"pixel":[{{result.pixel-x}},{{result.pixel-y}}],"hit":'
+  fork
+    case result.hit
+      'true'
+    miss
+      'false'
+  ',"distance":{{result.distance}}'
+  ',"world_position":[{{result.world-x}},{{result.world-y}},{{result.world-z}}]'
+  ',"shading_normal":['
+  '{{result.shading-normal-x}},{{result.shading-normal-y}},'
+  '{{result.shading-normal-z}}]'
+  ',"geometric_normal":['
+  '{{result.geometric-normal-x}},{{result.geometric-normal-y}},'
+  '{{result.geometric-normal-z}}]'
+  ',"primitive_index":{{result.primitive-index}}'
+  ',"material_index":{{result.material-index}}'
+  ',"albedo":[{{result.albedo-r}},{{result.albedo-g}},{{result.albedo-b}}]'
+  ',"roughness":{{result.roughness}}'
+  ',"metallic":{{result.metallic}}'
+  ',"direct_luminance":{{result.direct-luminance}}'
+  ',"sky_luminance":{{result.sky-luminance}}'
+  ',"recommended_key_light":['
+  '{{result.recommended-key-light-x}},{{result.recommended-key-light-y}},'
+  '{{result.recommended-key-light-z}}]}'
