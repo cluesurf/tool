@@ -1244,6 +1244,243 @@ task make-scene-shader-unit
   decls.push
     decl-fn(make list, false, ty('float'), 'sampleShadowSingleTap', st-params, make(none), st-body)
 
+  # evaluateCloseMicroGrain (close-range procedural micro-grain
+  # normal and albedo detail below 2K texel size; early-outs to
+  # zero GPU cost beyond ~2 m)
+  flex micro-grain-parameters, make list
+
+  micro-grain-parameters.push(param-plain(ty('float3'), 'worldPos'))
+  micro-grain-parameters.push(param-plain(ty('float'), 'pixelWidth'))
+
+  flex micro-grain-early-return, make list
+
+  micro-grain-early-return.push
+    stmt-ret
+      call-4
+        bind callee, 'float4'
+        bind a, lit-float(0.0)
+        bind b, lit-float(0.0)
+        bind c, lit-float(0.0)
+        bind d, lit-float(1.0)
+
+  flex micro-grain-statements, make list
+
+  micro-grain-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'fade'
+      bind init-expr
+        sub-e lit-float(1.0)
+          call-3
+            bind callee, 'smoothstep'
+            bind a, lit-raw-float('0.0018')
+            bind b, lit-raw-float('0.0085')
+            bind c, id('pixelWidth')
+
+  micro-grain-statements.push
+    stmt-if
+      bin
+        bind operator, '<='
+        bind left, id('fade')
+        bind right, lit-raw-float('0.001')
+      micro-grain-early-return
+
+  micro-grain-statements.push
+    stmt-var
+      bind type-name, 'float2'
+      bind name, 'baseCoord'
+      bind init-expr
+        add-e mul-e(mem(id('worldPos'), 'xz'), lit-float(42.0))
+          mul-e(mem(id('worldPos'), 'yy'), lit-float(19.0))
+
+  micro-grain-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'g'
+      bind init-expr
+        call-2
+          bind callee, 'fbmRotated'
+          bind a, id('baseCoord')
+          bind b, lit-int(2)
+
+  micro-grain-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'stepCoord'
+      bind init-expr, lit-float(0.25)
+
+  micro-grain-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'gx'
+      bind init-expr
+        div-e
+          grp
+            sub-e
+              call-2
+                bind callee, 'fbmRotated'
+                bind a
+                  add-e id('baseCoord')
+                    call-2('float2', id('stepCoord'), lit-float(0.0))
+                bind b, lit-int(2)
+              call-2
+                bind callee, 'fbmRotated'
+                bind a
+                  sub-e id('baseCoord')
+                    call-2('float2', id('stepCoord'), lit-float(0.0))
+                bind b, lit-int(2)
+          grp(mul-e(lit-float(2.0), id('stepCoord')))
+
+  micro-grain-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'gz'
+      bind init-expr
+        div-e
+          grp
+            sub-e
+              call-2
+                bind callee, 'fbmRotated'
+                bind a
+                  add-e id('baseCoord')
+                    call-2('float2', lit-float(0.0), id('stepCoord'))
+                bind b, lit-int(2)
+              call-2
+                bind callee, 'fbmRotated'
+                bind a
+                  sub-e id('baseCoord')
+                    call-2('float2', lit-float(0.0), id('stepCoord'))
+                bind b, lit-int(2)
+          grp(mul-e(lit-float(2.0), id('stepCoord')))
+
+  micro-grain-statements.push
+    stmt-ret
+      call-4
+        bind callee, 'float4'
+        bind a, mul-e(mul-e(id('gx'), lit-float(0.14)), id('fade'))
+        bind b, lit-float(0.0)
+        bind c, mul-e(mul-e(id('gz'), lit-float(0.14)), id('fade'))
+        bind d
+          add-e lit-float(1.0)
+            mul-e(mul-e(grp(sub-e(id('g'), lit-float(0.5))), lit-float(0.12)), id('fade'))
+
+  decls.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float4')
+      bind name, 'evaluateCloseMicroGrain'
+      bind parameters, micro-grain-parameters
+      bind return-semantic, make none
+      bind body, micro-grain-statements
+
+  # evaluateMicroHorizonShadow (2-tap analytical micro-horizon
+  # self-shadowing along horizontal sun direction for close
+  # terrain, rocks, and bark)
+  flex micro-horizon-parameters, make list
+
+  micro-horizon-parameters.push(param-plain(ty('float2'), 'xz'))
+  micro-horizon-parameters.push(param-plain(ty('float3'), 'sunDir'))
+  micro-horizon-parameters.push(param-plain(ty('float'), 'reliefScale'))
+
+  flex micro-horizon-statements, make list
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float2'
+      bind name, 'sunHorizontal'
+      bind init-expr, mem(id('sunDir'), 'xz')
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'horizontalLength'
+      bind init-expr, call-1('length', id('sunHorizontal'))
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float2'
+      bind name, 'stepDir'
+      bind init-expr
+        tern
+          bind condition, bin('>', id('horizontalLength'), lit-raw-float('1e-4'))
+          bind when-true, div-e(id('sunHorizontal'), id('horizontalLength'))
+          bind when-false, call-2('float2', lit-float(1.0), lit-float(0.0))
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'h0'
+      bind init-expr
+        call-2
+          bind callee, 'fbmRotated'
+          bind a, mul-e(id('xz'), lit-float(3.8))
+          bind b, lit-int(2)
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'h1'
+      bind init-expr
+        call-2
+          bind callee, 'fbmRotated'
+          bind a
+            mul-e grp(add-e(id('xz'), mul-e(id('stepDir'), lit-float(0.06))))
+              lit-float(3.8)
+          bind b, lit-int(2)
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'h2'
+      bind init-expr
+        call-2
+          bind callee, 'fbmRotated'
+          bind a
+            mul-e grp(add-e(id('xz'), mul-e(id('stepDir'), lit-float(0.18))))
+              lit-float(3.8)
+          bind b, lit-int(2)
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'slope1'
+      bind init-expr
+        div-e mul-e(grp(sub-e(id('h1'), id('h0'))), id('reliefScale'))
+          lit-float(0.06)
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'slope2'
+      bind init-expr
+        div-e mul-e(grp(sub-e(id('h2'), id('h0'))), id('reliefScale'))
+          lit-float(0.18)
+
+  micro-horizon-statements.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'hSine'
+      bind init-expr, call-2('max', id('slope1'), id('slope2'))
+
+  micro-horizon-statements.push
+    stmt-ret
+      call-3
+        bind callee, 'smoothstep'
+        bind a, sub-e(id('hSine'), lit-float(0.08))
+        bind b, add-e(id('hSine'), lit-float(0.12))
+        bind c, mem(id('sunDir'), 'y')
+
+  decls.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float')
+      bind name, 'evaluateMicroHorizonShadow'
+      bind parameters, micro-horizon-parameters
+      bind return-semantic, make none
+      bind body, micro-horizon-statements
+
   # fsMain
   flex fmain-attrs, make list
 
@@ -2231,6 +2468,81 @@ task make-scene-shader-unit
   push fmain-body
     stmt-if(bin('>', id('surfaceMode'), lit-float(29.5)), terrain-branch)
 
+  fmain-body.push
+    stmt-var('float', 'camDist', call-1('length', sub-e(mem(id('input'), 'worldPos'), mem(mem(id('uFrame'), 'cameraPosition'), 'xyz'))))
+
+  fmain-body.push
+    stmt-var('bool', 'isFoliage', bin('>', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-raw-float('0.001')))
+
+  fmain-body.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'pixelWidth'
+      bind init-expr
+        call-2
+          bind callee, 'max'
+          bind a, call-1('length', call-1('ddx', mem(id('input'), 'worldPos')))
+          bind b, call-1('length', call-1('ddy', mem(id('input'), 'worldPos')))
+
+  # Close-up procedural micro-grain normal and albedo detail on
+  # non-foliage opaque surfaces before normal-derivative
+  # roughness filtering
+  flex micro-grain-hemisphere-fix, make list
+
+  micro-grain-hemisphere-fix.push
+    stmt-set id('perturbedNormal')
+      call-1 'normalize'
+        add-e id('perturbedNormal')
+          mul-e(id('geomN'), grp(sub-e(lit-float(0.15), id('normalAlign'))))
+
+  flex micro-grain-apply-branch, make list
+
+  micro-grain-apply-branch.push
+    stmt-var
+      bind type-name, 'float4'
+      bind name, 'microGrain'
+      bind init-expr
+        call-2
+          bind callee, 'evaluateCloseMicroGrain'
+          bind a, mem(id('input'), 'worldPos')
+          bind b, id('pixelWidth')
+
+  micro-grain-apply-branch.push
+    stmt-var
+      bind type-name, 'float3'
+      bind name, 'perturbedNormal'
+      bind init-expr
+        call-1('normalize', add-e(id('worldN'), mem(id('microGrain'), 'xyz')))
+
+  micro-grain-apply-branch.push
+    stmt-var
+      bind type-name, 'float'
+      bind name, 'normalAlign'
+      bind init-expr, call-2('dot', id('perturbedNormal'), id('geomN'))
+
+  micro-grain-apply-branch.push
+    stmt-if bin('<', id('normalAlign'), lit-float(0.15))
+      micro-grain-hemisphere-fix
+
+  micro-grain-apply-branch.push
+    stmt-set(id('worldN'), id('perturbedNormal'))
+
+  micro-grain-apply-branch.push
+    stmt-mul-assign(id('albedoColor'), mem(id('microGrain'), 'w'))
+
+  fmain-body.push
+    stmt-if
+      bin
+        bind operator, '&&'
+        bind left, un('!', id('isFoliage'))
+        bind right
+          grp
+            bin
+              bind operator, '||'
+              bind left, bin('<', id('surfaceMode'), lit-float(9.5))
+              bind right, bin('>', id('surfaceMode'), lit-float(29.5))
+      micro-grain-apply-branch
+
   # Final Kaplanyan & Hill (2016) geometric specular
   # anti-aliasing AFTER all material overrides (kills 100% of
   # moving ground & wet-rock specular flicker!)
@@ -2258,12 +2570,6 @@ task make-scene-shader-unit
 
   push fmain-body
     stmt-set(mem(id('surface'), 'translucency'), mem(mem(id('uMaterial'), 'foliageParams'), 'y'))
-
-  fmain-body.push
-    stmt-var('float', 'camDist', call-1('length', sub-e(mem(id('input'), 'worldPos'), mem(mem(id('uFrame'), 'cameraPosition'), 'xyz'))))
-
-  fmain-body.push
-    stmt-var('bool', 'isFoliage', bin('>', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-raw-float('0.001')))
 
   fmain-body.push stmt-var('float', 'shadowVis', lit-float(1.0))
 
@@ -2302,6 +2608,45 @@ task make-scene-shader-unit
         grp(bin('&&', id('isFoliage'), bin('>', id('camDist'), lit-float(16.0))))
       sh-fast-branch
       sh-full-branch
+
+  # Analytical 2-tap micro-horizon self-shadowing on close
+  # terrain (< 18 m) and close rocks/bark (< 12 m)
+  flex micro-horizon-apply-branch, make list
+
+  micro-horizon-apply-branch.push
+    stmt-mul-assign id('shadowVis')
+      call-3
+        bind callee, 'lerp'
+        bind a, lit-float(0.68)
+        bind b, lit-float(1.0)
+        bind c
+          call-3
+            bind callee, 'evaluateMicroHorizonShadow'
+            bind a, mem(mem(id('input'), 'worldPos'), 'xz')
+            bind b, id('sunDir')
+            bind c, lit-float(0.09)
+
+  fmain-body.push
+    stmt-if
+      bin
+        bind operator, '||'
+        bind left
+          grp
+            bin
+              bind operator, '&&'
+              bind left, bin('>', id('surfaceMode'), lit-float(29.5))
+              bind right, bin('<', id('camDist'), lit-float(18.0))
+        bind right
+          grp
+            bin
+              bind operator, '&&'
+              bind left, bin('<', id('surfaceMode'), lit-float(9.5))
+              bind right
+                bin
+                  bind operator, '&&'
+                  bind left, un('!', id('isFoliage'))
+                  bind right, bin('<', id('camDist'), lit-float(12.0))
+      micro-horizon-apply-branch
 
   flex dir-args, make list
 
