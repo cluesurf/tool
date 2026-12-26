@@ -39,6 +39,11 @@ load @tool/graphics/lab/lab-types
   find make-lab-curve-primitive
   find make-lab-vector-3
 
+load @tool/graphics/render/pbr-displacement-sampler
+  find displacement-heightfield
+  find sample-heightfield-bilinear
+  find synthesize-calibrated-shasta-displacement
+
 firm golden-angle, 2.399963229728653
 
 form boulder-geometry-buffer
@@ -48,8 +53,10 @@ form boulder-geometry-buffer
   link primitives, like list lab-primitive
 
 # Evaluate displaced dark volcanic forest floor height with a
-# gentle earthen collar hugging the grounded boulder perimeter.
+# gentle earthen collar hugging the grounded boulder perimeter
+# and calibrated humus micro-relief.
 task evaluate-boulder-soil-height, mark private
+  take humus-field, like displacement-heightfield
   take world-x, like float
   take world-z, like float
   like float
@@ -83,12 +90,25 @@ task evaluate-boulder-soil-height, mark private
           bind seed, 911.0
         0.5
 
-  back add(add(collar-ring, floor-noise), micro-humus)
+  firm humus-sample
+    sample-heightfield-bilinear
+      bind field, humus-field
+      bind u, add(multiply(world-x, 0.45), 0.5)
+      bind v, add(multiply(world-z, 0.45), 0.5)
+      bind wrap-tiling, true
+
+  firm calibrated-humus
+    multiply(subtract(humus-sample.elevation-meters, 0.016), 0.65)
+
+  back
+    add(add(collar-ring, floor-noise), add(micro-humus, calibrated-humus))
 
 # Evaluate smooth multi-octave hornblende-andesite fracture
-# ridges and subtle vesicular pits for a Mount Shasta volcanic
-# boulder.
+# ridges and calibrated vesicular pits for a Mount Shasta
+# volcanic boulder.
 task evaluate-andesite-vertex, mark private
+  take andesite-field, like displacement-heightfield
+  take humus-field, like displacement-heightfield
   take center-x, like float
   take center-y, like float
   take center-z, like float
@@ -153,8 +173,22 @@ task evaluate-andesite-vertex, mark private
   case is-below(vesicle-sample, 0.34)
     save vesicle-pit, multiply(-0.028, subtract(0.34, vesicle-sample))
 
+  firm disp-sample
+    sample-heightfield-bilinear
+      bind field, andesite-field
+      bind u
+        add(0.5, add(multiply(direction-x, 0.5), multiply(direction-y, 0.22)))
+      bind v
+        add 0.5
+          subtract(multiply(direction-z, 0.5), multiply(direction-y, 0.22))
+      bind wrap-tiling, true
+
+  firm calibrated-relief
+    subtract multiply(subtract(disp-sample.elevation-meters, 0.024), 1.15)
+      multiply(disp-sample.cavity-mask, 0.024)
+
   firm radial-scale
-    add add(add(0.84, harmonic-shape), vesicle-pit)
+    add add(add(0.84, harmonic-shape), add(vesicle-pit, calibrated-relief))
       add(multiply(0.145, ridged-primary), multiply(0.048, ridged-secondary))
 
   firm world-x
@@ -166,7 +200,11 @@ task evaluate-andesite-vertex, mark private
   flex world-y
     add(center-y, multiply(multiply(direction-y, radius-y), radial-scale))
 
-  firm soil-y, evaluate-boulder-soil-height(world-x, world-z)
+  firm soil-y
+    evaluate-boulder-soil-height
+      bind humus-field
+      bind world-x
+      bind world-z
   firm buried-floor, subtract(soil-y, 0.045)
 
   case is-below(world-y, buried-floor)
@@ -439,8 +477,11 @@ task build-hero-volcanic-boulder-scene
       bind dispersion, 0.0
 
   # 36 x 25 smooth high-resolution hornblende-andesite boulder
-  # (1,728 triangles). Exact seam closure at slice-index ==
+  # (1,728 triangles) driven by calibrated volcanic fracture
+  # displacement. Exact seam closure at slice-index ==
   # slice-count welds smoothly under compute-smooth-lab-normals.
+  firm andesite-field, synthesize-calibrated-shasta-displacement(32, 1)
+  firm humus-field, synthesize-calibrated-shasta-displacement(24, 0)
   firm stack-count, 25
   firm slice-count, 36
   firm stride, add(slice-count, 1)
@@ -491,6 +532,8 @@ task build-hero-volcanic-boulder-scene
 
       firm vertex
         evaluate-andesite-vertex
+          bind andesite-field
+          bind humus-field
           bind center-x, 0.0
           bind center-y, 0.34
           bind center-z, 0.0
@@ -500,6 +543,16 @@ task build-hero-volcanic-boulder-scene
           bind direction-x
           bind direction-y, cosine-polar
           bind direction-z
+
+      firm disp-sample
+        sample-heightfield-bilinear
+          bind field, andesite-field
+          bind u
+            add(0.5, add(multiply(direction-x, 0.5), multiply(cosine-polar, 0.22)))
+          bind v
+            add 0.5
+              subtract(multiply(direction-z, 0.5), multiply(cosine-polar, 0.22))
+          bind wrap-tiling, true
 
       firm fracture-noise
         lab-fbm-3d
@@ -526,7 +579,8 @@ task build-hero-volcanic-boulder-scene
           bind seed, 977.0
 
       vertices.push(vertex)
-      crevice-values.push(ridged)
+      crevice-values.push
+        subtract(ridged, multiply(disp-sample.cavity-mask, 0.35))
 
       crest-values.push
         add(multiply(ridged, 0.55), multiply(fleck-noise, 0.55))
@@ -569,7 +623,7 @@ task build-hero-volcanic-boulder-scene
       fork
         case is-above(average-lichen, 0.88)
           save chosen-material, 4
-        case is-below(average-crevice, 0.34)
+        case is-below(average-crevice, 0.68)
           save chosen-material, 1
         case is-above(average-crest, 0.78)
           save chosen-material, 2
@@ -639,8 +693,13 @@ task build-hero-volcanic-boulder-scene
     firm root-x, multiply(direction-x, multiply(radial-band, 1.08))
     firm root-z, multiply(direction-z, multiply(radial-band, 0.96))
 
-    firm root-y
-      subtract(evaluate-boulder-soil-height(root-x, root-z), 0.004)
+    firm skirt-soil-y
+      evaluate-boulder-soil-height
+        bind humus-field
+        bind world-x, root-x
+        bind world-z, root-z
+
+    firm root-y, subtract(skirt-soil-y, 0.004)
 
     firm shoot-length, add(0.032, multiply(hash-length, 0.044))
     firm base-radius, add(0.0042, multiply(hash-length, 0.0026))
@@ -698,6 +757,8 @@ task build-hero-volcanic-boulder-scene
 
     firm rock-surface
       evaluate-andesite-vertex
+        bind andesite-field
+        bind humus-field
         bind center-x, 0.0
         bind center-y, 0.34
         bind center-z, 0.0
@@ -782,9 +843,27 @@ task build-hero-volcanic-boulder-scene
 
     firm end-x, add(start-x, multiply(needle-direction-x, needle-length))
     firm end-z, add(start-z, multiply(needle-direction-z, needle-length))
-    firm start-y, add(evaluate-boulder-soil-height(start-x, start-z), 0.004)
-    firm mid-y, add(evaluate-boulder-soil-height(mid-x, mid-z), 0.009)
-    firm end-y, add(evaluate-boulder-soil-height(end-x, end-z), 0.004)
+    firm start-soil-y
+      evaluate-boulder-soil-height
+        bind humus-field
+        bind world-x, start-x
+        bind world-z, start-z
+
+    firm mid-soil-y
+      evaluate-boulder-soil-height
+        bind humus-field
+        bind world-x, mid-x
+        bind world-z, mid-z
+
+    firm end-soil-y
+      evaluate-boulder-soil-height
+        bind humus-field
+        bind world-x, end-x
+        bind world-z, end-z
+
+    firm start-y, add(start-soil-y, 0.004)
+    firm mid-y, add(mid-soil-y, 0.009)
+    firm end-y, add(end-soil-y, 0.004)
 
     buffer.primitives.push
       make-lab-curve-primitive
@@ -834,10 +913,16 @@ task build-hero-volcanic-boulder-scene
         add -2.0
           multiply(divide(to-decimal(column-index), to-decimal(floor-steps)), 4.0)
 
+      firm floor-soil-y
+        evaluate-boulder-soil-height
+          bind humus-field
+          bind world-x
+          bind world-z
+
       floor-vertices.push
         make-lab-vector-3
           bind x, world-x
-          bind y, evaluate-boulder-soil-height(world-x, world-z)
+          bind y, floor-soil-y
           bind z, world-z
 
       save column-index, add(column-index, 1)

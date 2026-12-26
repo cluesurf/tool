@@ -1527,26 +1527,21 @@ pub fn run_world_pathtrace_suite(
     let s_clm = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("wpt.sc"), address_mode_u: wgpu::AddressMode::ClampToEdge, address_mode_v: wgpu::AddressMode::ClampToEdge, mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
     let li = &manifest.lighting;
     let jobs: Vec<(String, Vec3, Vec3, Vec3, Vec3, f32, f32, f32, f32)> = if let Some((fps, secs)) = video_spec {
-        let count = ((fps as f32) * secs).round().max(1.0) as i64;
-        crate::build_cinema_video_frames(count, fps as f64).into_iter().map(|f| {
-            let pos = Vec3::new(f.position_x as f32, f.position_y as f32, f.position_z as f32);
-            let fwd = (Vec3::new(f.target_x as f32, f.target_y as f32, f.target_z as f32) - pos).normalize();
+        let film_rc = crate::host_build_clearing_film(secs as f64, fps as i64, 1.4, cf.intensity as f64);
+        let film = film_rc.borrow();
+        let cont = crate::host_evaluate_film_continuity(&film);
+        println!("clearing-film continuity: frames={} passed={} max_step={:.4}m wind_shadow_drift={:.6}", cont.frame_count, cont.continuous_passed, cont.max_camera_step_meters, cont.max_wind_shadow_drift);
+        film.iter().map(|f| {
+            let pos = Vec3::new(f.camera_origin_x as f32, f.camera_origin_y as f32, f.camera_origin_z as f32);
+            let fwd = (Vec3::new(f.camera_target_x as f32, f.camera_target_y as f32, f.camera_target_z as f32) - pos).normalize();
             let right = fwd.cross(Vec3::Y).normalize();
-            (format!("frame_{:04}.png", f.frame_index), pos, fwd, right, right.cross(fwd).normalize(), f.fov_degrees as f32, f.aperture_radius as f32, f.focus_distance as f32, f.elapsed_seconds as f32)
+            (f.png_file_name.clone(), pos, fwd, right, right.cross(fwd).normalize(), f.fov_degrees as f32, f.aperture_radius as f32, f.focus_distance as f32, f.time_seconds as f32)
         }).collect()
     } else {
         crate::build_pathtrace_shots(presets.len() as i64).into_iter().map(|spec| {
-            let cam = if spec.uses_preset {
-                crate::make_camera_from_preset(presets[spec.preset_index as usize].clone())
-            } else {
-                crate::evaluate_camera_keyframes(keyframes, spec.timeline_fraction)
-            };
+            let cam = if spec.uses_preset { crate::make_camera_from_preset(presets[spec.preset_index as usize].clone()) } else { crate::evaluate_camera_keyframes(keyframes, spec.timeline_fraction) };
             let (f, r) = (crate::camera_forward(&cam), crate::camera_right(&cam));
-            let (pos, fwd, right) = (
-                Vec3::new(cam.position_x as f32, cam.position_y as f32, cam.position_z as f32),
-                Vec3::new(f.x as f32, f.y as f32, f.z as f32),
-                Vec3::new(r.x as f32, r.y as f32, r.z as f32),
-            );
+            let (pos, fwd, right) = (Vec3::new(cam.position_x as f32, cam.position_y as f32, cam.position_z as f32), Vec3::new(f.x as f32, f.y as f32, f.z as f32), Vec3::new(r.x as f32, r.y as f32, r.z as f32));
             (spec.file_name, pos, fwd, right, right.cross(fwd).normalize(), cam.field_of_view_degrees as f32, 0.0, 4.0, spec.elapsed_seconds as f32)
         }).collect()
     };

@@ -145,7 +145,7 @@ impl WorldManifest {
 pub struct DrawBatch {
     pub asset_index: usize, pub primitive_index: usize,
     pub instance_buffer: wgpu::Buffer, pub shadow_c0_buffer: wgpu::Buffer, pub shadow_c1_buffer: wgpu::Buffer,
-    pub instance_count: u32, pub instances: Vec<InstanceRaw>,
+    pub instance_count: u32, pub instances: Vec<InstanceRaw>, pub batch_center: Vec3,
     pub sphere_cx: Vec<f64>, pub sphere_cy: Vec<f64>, pub sphere_cz: Vec<f64>, pub sphere_r: Vec<f64>,
 }
 
@@ -196,7 +196,7 @@ fn upload_mesh_primitive(
     });
     queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(indices));
     let ic = indices.len() as u32;
-    GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 4], material_index: 0, min_bounds, max_bounds }
+    GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: ic, lod_ranges: [(0, ic); 5], meshlet_count: 0, material_index: 0, min_bounds, max_bounds }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,11 +426,11 @@ impl WorldScene {
                     );
                     cx.push(sp[0]); cy.push(sp[1]); cz.push(sp[2]); rad.push(sp[3]);
                 }
+                let n = cx.len().max(1) as f64;
+                let batch_center = Vec3::new((cx.iter().sum::<f64>() / n) as f32, (cy.iter().sum::<f64>() / n) as f32, (cz.iter().sum::<f64>() / n) as f32);
                 batches.push(DrawBatch {
-                    asset_index, primitive_index, instance_buffer: mk_buf("world.inst.main"),
-                    shadow_c0_buffer: mk_buf("world.inst.c0"), shadow_c1_buffer: mk_buf("world.inst.c1"),
-                    instance_count: raw_instances.len() as u32, instances: raw_instances.clone(),
-                    sphere_cx: cx, sphere_cy: cy, sphere_cz: cz, sphere_r: rad,
+                    asset_index, primitive_index, instance_buffer: mk_buf("world.inst.main"), shadow_c0_buffer: mk_buf("world.inst.c0"), shadow_c1_buffer: mk_buf("world.inst.c1"),
+                    instance_count: raw_instances.len() as u32, instances: raw_instances.clone(), batch_center, sphere_cx: cx, sphere_cy: cy, sphere_cz: cz, sphere_r: rad,
                 });
             }
         }

@@ -267,6 +267,18 @@ task append-tsr-structs-and-bindings, mark private
       bind name, 'TsrUniforms'
       bind fields, uniform-fields
 
+  flex gbuffer-pixel-fields, make list
+
+  gbuffer-pixel-fields.push(field-plain('float4', 'pos_t'))
+  gbuffer-pixel-fields.push(field-plain('float4', 'norm_mat'))
+  gbuffer-pixel-fields.push(field-plain('float4', 'motion_obj'))
+  gbuffer-pixel-fields.push(field-plain('float4', 'albedo_flag'))
+  declarations.push
+    decl-struct
+      bind is-public, false
+      bind name, 'GBufferPixel'
+      bind fields, gbuffer-pixel-fields
+
   declarations.push
     decl-resource
       bind binding-slot, 0
@@ -283,8 +295,8 @@ task append-tsr-structs-and-bindings, mark private
     decl-resource
       bind binding-slot, 2
       bind group-slot, 0
-      bind resource-type, ty-gen('StructuredBuffer', 'float4')
-      bind name, 'current_motion_depth'
+      bind resource-type, ty-gen('StructuredBuffer', 'GBufferPixel')
+      bind name, 'gbuf_curr'
   declarations.push
     decl-resource
       bind binding-slot, 3
@@ -295,8 +307,8 @@ task append-tsr-structs-and-bindings, mark private
     decl-resource
       bind binding-slot, 4
       bind group-slot, 0
-      bind resource-type, ty-gen('StructuredBuffer', 'float4')
-      bind name, 'prev_motion_depth'
+      bind resource-type, ty-gen('StructuredBuffer', 'GBufferPixel')
+      bind name, 'gbuf_prev'
   declarations.push
     decl-resource
       bind binding-slot, 5
@@ -362,6 +374,67 @@ task append-tsr-helpers, mark private
       bind parameters, ycocg-to-rgb-parameters
       bind return-semantic, make none
       bind body, ycocg-to-rgb-statements
+
+  flex fetch-current-parameters, make list
+
+  fetch-current-parameters.push(param-plain(ty('int'), 'px'))
+  fetch-current-parameters.push(param-plain(ty('int'), 'py'))
+  fetch-current-parameters.push(param-plain(ty('int'), 'w'))
+  fetch-current-parameters.push(param-plain(ty('int'), 'h'))
+
+  flex fetch-current-statements, make list
+
+  fetch-current-statements.push(make-integer-variable('cx', clamp-int-index(id('px'), id('w'))))
+  fetch-current-statements.push(make-integer-variable('cy', clamp-int-index(id('py'), id('h'))))
+  fetch-current-statements.push(make-unsigned-variable('flat', call-1('uint', add-e(mul-e(id('cy'), id('w')), id('cx')))))
+  fetch-current-statements.push(stmt-ret(mem(idx(id('current_color'), id('flat')), 'xyz')))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'fetch_current_clamped'
+      bind parameters, fetch-current-parameters
+      bind return-semantic, make none
+      bind body, fetch-current-statements
+
+  flex bilinear-parameters, make list
+
+  bilinear-parameters.push(param-plain(ty('float2'), 'uv'))
+  bilinear-parameters.push(param-plain(ty('int'), 'w'))
+  bilinear-parameters.push(param-plain(ty('int'), 'h'))
+
+  flex bilinear-statements, make list
+
+  bilinear-statements.push
+    make-vector2-variable
+      bind name, 'p'
+      bind expression
+        sub-e
+          make-vector2
+            bind first, mul-e(mem(id('uv'), 'x'), call-1('float', id('w')))
+            bind second, mul-e(mem(id('uv'), 'y'), call-1('float', id('h')))
+          make-vector2(lit-float(0.5), lit-float(0.5))
+  bilinear-statements.push(make-vector2-variable('base_p', call-1('floor', id('p'))))
+  bilinear-statements.push(make-vector2-variable('frac_p', sub-e(id('p'), id('base_p'))))
+  bilinear-statements.push(make-integer-variable('x0', call-1('int', mem(id('base_p'), 'x'))))
+  bilinear-statements.push(make-integer-variable('y0', call-1('int', mem(id('base_p'), 'y'))))
+  bilinear-statements.push(make-vector3-variable('c00', call-4('fetch_current_clamped', id('x0'), id('y0'), id('w'), id('h'))))
+  bilinear-statements.push(make-vector3-variable('c10', call-4('fetch_current_clamped', add-e(id('x0'), lit-int(1)), id('y0'), id('w'), id('h'))))
+  bilinear-statements.push(make-vector3-variable('c01', call-4('fetch_current_clamped', id('x0'), add-e(id('y0'), lit-int(1)), id('w'), id('h'))))
+  bilinear-statements.push(make-vector3-variable('c11', call-4('fetch_current_clamped', add-e(id('x0'), lit-int(1)), add-e(id('y0'), lit-int(1)), id('w'), id('h'))))
+  bilinear-statements.push(make-vector3-variable('top', call-3('lerp', id('c00'), id('c10'), mem(id('frac_p'), 'x'))))
+  bilinear-statements.push(make-vector3-variable('bot', call-3('lerp', id('c01'), id('c11'), mem(id('frac_p'), 'x'))))
+  bilinear-statements.push(stmt-ret(call-3('lerp', id('top'), id('bot'), mem(id('frac_p'), 'y'))))
+  declarations.push
+    decl-fn
+      bind attributes, make list
+      bind is-public, false
+      bind return-type, ty('float3')
+      bind name, 'sample_current_bilinear'
+      bind parameters, bilinear-parameters
+      bind return-semantic, make none
+      bind body, bilinear-statements
 
   flex fetch-history-parameters, make list
 
@@ -557,8 +630,9 @@ task append-tsr-kernel, mark private
   statements.push(make-integer-variable('rx', clamp-int-index(call-1('int', add-e(mul-e(mem(id('out_uv'), 'x'), call-1('float', id('render_w'))), mem(mem(id('u_tsr'), 'jitter_and_blend'), 'x'))), id('render_w'))))
   statements.push(make-integer-variable('ry', clamp-int-index(call-1('int', add-e(mul-e(mem(id('out_uv'), 'y'), call-1('float', id('render_h'))), mem(mem(id('u_tsr'), 'jitter_and_blend'), 'y'))), id('render_h'))))
   statements.push(make-unsigned-variable('ridx', call-1('uint', add-e(mul-e(id('ry'), id('render_w')), id('rx')))))
-  statements.push(make-vector3-variable('curr_rgb', mem(idx(id('current_color'), id('ridx')), 'xyz')))
-  statements.push(make-vector4-variable('curr_md', idx(id('current_motion_depth'), id('ridx'))))
+  statements.push(make-vector3-variable('curr_rgb', call-3('sample_current_bilinear', id('out_uv'), id('render_w'), id('render_h'))))
+  statements.push(make-vector2-variable('curr_motion', mem(mem(idx(id('gbuf_curr'), id('ridx')), 'motion_obj'), 'xy')))
+  statements.push(make-float-variable('curr_depth', mem(mem(idx(id('gbuf_curr'), id('ridx')), 'pos_t'), 'w')))
   statements.push(make-vector3-variable('m1', splat-vector3(lit-float(0.0))))
   statements.push(make-vector3-variable('m2', splat-vector3(lit-float(0.0))))
   statements.push
@@ -573,7 +647,7 @@ task append-tsr-kernel, mark private
   statements.push(make-float-variable('gamma_box', mem(mem(id('u_tsr'), 'jitter_and_blend'), 'w')))
   statements.push(make-vector3-variable('box_min', sub-e(id('mean_ycc'), mul-e(id('sigma_ycc'), id('gamma_box')))))
   statements.push(make-vector3-variable('box_max', add-e(id('mean_ycc'), mul-e(id('sigma_ycc'), id('gamma_box')))))
-  statements.push(make-vector2-variable('prev_uv', sub-e(id('out_uv'), mem(id('curr_md'), 'xy'))))
+  statements.push(make-vector2-variable('prev_uv', add-e(id('out_uv'), id('curr_motion'))))
   statements.push
     make-boolean-variable
       bind name, 'offscreen'
@@ -584,10 +658,11 @@ task append-tsr-kernel, mark private
   statements.push(make-integer-variable('prx', clamp-int-index(call-1('int', mul-e(mem(id('prev_uv'), 'x'), call-1('float', id('render_w')))), id('render_w'))))
   statements.push(make-integer-variable('pry', clamp-int-index(call-1('int', mul-e(mem(id('prev_uv'), 'y'), call-1('float', id('render_h')))), id('render_h'))))
   statements.push(make-unsigned-variable('pridx', call-1('uint', add-e(mul-e(id('pry'), id('render_w')), id('prx')))))
-  statements.push(make-vector4-variable('prev_md', idx(id('prev_motion_depth'), id('pridx'))))
-  statements.push(make-float-variable('depth_diff', call-1('abs', sub-e(mem(id('curr_md'), 'z'), mem(id('prev_md'), 'z')))))
-  statements.push(make-float-variable('depth_limit', mul-e(maximum-of(mem(id('curr_md'), 'z'), lit-raw-float('0.1')), mem(mem(id('u_tsr'), 'disocclusion_params'), 'x'))))
-  statements.push(make-boolean-variable('disoccluded', logical-or-of(id('offscreen'), greater-of(id('depth_diff'), id('depth_limit')))))
+  statements.push(make-float-variable('prev_depth', mem(mem(idx(id('gbuf_prev'), id('pridx')), 'pos_t'), 'w')))
+  statements.push(make-float-variable('depth_diff', call-1('abs', sub-e(id('curr_depth'), id('prev_depth')))))
+  statements.push(make-float-variable('depth_limit', mul-e(maximum-of(id('curr_depth'), lit-raw-float('0.1')), mem(mem(id('u_tsr'), 'disocclusion_params'), 'x'))))
+  statements.push(make-boolean-variable('reset_now', greater-of(mem(mem(id('u_tsr'), 'disocclusion_params'), 'y'), lit-float(0.5))))
+  statements.push(make-boolean-variable('disoccluded', logical-or-of(id('reset_now'), logical-or-of(id('offscreen'), greater-of(id('depth_diff'), id('depth_limit'))))))
   statements.push
     make-vector3-variable
       bind name, 'hist_rgb'

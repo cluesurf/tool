@@ -45,6 +45,11 @@ load @tool/graphics/lab/lab-types
   find make-lab-curve-primitive
   find make-lab-vector-3
 
+load @tool/graphics/render/pbr-displacement-sampler
+  find displacement-heightfield
+  find sample-heightfield-bilinear
+  find synthesize-calibrated-shasta-displacement
+
 firm golden-angle, 2.399963229728653
 
 firm tree-total-height, 11.5
@@ -56,8 +61,10 @@ form tree-geometry-buffer
   link primitives, like list lab-primitive
 
 # Evaluate rolling Mount Shasta pine-needle forest floor height
-# anchored smoothly to y = 0.0 beneath the trunk base.
+# anchored smoothly to y = 0.0 beneath the trunk base with
+# calibrated humus displacement.
 task evaluate-pine-floor-height, mark private
+  take humus-field, like displacement-heightfield
   take world-x, like float
   take world-z, like float
   like float
@@ -88,7 +95,17 @@ task evaluate-pine-floor-height, mark private
           bind seed, 823.0
         0.5
 
-  back multiply(add(undulation, micro-duff), trunk-blend)
+  firm humus-sample
+    sample-heightfield-bilinear
+      bind field, humus-field
+      bind u, add(multiply(world-x, 0.35), 0.5)
+      bind v, add(multiply(world-z, 0.35), 0.5)
+      bind wrap-tiling, true
+
+  firm calibrated-micro, subtract(humus-sample.elevation-meters, 0.016)
+
+  back
+    multiply add(add(undulation, micro-duff), calibrated-micro), trunk-blend
 
 # Evaluate the trunk centerline at normalized `height-fraction`
 # in `[0.0, 1.0]` with continuous cantilever wind sway. Strictly
@@ -435,10 +452,11 @@ task append-lateral-bough, mark private
     bind sunlit-material-index
 
 # Append the furrowed 20-radial x 14-ring smooth-normal
-# Ponderosa pine trunk mesh with cinnamon-russet bark plates and
-# charcoal fissures.
+# Ponderosa pine trunk mesh with calibrated cinnamon-russet bark
+# plates and charcoal fissures.
 task append-furrowed-trunk, mark private
   take buffer, like tree-geometry-buffer
+  take bark-field, like displacement-heightfield
   take time-seconds, like float
   take plate-material-index, like number
   take fissure-material-index, like number
@@ -466,12 +484,19 @@ task append-furrowed-trunk, mark private
     firm relief-scale
       multiply(0.026, subtract(1.0, multiply(0.45, height-fraction)))
 
+    firm lower-bark-weight
+      clamp-lab-float
+        bind value, subtract(1.18, multiply(height-fraction, 0.85))
+        bind lower, 0.25
+        bind upper, 1.0
+
     flex segment-index, 0
 
     walk case, is-maximum(segment-index, radial-segments)
-      flex angle
-        multiply divide(to-decimal(segment-index), to-decimal(radial-segments))
-          tau-value
+      firm segment-u
+        divide(to-decimal(segment-index), to-decimal(radial-segments))
+
+      flex angle, multiply(segment-u, tau-value)
 
       case is-same(segment-index, radial-segments)
         save angle, 0.0
@@ -492,10 +517,26 @@ task append-furrowed-trunk, mark private
           bind lower, 0.0
           bind upper, 1.0
 
+      firm bark-sample
+        sample-heightfield-bilinear
+          bind field, bark-field
+          bind u, segment-u
+          bind v, multiply(height-fraction, 3.2)
+          bind wrap-tiling, true
+
       firm ridge, power(clamped-ridge, 0.58)
 
+      firm bark-height-delta, subtract(bark-sample.elevation-meters, 0.013)
+
+      firm bark-cavity-drop, multiply(bark-sample.cavity-mask, 0.008)
+
+      firm bark-furrow-offset
+        multiply subtract(bark-height-delta, bark-cavity-drop)
+          lower-bark-weight
+
       firm displaced-radius
-        add(base-radius, multiply(subtract(ridge, 0.42), relief-scale))
+        add add(base-radius, multiply(subtract(ridge, 0.42), relief-scale))
+          bark-furrow-offset
 
       flex vertex-y, center.y
 
@@ -508,7 +549,8 @@ task append-furrowed-trunk, mark private
           bind y, vertex-y
           bind z, add(center.z, multiply(unit-z, displaced-radius))
 
-      ridge-values.push(ridge)
+      ridge-values.push
+        subtract(ridge, multiply(bark-sample.cavity-mask, 0.34))
 
       save segment-index, add(segment-index, 1)
 
@@ -551,6 +593,7 @@ task append-furrowed-trunk, mark private
 # forest floor.
 task append-grounded-forest-rock, mark private
   take buffer, like tree-geometry-buffer
+  take humus-field, like displacement-heightfield
   take center-x, like float
   take center-z, like float
   take radius-x, like float
@@ -560,7 +603,11 @@ task append-grounded-forest-rock, mark private
   take rock-material-index, like number
   take moss-material-index, like number
 
-  firm ground-y, evaluate-pine-floor-height(center-x, center-z)
+  firm ground-y
+    evaluate-pine-floor-height
+      bind humus-field
+      bind world-x, center-x
+      bind world-z, center-z
   firm seated-y, add(ground-y, multiply(radius-y, 0.42))
   firm stack-count, 8
   firm slice-count, 12
@@ -622,8 +669,13 @@ task append-grounded-forest-rock, mark private
       flex world-y
         add(seated-y, multiply(multiply(cosine-polar, radius-y), radial-scale))
 
-      firm embed-y
-        subtract(evaluate-pine-floor-height(world-x, world-z), 0.05)
+      firm rock-floor-y
+        evaluate-pine-floor-height
+          bind humus-field
+          bind world-x
+          bind world-z
+
+      firm embed-y, subtract(rock-floor-y, 0.05)
 
       case is-below(world-y, embed-y)
         save world-y, embed-y
@@ -786,10 +838,14 @@ task build-hero-ponderosa-tree-scene
       bind triangles
       bind primitives
 
+  firm bark-field, synthesize-calibrated-shasta-displacement(32, 2)
+  firm humus-field, synthesize-calibrated-shasta-displacement(24, 0)
+
   # High-detail furrowed smooth-normal trunk emitted first so
   # base ring roots stay anchored strictly at y = 0.0.
   append-furrowed-trunk
     bind buffer
+    bind bark-field
     bind time-seconds
     bind plate-material-index, 0
     bind fissure-material-index, 1
@@ -1075,10 +1131,16 @@ task build-hero-ponderosa-tree-scene
         add -9.0
           multiply(divide(to-decimal(column-index), to-decimal(ground-steps)), 18.0)
 
+      firm floor-y
+        evaluate-pine-floor-height
+          bind humus-field
+          bind world-x
+          bind world-z
+
       floor-vertices.push
         make-lab-vector-3
           bind x, world-x
-          bind y, evaluate-pine-floor-height(world-x, world-z)
+          bind y, floor-y
           bind z, world-z
 
       save column-index, add(column-index, 1)
@@ -1129,6 +1191,7 @@ task build-hero-ponderosa-tree-scene
   # and forest floor.
   append-grounded-forest-rock
     bind buffer
+    bind humus-field
     bind center-x, -2.15
     bind center-z, 1.45
     bind radius-x, 0.68
@@ -1140,6 +1203,7 @@ task build-hero-ponderosa-tree-scene
 
   append-grounded-forest-rock
     bind buffer
+    bind humus-field
     bind center-x, 2.55
     bind center-z, 0.85
     bind radius-x, 0.58
@@ -1151,6 +1215,7 @@ task build-hero-ponderosa-tree-scene
 
   append-grounded-forest-rock
     bind buffer
+    bind humus-field
     bind center-x, -1.35
     bind center-z, -2.4
     bind radius-x, 0.82

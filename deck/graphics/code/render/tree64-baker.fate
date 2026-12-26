@@ -1,0 +1,667 @@
+# Pure-Fate appearance-preserving Tree64 directional canopy
+# proxy baker (3-plane intersecting crown + mid-baffle + upper
+# crown cap, <= 12 quads / 24 triangles) and iterative O(N log
+# N) front-to-back batch sorter for Apple Silicon TBDR Hidden
+# Surface Removal.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find pi
+  find sine
+  find square-root
+
+load @fate/base/list
+  find list
+
+# Compact distant tree canopy geometry and calibrated SGGX
+# appearance descriptors for rendering distant forest
+# silhouettes beyond 28 m at a tiny fraction of LOD0 triangle
+# count.
+form tree64-canopy-proxy
+  link positions, like list float
+  link normals, like list float
+  link tangents, like list float
+  link uvs, like list float
+  link indices, like list number
+  link sggx-roughness, like float
+  link directional-opacity, like float
+  link projected-area-ratio, like float
+
+task minimum-baker-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task minimum-baker-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-baker-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-baker-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task append-canopy-vertex, mark private
+  take positions, like list float
+  take normals, like list float
+  take tangents, like list float
+  take uvs, like list float
+  take position-x, like float
+  take position-y, like float
+  take position-z, like float
+  take center-x, like float
+  take low-y, like float
+  take center-z, like float
+  take half-x, like float
+  take height, like float
+  take half-z, like float
+  take tangent-hint-x, like float
+  take tangent-hint-y, like float
+  take tangent-hint-z, like float
+  take coord-u, like float
+  take coord-v, like float
+
+  positions.push(position-x)
+  positions.push(position-y)
+  positions.push(position-z)
+
+  # Outward hemispherical normal for smooth twilight sky + warm
+  # campfire wrap lighting without harsh planar seams.
+  firm rel-x, divide(subtract(position-x, center-x), half-x)
+
+  firm height-ratio
+    clamp-baker-float
+      bind value, divide(subtract(position-y, low-y), height)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm rel-y, add(0.22, multiply(height-ratio, 0.88))
+  firm rel-z, divide(subtract(position-z, center-z), half-z)
+
+  firm normal-length
+    square-root
+      add add(multiply(rel-x, rel-x), multiply(rel-y, rel-y))
+        multiply(rel-z, rel-z)
+
+  flex unit-nx, 0.0
+  flex unit-ny, 1.0
+  flex unit-nz, 0.0
+
+  case is-above(normal-length, 0.000001)
+    firm inverse-normal, divide(1.0, normal-length)
+    save unit-nx, multiply(rel-x, inverse-normal)
+    save unit-ny, multiply(rel-y, inverse-normal)
+    save unit-nz, multiply(rel-z, inverse-normal)
+
+  normals.push(unit-nx)
+  normals.push(unit-ny)
+  normals.push(unit-nz)
+
+  # Gram-Schmidt orthogonal tangent with +1.0 handedness.
+  firm projection
+    add
+      add(multiply(tangent-hint-x, unit-nx), multiply(tangent-hint-y, unit-ny))
+      multiply(tangent-hint-z, unit-nz)
+
+  firm ortho-tangent-x
+    subtract(tangent-hint-x, multiply(unit-nx, projection))
+
+  firm ortho-tangent-y
+    subtract(tangent-hint-y, multiply(unit-ny, projection))
+
+  firm ortho-tangent-z
+    subtract(tangent-hint-z, multiply(unit-nz, projection))
+
+  firm ortho-xy-squared
+    add multiply(ortho-tangent-x, ortho-tangent-x)
+      multiply(ortho-tangent-y, ortho-tangent-y)
+
+  firm ortho-length-squared
+    add(ortho-xy-squared, multiply(ortho-tangent-z, ortho-tangent-z))
+
+  fork
+    case is-above(ortho-length-squared, 0.000001)
+      firm inverse-tangent, divide(1.0, square-root(ortho-length-squared))
+
+      tangents.push(multiply(ortho-tangent-x, inverse-tangent))
+      tangents.push(multiply(ortho-tangent-y, inverse-tangent))
+      tangents.push(multiply(ortho-tangent-z, inverse-tangent))
+      tangents.push(1.0)
+    case is-below(absolute(unit-ny), 0.99)
+      firm side-length
+        square-root(add(multiply(unit-nx, unit-nx), multiply(unit-nz, unit-nz)))
+
+      firm inverse-side
+        divide(1.0, maximum-baker-float(side-length, 0.000001))
+
+      tangents.push(multiply(unit-nz, inverse-side))
+      tangents.push(0.0)
+      tangents.push(multiply(subtract(0.0, unit-nx), inverse-side))
+      tangents.push(1.0)
+    miss
+      tangents.push(1.0)
+      tangents.push(0.0)
+      tangents.push(0.0)
+      tangents.push(1.0)
+
+  uvs.push(coord-u)
+  uvs.push(coord-v)
+
+task append-quad-indices, mark private
+  take indices, like list number
+  take base-vertex, like number
+
+  indices.push(base-vertex)
+  indices.push(add(base-vertex, 1))
+  indices.push(add(base-vertex, 2))
+  indices.push(base-vertex)
+  indices.push(add(base-vertex, 2))
+  indices.push(add(base-vertex, 3))
+
+# Bake a compact 3-plane star + mid-baffle + upper crown-cap
+# appearance-preserving canopy proxy (5 quads / 10 triangles /
+# 20 vertices) bounded strictly inside `[min..max]` with outward
+# hemispherical normals and calibrated SGGX directional opacity.
+task bake-tree64-canopy-proxy
+  take min-x, like float
+  take min-y, like float
+  take min-z, like float
+  take max-x, like float
+  take max-y, like float
+  take max-z, like float
+  take foliage-density, like float
+  like tree64-canopy-proxy
+
+  flex positions, like list float
+    make list
+
+  flex normals, like list float
+    make list
+
+  flex tangents, like list float
+    make list
+
+  flex uvs, like list float
+    make list
+
+  flex indices, like list number
+    make list
+
+  firm low-x, minimum-baker-float(min-x, max-x)
+  firm high-x, maximum-baker-float(min-x, max-x)
+  firm low-y, minimum-baker-float(min-y, max-y)
+  firm high-y, maximum-baker-float(min-y, max-y)
+  firm low-z, minimum-baker-float(min-z, max-z)
+  firm high-z, maximum-baker-float(min-z, max-z)
+  firm center-x, multiply(add(low-x, high-x), 0.5)
+  firm center-z, multiply(add(low-z, high-z), 0.5)
+  firm span-x, maximum-baker-float(subtract(high-x, low-x), 0.02)
+  firm span-y, maximum-baker-float(subtract(high-y, low-y), 0.02)
+  firm span-z, maximum-baker-float(subtract(high-z, low-z), 0.02)
+  firm half-x, multiply(span-x, 0.5)
+  firm half-z, multiply(span-z, 0.5)
+
+  firm clamped-density
+    clamp-baker-float
+      bind value, foliage-density
+      bind minimum-value, 0.05
+      bind maximum-value, 1.0
+
+  # 3 vertical intersecting star planes at 0, 60, and 120
+  # degrees preserving vertical silhouette and 360-degree radial
+  # fullness.
+  firm angle-step, divide(pi(), 3.0)
+  flex plane-index, 0
+
+  walk case, is-below(plane-index, 3)
+    flex plane-angle, 0.0
+
+    case is-same(plane-index, 1)
+      save plane-angle, angle-step
+
+    case is-same(plane-index, 2)
+      save plane-angle, multiply(angle-step, 2.0)
+
+    firm axis-x, cosine(plane-angle)
+    firm axis-z, sine(plane-angle)
+    firm offset-x, multiply(axis-x, half-x)
+    firm offset-z, multiply(axis-z, half-z)
+    firm base-vertex, divide(positions.length, 3)
+
+    append-canopy-vertex
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind position-x, subtract(center-x, offset-x)
+      bind position-y, low-y
+      bind position-z, subtract(center-z, offset-z)
+      bind center-x
+      bind low-y
+      bind center-z
+      bind half-x
+      bind height, span-y
+      bind half-z
+      bind tangent-hint-x, axis-x
+      bind tangent-hint-y, 0.0
+      bind tangent-hint-z, axis-z
+      bind coord-u, 0.0
+      bind coord-v, 1.0
+
+    append-canopy-vertex
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind position-x, add(center-x, offset-x)
+      bind position-y, low-y
+      bind position-z, add(center-z, offset-z)
+      bind center-x
+      bind low-y
+      bind center-z
+      bind half-x
+      bind height, span-y
+      bind half-z
+      bind tangent-hint-x, axis-x
+      bind tangent-hint-y, 0.0
+      bind tangent-hint-z, axis-z
+      bind coord-u, 1.0
+      bind coord-v, 1.0
+
+    append-canopy-vertex
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind position-x, add(center-x, offset-x)
+      bind position-y, high-y
+      bind position-z, add(center-z, offset-z)
+      bind center-x
+      bind low-y
+      bind center-z
+      bind half-x
+      bind height, span-y
+      bind half-z
+      bind tangent-hint-x, axis-x
+      bind tangent-hint-y, 0.0
+      bind tangent-hint-z, axis-z
+      bind coord-u, 1.0
+      bind coord-v, 0.0
+
+    append-canopy-vertex
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind position-x, subtract(center-x, offset-x)
+      bind position-y, high-y
+      bind position-z, subtract(center-z, offset-z)
+      bind center-x
+      bind low-y
+      bind center-z
+      bind half-x
+      bind height, span-y
+      bind half-z
+      bind tangent-hint-x, axis-x
+      bind tangent-hint-y, 0.0
+      bind tangent-hint-z, axis-z
+      bind coord-u, 0.0
+      bind coord-v, 0.0
+
+    append-quad-indices(indices, base-vertex)
+
+    save plane-index, add(plane-index, 1)
+
+  # Mid-canopy horizontal baffle at 42% height for oblique
+  # fullness.
+  firm mid-y, add(low-y, multiply(span-y, 0.42))
+  firm mid-rx, multiply(half-x, 0.78)
+  firm mid-rz, multiply(half-z, 0.78)
+  firm mid-base, divide(positions.length, 3)
+
+  append-canopy-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, subtract(center-x, mid-rx)
+    bind position-y, mid-y
+    bind position-z, subtract(center-z, mid-rz)
+    bind center-x
+    bind low-y
+    bind center-z
+    bind half-x
+    bind height, span-y
+    bind half-z
+    bind tangent-hint-x, 1.0
+    bind tangent-hint-y, 0.0
+    bind tangent-hint-z, 0.0
+    bind coord-u, 0.0
+    bind coord-v, 0.0
+
+  append-canopy-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, add(center-x, mid-rx)
+    bind position-y, mid-y
+    bind position-z, subtract(center-z, mid-rz)
+    bind center-x
+    bind low-y
+    bind center-z
+    bind half-x
+    bind height, span-y
+    bind half-z
+    bind tangent-hint-x, 1.0
+    bind tangent-hint-y, 0.0
+    bind tangent-hint-z, 0.0
+    bind coord-u, 1.0
+    bind coord-v, 0.0
+
+  append-canopy-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, add(center-x, mid-rx)
+    bind position-y, mid-y
+    bind position-z, add(center-z, mid-rz)
+    bind center-x
+    bind low-y
+    bind center-z
+    bind half-x
+    bind height, span-y
+    bind half-z
+    bind tangent-hint-x, 1.0
+    bind tangent-hint-y, 0.0
+    bind tangent-hint-z, 0.0
+    bind coord-u, 1.0
+    bind coord-v, 1.0
+
+  append-canopy-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, subtract(center-x, mid-rx)
+    bind position-y, mid-y
+    bind position-z, add(center-z, mid-rz)
+    bind center-x
+    bind low-y
+    bind center-z
+    bind half-x
+    bind height, span-y
+    bind half-z
+    bind tangent-hint-x, 1.0
+    bind tangent-hint-y, 0.0
+    bind tangent-hint-z, 0.0
+    bind coord-u, 0.0
+    bind coord-v, 1.0
+
+  append-quad-indices(indices, mid-base)
+
+  # Upper crown-cap quad at 76% height for zenith sky bounce and
+  # elevated ridge camera viewpoints.
+  firm crown-y, add(low-y, multiply(span-y, 0.76))
+  firm crown-radius-x, multiply(half-x, 0.62)
+  firm crown-radius-z, multiply(half-z, 0.62)
+  firm crown-base, divide(positions.length, 3)
+
+  append-canopy-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, subtract(center-x, crown-radius-x)
+    bind position-y, crown-y
+    bind position-z, subtract(center-z, crown-radius-z)
+    bind center-x
+    bind low-y
+    bind center-z
+    bind half-x
+    bind height, span-y
+    bind half-z
+    bind tangent-hint-x, 1.0
+    bind tangent-hint-y, 0.0
+    bind tangent-hint-z, 0.0
+    bind coord-u, 0.0
+    bind coord-v, 0.0
+
+  append-canopy-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, add(center-x, crown-radius-x)
+    bind position-y, crown-y
+    bind position-z, subtract(center-z, crown-radius-z)
+    bind center-x
+    bind low-y
+    bind center-z
+    bind half-x
+    bind height, span-y
+    bind half-z
+    bind tangent-hint-x, 1.0
+    bind tangent-hint-y, 0.0
+    bind tangent-hint-z, 0.0
+    bind coord-u, 1.0
+    bind coord-v, 0.0
+
+  append-canopy-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, add(center-x, crown-radius-x)
+    bind position-y, crown-y
+    bind position-z, add(center-z, crown-radius-z)
+    bind center-x
+    bind low-y
+    bind center-z
+    bind half-x
+    bind height, span-y
+    bind half-z
+    bind tangent-hint-x, 1.0
+    bind tangent-hint-y, 0.0
+    bind tangent-hint-z, 0.0
+    bind coord-u, 1.0
+    bind coord-v, 1.0
+
+  append-canopy-vertex
+    bind positions
+    bind normals
+    bind tangents
+    bind uvs
+    bind position-x, subtract(center-x, crown-radius-x)
+    bind position-y, crown-y
+    bind position-z, add(center-z, crown-radius-z)
+    bind center-x
+    bind low-y
+    bind center-z
+    bind half-x
+    bind height, span-y
+    bind half-z
+    bind tangent-hint-x, 1.0
+    bind tangent-hint-y, 0.0
+    bind tangent-hint-z, 0.0
+    bind coord-u, 0.0
+    bind coord-v, 1.0
+
+  append-quad-indices(indices, crown-base)
+
+  # Calibrated SGGX directional foliage appearance descriptors.
+  firm sggx-roughness
+    clamp-baker-float
+      bind value, subtract(0.78, multiply(clamped-density, 0.30))
+      bind minimum-value, 0.35
+      bind maximum-value, 0.85
+
+  firm directional-opacity
+    clamp-baker-float
+      bind value, subtract(1.0, exponent(multiply(-2.2, clamped-density)))
+      bind minimum-value, 0.10
+      bind maximum-value, 0.99
+
+  firm vertical-area, multiply(multiply(span-y, add(span-x, span-z)), 0.5)
+  firm horizontal-area, multiply(span-x, span-z)
+
+  firm box-silhouette
+    maximum-baker-float(add(vertical-area, horizontal-area), 0.001)
+
+  firm proxy-projected
+    add(multiply(vertical-area, 0.82), multiply(horizontal-area, 0.50))
+
+  firm projected-area-ratio
+    clamp-baker-float
+      bind value
+        multiply divide(proxy-projected, box-silhouette)
+          add(0.45, multiply(0.55, clamped-density))
+      bind minimum-value, 0.12
+      bind maximum-value, 1.0
+
+  back
+    make tree64-canopy-proxy
+      bind positions
+      bind normals
+      bind tangents
+      bind uvs
+      bind indices
+      bind sggx-roughness
+      bind directional-opacity
+      bind projected-area-ratio
+
+# Iterative bottom-up O(N log N) stable merge sort returning
+# batch indices ordered nearest-to-farthest from
+# `(camera-x, camera-y,
+# camera-z)` so TBDR Hidden Surface Removal rejects occluded
+# background fragments early.
+task sort-batches-front-to-back
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take batch-center-x, like list float
+  take batch-center-y, like list float
+  take batch-center-z, like list float
+  like list number
+
+  firm count-xy
+    minimum-baker-number(batch-center-x.length, batch-center-y.length)
+
+  firm batch-count, minimum-baker-number(count-xy, batch-center-z.length)
+
+  flex order, like list number
+    make list
+
+  case is-maximum(batch-count, 0)
+    back order
+
+  flex distances-squared, like list float
+    make list
+
+  flex initial-index, 0
+
+  walk case, is-below(initial-index, batch-count)
+    firm delta-x, subtract(batch-center-x.get(initial-index), camera-x)
+    firm delta-y, subtract(batch-center-y.get(initial-index), camera-y)
+    firm delta-z, subtract(batch-center-z.get(initial-index), camera-z)
+
+    firm distance-squared
+      add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+        multiply(delta-z, delta-z)
+
+    distances-squared.push(distance-squared)
+    order.push(initial-index)
+
+    save initial-index, add(initial-index, 1)
+
+  case is-maximum(batch-count, 1)
+    back order
+
+  flex run-width, 1
+
+  walk case, is-below(run-width, batch-count)
+    flex merged, like list number
+      make list
+
+    flex left-start, 0
+
+    walk case, is-below(left-start, batch-count)
+      firm middle
+        minimum-baker-number(add(left-start, run-width), batch-count)
+
+      firm right-end
+        minimum-baker-number add(left-start, multiply(run-width, 2))
+          batch-count
+
+      flex left-cursor, left-start
+      flex right-cursor, middle
+
+      walk case
+        and
+          is-below(left-cursor, middle)
+          is-below(right-cursor, right-end)
+
+        firm left-batch, order.get(left-cursor)
+        firm right-batch, order.get(right-cursor)
+        firm left-distance, distances-squared.get(left-batch)
+        firm right-distance, distances-squared.get(right-batch)
+
+        fork
+          case is-maximum(left-distance, right-distance)
+            merged.push(left-batch)
+
+            save left-cursor, add(left-cursor, 1)
+          miss
+            merged.push(right-batch)
+
+            save right-cursor, add(right-cursor, 1)
+
+      walk case, is-below(left-cursor, middle)
+        merged.push(order.get(left-cursor))
+
+        save left-cursor, add(left-cursor, 1)
+
+      walk case, is-below(right-cursor, right-end)
+        merged.push(order.get(right-cursor))
+
+        save right-cursor, add(right-cursor, 1)
+
+      save left-start, right-end
+
+    save order, merged
+    save run-width, multiply(run-width, 2)
+
+  back order

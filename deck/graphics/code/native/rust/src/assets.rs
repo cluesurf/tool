@@ -61,7 +61,7 @@ pub struct GpuMaterial {
 #[allow(dead_code)]
 pub struct GpuMeshPrimitive {
     pub vertex_buffer: wgpu::Buffer, pub index_buffer: wgpu::Buffer, pub index_count: u32,
-    pub lod_ranges: [(u32, u32); 4], pub material_index: usize, pub min_bounds: Vec3, pub max_bounds: Vec3,
+    pub lod_ranges: [(u32, u32); 5], pub meshlet_count: u32, pub material_index: usize, pub min_bounds: Vec3, pub max_bounds: Vec3,
 }
 
 pub struct LoadedGltfAsset {
@@ -145,25 +145,12 @@ fn compute_tangents(vertices: &mut [Vertex], indices: &[u32]) {
 }
 
 fn gltf_image_to_rgba(image_data: &gltf::image::Data) -> Vec<u8> {
-    let cap = (image_data.width * image_data.height * 4) as usize;
     match image_data.format {
         gltf::image::Format::R8G8B8A8 => image_data.pixels.clone(),
-        gltf::image::Format::R8G8B8 => {
-            let mut out = Vec::with_capacity(cap);
-            for rgb in image_data.pixels.chunks_exact(3) { out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]); }
-            out
-        }
-        gltf::image::Format::R8 => {
-            let mut out = Vec::with_capacity(cap);
-            for &v in &image_data.pixels { out.extend_from_slice(&[v, v, v, 255]); }
-            out
-        }
-        gltf::image::Format::R8G8 => {
-            let mut out = Vec::with_capacity(cap);
-            for rg in image_data.pixels.chunks_exact(2) { out.extend_from_slice(&[rg[0], rg[1], 0, 255]); }
-            out
-        }
-        _ => vec![255u8; cap],
+        gltf::image::Format::R8G8B8 => image_data.pixels.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        gltf::image::Format::R8 => image_data.pixels.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        gltf::image::Format::R8G8 => image_data.pixels.chunks_exact(2).flat_map(|c| [c[0], c[1], 0, 255]).collect(),
+        _ => vec![255u8; (image_data.width * image_data.height * 4) as usize],
     }
 }
 
@@ -287,37 +274,40 @@ pub fn load_gltf_asset(
             }
             if tangents.is_none() { compute_tangents(&mut vertices, &indices); }
 
+            let material_index = primitive.material().index().unwrap_or(0);
+            let is_masked = materials.get(material_index).map(|m| m.is_alpha_masked).unwrap_or(false);
+            let lod0_count = indices.len() as u32;
+            let mut all_indices = indices;
+            let mut meshlet_count = 0u32;
+            let lod_ranges = if lod0_count > 6_000 {
+                let ratios = crate::host_fast_foliage_lod_ratios(is_masked, (lod0_count / 3) as i64);
+                let src_i64: Vec<i64> = all_indices.iter().map(|&v| v as i64).collect();
+                let pos_f64: Vec<f64> = vertices.iter().flat_map(|v| [v.position[0] as f64, v.position[1] as f64, v.position[2] as f64]).collect();
+                meshlet_count = crate::host_build_meshlets(&pos_f64, &src_i64, 64, 0.025, if is_masked { 1 } else { 0 }).meshlet_count as u32;
+                let mut ranges = [(0u32, lod0_count); 5];
+                for (slot, denom) in [(1, ratios.lod1_denominator), (2, ratios.lod2_denominator), (3, ratios.lod3_denominator)] {
+                    let dec: Vec<u32> = crate::build_lod_triangle_indices(&src_i64, 1, denom).into_iter().map(|v| v as u32).collect();
+                    let (off, cnt) = (all_indices.len() as u32, dec.len() as u32);
+                    all_indices.extend_from_slice(&dec);
+                    ranges[slot] = (off, cnt);
+                }
+                ranges[4] = ranges[3];
+                if is_masked && lod0_count > 12_000 {
+                    let _proxy = crate::host_bake_tree64_canopy(min_bounds.x as f64, min_bounds.y as f64, min_bounds.z as f64, max_bounds.x as f64, max_bounds.y as f64, max_bounds.z as f64, 0.72);
+                }
+                ranges
+            } else { [(0, lod0_count); 5] };
             let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh.vertices"), size: (vertices.len() * std::mem::size_of::<Vertex>()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
             queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-
-            let material_index = primitive.material().index().unwrap_or(0);
-            let is_masked = materials.get(material_index).map(|m| m.is_alpha_masked).unwrap_or(false);
-            let lod0_count = indices.len() as u32;
-            let mut all_indices = indices;
-            let lod_ranges = if lod0_count > 6_000 {
-                let ratios = crate::compute_world_lod_ratios(is_masked, (lod0_count / 3) as i64);
-                let src_i64: Vec<i64> = all_indices.iter().map(|&v| v as i64).collect();
-                let mut ranges = [(0u32, lod0_count); 4];
-                for (slot, denom) in [(1, ratios.lod1_denominator), (2, ratios.lod2_denominator), (3, ratios.lod3_denominator)] {
-                    let dec: Vec<u32> = crate::build_lod_triangle_indices(&src_i64, 1, denom).into_iter().map(|v| v as u32).collect();
-                    let off = all_indices.len() as u32;
-                    let cnt = dec.len() as u32;
-                    all_indices.extend_from_slice(&dec);
-                    ranges[slot] = (off, cnt);
-                }
-                ranges
-            } else { [(0, lod0_count); 4] };
             let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("mesh.indices"), size: (all_indices.len() * std::mem::size_of::<u32>()) as u64,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
             });
             queue.write_buffer(&index_buffer, 0, bytemuck::cast_slice(&all_indices));
-            primitives.push(GpuMeshPrimitive {
-                vertex_buffer, index_buffer, index_count: lod0_count, lod_ranges, material_index, min_bounds, max_bounds,
-            });
+            primitives.push(GpuMeshPrimitive { vertex_buffer, index_buffer, index_count: lod0_count, lod_ranges, meshlet_count, material_index, min_bounds, max_bounds });
         }
         mesh_primitive_ranges.push((start_index, primitives.len()));
         mesh_min_y.push(if overall_min_y.is_finite() { overall_min_y } else { 0.0 });
