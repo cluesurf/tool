@@ -1,0 +1,241 @@
+# Pure-Fate unit tests for the edge-preserving 3-level A-Trous
+# HDR denoiser (`denoise-hdr-atrous-3level`).
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/hdr-denoise
+  find denoise-hdr-atrous-3level
+
+task build-constant-hdr-image, mark private
+  take width, like number
+  take height, like number
+  take red-value, like float
+  take green-value, like float
+  take blue-value, like float
+  like list float
+
+  flex buffer, like list float
+    make list
+
+  firm pixel-count, multiply(width, height)
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    buffer.push(red-value)
+    buffer.push(green-value)
+    buffer.push(blue-value)
+
+    save pixel-index, add(pixel-index, 1)
+
+  back buffer
+
+test 'constant flat HDR image is preserved within 1e-5 with zero darkening'
+  firm width, 12
+  firm height, 12
+
+  firm input-rgb
+    build-constant-hdr-image
+      bind width
+      bind height
+      bind red-value, 0.73
+      bind green-value, 1.42
+      bind blue-value, 0.29
+
+  firm denoised
+    denoise-hdr-atrous-3level
+      bind linear-rgb, input-rgb
+      bind width
+      bind height
+      bind sigma-color, 0.35
+      bind preserve-stars, true
+
+  firm channel-count, multiply(multiply(width, height), 3)
+
+  want is-same(input-rgb.length, channel-count)
+  want is-same(denoised.length, channel-count)
+
+  flex maximum-error, 0.0
+  flex channel-index, 0
+
+  walk case, is-below(channel-index, channel-count)
+    firm delta
+      absolute
+        subtract(denoised.get(channel-index), input-rgb.get(channel-index))
+
+    case is-above(delta, maximum-error)
+      save maximum-error, delta
+
+    save channel-index, add(channel-index, 1)
+
+  want is-below(maximum-error, 0.00001)
+
+test 'noisy checkerboard and salt-pepper step image reduces variance over 60 percent while keeping sharp edge contrast over 0.75'
+  firm width, 16
+  firm height, 16
+  firm split-column, 8
+  firm left-base, 0.2
+  firm right-base, 1.2
+
+  flex clean-rgb, like list float
+    make list
+
+  flex noisy-rgb, like list float
+    make list
+
+  flex row-starts-positive, true
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    flex pixel-is-positive, row-starts-positive
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      flex base-level, right-base
+
+      case is-below(pixel-x, split-column)
+        save base-level, left-base
+
+      clean-rgb.push(base-level)
+      clean-rgb.push(base-level)
+      clean-rgb.push(base-level)
+
+      flex noise-offset, -0.12
+
+      case pixel-is-positive
+        save noise-offset, 0.12
+
+      flex noisy-level, add(base-level, noise-offset)
+
+      # Isolated salt-pepper firefly spikes on both sides of the
+      # edge.
+      case and(is-same(pixel-x, 3), is-same(pixel-y, 4))
+        save noisy-level, 5.0
+
+      case and(is-same(pixel-x, 12), is-same(pixel-y, 11))
+        save noisy-level, 9.5
+
+      noisy-rgb.push(noisy-level)
+      noisy-rgb.push(noisy-level)
+      noisy-rgb.push(noisy-level)
+
+      save pixel-is-positive, not(pixel-is-positive)
+      save pixel-x, add(pixel-x, 1)
+
+    save row-starts-positive, not(row-starts-positive)
+    save pixel-y, add(pixel-y, 1)
+
+  firm denoised
+    denoise-hdr-atrous-3level
+      bind linear-rgb, noisy-rgb
+      bind width
+      bind height
+      bind sigma-color, 0.35
+      bind preserve-stars, true
+
+  want is-same(denoised.length, noisy-rgb.length)
+
+  firm channel-count, clean-rgb.length
+  flex before-error-sum, 0.0
+  flex after-error-sum, 0.0
+  flex channel-index, 0
+
+  walk case, is-below(channel-index, channel-count)
+    firm clean-value, clean-rgb.get(channel-index)
+    firm before-delta, subtract(noisy-rgb.get(channel-index), clean-value)
+    firm after-delta, subtract(denoised.get(channel-index), clean-value)
+
+    save before-error-sum
+      add(before-error-sum, multiply(before-delta, before-delta))
+
+    save after-error-sum
+      add(after-error-sum, multiply(after-delta, after-delta))
+
+    save channel-index, add(channel-index, 1)
+
+  firm variance-reduction
+    subtract(1.0, divide(after-error-sum, before-error-sum))
+
+  want is-above(variance-reduction, 0.6)
+
+  # Measure preserved step contrast across columns 7 and 8.
+  firm row-limit, subtract(height, 2)
+  flex left-edge-sum, 0.0
+  flex right-edge-sum, 0.0
+  flex row-index, 2
+
+  walk case, is-below(row-index, row-limit)
+    firm left-offset, multiply(add(multiply(row-index, width), 7), 3)
+    firm right-offset, multiply(add(multiply(row-index, width), 8), 3)
+    save left-edge-sum, add(left-edge-sum, denoised.get(left-offset))
+    save right-edge-sum, add(right-edge-sum, denoised.get(right-offset))
+    save row-index, add(row-index, 1)
+
+  firm measured-rows, 12.0
+
+  firm edge-contrast
+    subtract divide(right-edge-sum, measured-rows)
+      divide(left-edge-sum, measured-rows)
+
+  want is-above(edge-contrast, 0.75)
+
+test 'isolated bright star on dark night sky stays above 4.5 when preserve-stars is true and clamps when false'
+  firm width, 11
+  firm height, 11
+  firm background-level, 0.005
+  firm star-level, 6.0
+
+  flex night-sky, like list float
+    make list
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      flex pixel-level, background-level
+
+      case and(is-same(pixel-x, 5), is-same(pixel-y, 5))
+        save pixel-level, star-level
+
+      night-sky.push(pixel-level)
+      night-sky.push(pixel-level)
+      night-sky.push(pixel-level)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  firm preserved
+    denoise-hdr-atrous-3level
+      bind linear-rgb, night-sky
+      bind width
+      bind height
+      bind sigma-color, 0.45
+      bind preserve-stars, true
+
+  firm clamped
+    denoise-hdr-atrous-3level
+      bind linear-rgb, night-sky
+      bind width
+      bind height
+      bind sigma-color, 0.45
+      bind preserve-stars, false
+
+  firm star-offset, multiply(add(multiply(5, width), 5), 3)
+  firm corner-offset, 0
+
+  # Star stays bright above 4.5 when preserve-stars is true.
+  want is-above(preserved.get(star-offset), 4.5)
+  want is-above(preserved.get(add(star-offset, 1)), 4.5)
+  want is-above(preserved.get(add(star-offset, 2)), 4.5)
+  want is-below(preserved.get(corner-offset), 0.02)
+
+  # Same isolated spike is clamped down when preserve-stars is
+  # false.
+  want is-below(clamped.get(star-offset), 0.5)

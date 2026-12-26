@@ -1,0 +1,311 @@
+# Pure-Fate unit tests for Apple Silicon MetalRT SLRU BLAS cache
+# dual-partition isolation, exact f64 cubic motion-transform
+# invertibility validation, and 39-flag Metal PSO specialization
+# bitmask packing and declarative `lace` archive key formatting.
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/graphics/render/metal-rt-plan
+  find admit-blas-cache-entry
+  find classify-pso-library-tier
+  find format-pso-variant-key
+  find has-blas-cache-entry
+  find make-blas-cache-state
+  find make-default-pso-feature-set
+  find pack-pso-feature-mask
+  find pso-feature-set
+  find pso-integrator-features
+  find pso-surface-features
+  find pso-transport-features
+  find validate-motion-transform-invertible
+
+test 'motion BLAS flood evicts only motion slots and preserves static partition'
+  flex cache, make-blas-cache-state()
+
+  # Seed Mount Shasta static terrain, volcanic boulders, and
+  # ponderosa pine BLAS assets in the 160 MiB static partition.
+  save cache
+    admit-blas-cache-entry
+      bind state, cache
+      bind content-key, 'shasta:terrain-dem-01'
+      bind byte-size, 25165824
+      bind is-motion, false
+
+  save cache
+    admit-blas-cache-entry
+      bind state, cache
+      bind content-key, 'shasta:volcanic-boulder-cluster'
+      bind byte-size, 16777216
+      bind is-motion, false
+
+  save cache
+    admit-blas-cache-entry
+      bind state, cache
+      bind content-key, 'shasta:ponderosa-trunk-01'
+      bind byte-size, 12582912
+      bind is-motion, false
+
+  save cache
+    admit-blas-cache-entry
+      bind state, cache
+      bind content-key, 'shasta:alpine-meadow-rocks'
+      bind byte-size, 8388608
+      bind is-motion, false
+
+  # Touch terrain once to promote it into the protected SLRU
+  # segment.
+  save cache
+    admit-blas-cache-entry
+      bind state, cache
+      bind content-key, 'shasta:terrain-dem-01'
+      bind byte-size, 25165824
+      bind is-motion, false
+
+  want is-same(cache.hits, 1)
+  want is-same(cache.static-entries.length, 4)
+  want is-same(cache.static-evictions, 0)
+  want cache.static-entries.get(0).is-protected
+
+  # Flood the dedicated 32 MiB / 16-slot motion partition with
+  # 24 distinct animated BLAS frames (1 MiB each).
+  flex motion-index, 0
+
+  walk case, is-below(motion-index, 24)
+    save cache
+      admit-blas-cache-entry
+        bind state, cache
+        bind content-key, 'motion:wind-foliage-frame-{motion-index}'
+        bind byte-size, 1048576
+        bind is-motion, true
+
+    save motion-index, add(motion-index, 1)
+
+  # Motion flood must never touch or evict static partition
+  # assets.
+  want is-same(cache.static-evictions, 0)
+  want is-same(cache.static-entries.length, 4)
+  want is-maximum(cache.motion-entries.length, 16)
+  want is-same(cache.motion-entries.length, 16)
+  want is-same(cache.motion-evictions, 8)
+  want is-maximum(cache.motion-bytes-used, 33554432)
+  want is-maximum(cache.static-bytes-used, 167772160)
+  want
+    is-maximum add(cache.static-entries.length, cache.motion-entries.length)
+      256
+
+  # Every single static asset remains resident after the motion
+  # flood.
+  want has-blas-cache-entry(cache, 'shasta:terrain-dem-01')
+  want has-blas-cache-entry(cache, 'shasta:volcanic-boulder-cluster')
+  want has-blas-cache-entry(cache, 'shasta:ponderosa-trunk-01')
+  want has-blas-cache-entry(cache, 'shasta:alpine-meadow-rocks')
+
+  # Oldest 8 motion frames were evicted in deterministic LRU
+  # order while newest 16 motion frames stay resident.
+  want not(has-blas-cache-entry(cache, 'motion:wind-foliage-frame-0'))
+  want not(has-blas-cache-entry(cache, 'motion:wind-foliage-frame-7'))
+  want has-blas-cache-entry(cache, 'motion:wind-foliage-frame-8')
+  want has-blas-cache-entry(cache, 'motion:wind-foliage-frame-23')
+
+test 'cubic motion transform validator passes valid motion and catches flips'
+  firm identity-matrix, like list float
+    make list
+      1.0, 0.0, 0.0, 0.0
+      1.0, 0.0, 0.0, 0.0
+      1.0
+
+  # 90-degree Z rotation with uniform 1.25 scale: p(t) stays >
+  # 0.
+  firm rotated-scaled-matrix, like list float
+    make list
+      0.0, -1.25, 0.0, 1.25
+      0.0, 0.0, 0.0, 0.0
+      1.25
+
+  firm valid-report
+    validate-motion-transform-invertible identity-matrix
+      rotated-scaled-matrix
+
+  want valid-report.invertible
+  want not(valid-report.sign-flip-detected)
+  want is-above(valid-report.minimum-abs-determinant, 0.5)
+  want is-above(valid-report.critical-t-a, 0.0)
+  want is-below(valid-report.critical-t-a, 1.0)
+
+  # Reflection flip diag(1, 1, 1) -> diag(-1, 1, 1): p(t) = 1 -
+  # 2*t crosses 0.0 exactly at t = 0.5.
+  firm reflection-flip-matrix, like list float
+    make list
+      -1.0, 0.0, 0.0, 0.0
+      1.0, 0.0, 0.0, 0.0
+      1.0
+
+  firm flip-report
+    validate-motion-transform-invertible identity-matrix
+      reflection-flip-matrix
+
+  want not(flip-report.invertible)
+  want flip-report.sign-flip-detected
+  want is-below(flip-report.minimum-abs-determinant, 0.000000001)
+
+  # 180-degree linear matrix blend diag(1, 1, 1) -> diag(-1, -1,
+  # 1): p(t) = (1 - 2*t)^2 has no endpoint sign flip yet hits
+  # 0.0 at t = 0.5.
+  firm half-turn-matrix, like list float
+    make list
+      -1.0, 0.0, 0.0, 0.0
+      -1.0, 0.0, 0.0, 0.0
+      1.0
+
+  firm tangent-report
+    validate-motion-transform-invertible(identity-matrix, half-turn-matrix)
+
+  want not(tangent-report.invertible)
+  want not(tangent-report.sign-flip-detected)
+  want is-below(tangent-report.minimum-abs-determinant, 0.000000001)
+  want
+    is-below(absolute(subtract(tangent-report.critical-t-a, 0.5)), 0.000001)
+
+test 'Metal PSO planner packs 39 flags, classifies tier, and formats lace keys'
+  firm baseline, make-default-pso-feature-set()
+  firm baseline-mask, pack-pso-feature-mask(baseline)
+
+  want is-same(baseline-mask.low-mask, 0)
+  want is-same(baseline-mask.high-mask, 0)
+  want is-same(baseline-mask.active-flag-count, 0)
+  want is-same(classify-pso-library-tier(baseline), 'surface-only')
+
+  firm baseline-key, format-pso-variant-key(baseline)
+
+  want is-same(baseline-key, 'metalrt-pso-surface-only-h00-l00000000-f0')
+
+  # Surface-only outdoor preset: glass, coat, textures, normal
+  # maps, sky/sun, Russian roulette, and auxiliary buffers (no
+  # media, subsurface scattering, or motion blur).
+  firm outdoor-surface
+    make pso-surface-features
+      bind has-glass-transmission, true
+      bind has-clear-coat, true
+      bind has-thin-film-interference, false
+      bind has-anisotropic-specular, false
+      bind has-fuzz-sheen, false
+      bind has-metallic-conductor, false
+      bind has-spectral-dispersion, false
+      bind has-alpha-cutout, false
+      bind has-normal-mapping, true
+      bind has-texture-sampling, true
+      bind has-triplanar-projection, false
+      bind has-displacement-micro-detail, false
+      bind has-emissive-surfaces, false
+      bind has-double-sided-foliage, false
+      bind has-horizon-micro-shadows, false
+      bind has-slope-variance-roughness, false
+
+  firm surface-only-transport
+    make pso-transport-features
+      bind has-homogeneous-volumetrics, false
+      bind has-heterogeneous-media, false
+      bind has-subsurface-scattering, false
+      bind has-motion-blur, false
+      bind has-hair-fiber-scattering, false
+      bind has-curve-strands, false
+      bind has-spectral-hero-wavelength, false
+      bind has-analytic-primitives, false
+      bind has-instanced-transforms, false
+      bind has-environment-map, false
+      bind has-physical-sky-sun, true
+      bind has-point-spot-lights, false
+      bind has-area-portal-lights, false
+      bind has-light-tree-sampling, false
+      bind has-depth-of-field, false
+      bind has-chromatic-lens, false
+
+  firm surface-integrator
+    make pso-integrator-features
+      bind has-russian-roulette, true
+      bind has-path-guiding, false
+      bind has-caustic-manifold, false
+      bind has-auxiliary-albedo-normal, true
+      bind has-motion-vectors-pass, false
+      bind has-object-identifier-pass, false
+      bind has-adaptive-sampling, false
+
+  firm surface-features
+    make pso-feature-set
+      bind surface, outdoor-surface
+      bind transport, surface-only-transport
+      bind integrator, surface-integrator
+
+  firm surface-mask, pack-pso-feature-mask(surface-features)
+  firm surface-tier, classify-pso-library-tier(surface-features)
+  firm surface-key, format-pso-variant-key(surface-features)
+
+  # low-mask = 2^0 + 2^1 + 2^8 + 2^9 + 2^26 = 67109635
+  # (0x04000303). high-mask = 2^0 + 2^3 = 9 (0x09).
+  want is-same(surface-mask.low-mask, 67109635)
+  want is-same(surface-mask.high-mask, 9)
+  want is-same(surface-mask.active-flag-count, 7)
+  want is-same(surface-tier, 'surface-only')
+  want is-same(surface-key, 'metalrt-pso-surface-only-h09-l04000303-f7')
+
+  # Full-transport preset enabling volumetrics, subsurface
+  # scattering, motion blur, and adaptive sampling (bit 38).
+  firm full-transport-block
+    make pso-transport-features
+      bind has-homogeneous-volumetrics, true
+      bind has-heterogeneous-media, false
+      bind has-subsurface-scattering, true
+      bind has-motion-blur, true
+      bind has-hair-fiber-scattering, false
+      bind has-curve-strands, false
+      bind has-spectral-hero-wavelength, false
+      bind has-analytic-primitives, false
+      bind has-instanced-transforms, false
+      bind has-environment-map, false
+      bind has-physical-sky-sun, true
+      bind has-point-spot-lights, false
+      bind has-area-portal-lights, false
+      bind has-light-tree-sampling, false
+      bind has-depth-of-field, false
+      bind has-chromatic-lens, false
+
+  firm full-integrator
+    make pso-integrator-features
+      bind has-russian-roulette, true
+      bind has-path-guiding, false
+      bind has-caustic-manifold, false
+      bind has-auxiliary-albedo-normal, true
+      bind has-motion-vectors-pass, false
+      bind has-object-identifier-pass, false
+      bind has-adaptive-sampling, true
+
+  firm full-transport-features
+    make pso-feature-set
+      bind surface, outdoor-surface
+      bind transport, full-transport-block
+      bind integrator, full-integrator
+
+  firm full-mask, pack-pso-feature-mask(full-transport-features)
+  firm full-tier, classify-pso-library-tier(full-transport-features)
+  firm full-key, format-pso-variant-key(full-transport-features)
+
+  # low-mask adds 2^16 + 2^18 + 2^19 = 851968 -> 67961603
+  # (0x040d0303). high-mask adds 2^6 = 64 -> 73 (0x49).
+  want is-same(full-mask.low-mask, 67961603)
+  want is-same(full-mask.high-mask, 73)
+  want is-same(full-mask.active-flag-count, 11)
+  want is-same(full-tier, 'full-transport')
+  want is-same(full-key, 'metalrt-pso-full-transport-h49-l040d0303-f11')
+  want is-different(full-key, surface-key)
+  want is-different(full-key, baseline-key)
+  want is-same(format-pso-variant-key(full-transport-features), full-key)
+  want contains(full-key, 'full-transport')
+  want contains(surface-key, 'surface-only')

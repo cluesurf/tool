@@ -9,8 +9,8 @@ use std::time::Instant;
 use crate::bvh::PRIM_TYPE_SPHERE;
 use crate::hybrid_realtime::{compute_temporal_flicker, HybridRealtimeRenderer};
 use crate::path_tracer::{
-    build_preset_scene, load_physical_scene_json, save_hdr_and_png, GpuSceneBuffers,
-    PathTracerEngine, PhysicalSceneData,
+    build_preset_scene, load_physical_scene_json, probe_oidn_runtime_library, save_hdr_and_png,
+    GpuSceneBuffers, PathTracerEngine, PhysicalSceneData,
 };
 
 #[derive(Deserialize)]
@@ -37,6 +37,8 @@ struct DaemonRequest {
     #[serde(default)] dirty_only: Option<bool>,
     #[serde(default)] frames: Option<u32>,
     #[serde(default)] camera_delta: Option<[f32; 3]>,
+    #[serde(default)] pixel: Option<[u32; 2]>,
+    #[serde(default)] crop: Option<[u32; 4]>,
 }
 
 struct ActiveSession {
@@ -102,7 +104,7 @@ pub fn run_live_daemon(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()>
 
     emit(&mut stdout, json!({
         "ok": true, "daemon": "cluesurf-graphics-engine", "protocol": "retina-jsonl-v1",
-        "commands": ["open", "list", "look", "set", "undo", "render", "strip", "close", "ping"]
+        "commands": ["open", "list", "look", "set", "undo", "render", "strip", "pick", "audit", "crop", "close", "ping"]
     }))?;
 
     for line_res in stdin.lock().lines() {
@@ -401,6 +403,118 @@ pub fn run_live_daemon(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<()>
                     Ok((json!({ "ok": true, "closed": true }), true))
                 }
                 9 => Ok((json!({ "ok": true, "pong": true }), false)),
+                10 => {
+                    let s = session.as_ref().ok_or_else(|| anyhow::anyhow!("No open scene. Call 'open' first."))?;
+                    let [px, py] = req.pixel.unwrap_or([s.width / 2, s.height / 2]);
+                    let t0 = Instant::now();
+                    let pick_json = engine.pick_pixel(device, queue, &s.scene, &s.gpu_scene, s.width, s.height, px, py)?;
+                    let pick_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                    let val: Value = serde_json::from_str(&pick_json).context("Parsing pure-Fate pick-probe JSON")?;
+                    Ok((json!({ "ok": true, "pick": val, "pick_ms": pick_ms }), false))
+                }
+                11 => {
+                    let s = session.as_ref().ok_or_else(|| anyhow::anyhow!("No open scene. Call 'open' first."))?;
+                    let bounds: Vec<crate::SceneObjectBounds> = s.scene.objects.iter().map(|obj| {
+                        crate::SceneObjectBounds {
+                            name: obj.name.clone(),
+                            minimum_x: obj.bounds_min[0] as f64,
+                            minimum_y: obj.bounds_min[1] as f64,
+                            minimum_z: obj.bounds_min[2] as f64,
+                            maximum_x: obj.bounds_max[0] as f64,
+                            maximum_y: obj.bounds_max[1] as f64,
+                            maximum_z: obj.bounds_max[2] as f64,
+                            ground_y: 0.0,
+                            expect_grounded: false,
+                        }
+                    }).collect();
+                    let mut vx = Vec::new();
+                    let mut vy = Vec::new();
+                    let mut vz = Vec::new();
+                    let mut indices = Vec::with_capacity(s.scene.triangles.len() * 3);
+                    let mut vertex_map: std::collections::HashMap<[u32; 3], i64> = std::collections::HashMap::new();
+                    for tri in &s.scene.triangles {
+                        for v in [tri.v0, tri.v1, tri.v2] {
+                            let key = [
+                                (if v[0] == 0.0 { 0.0_f32 } else { v[0] }).to_bits(),
+                                (if v[1] == 0.0 { 0.0_f32 } else { v[1] }).to_bits(),
+                                (if v[2] == 0.0 { 0.0_f32 } else { v[2] }).to_bits(),
+                            ];
+                            let idx = *vertex_map.entry(key).or_insert_with(|| {
+                                let id = vx.len() as i64;
+                                vx.push(v[0] as f64);
+                                vy.push(v[1] as f64);
+                                vz.push(v[2] as f64);
+                                id
+                            });
+                            indices.push(idx);
+                        }
+                    }
+                    let contact = crate::host_audit_scene_contact_gaps(&bounds);
+                    let mesh = crate::host_audit_mesh_watertightness(&vx, &vy, &vz, &indices);
+                    Ok((json!({
+                        "ok": true,
+                        "checked_objects": contact.checked_objects,
+                        "almost_touch_count": contact.almost_touch_count,
+                        "floating_count": contact.floating_count,
+                        "sunken_count": contact.sunken_count,
+                        "watertight": mesh.watertight,
+                        "open_edge_count": mesh.open_edge_count,
+                        "has_open_location": mesh.has_open_location,
+                        "open_at": [mesh.leak_x, mesh.leak_y, mesh.leak_z],
+                        "oidn_library": probe_oidn_runtime_library()
+                    }), false))
+                }
+                12 => {
+                    let s = session.as_mut().ok_or_else(|| anyhow::anyhow!("No open scene. Call 'open' first."))?;
+                    let c = req.crop.ok_or_else(|| anyhow::anyhow!("'crop' requires 'crop': [x, y, width, height]"))?;
+                    let roi = crate::host_compute_roi_crop_dispatch(
+                        c[0] as i64, c[1] as i64, c[2] as i64, c[3] as i64,
+                        s.width as i64, s.height as i64, 8,
+                    );
+                    if !roi.valid {
+                        anyhow::bail!("Invalid crop rectangle {:?} for viewport {}x{}", c, s.width, s.height);
+                    }
+                    let dispatch_region = [
+                        roi.dispatch_x as u32,
+                        roi.dispatch_y as u32,
+                        (roi.dispatch_x + roi.dispatch_width) as u32,
+                        (roi.dispatch_y + roi.dispatch_height) as u32,
+                    ];
+                    let samples = req.samples.unwrap_or(32).max(1);
+                    let mode = req.mode.as_deref().unwrap_or("reference");
+                    let max_bounces = if mode == "cinema" { 12 } else { 10 };
+                    let gpu_ms = engine.render_into_accum(
+                        device, queue, &s.scene, &s.gpu_scene, &s.accum_buffer,
+                        s.width, s.height, samples, max_bounces, dispatch_region, true,
+                    )?;
+                    let mut resp = json!({
+                        "ok": true,
+                        "crop": [roi.crop_x, roi.crop_y, roi.crop_width, roi.crop_height],
+                        "dispatch": [roi.dispatch_x, roi.dispatch_y, roi.dispatch_width, roi.dispatch_height],
+                        "halo": [roi.halo_left, roi.halo_top, roi.halo_right, roi.halo_bottom],
+                        "gpu_ms": gpu_ms
+                    });
+                    if let Some(ref out_str) = req.output {
+                        let out_png = PathBuf::from(out_str);
+                        let out_hdr = out_png.with_extension("hdr");
+                        let full_linear = engine.readback_accum_linear(device, queue, &s.accum_buffer, s.width, s.height)?;
+                        let (cx, cy, cw, ch) = (roi.crop_x as u32, roi.crop_y as u32, roi.crop_width as u32, roi.crop_height as u32);
+                        let mut cropped_linear = Vec::with_capacity((cw as usize) * (ch as usize));
+                        for row in cy..(cy + ch) {
+                            let row_start = (row as usize) * (s.width as usize) + (cx as usize);
+                            cropped_linear.extend_from_slice(&full_linear[row_start..row_start + (cw as usize)]);
+                        }
+                        let metrics = save_hdr_and_png(
+                            &cropped_linear, cw, ch, s.scene.environment.exposure, &out_png, &out_hdr,
+                            &s.scene.scene_name, mode, samples, gpu_ms, s.gpu_scene.bvh_node_count,
+                            s.scene.triangles.len(), s.scene.analytic_prims.len(),
+                        )?;
+                        resp["output_png"] = json!(out_png.display().to_string());
+                        resp["output_hdr"] = json!(out_hdr.display().to_string());
+                        resp["metrics"] = json!(metrics);
+                    }
+                    Ok((resp, false))
+                }
                 _ => anyhow::bail!("Unknown daemon command '{}'", req.command),
             }
         })();

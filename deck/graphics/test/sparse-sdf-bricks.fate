@@ -1,0 +1,459 @@
+# Pure-Fate verification suite for sparse 8^3-brick SDF
+# sculpting and Surface Nets extraction: two-stage Lipschitz
+# culling, sphere outward normals and watertightness, and
+# multi-brick volcanic arch smooth CSG extraction with zero
+# boundary cracks.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+  find to-decimal
+
+load @tool/graphics/geometry/sparse-sdf-bricks
+  find cull-active-sdf-bricks
+  find evaluate-sdf-shape
+  find extract-sparse-sdf-mesh
+  find sdf-box
+  find sdf-shape
+  find sdf-smooth-subtract
+  find sdf-smooth-union
+  find sdf-sphere
+  find sdf-torus
+
+load @tool/graphics/render/scene-telemetry
+  find audit-mesh-watertightness
+
+task brick-contains-surface-crossing, mark private
+  take shape, like sdf-shape
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take voxel-size, like float
+  take brick-x, like number
+  take brick-y, like number
+  take brick-z, like number
+  like boolean
+
+  flex has-inside, false
+  flex has-outside, false
+  firm base-x, multiply(brick-x, 8)
+  firm base-y, multiply(brick-y, 8)
+  firm base-z, multiply(brick-z, 8)
+  flex local-z, 0
+
+  walk case, is-below(local-z, 9)
+    firm world-z
+      add(origin-z, multiply(to-decimal(add(base-z, local-z)), voxel-size))
+
+    flex local-y, 0
+
+    walk case, is-below(local-y, 9)
+      firm world-y
+        add(origin-y, multiply(to-decimal(add(base-y, local-y)), voxel-size))
+
+      flex local-x, 0
+
+      walk case, is-below(local-x, 9)
+        firm world-x
+          add(origin-x, multiply(to-decimal(add(base-x, local-x)), voxel-size))
+
+        firm sample
+          evaluate-sdf-shape
+            bind shape
+            bind x, world-x
+            bind y, world-y
+            bind z, world-z
+
+        fork
+          case is-below(sample, 0.0)
+            save has-inside, true
+          miss
+            save has-outside, true
+
+        case and(has-inside, has-outside)
+          back true
+
+        save local-x, add(local-x, 1)
+
+      save local-y, add(local-y, 1)
+
+    save local-z, add(local-z, 1)
+
+  back false
+
+test 'two-stage Lipschitz culling skips empty bricks and keeps surface bricks'
+  firm sphere
+    make sdf-sphere
+      bind center-x, 0.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius, 0.65
+
+  firm origin-x, -2.0
+  firm origin-y, -2.0
+  firm origin-z, -2.0
+  firm voxel-size, 0.125
+
+  firm cull
+    cull-active-sdf-bricks
+      bind shape, sphere
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind voxel-size
+      bind bricks-x, 4
+      bind bricks-y, 4
+      bind bricks-z, 4
+
+  firm total-culled, add(cull.culled-stage-one, cull.culled-stage-two)
+
+  want is-same(cull.total-bricks, 64)
+  want is-same(add(cull.active-bricks, total-culled), 64)
+  want is-above(cull.culled-stage-one, 0)
+  want is-above(cull.culled-stage-two, 0)
+  want
+    is-above(multiply(total-culled, 100), multiply(cull.total-bricks, 60))
+  want
+    is-same cull.active-brick-coords.length, multiply(cull.active-bricks, 3)
+
+  # Verify canonical (brick-z, brick-y, brick-x) ordering.
+  flex previous-linear, -1
+  flex active-index, 0
+
+  walk case, is-below(active-index, cull.active-bricks)
+    firm offset, multiply(active-index, 3)
+    firm brick-x, cull.active-brick-coords.get(offset)
+    firm brick-y, cull.active-brick-coords.get(add(offset, 1))
+    firm brick-z, cull.active-brick-coords.get(add(offset, 2))
+
+    firm linear
+      add(add(multiply(brick-z, 16), multiply(brick-y, 4)), brick-x)
+
+    want is-above(linear, previous-linear)
+
+    save previous-linear, linear
+    save active-index, add(active-index, 1)
+
+  # Verify 100 percent of ground-truth surface-crossing bricks
+  # survive culling.
+  flex surface-brick-count, 0
+  flex matched-surface-bricks, 0
+  flex check-z, 0
+
+  walk case, is-below(check-z, 4)
+    flex check-y, 0
+
+    walk case, is-below(check-y, 4)
+      flex check-x, 0
+
+      walk case, is-below(check-x, 4)
+        firm crosses
+          brick-contains-surface-crossing
+            bind shape, sphere
+            bind origin-x
+            bind origin-y
+            bind origin-z
+            bind voxel-size
+            bind brick-x, check-x
+            bind brick-y, check-y
+            bind brick-z, check-z
+
+        case crosses
+          save surface-brick-count, add(surface-brick-count, 1)
+          flex found, false
+          flex scan-index, 0
+
+          walk case, is-below(scan-index, cull.active-bricks)
+            firm scan-offset, multiply(scan-index, 3)
+
+            case
+              and
+                is-same(cull.active-brick-coords.get(scan-offset), check-x)
+                is-same(cull.active-brick-coords.get(add(scan-offset, 1)), check-y)
+                is-same(cull.active-brick-coords.get(add(scan-offset, 2)), check-z)
+
+              save found, true
+
+            save scan-index, add(scan-index, 1)
+
+          case found
+            save matched-surface-bricks, add(matched-surface-bricks, 1)
+
+        save check-x, add(check-x, 1)
+
+      save check-y, add(check-y, 1)
+
+    save check-z, add(check-z, 1)
+
+  want is-same(surface-brick-count, 8)
+  want is-same(matched-surface-bricks, surface-brick-count)
+
+test 'extract-sparse-sdf-mesh sphere yields outward normals and watertight mesh'
+  firm target-radius, 0.65
+  firm voxel-size, 0.125
+
+  firm sphere
+    make sdf-sphere
+      bind center-x, 0.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius, target-radius
+
+  firm mesh
+    extract-sparse-sdf-mesh
+      bind shape, sphere
+      bind origin-x, -2.0
+      bind origin-y, -2.0
+      bind origin-z, -2.0
+      bind voxel-size
+      bind bricks-x, 4
+      bind bricks-y, 4
+      bind bricks-z, 4
+
+  firm vertex-count, mesh.vertices-x.length
+
+  want is-above(vertex-count, 100)
+  want is-same(mesh.vertices-y.length, vertex-count)
+  want is-same(mesh.vertices-z.length, vertex-count)
+  want is-same(mesh.normals-x.length, vertex-count)
+  want is-same(mesh.normals-y.length, vertex-count)
+  want is-same(mesh.normals-z.length, vertex-count)
+  want is-above(mesh.triangle-count, 200)
+  want
+    is-same(mesh.triangle-indices.length, multiply(mesh.triangle-count, 3))
+  want is-same(mesh.active-brick-count, 8)
+  want is-same(mesh.culled-brick-count, 56)
+
+  firm maximum-radius-error, multiply(1.2, voxel-size)
+  flex vertex-index, 0
+
+  walk case, is-below(vertex-index, vertex-count)
+    firm vx, mesh.vertices-x.get(vertex-index)
+    firm vy, mesh.vertices-y.get(vertex-index)
+    firm vz, mesh.vertices-z.get(vertex-index)
+    firm nx, mesh.normals-x.get(vertex-index)
+    firm ny, mesh.normals-y.get(vertex-index)
+    firm nz, mesh.normals-z.get(vertex-index)
+
+    firm radius
+      square-root
+        add(multiply(vx, vx), add(multiply(vy, vy), multiply(vz, vz)))
+
+    firm normal-length
+      square-root
+        add(multiply(nx, nx), add(multiply(ny, ny), multiply(nz, nz)))
+
+    want
+      is-below absolute(subtract(radius, target-radius)), maximum-radius-error
+    want is-below(absolute(subtract(normal-length, 1.0)), 0.001)
+
+    firm radial-dot
+      divide add(multiply(nx, vx), add(multiply(ny, vy), multiply(nz, vz)))
+        radius
+
+    want is-above(radial-dot, 0.90)
+
+    save vertex-index, add(vertex-index, 1)
+
+  # Confirm consistent outward triangle winding against radial
+  # direction and zero manifold cracks across all 8 brick seams.
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, mesh.triangle-count)
+    firm base-index, multiply(triangle-index, 3)
+    firm index-a, mesh.triangle-indices.get(base-index)
+    firm index-b, mesh.triangle-indices.get(add(base-index, 1))
+    firm index-c, mesh.triangle-indices.get(add(base-index, 2))
+    firm ax, mesh.vertices-x.get(index-a)
+    firm ay, mesh.vertices-y.get(index-a)
+    firm az, mesh.vertices-z.get(index-a)
+    firm edge-ab-x, subtract(mesh.vertices-x.get(index-b), ax)
+    firm edge-ab-y, subtract(mesh.vertices-y.get(index-b), ay)
+    firm edge-ab-z, subtract(mesh.vertices-z.get(index-b), az)
+    firm edge-ac-x, subtract(mesh.vertices-x.get(index-c), ax)
+    firm edge-ac-y, subtract(mesh.vertices-y.get(index-c), ay)
+    firm edge-ac-z, subtract(mesh.vertices-z.get(index-c), az)
+
+    firm face-x
+      subtract(multiply(edge-ab-y, edge-ac-z), multiply(edge-ab-z, edge-ac-y))
+
+    firm face-y
+      subtract(multiply(edge-ab-z, edge-ac-x), multiply(edge-ab-x, edge-ac-z))
+
+    firm face-z
+      subtract(multiply(edge-ab-x, edge-ac-y), multiply(edge-ab-y, edge-ac-x))
+
+    firm outward-dot
+      add multiply(face-x, ax)
+        add(multiply(face-y, ay), multiply(face-z, az))
+
+    want is-above(outward-dot, 0.0)
+
+    save triangle-index, add(triangle-index, 1)
+
+  firm audit
+    audit-mesh-watertightness
+      bind vertices-x, mesh.vertices-x
+      bind vertices-y, mesh.vertices-y
+      bind vertices-z, mesh.vertices-z
+      bind triangle-indices, mesh.triangle-indices
+
+  want audit.watertight
+  want is-same(audit.open-edge-count, 0)
+  want is-same(audit.doubled-edge-count, 0)
+
+test 'volcanic rock bridge CSG extracts crack-free multi-brick mesh'
+  firm rock-box
+    make sdf-box
+      bind center-x, 0.0
+      bind center-y, -0.1
+      bind center-z, 0.0
+      bind half-x, 1.15
+      bind half-y, 0.75
+      bind half-z, 0.55
+
+  firm rock-crown
+    make sdf-sphere
+      bind center-x, 0.0
+      bind center-y, 0.45
+      bind center-z, 0.0
+      bind radius, 0.85
+
+  firm rock-mass
+    make sdf-smooth-union
+      bind left, rock-box
+      bind right, rock-crown
+      bind smooth-radius, 0.25
+
+  firm tunnel-cutter
+    make sdf-sphere
+      bind center-x, 0.0
+      bind center-y, -0.35
+      bind center-z, 0.0
+      bind radius, 0.65
+
+  firm volcanic-bridge
+    make sdf-smooth-subtract
+      bind base, rock-mass
+      bind cutter, tunnel-cutter
+      bind smooth-radius, 0.15
+
+  # Confirm arch topology: open carved tunnel, solid overhead
+  # bridge, and solid left and right pillars.
+  firm tunnel-sample
+    evaluate-sdf-shape
+      bind shape, volcanic-bridge
+      bind x, 0.0
+      bind y, -0.35
+      bind z, 0.0
+
+  firm crown-sample
+    evaluate-sdf-shape
+      bind shape, volcanic-bridge
+      bind x, 0.0
+      bind y, 0.85
+      bind z, 0.0
+
+  firm left-pillar-sample
+    evaluate-sdf-shape
+      bind shape, volcanic-bridge
+      bind x, -0.95
+      bind y, -0.35
+      bind z, 0.0
+
+  firm right-pillar-sample
+    evaluate-sdf-shape
+      bind shape, volcanic-bridge
+      bind x, 0.95
+      bind y, -0.35
+      bind z, 0.0
+
+  want is-above(tunnel-sample, 0.0)
+  want is-below(crown-sample, 0.0)
+  want is-below(left-pillar-sample, 0.0)
+  want is-below(right-pillar-sample, 0.0)
+
+  # Also check torus primitive evaluation and 1-Lipschitz step.
+  firm rock-ring
+    make sdf-torus
+      bind center-x, 0.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind major-radius, 0.8
+      bind minor-radius, 0.2
+
+  firm ring-on-surface
+    evaluate-sdf-shape
+      bind shape, rock-ring
+      bind x, 1.0
+      bind y, 0.0
+      bind z, 0.0
+
+  firm ring-shifted
+    evaluate-sdf-shape
+      bind shape, rock-ring
+      bind x, 1.25
+      bind y, 0.0
+      bind z, 0.0
+
+  want is-below(absolute(ring-on-surface), 0.0001)
+  want
+    is-maximum(absolute(subtract(ring-shifted, ring-on-surface)), 0.2501)
+
+  firm bridge-mesh
+    extract-sparse-sdf-mesh
+      bind shape, volcanic-bridge
+      bind origin-x, -2.0
+      bind origin-y, -2.0
+      bind origin-z, -2.0
+      bind voxel-size, 0.125
+      bind bricks-x, 4
+      bind bricks-y, 4
+      bind bricks-z, 4
+
+  firm vertex-count, bridge-mesh.vertices-x.length
+
+  want is-minimum(bridge-mesh.active-brick-count, 8)
+  want is-above(bridge-mesh.culled-brick-count, 0)
+  want is-above(bridge-mesh.triangle-count, 200)
+  want
+    is-same bridge-mesh.triangle-indices.length
+      multiply(bridge-mesh.triangle-count, 3)
+
+  # Verify every extracted vertex is finite and strictly inside
+  # the grid bounding box, with unit-length normals.
+  flex vertex-index, 0
+
+  walk case, is-below(vertex-index, vertex-count)
+    firm vx, bridge-mesh.vertices-x.get(vertex-index)
+    firm vy, bridge-mesh.vertices-y.get(vertex-index)
+    firm vz, bridge-mesh.vertices-z.get(vertex-index)
+    firm nx, bridge-mesh.normals-x.get(vertex-index)
+    firm ny, bridge-mesh.normals-y.get(vertex-index)
+    firm nz, bridge-mesh.normals-z.get(vertex-index)
+
+    want and(is-minimum(vx, -2.0), is-maximum(vx, 2.0))
+    want and(is-minimum(vy, -2.0), is-maximum(vy, 2.0))
+    want and(is-minimum(vz, -2.0), is-maximum(vz, 2.0))
+
+    firm normal-length
+      square-root
+        add(multiply(nx, nx), add(multiply(ny, ny), multiply(nz, nz)))
+
+    want is-below(absolute(subtract(normal-length, 1.0)), 0.001)
+
+    save vertex-index, add(vertex-index, 1)
+
+  # Confirm zero cracks across all brick boundaries via O(N)
+  # manifold watertightness audit.
+  firm bridge-audit
+    audit-mesh-watertightness
+      bind vertices-x, bridge-mesh.vertices-x
+      bind vertices-y, bridge-mesh.vertices-y
+      bind vertices-z, bridge-mesh.vertices-z
+      bind triangle-indices, bridge-mesh.triangle-indices
+
+  want bridge-audit.watertight
+  want is-same(bridge-audit.open-edge-count, 0)
+  want is-same(bridge-audit.doubled-edge-count, 0)

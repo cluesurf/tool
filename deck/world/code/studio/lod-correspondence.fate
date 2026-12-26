@@ -1,0 +1,752 @@
+# Multiscale surface-point correspondence for
+# `@tool/world/studio`: exact closest-point triangle projection,
+# cross-LOD surface sample reprojection with
+# identity/revision/normal rejection, and confidence-weighted
+# radiance blending for temporal reuse across LOD topology
+# transitions.
+mark stable
+
+load @fate/base/float
+  find square-root
+
+load @fate/base/list
+  find list
+
+# Persistent surface sample recorded on a source LOD mesh for
+# temporal reuse.
+form surface-point-key
+  link object-identity, like number
+  link geometry-revision, like number
+  link lod-level, like number
+  link triangle-index, like number
+  link barycentric-u, like float
+  link barycentric-v, like float
+  link world-x, like float
+  link world-y, like float
+  link world-z, like float
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+
+# Exact closest-point projection of a 3D query point onto one
+# triangle.
+form triangle-projection
+  link barycentric-u, like float
+  link barycentric-v, like float
+  link closest-x, like float
+  link closest-y, like float
+  link closest-z, like float
+  link distance-meters, like float
+
+# Result of mapping a prior-frame surface sample onto a target
+# LOD mesh.
+form lod-correspondence-match
+  link valid, like boolean
+  link target-triangle-index, like number
+  link target-barycentric-u, like float
+  link target-barycentric-v, like float
+  link distance-error-meters, like float
+  link normal-alignment, like float
+  link history-confidence, like float
+
+# Confidence-weighted temporal radiance blend output.
+form blended-radiance
+  link red, like float
+  link green, like float
+  link blue, like float
+  link applied-history-weight, like float
+
+# Clamp a floating-point value to the inclusive range
+# `[minimum-value, maximum-value]`.
+task clamp-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Dot product of two three-dimensional vectors.
+task dot-product-three, mark private
+  take left-x, like float
+  take left-y, like float
+  take left-z, like float
+  take right-x, like float
+  take right-y, like float
+  take right-z, like float
+  like float
+
+  firm product-x, multiply(left-x, right-x)
+  firm product-y, multiply(left-y, right-y)
+  firm product-z, multiply(left-z, right-z)
+
+  back add(add(product-x, product-y), product-z)
+
+# Smoothstep curve mapping `[0.0, 1.0]` smoothly with zero
+# endpoint slope.
+task smooth-unit-weight, mark private
+  take unit-value, like float
+  like float
+
+  firm clamped
+    clamp-float
+      bind value, unit-value
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    multiply multiply(clamped, clamped)
+      subtract(3.0, multiply(2.0, clamped))
+
+# Build a `triangle-projection` from validated `(u, v)`
+# barycentric weights.
+task build-triangle-projection, mark private
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+  take vertex-a-x, like float
+  take vertex-a-y, like float
+  take vertex-a-z, like float
+  take edge-first-x, like float
+  take edge-first-y, like float
+  take edge-first-z, like float
+  take edge-second-x, like float
+  take edge-second-y, like float
+  take edge-second-z, like float
+  take raw-u, like float
+  take raw-v, like float
+  like triangle-projection
+
+  flex clamped-u
+    clamp-float
+      bind value, raw-u
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  flex clamped-v
+    clamp-float
+      bind value, raw-v
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm weight-sum, add(clamped-u, clamped-v)
+
+  case is-above(weight-sum, 1.0)
+    save clamped-u, divide(clamped-u, weight-sum)
+    save clamped-v, divide(clamped-v, weight-sum)
+
+  firm closest-x
+    add add(vertex-a-x, multiply(clamped-u, edge-first-x))
+      multiply(clamped-v, edge-second-x)
+
+  firm closest-y
+    add add(vertex-a-y, multiply(clamped-u, edge-first-y))
+      multiply(clamped-v, edge-second-y)
+
+  firm closest-z
+    add add(vertex-a-z, multiply(clamped-u, edge-first-z))
+      multiply(clamped-v, edge-second-z)
+
+  firm delta-x, subtract(point-x, closest-x)
+  firm delta-y, subtract(point-y, closest-y)
+  firm delta-z, subtract(point-z, closest-z)
+
+  firm distance-squared
+    dot-product-three
+      bind left-x, delta-x
+      bind left-y, delta-y
+      bind left-z, delta-z
+      bind right-x, delta-x
+      bind right-y, delta-y
+      bind right-z, delta-z
+
+  back
+    make triangle-projection
+      bind barycentric-u, clamped-u
+      bind barycentric-v, clamped-v
+      bind closest-x
+      bind closest-y
+      bind closest-z
+      bind distance-meters, square-root(distance-squared)
+
+# Return an invalid correspondence match with zero history
+# confidence.
+task invalid-correspondence-match, mark private
+  like lod-correspondence-match
+
+  back
+    make lod-correspondence-match
+      bind valid, false
+      bind target-triangle-index, -1
+      bind target-barycentric-u, 0.0
+      bind target-barycentric-v, 0.0
+      bind distance-error-meters, 999999.0
+      bind normal-alignment, -1.0
+      bind history-confidence, 0.0
+
+# Exact Ericson Voronoi-region closest-point projection onto
+# triangle `(A, B, C)`. Returns clamped barycentrics `(u, v)`
+# with `u >= 0`, `v >= 0`, `u + v <= 1` where
+# `closest = A + u * (B - A) + v * (C - A)`, plus Euclidean
+# distance.
+task project-point-onto-triangle
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+  take vertex-a-x, like float
+  take vertex-a-y, like float
+  take vertex-a-z, like float
+  take vertex-b-x, like float
+  take vertex-b-y, like float
+  take vertex-b-z, like float
+  take vertex-c-x, like float
+  take vertex-c-y, like float
+  take vertex-c-z, like float
+  like triangle-projection
+
+  firm edge-first-x, subtract(vertex-b-x, vertex-a-x)
+  firm edge-first-y, subtract(vertex-b-y, vertex-a-y)
+  firm edge-first-z, subtract(vertex-b-z, vertex-a-z)
+  firm edge-second-x, subtract(vertex-c-x, vertex-a-x)
+  firm edge-second-y, subtract(vertex-c-y, vertex-a-y)
+  firm edge-second-z, subtract(vertex-c-z, vertex-a-z)
+  firm offset-a-x, subtract(point-x, vertex-a-x)
+  firm offset-a-y, subtract(point-y, vertex-a-y)
+  firm offset-a-z, subtract(point-z, vertex-a-z)
+
+  firm first-dot-a
+    dot-product-three
+      bind left-x, edge-first-x
+      bind left-y, edge-first-y
+      bind left-z, edge-first-z
+      bind right-x, offset-a-x
+      bind right-y, offset-a-y
+      bind right-z, offset-a-z
+
+  firm second-dot-a
+    dot-product-three
+      bind left-x, edge-second-x
+      bind left-y, edge-second-y
+      bind left-z, edge-second-z
+      bind right-x, offset-a-x
+      bind right-y, offset-a-y
+      bind right-z, offset-a-z
+
+  # Voronoi region of vertex A.
+  case
+    and
+      is-maximum(first-dot-a, 0.0)
+      is-maximum(second-dot-a, 0.0)
+
+    back
+      build-triangle-projection
+        bind point-x
+        bind point-y
+        bind point-z
+        bind vertex-a-x
+        bind vertex-a-y
+        bind vertex-a-z
+        bind edge-first-x
+        bind edge-first-y
+        bind edge-first-z
+        bind edge-second-x
+        bind edge-second-y
+        bind edge-second-z
+        bind raw-u, 0.0
+        bind raw-v, 0.0
+
+  firm offset-b-x, subtract(point-x, vertex-b-x)
+  firm offset-b-y, subtract(point-y, vertex-b-y)
+  firm offset-b-z, subtract(point-z, vertex-b-z)
+
+  firm first-dot-b
+    dot-product-three
+      bind left-x, edge-first-x
+      bind left-y, edge-first-y
+      bind left-z, edge-first-z
+      bind right-x, offset-b-x
+      bind right-y, offset-b-y
+      bind right-z, offset-b-z
+
+  firm second-dot-b
+    dot-product-three
+      bind left-x, edge-second-x
+      bind left-y, edge-second-y
+      bind left-z, edge-second-z
+      bind right-x, offset-b-x
+      bind right-y, offset-b-y
+      bind right-z, offset-b-z
+
+  # Voronoi region of vertex B.
+  case
+    and
+      is-minimum(first-dot-b, 0.0)
+      is-maximum(second-dot-b, first-dot-b)
+
+    back
+      build-triangle-projection
+        bind point-x
+        bind point-y
+        bind point-z
+        bind vertex-a-x
+        bind vertex-a-y
+        bind vertex-a-z
+        bind edge-first-x
+        bind edge-first-y
+        bind edge-first-z
+        bind edge-second-x
+        bind edge-second-y
+        bind edge-second-z
+        bind raw-u, 1.0
+        bind raw-v, 0.0
+
+  # Voronoi region of edge AB.
+  firm region-weight-c
+    subtract multiply(first-dot-a, second-dot-b)
+      multiply(first-dot-b, second-dot-a)
+
+  firm on-edge-ab
+    and
+      is-maximum(region-weight-c, 0.0)
+      is-minimum(first-dot-a, 0.0)
+      is-maximum(first-dot-b, 0.0)
+
+  case on-edge-ab
+    firm edge-ab-span, subtract(first-dot-a, first-dot-b)
+    flex edge-ab-parameter, 0.0
+
+    case is-above(edge-ab-span, 0.000000000001)
+      save edge-ab-parameter, divide(first-dot-a, edge-ab-span)
+
+    back
+      build-triangle-projection
+        bind point-x
+        bind point-y
+        bind point-z
+        bind vertex-a-x
+        bind vertex-a-y
+        bind vertex-a-z
+        bind edge-first-x
+        bind edge-first-y
+        bind edge-first-z
+        bind edge-second-x
+        bind edge-second-y
+        bind edge-second-z
+        bind raw-u, edge-ab-parameter
+        bind raw-v, 0.0
+
+  firm offset-c-x, subtract(point-x, vertex-c-x)
+  firm offset-c-y, subtract(point-y, vertex-c-y)
+  firm offset-c-z, subtract(point-z, vertex-c-z)
+
+  firm first-dot-c
+    dot-product-three
+      bind left-x, edge-first-x
+      bind left-y, edge-first-y
+      bind left-z, edge-first-z
+      bind right-x, offset-c-x
+      bind right-y, offset-c-y
+      bind right-z, offset-c-z
+
+  firm second-dot-c
+    dot-product-three
+      bind left-x, edge-second-x
+      bind left-y, edge-second-y
+      bind left-z, edge-second-z
+      bind right-x, offset-c-x
+      bind right-y, offset-c-y
+      bind right-z, offset-c-z
+
+  # Voronoi region of vertex C.
+  case
+    and
+      is-minimum(second-dot-c, 0.0)
+      is-maximum(first-dot-c, second-dot-c)
+
+    back
+      build-triangle-projection
+        bind point-x
+        bind point-y
+        bind point-z
+        bind vertex-a-x
+        bind vertex-a-y
+        bind vertex-a-z
+        bind edge-first-x
+        bind edge-first-y
+        bind edge-first-z
+        bind edge-second-x
+        bind edge-second-y
+        bind edge-second-z
+        bind raw-u, 0.0
+        bind raw-v, 1.0
+
+  # Voronoi region of edge AC.
+  firm region-weight-b
+    subtract multiply(first-dot-c, second-dot-a)
+      multiply(first-dot-a, second-dot-c)
+
+  firm on-edge-ac
+    and
+      is-maximum(region-weight-b, 0.0)
+      is-minimum(second-dot-a, 0.0)
+      is-maximum(second-dot-c, 0.0)
+
+  case on-edge-ac
+    firm edge-ac-span, subtract(second-dot-a, second-dot-c)
+    flex edge-ac-parameter, 0.0
+
+    case is-above(edge-ac-span, 0.000000000001)
+      save edge-ac-parameter, divide(second-dot-a, edge-ac-span)
+
+    back
+      build-triangle-projection
+        bind point-x
+        bind point-y
+        bind point-z
+        bind vertex-a-x
+        bind vertex-a-y
+        bind vertex-a-z
+        bind edge-first-x
+        bind edge-first-y
+        bind edge-first-z
+        bind edge-second-x
+        bind edge-second-y
+        bind edge-second-z
+        bind raw-u, 0.0
+        bind raw-v, edge-ac-parameter
+
+  # Voronoi region of edge BC.
+  firm region-weight-a
+    subtract multiply(first-dot-b, second-dot-c)
+      multiply(first-dot-c, second-dot-b)
+
+  firm b-toward-c, subtract(second-dot-b, first-dot-b)
+  firm c-toward-b, subtract(first-dot-c, second-dot-c)
+
+  firm on-edge-bc
+    and
+      is-maximum(region-weight-a, 0.0)
+      is-minimum(b-toward-c, 0.0)
+      is-minimum(c-toward-b, 0.0)
+
+  case on-edge-bc
+    firm edge-bc-span, add(b-toward-c, c-toward-b)
+    flex edge-bc-parameter, 0.0
+
+    case is-above(edge-bc-span, 0.000000000001)
+      save edge-bc-parameter, divide(b-toward-c, edge-bc-span)
+
+    back
+      build-triangle-projection
+        bind point-x
+        bind point-y
+        bind point-z
+        bind vertex-a-x
+        bind vertex-a-y
+        bind vertex-a-z
+        bind edge-first-x
+        bind edge-first-y
+        bind edge-first-z
+        bind edge-second-x
+        bind edge-second-y
+        bind edge-second-z
+        bind raw-u, subtract(1.0, edge-bc-parameter)
+        bind raw-v, edge-bc-parameter
+
+  # Interior face region.
+  firm region-weight-sum
+    add(add(region-weight-a, region-weight-b), region-weight-c)
+
+  flex interior-u, 0.0
+  flex interior-v, 0.0
+
+  case is-above(region-weight-sum, 0.000000000001)
+    save interior-u, divide(region-weight-b, region-weight-sum)
+    save interior-v, divide(region-weight-c, region-weight-sum)
+
+  back
+    build-triangle-projection
+      bind point-x
+      bind point-y
+      bind point-z
+      bind vertex-a-x
+      bind vertex-a-y
+      bind vertex-a-z
+      bind edge-first-x
+      bind edge-first-y
+      bind edge-first-z
+      bind edge-second-x
+      bind edge-second-y
+      bind edge-second-z
+      bind raw-u, interior-u
+      bind raw-v, interior-v
+
+# Map a prior-frame surface sample onto the closest valid
+# corresponding triangle on a target LOD mesh in a single O(T)
+# scan over triangles. Immediately rejects mismatched object
+# identity, changed geometry revision, excessive distance, or
+# insufficient normal alignment to eliminate temporal ghosting.
+task map-surface-point-across-lod
+  take previous-point, like surface-point-key
+  take target-object-identity, like number
+  take target-geometry-revision, like number
+  take target-vertices-x, like list float
+  take target-vertices-y, like list float
+  take target-vertices-z, like list float
+  take target-indices, like list number
+  take maximum-distance-meters, like float
+  take minimum-normal-dot, like float
+  like lod-correspondence-match
+
+  firm invalid-input
+    or
+      is-different(previous-point.object-identity, target-object-identity)
+      is-different(previous-point.geometry-revision, target-geometry-revision)
+      is-maximum(maximum-distance-meters, 0.0)
+      is-below(target-indices.length, 3)
+      is-absent(target-vertices-x)
+      is-different(target-vertices-x.length, target-vertices-y.length)
+      is-different(target-vertices-x.length, target-vertices-z.length)
+
+  case invalid-input
+    back invalid-correspondence-match()
+
+  firm previous-normal-length-squared
+    dot-product-three
+      bind left-x, previous-point.normal-x
+      bind left-y, previous-point.normal-y
+      bind left-z, previous-point.normal-z
+      bind right-x, previous-point.normal-x
+      bind right-y, previous-point.normal-y
+      bind right-z, previous-point.normal-z
+
+  firm previous-normal-length, square-root(previous-normal-length-squared)
+
+  case is-maximum(previous-normal-length, 0.0000000001)
+    back invalid-correspondence-match()
+
+  firm source-normal-x
+    divide(previous-point.normal-x, previous-normal-length)
+
+  firm source-normal-y
+    divide(previous-point.normal-y, previous-normal-length)
+
+  firm source-normal-z
+    divide(previous-point.normal-z, previous-normal-length)
+
+  firm vertex-count, target-vertices-x.length
+  firm triangle-count, divide(target-indices.length, 3)
+
+  flex found-match, false
+  flex best-triangle-index, -1
+  flex best-barycentric-u, 0.0
+  flex best-barycentric-v, 0.0
+  flex best-distance, add(maximum-distance-meters, 1.0)
+  flex best-normal-alignment, -1.0
+  flex triangle-cursor, 0
+
+  walk case, is-below(triangle-cursor, triangle-count)
+    firm index-offset, multiply(triangle-cursor, 3)
+    firm index-a, target-indices.get(index-offset)
+    firm index-b, target-indices.get(add(index-offset, 1))
+    firm index-c, target-indices.get(add(index-offset, 2))
+
+    firm indices-in-bounds
+      and
+        is-minimum(index-a, 0)
+        is-below(index-a, vertex-count)
+        is-minimum(index-b, 0)
+        is-below(index-b, vertex-count)
+        is-minimum(index-c, 0)
+        is-below(index-c, vertex-count)
+
+    case indices-in-bounds
+      firm vertex-a-x, target-vertices-x.get(index-a)
+      firm vertex-a-y, target-vertices-y.get(index-a)
+      firm vertex-a-z, target-vertices-z.get(index-a)
+      firm vertex-b-x, target-vertices-x.get(index-b)
+      firm vertex-b-y, target-vertices-y.get(index-b)
+      firm vertex-b-z, target-vertices-z.get(index-b)
+      firm vertex-c-x, target-vertices-x.get(index-c)
+      firm vertex-c-y, target-vertices-y.get(index-c)
+      firm vertex-c-z, target-vertices-z.get(index-c)
+      firm edge-first-x, subtract(vertex-b-x, vertex-a-x)
+      firm edge-first-y, subtract(vertex-b-y, vertex-a-y)
+      firm edge-first-z, subtract(vertex-b-z, vertex-a-z)
+      firm edge-second-x, subtract(vertex-c-x, vertex-a-x)
+      firm edge-second-y, subtract(vertex-c-y, vertex-a-y)
+      firm edge-second-z, subtract(vertex-c-z, vertex-a-z)
+
+      firm cross-x
+        subtract multiply(edge-first-y, edge-second-z)
+          multiply(edge-first-z, edge-second-y)
+
+      firm cross-y
+        subtract multiply(edge-first-z, edge-second-x)
+          multiply(edge-first-x, edge-second-z)
+
+      firm cross-z
+        subtract multiply(edge-first-x, edge-second-y)
+          multiply(edge-first-y, edge-second-x)
+
+      firm normal-length-squared
+        dot-product-three
+          bind left-x, cross-x
+          bind left-y, cross-y
+          bind left-z, cross-z
+          bind right-x, cross-x
+          bind right-y, cross-y
+          bind right-z, cross-z
+
+      firm normal-length, square-root(normal-length-squared)
+
+      case is-above(normal-length, 0.0000000001)
+        firm face-normal-x, divide(cross-x, normal-length)
+        firm face-normal-y, divide(cross-y, normal-length)
+        firm face-normal-z, divide(cross-z, normal-length)
+
+        firm raw-dot
+          dot-product-three
+            bind left-x, source-normal-x
+            bind left-y, source-normal-y
+            bind left-z, source-normal-z
+            bind right-x, face-normal-x
+            bind right-y, face-normal-y
+            bind right-z, face-normal-z
+
+        firm normal-dot
+          clamp-float
+            bind value, raw-dot
+            bind minimum-value, -1.0
+            bind maximum-value, 1.0
+
+        case is-minimum(normal-dot, minimum-normal-dot)
+          firm projection
+            project-point-onto-triangle
+              bind point-x, previous-point.world-x
+              bind point-y, previous-point.world-y
+              bind point-z, previous-point.world-z
+              bind vertex-a-x
+              bind vertex-a-y
+              bind vertex-a-z
+              bind vertex-b-x
+              bind vertex-b-y
+              bind vertex-b-z
+              bind vertex-c-x
+              bind vertex-c-y
+              bind vertex-c-z
+
+          case is-maximum(projection.distance-meters, maximum-distance-meters)
+            firm closer-distance
+              is-below(projection.distance-meters, best-distance)
+
+            firm tied-better-normal
+              and
+                is-same(projection.distance-meters, best-distance)
+                is-above(normal-dot, best-normal-alignment)
+
+            case
+              or
+                not(found-match)
+                closer-distance
+                tied-better-normal
+
+              save found-match, true
+              save best-triangle-index, triangle-cursor
+              save best-barycentric-u, projection.barycentric-u
+              save best-barycentric-v, projection.barycentric-v
+              save best-distance, projection.distance-meters
+              save best-normal-alignment, normal-dot
+
+    save triangle-cursor, add(triangle-cursor, 1)
+
+  case not(found-match)
+    back invalid-correspondence-match()
+
+  firm normalized-distance
+    clamp-float
+      bind value, divide(best-distance, maximum-distance-meters)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm distance-weight
+    smooth-unit-weight(subtract(1.0, normalized-distance))
+
+  firm normal-span, subtract(1.0, minimum-normal-dot)
+  flex normal-weight, 1.0
+
+  case is-above(normal-span, 0.000001)
+    firm normalized-alignment
+      divide(subtract(best-normal-alignment, minimum-normal-dot), normal-span)
+
+    save normal-weight, smooth-unit-weight(normalized-alignment)
+
+  firm history-confidence
+    clamp-float
+      bind value, multiply(distance-weight, normal-weight)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make lod-correspondence-match
+      bind valid, true
+      bind target-triangle-index, best-triangle-index
+      bind target-barycentric-u, best-barycentric-u
+      bind target-barycentric-v, best-barycentric-v
+      bind distance-error-meters, best-distance
+      bind normal-alignment, best-normal-alignment
+      bind history-confidence
+
+# Confidence-weighted temporal radiance blend preventing
+# ghosting across LOD transitions.
+task blend-reprojected-radiance
+  take history-red, like float
+  take history-green, like float
+  take history-blue, like float
+  take current-red, like float
+  take current-green, like float
+  take current-blue, like float
+  take match-confidence, like float
+  take maximum-history-weight, like float
+  like blended-radiance
+
+  firm clamped-confidence
+    clamp-float
+      bind value, match-confidence
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-maximum-weight
+    clamp-float
+      bind value, maximum-history-weight
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm history-weight
+    multiply(clamped-confidence, clamped-maximum-weight)
+
+  firm current-weight, subtract(1.0, history-weight)
+
+  firm blended-red
+    add multiply(current-red, current-weight)
+      multiply(history-red, history-weight)
+
+  firm blended-green
+    add multiply(current-green, current-weight)
+      multiply(history-green, history-weight)
+
+  firm blended-blue
+    add multiply(current-blue, current-weight)
+      multiply(history-blue, history-weight)
+
+  back
+    make blended-radiance
+      bind red, blended-red
+      bind green, blended-green
+      bind blue, blended-blue
+      bind applied-history-weight, history-weight

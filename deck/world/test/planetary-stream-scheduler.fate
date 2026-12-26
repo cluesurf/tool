@@ -1,0 +1,392 @@
+# Deterministic verification suite for
+# `@tool/world/studio/planetary-stream-scheduler`:
+#   1. Double-precision floating-origin rebasing at 6,371,000 m
+#      planetary radius preserves sub-millimeter local accuracy
+#      (`< 1e-6 m`) and increments `rebase-count` only past
+#      threshold
+#   2. Velocity lookahead prefetch prioritizes ahead-of-camera
+#      tiles over equidistant behind-camera tiles
+#   3. Budget-constrained scheduling evicts stale LRU resident
+#      tiles first and strictly enforces `resident-bytes <=
+#      budget-bytes`
+#   4. Declarative `lace render-stream-plan-json` emits valid
+#      RFC 8259 JSON verified by `@fate/base/json`
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-text
+  find field-number
+  find get-field
+  find is-array
+  find is-object, name is-json-object
+  find parse, name parse-json
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/world/studio/planetary-stream-scheduler
+  find compute-planetary-tile-priority
+  find container-kind-rack
+  find container-kind-slab
+  find floating-origin-frame
+  find maybe-rebase-floating-origin
+  find planetary-tile-record
+  find render-stream-plan-json
+  find residency-resident
+  find residency-unloaded
+  find schedule-planetary-stream-step
+  find stream-budget-plan
+  find world-to-local-coordinate
+
+task make-test-tile, mark private
+  take tile-identity, like text
+  take cell-resolution, like number
+  take container-kind, like number
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take radius-meters, like float
+  take byte-size, like number
+  take residency-state, like number
+  take last-used-frame, like number
+  like planetary-tile-record
+
+  back
+    make planetary-tile-record
+      bind tile-identity
+      bind cell-resolution
+      bind container-kind
+      bind center-x
+      bind center-y
+      bind center-z
+      bind radius-meters
+      bind byte-size
+      bind residency-state
+      bind last-used-frame
+      bind priority-score, 0.0
+
+test 'floating-origin rebase at 6,371,000 m preserves sub-millimeter local precision'
+  firm initial-frame
+    make floating-origin-frame
+      bind origin-x, 0.0
+      bind origin-y, 0.0
+      bind origin-z, 0.0
+      bind rebase-threshold-meters, 1000.0
+      bind rebase-count, 0
+
+  # Camera drift below threshold must keep the current origin.
+  firm unchanged-frame
+    maybe-rebase-floating-origin
+      bind frame, initial-frame
+      bind camera-x, 500.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+
+  want is-same(unchanged-frame.rebase-count, 0)
+  want is-below(absolute(unchanged-frame.origin-x), 0.000001)
+
+  # Rebase camera onto planetary surface at 6,371,000 m radius.
+  firm planetary-frame
+    maybe-rebase-floating-origin
+      bind frame, unchanged-frame
+      bind camera-x, 6371000.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+
+  want is-same(planetary-frame.rebase-count, 1)
+  want
+    is-below absolute(subtract(planetary-frame.origin-x, 6371000.0))
+      0.000001
+
+  # Convert a 1 mm offset at 6,371,000.001 m to local space with
+  # better than 1 micrometer (`< 1e-6 m`) accuracy.
+  firm local-point
+    world-to-local-coordinate
+      bind frame, planetary-frame
+      bind world-x, 6371000.001
+      bind world-y, 0.0025
+      bind world-z, -0.003
+
+  want is-below(absolute(subtract(local-point.x, 0.001)), 0.000001)
+  want is-below(absolute(subtract(local-point.y, 0.0025)), 0.000001)
+  want is-below(absolute(subtract(local-point.z, -0.003)), 0.000001)
+
+  # Small movement around the rebased origin must not rebase; a
+  # 1,500 m move must increment `rebase-count` to 2.
+  firm stable-local
+    maybe-rebase-floating-origin
+      bind frame, planetary-frame
+      bind camera-x, 6371100.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+
+  want is-same(stable-local.rebase-count, 1)
+
+  firm second-rebase
+    maybe-rebase-floating-origin
+      bind frame, stable-local
+      bind camera-x, 6372500.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+
+  want is-same(second-rebase.rebase-count, 2)
+  want
+    is-below absolute(subtract(second-rebase.origin-x, 6372500.0)), 0.000001
+
+test 'velocity lookahead prioritizes ahead tiles over equidistant behind tiles'
+  firm tile-ahead
+    make-test-tile
+      bind tile-identity, 'tile-ahead-rack'
+      bind cell-resolution, 9
+      bind container-kind, container-kind-rack
+      bind center-x, 120.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius-meters, 32.0
+      bind byte-size, 4096
+      bind residency-state, residency-unloaded
+      bind last-used-frame, 0
+
+  firm tile-behind
+    make-test-tile
+      bind tile-identity, 'tile-behind-slab'
+      bind cell-resolution, 9
+      bind container-kind, container-kind-slab
+      bind center-x, -120.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius-meters, 32.0
+      bind byte-size, 4096
+      bind residency-state, residency-unloaded
+      bind last-used-frame, 0
+
+  firm ahead-score
+    compute-planetary-tile-priority
+      bind tile, tile-ahead
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind velocity-x, 40.0
+      bind velocity-y, 0.0
+      bind velocity-z, 0.0
+      bind prefetch-horizon-seconds, 2.0
+
+  firm behind-score
+    compute-planetary-tile-priority
+      bind tile, tile-behind
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind velocity-x, 40.0
+      bind velocity-y, 0.0
+      bind velocity-z, 0.0
+      bind prefetch-horizon-seconds, 2.0
+
+  want is-above(ahead-score, multiply(behind-score, 2.0))
+
+  firm candidates, like list planetary-tile-record
+    make list, tile-behind, tile-ahead
+
+  # Under a 1-tile budget, only the ahead-of-camera tile is
+  # queued for prefetch.
+  firm tight-plan
+    schedule-planetary-stream-step
+      bind tiles, candidates
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind velocity-x, 40.0
+      bind velocity-y, 0.0
+      bind velocity-z, 0.0
+      bind frame-index, 10
+      bind budget-bytes, 5000
+      bind prefetch-horizon-seconds, 2.0
+
+  want is-same(tight-plan.active-tile-count, 1)
+  want is-maximum(tight-plan.resident-bytes, tight-plan.budget-bytes)
+  want is-same(tight-plan.resident-bytes, 4096)
+  want is-same(tight-plan.load-queue-identities.length, 1)
+  want is-same(tight-plan.load-queue-identities.get(0), 'tile-ahead-rack')
+  want is-absent(tight-plan.evict-identities)
+
+  # Under a 2-tile budget, the ahead tile still precedes the
+  # behind tile in the load queue.
+  firm full-plan
+    schedule-planetary-stream-step
+      bind tiles, candidates
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind velocity-x, 40.0
+      bind velocity-y, 0.0
+      bind velocity-z, 0.0
+      bind frame-index, 10
+      bind budget-bytes, 10000
+      bind prefetch-horizon-seconds, 2.0
+
+  want is-same(full-plan.load-queue-identities.length, 2)
+  want is-same(full-plan.load-queue-identities.get(0), 'tile-ahead-rack')
+  want is-same(full-plan.load-queue-identities.get(1), 'tile-behind-slab')
+
+test 'budget-constrained scheduling evicts stale LRU tiles and never exceeds budget'
+  firm near-unloaded
+    make-test-tile
+      bind tile-identity, 'tile-near-rack'
+      bind cell-resolution, 10
+      bind container-kind, container-kind-rack
+      bind center-x, 20.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius-meters, 24.0
+      bind byte-size, 1000
+      bind residency-state, residency-unloaded
+      bind last-used-frame, 0
+
+  firm fresh-resident
+    make-test-tile
+      bind tile-identity, 'tile-fresh-slab'
+      bind cell-resolution, 8
+      bind container-kind, container-kind-slab
+      bind center-x, 100.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius-meters, 24.0
+      bind byte-size, 1000
+      bind residency-state, residency-resident
+      bind last-used-frame, 99
+
+  firm stale-lru-resident
+    make-test-tile
+      bind tile-identity, 'tile-stale-lru-rack'
+      bind cell-resolution, 8
+      bind container-kind, container-kind-rack
+      bind center-x, 100.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius-meters, 24.0
+      bind byte-size, 1000
+      bind residency-state, residency-resident
+      bind last-used-frame, 4
+
+  firm far-stale-resident
+    make-test-tile
+      bind tile-identity, 'tile-far-stale-slab'
+      bind cell-resolution, 6
+      bind container-kind, container-kind-slab
+      bind center-x, 500.0
+      bind center-y, 0.0
+      bind center-z, 0.0
+      bind radius-meters, 24.0
+      bind byte-size, 1000
+      bind residency-state, residency-resident
+      bind last-used-frame, 2
+
+  firm all-tiles, like list planetary-tile-record
+    make list
+      far-stale-resident
+      stale-lru-resident
+      fresh-resident
+      near-unloaded
+
+  firm budget-plan
+    schedule-planetary-stream-step
+      bind tiles, all-tiles
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind velocity-x, 0.0
+      bind velocity-y, 0.0
+      bind velocity-z, 0.0
+      bind frame-index, 100
+      bind budget-bytes, 2000
+      bind prefetch-horizon-seconds, 1.0
+
+  want is-maximum(budget-plan.resident-bytes, budget-plan.budget-bytes)
+  want is-same(budget-plan.budget-bytes, 2000)
+  want is-same(budget-plan.resident-bytes, 2000)
+  want is-same(budget-plan.active-tile-count, 2)
+  want is-same(budget-plan.load-queue-identities.length, 1)
+  want is-same(budget-plan.load-queue-identities.get(0), 'tile-near-rack')
+  want is-same(budget-plan.evict-identities.length, 2)
+  want is-same(budget-plan.evict-identities.get(0), 'tile-far-stale-slab')
+  want is-same(budget-plan.evict-identities.get(1), 'tile-stale-lru-rack')
+
+  # Zero-budget stress case evicts every resident tile and
+  # queues nothing.
+  firm zero-plan
+    schedule-planetary-stream-step
+      bind tiles, all-tiles
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind velocity-x, 0.0
+      bind velocity-y, 0.0
+      bind velocity-z, 0.0
+      bind frame-index, 100
+      bind budget-bytes, 0
+      bind prefetch-horizon-seconds, 1.0
+
+  want is-same(zero-plan.resident-bytes, 0)
+  want is-same(zero-plan.active-tile-count, 0)
+  want is-absent(zero-plan.load-queue-identities)
+  want is-same(zero-plan.evict-identities.length, 3)
+
+test 'render-stream-plan-json emits valid RFC 8259 JSON telemetry'
+  firm load-identities, like list text
+    make list, 'shasta-r10-rack', 'sector-"quoted"-slab'
+
+  firm evict-identities, like list text
+    make list, 'distant-lru-rack'
+
+  firm sample-plan
+    make stream-budget-plan
+      bind budget-bytes, 4096
+      bind resident-bytes, 3072
+      bind load-queue-identities, load-identities
+      bind evict-identities
+      bind active-tile-count, 3
+
+  firm rendered-json, render-stream-plan-json(sample-plan)
+  firm parsed, parse-json(rendered-json)
+
+  want is-json-object(parsed)
+  want
+    is-below
+      absolute(subtract(field-number(parsed, 'budget_bytes'), 4096.0))
+      0.0001
+  want
+    is-below
+      absolute(subtract(field-number(parsed, 'resident_bytes'), 3072.0))
+      0.0001
+  want
+    is-below
+      absolute(subtract(field-number(parsed, 'active_tile_count'), 3.0))
+      0.0001
+
+  firm parsed-load-queue, get-field(parsed, 'load_queue_identities')
+
+  want is-array(parsed-load-queue)
+  want is-same(array-size(parsed-load-queue), 2)
+  want
+    is-same(as-text(array-item(parsed-load-queue, 0)), 'shasta-r10-rack')
+  want
+    is-same as-text(array-item(parsed-load-queue, 1))
+      'sector-"quoted"-slab'
+
+  firm parsed-evict-queue, get-field(parsed, 'evict_identities')
+
+  want is-array(parsed-evict-queue)
+  want is-same(array-size(parsed-evict-queue), 1)
+  want
+    is-same(as-text(array-item(parsed-evict-queue, 0)), 'distant-lru-rack')
+  want contains(rendered-json, '"budget_bytes":4096')
+  want contains(rendered-json, '"resident_bytes":3072')
+  want contains(rendered-json, '"active_tile_count":3')

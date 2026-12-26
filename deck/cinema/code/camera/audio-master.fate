@@ -1,0 +1,713 @@
+# Pure-Fate single-clock beat grid and ITU-R BS.1770-4 loudness
+# metering and mastering engine for `@tool/cinema/camera`:
+#   - Exact deterministic clock locking picture frames, 48 kHz audio
+#     samples, and musical beat phase onto one shared timeline
+#   - Two-stage ITU-R BS.1770-4 K-weighting biquad filter (high-shelf
+#     acoustic head model + RLB high-pass) with 4x Catmull-Rom
+#     inter-sample true-peak detection
+#   - Target LUFS loudness normalization with smooth hyperbolic-tangent
+#     soft-knee brickwall limiting guaranteeing zero clipped samples
+#   - Declarative streaming `lace` JSON reporter
+mark stable
+
+load @fate/base/float
+  find absolute
+  find hyperbolic-tangent
+  find is-finite
+  find logarithm-10
+  find pi
+  find power
+  find round
+  find tangent
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Shared musical tempo, audio sample rate, and picture frame
+# clock.
+form beat-grid
+  link beats-per-minute, like float
+  link sample-rate, like number
+  link frames-per-second, like number
+  link offset-seconds, like float
+
+# ITU-R BS.1770-4 loudness and true-peak measurement report.
+form loudness-meter-report
+  link integrated-lufs, like float
+  link true-peak-dbtp, like float
+  link peak-linear, like float
+  link clipped-sample-count, like number
+  link passes-broadcast-specification, like boolean
+
+# Output buffer and verified loudness telemetry from mastering.
+form mastered-audio-result
+  link samples, like list float
+  link applied-gain-db, like float
+  link final-lufs, like float
+  link final-peak-dbtp, like float
+  link clipped-sample-count, like number
+
+# Second-order Direct Form II Transposed biquad coefficients.
+form biquad-coefficients
+  link feedforward-zero, like float
+  link feedforward-first, like float
+  link feedforward-second, like float
+  link feedback-first, like float
+  link feedback-second, like float
+
+task safe-sample-rate-float, mark private
+  take sample-rate, like number
+  like float
+
+  case is-above(sample-rate, 0)
+    back to-decimal(sample-rate)
+
+  back 48000.0
+
+task safe-frame-rate-float, mark private
+  take frames-per-second, like number
+  like float
+
+  case is-above(frames-per-second, 0)
+    back to-decimal(frames-per-second)
+
+  back 24.0
+
+task safe-tempo-float, mark private
+  take beats-per-minute, like float
+  like float
+
+  case
+    and
+      is-finite(beats-per-minute)
+      is-above(beats-per-minute, 0.0)
+
+    back beats-per-minute
+
+  back 120.0
+
+task safe-offset-float, mark private
+  take offset-seconds, like float
+  like float
+
+  case is-finite(offset-seconds)
+    back offset-seconds
+
+  back 0.0
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+# Map a picture frame index onto its exact audio sample index on
+# the shared beat-grid timeline.
+task frame-to-audio-sample
+  take grid, like beat-grid
+  take frame-index, like number
+  like number
+
+  firm rate, safe-sample-rate-float(grid.sample-rate)
+  firm frame-rate, safe-frame-rate-float(grid.frames-per-second)
+  firm offset, safe-offset-float(grid.offset-seconds)
+
+  firm frame-seconds
+    add(offset, divide(to-decimal(frame-index), frame-rate))
+
+  back to-number(round(multiply(frame-seconds, rate)))
+
+# Map a musical beat number onto the nearest picture frame index
+# on the shared beat-grid timeline.
+task beat-to-frame-index
+  take grid, like beat-grid
+  take beat-number, like float
+  like number
+
+  firm tempo, safe-tempo-float(grid.beats-per-minute)
+  firm frame-rate, safe-frame-rate-float(grid.frames-per-second)
+  firm offset, safe-offset-float(grid.offset-seconds)
+
+  firm safe-beat
+    fork
+      case is-finite(beat-number)
+        beat-number
+      miss
+        0.0
+
+  firm beat-seconds, add(offset, multiply(safe-beat, divide(60.0, tempo)))
+  back to-number(round(multiply(beat-seconds, frame-rate)))
+
+# Map an audio sample index onto its continuous beat position on
+# the shared beat-grid timeline.
+task sample-to-beat-phase
+  take grid, like beat-grid
+  take sample-index, like number
+  like float
+
+  firm rate, safe-sample-rate-float(grid.sample-rate)
+  firm tempo, safe-tempo-float(grid.beats-per-minute)
+  firm offset, safe-offset-float(grid.offset-seconds)
+
+  firm sample-seconds
+    subtract(divide(to-decimal(sample-index), rate), offset)
+
+  back multiply(sample-seconds, divide(tempo, 60.0))
+
+# Build ITU-R BS.1770-4 Stage 1 K-weighting high-shelf
+# coefficients. Uses exact standard coefficients at 48 kHz and
+# the analytical bilinear transform at any other sample rate.
+task build-k-weight-shelf-coefficients, mark private
+  take sample-rate, like number
+  like biquad-coefficients
+
+  case is-same(sample-rate, 48000)
+    back
+      make biquad-coefficients
+        bind feedforward-zero, 1.53512485958697
+        bind feedforward-first, -2.69169618940638
+        bind feedforward-second, 1.19839281085285
+        bind feedback-first, -1.69065929318241
+        bind feedback-second, 0.73248077421585
+
+  firm rate, safe-sample-rate-float(sample-rate)
+  firm gain-decibels, 3.999843853973347
+  firm center-frequency, 1681.974450955533
+  firm quality-factor, 0.7071752369554196
+  firm warped, tangent(divide(multiply(pi(), center-frequency), rate))
+  firm warped-squared, multiply(warped, warped)
+  firm high-gain, power(10.0, divide(gain-decibels, 20.0))
+  firm mid-gain, power(high-gain, 0.4996667741545416)
+  firm slope-term, divide(warped, quality-factor)
+  firm denominator, add(add(1.0, slope-term), warped-squared)
+  firm shelf-slope, multiply(mid-gain, slope-term)
+
+  firm feedforward-zero
+    divide(add(add(high-gain, shelf-slope), warped-squared), denominator)
+
+  firm feedforward-first
+    divide(multiply(2.0, subtract(warped-squared, high-gain)), denominator)
+
+  firm feedforward-second
+    divide add(subtract(high-gain, shelf-slope), warped-squared)
+      denominator
+
+  firm feedback-first
+    divide(multiply(2.0, subtract(warped-squared, 1.0)), denominator)
+
+  firm feedback-second
+    divide(add(subtract(1.0, slope-term), warped-squared), denominator)
+
+  back
+    make biquad-coefficients
+      bind feedforward-zero
+      bind feedforward-first
+      bind feedforward-second
+      bind feedback-first
+      bind feedback-second
+
+# Build ITU-R BS.1770-4 Stage 2 RLB high-pass weighting
+# coefficients.
+task build-k-weight-highpass-coefficients, mark private
+  take sample-rate, like number
+  like biquad-coefficients
+
+  case is-same(sample-rate, 48000)
+    back
+      make biquad-coefficients
+        bind feedforward-zero, 1.0
+        bind feedforward-first, -2.0
+        bind feedforward-second, 1.0
+        bind feedback-first, -1.99004745483398
+        bind feedback-second, 0.99007225036621
+
+  firm rate, safe-sample-rate-float(sample-rate)
+  firm cutoff-frequency, 38.13547087602444
+  firm quality-factor, 0.5003270373238773
+  firm warped, tangent(divide(multiply(pi(), cutoff-frequency), rate))
+  firm warped-squared, multiply(warped, warped)
+  firm slope-term, divide(warped, quality-factor)
+  firm denominator, add(add(1.0, slope-term), warped-squared)
+
+  firm feedback-first
+    divide(multiply(2.0, subtract(warped-squared, 1.0)), denominator)
+
+  firm feedback-second
+    divide(add(subtract(1.0, slope-term), warped-squared), denominator)
+
+  back
+    make biquad-coefficients
+      bind feedforward-zero, 1.0
+      bind feedforward-first, -2.0
+      bind feedforward-second, 1.0
+      bind feedback-first
+      bind feedback-second
+
+# Evaluate Catmull-Rom cubic interpolation across four
+# consecutive samples at sub-sample fraction `fraction` in
+# `[0, 1]`.
+task evaluate-catmull-rom, mark private
+  take previous-sample, like float
+  take first-sample, like float
+  take second-sample, like float
+  take next-sample, like float
+  take fraction, like float
+  like float
+
+  firm squared, multiply(fraction, fraction)
+  firm cubed, multiply(squared, fraction)
+  firm term-zero, multiply(2.0, first-sample)
+
+  firm term-one
+    multiply(subtract(second-sample, previous-sample), fraction)
+
+  firm term-two-base
+    add
+      subtract(multiply(2.0, previous-sample), multiply(5.0, first-sample))
+      subtract(multiply(4.0, second-sample), next-sample)
+
+  firm term-two, multiply(term-two-base, squared)
+
+  firm term-three-base
+    add subtract(multiply(3.0, first-sample), previous-sample)
+      subtract(next-sample, multiply(3.0, second-sample))
+
+  firm term-three, multiply(term-three-base, cubed)
+
+  back
+    multiply(0.5, add(add(term-zero, term-one), add(term-two, term-three)))
+
+# Measure integrated loudness (LUFS), 4x inter-sample true peak
+# (dBTP), peak linear amplitude, clipped sample count
+# (`|s| > 1.0`), and broadcast compliance in a single O(N) pass.
+task measure-integrated-lufs
+  take samples, like list float
+  take sample-rate, like number
+  like loudness-meter-report
+
+  firm sample-count, samples.length
+
+  case is-same(sample-count, 0)
+    back
+      make loudness-meter-report
+        bind integrated-lufs, -120.0
+        bind true-peak-dbtp, -120.0
+        bind peak-linear, 0.0
+        bind clipped-sample-count, 0
+        bind passes-broadcast-specification, false
+
+  firm shelf, build-k-weight-shelf-coefficients(sample-rate)
+  firm highpass, build-k-weight-highpass-coefficients(sample-rate)
+
+  flex shelf-state-one, 0.0
+  flex shelf-state-two, 0.0
+  flex highpass-state-one, 0.0
+  flex highpass-state-two, 0.0
+  flex weighted-energy-sum, 0.0
+  flex peak-linear, 0.0
+  flex clipped-sample-count, 0
+  flex history-zero, 0.0
+  flex history-one, 0.0
+  flex history-two, 0.0
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, sample-count)
+    firm raw-sample, samples.get(sample-index)
+    flex clean-sample, 0.0
+
+    fork
+      case is-finite(raw-sample)
+        save clean-sample, raw-sample
+        firm magnitude, absolute(raw-sample)
+        save peak-linear, maximum-float(peak-linear, magnitude)
+
+        case is-above(magnitude, 1.0)
+          save clipped-sample-count, add(clipped-sample-count, 1)
+      miss
+        save clipped-sample-count, add(clipped-sample-count, 1)
+
+    case is-above(sample-index, 2)
+      firm quarter-peak
+        absolute
+          evaluate-catmull-rom
+            bind previous-sample, history-zero
+            bind first-sample, history-one
+            bind second-sample, history-two
+            bind next-sample, clean-sample
+            bind fraction, 0.25
+
+      firm half-peak
+        absolute
+          evaluate-catmull-rom
+            bind previous-sample, history-zero
+            bind first-sample, history-one
+            bind second-sample, history-two
+            bind next-sample, clean-sample
+            bind fraction, 0.5
+
+      firm three-quarter-peak
+        absolute
+          evaluate-catmull-rom
+            bind previous-sample, history-zero
+            bind first-sample, history-one
+            bind second-sample, history-two
+            bind next-sample, clean-sample
+            bind fraction, 0.75
+
+      save peak-linear, maximum-float(peak-linear, quarter-peak)
+      save peak-linear, maximum-float(peak-linear, half-peak)
+      save peak-linear, maximum-float(peak-linear, three-quarter-peak)
+
+    save history-zero, history-one
+    save history-one, history-two
+    save history-two, clean-sample
+
+    # Stage 1: K-weighting high-shelf biquad (Direct Form II
+    # Transposed).
+    firm shelf-output
+      add(multiply(shelf.feedforward-zero, clean-sample), shelf-state-one)
+
+    firm shelf-feed-one, multiply(shelf.feedforward-first, clean-sample)
+    firm shelf-back-one, multiply(shelf.feedback-first, shelf-output)
+
+    firm next-shelf-one
+      add(subtract(shelf-feed-one, shelf-back-one), shelf-state-two)
+
+    firm shelf-feed-two, multiply(shelf.feedforward-second, clean-sample)
+    firm shelf-back-two, multiply(shelf.feedback-second, shelf-output)
+    firm next-shelf-two, subtract(shelf-feed-two, shelf-back-two)
+    save shelf-state-one, next-shelf-one
+    save shelf-state-two, next-shelf-two
+
+    # Stage 2: RLB high-pass weighting biquad (Direct Form II
+    # Transposed).
+    firm weighted-output
+      add multiply(highpass.feedforward-zero, shelf-output)
+        highpass-state-one
+
+    firm highpass-feed-one
+      multiply(highpass.feedforward-first, shelf-output)
+
+    firm highpass-back-one
+      multiply(highpass.feedback-first, weighted-output)
+
+    firm next-highpass-one
+      add(subtract(highpass-feed-one, highpass-back-one), highpass-state-two)
+
+    firm highpass-feed-two
+      multiply(highpass.feedforward-second, shelf-output)
+
+    firm highpass-back-two
+      multiply(highpass.feedback-second, weighted-output)
+
+    firm next-highpass-two, subtract(highpass-feed-two, highpass-back-two)
+    save highpass-state-one, next-highpass-one
+    save highpass-state-two, next-highpass-two
+    firm sample-energy, multiply(weighted-output, weighted-output)
+    save weighted-energy-sum, add(weighted-energy-sum, sample-energy)
+    save sample-index, add(sample-index, 1)
+
+  firm mean-square, divide(weighted-energy-sum, to-decimal(sample-count))
+
+  firm integrated-lufs
+    fork
+      case is-above(mean-square, 0.000000000001)
+        add(-0.691, multiply(10.0, logarithm-10(mean-square)))
+      miss
+        -120.0
+
+  firm true-peak-dbtp
+    fork
+      case is-above(peak-linear, 0.000001)
+        multiply(20.0, logarithm-10(peak-linear))
+      miss
+        -120.0
+
+  firm passes-broadcast-specification
+    and
+      is-same(clipped-sample-count, 0)
+      is-maximum(true-peak-dbtp, -1.0)
+      is-minimum(integrated-lufs, -24.5)
+      is-maximum(integrated-lufs, -13.0)
+
+  back
+    make loudness-meter-report
+      bind integrated-lufs
+      bind true-peak-dbtp
+      bind peak-linear
+      bind clipped-sample-count
+      bind passes-broadcast-specification
+
+# Apply smooth C1 hyperbolic-tangent soft-knee limiting above
+# `knee-threshold`, asymptotically bounded strictly below
+# `ceiling`.
+task apply-soft-knee-sample, mark private
+  take value, like float
+  take knee-threshold, like float
+  take ceiling, like float
+  like float
+
+  case not(is-finite(value))
+    back 0.0
+
+  firm magnitude, absolute(value)
+
+  case is-maximum(magnitude, knee-threshold)
+    back value
+
+  firm headroom, subtract(ceiling, knee-threshold)
+  firm excess, subtract(magnitude, knee-threshold)
+
+  firm shaped-excess
+    multiply(headroom, hyperbolic-tangent(divide(excess, headroom)))
+
+  firm compressed, add(knee-threshold, shaped-excess)
+
+  case is-below(value, 0.0)
+    back subtract(0.0, compressed)
+
+  back compressed
+
+# Scale every sample by `linear-gain` and apply soft-knee
+# limiting.
+task apply-gain-and-limiter, mark private
+  take samples, like list float
+  take linear-gain, like float
+  take safe-ceiling, like float
+  like list float
+
+  firm knee-threshold, multiply(safe-ceiling, 0.85)
+  firm sample-count, samples.length
+
+  flex output-samples, like list float
+    make list
+
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, sample-count)
+    firm raw-sample, samples.get(sample-index)
+
+    firm scaled
+      fork
+        case is-finite(raw-sample)
+          multiply(raw-sample, linear-gain)
+        miss
+          0.0
+
+    firm limited
+      apply-soft-knee-sample
+        bind value, scaled
+        bind knee-threshold
+        bind ceiling, safe-ceiling
+
+    output-samples.push(limited)
+
+    save sample-index, add(sample-index, 1)
+
+  back output-samples
+
+# Apply a uniform linear trim scalar across an audio sample
+# buffer.
+task scale-audio-buffer, mark private
+  take samples, like list float
+  take scalar, like float
+  like list float
+
+  firm sample-count, samples.length
+
+  flex scaled-samples, like list float
+    make list
+
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, sample-count)
+    scaled-samples.push(multiply(samples.get(sample-index), scalar))
+
+    save sample-index, add(sample-index, 1)
+
+  back scaled-samples
+
+# Normalize audio to `target-lufs` (for example `-14.0 LUFS`)
+# with smooth soft-knee brickwall true-peak limiting at
+# `ceiling-dbtp` (for example `-1.0 dBTP`), guaranteeing zero
+# clipped samples.
+task master-audio-to-target-lufs
+  take samples, like list float
+  take sample-rate, like number
+  take target-lufs, like float
+  take ceiling-dbtp, like float
+  like mastered-audio-result
+
+  firm sample-count, samples.length
+
+  case is-same(sample-count, 0)
+    flex empty-samples, like list float
+      make list
+
+    back
+      make mastered-audio-result
+        bind samples, empty-samples
+        bind applied-gain-db, 0.0
+        bind final-lufs, -120.0
+        bind final-peak-dbtp, -120.0
+        bind clipped-sample-count, 0
+
+  firm initial-report, measure-integrated-lufs(samples, sample-rate)
+
+  case
+    or
+      is-maximum(initial-report.peak-linear, 0.0000000001)
+      is-maximum(initial-report.integrated-lufs, -119.0)
+
+    flex silent-copy, like list float
+      make list
+
+    flex silent-index, 0
+
+    walk case, is-below(silent-index, sample-count)
+      firm current, samples.get(silent-index)
+
+      fork
+        case is-finite(current)
+          silent-copy.push(current)
+        miss
+          silent-copy.push(0.0)
+
+      save silent-index, add(silent-index, 1)
+
+    back
+      make mastered-audio-result
+        bind samples, silent-copy
+        bind applied-gain-db, 0.0
+        bind final-lufs, initial-report.integrated-lufs
+        bind final-peak-dbtp, initial-report.true-peak-dbtp
+        bind clipped-sample-count, 0
+
+  firm clamped-ceiling-dbtp
+    fork
+      case is-finite(ceiling-dbtp)
+        minimum-float(ceiling-dbtp, 0.0)
+      miss
+        -1.0
+
+  firm ceiling-linear
+    maximum-float(0.001, power(10.0, divide(clamped-ceiling-dbtp, 20.0)))
+
+  firm safe-ceiling, multiply(ceiling-linear, 0.995)
+
+  firm safe-target-lufs
+    fork
+      case is-finite(target-lufs)
+        target-lufs
+      miss
+        -14.0
+
+  flex effective-ceiling, safe-ceiling
+  flex total-gain-db
+    subtract(safe-target-lufs, initial-report.integrated-lufs)
+
+  firm initial-gain-linear, power(10.0, divide(total-gain-db, 20.0))
+
+  flex mastered-samples
+    apply-gain-and-limiter
+      bind samples
+      bind linear-gain, initial-gain-linear
+      bind safe-ceiling, effective-ceiling
+
+  flex final-report
+    measure-integrated-lufs(mastered-samples, sample-rate)
+
+  # Up to four bounded refinement passes: tighten the limiter
+  # ceiling whenever 4x inter-sample interpolation overshoots
+  # `ceiling-linear`, and apply makeup gain whenever transient
+  # limiting pulled integrated loudness below `safe-target-lufs`.
+  flex refine-pass, 0
+
+  walk case, is-below(refine-pass, 4)
+    firm loudness-deficit
+      subtract(safe-target-lufs, final-report.integrated-lufs)
+
+    firm has-overshoot, is-above(final-report.peak-linear, ceiling-linear)
+    firm needs-makeup, is-above(loudness-deficit, 0.2)
+
+    case and(not(has-overshoot), not(needs-makeup))
+      save refine-pass, 4
+
+    case or(has-overshoot, needs-makeup)
+      case has-overshoot
+        firm overshoot-scale
+          divide(multiply(ceiling-linear, 0.985), final-report.peak-linear)
+
+        save effective-ceiling, multiply(effective-ceiling, overshoot-scale)
+
+      case needs-makeup
+        firm makeup-db, minimum-float(loudness-deficit, 12.0)
+        save total-gain-db, add(total-gain-db, makeup-db)
+
+      firm total-gain-linear, power(10.0, divide(total-gain-db, 20.0))
+
+      save mastered-samples
+        apply-gain-and-limiter
+          bind samples
+          bind linear-gain, total-gain-linear
+          bind safe-ceiling, effective-ceiling
+
+      save final-report
+        measure-integrated-lufs(mastered-samples, sample-rate)
+
+      save refine-pass, add(refine-pass, 1)
+
+  # Enforce strict true-peak ceiling against any residual
+  # inter-sample overshoot.
+  case is-above(final-report.peak-linear, ceiling-linear)
+    firm trim-scalar
+      divide(multiply(ceiling-linear, 0.999), final-report.peak-linear)
+
+    firm trim-db, multiply(20.0, logarithm-10(trim-scalar))
+    save total-gain-db, add(total-gain-db, trim-db)
+    save mastered-samples, scale-audio-buffer(mastered-samples, trim-scalar)
+
+    save final-report
+      measure-integrated-lufs(mastered-samples, sample-rate)
+
+  back
+    make mastered-audio-result
+      bind samples, mastered-samples
+      bind applied-gain-db, total-gain-db
+      bind final-lufs, final-report.integrated-lufs
+      bind final-peak-dbtp, final-report.true-peak-dbtp
+      bind clipped-sample-count, final-report.clipped-sample-count
+
+# Emit a loudness meter report as compact JSON via streaming
+# `lace`.
+lace render-loudness-report-json
+  mark braces, 2
+  take report, like loudness-meter-report
+
+  '{"integrated_lufs":{{report.integrated-lufs}},'
+  '"true_peak_dbtp":{{report.true-peak-dbtp}},'
+  '"peak_linear":{{report.peak-linear}},'
+  '"clipped_sample_count":{{report.clipped-sample-count}},'
+  '"passes_broadcast_specification":'
+  fork
+    case report.passes-broadcast-specification
+      'true'
+    miss
+      'false'
+  '}'

@@ -1,0 +1,757 @@
+# Pure-Fate Owen-scrambled bit-reversed Sobol quasi-Monte-Carlo
+# sampler, toroidal blue-noise screen-space mask, and path-space
+# Filter-Glossy roughness and indirect mipmap regularization for
+# `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find is-finite
+  find power
+  find round-down
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+# 24-bit unsigned integer domain (`2^24 = 16,777,216`). Products
+# of two 24-bit integers stay strictly below `2^48 < 2^53`,
+# keeping every intermediate exact on both native Rust (`i64`)
+# and Node (`f64`).
+firm sobol-domain-size, 16777216
+
+firm sobol-domain-scale, 16777216.0
+
+firm laine-karras-factor-one, 2141674
+
+firm laine-karras-factor-two, 5401686
+
+firm laine-karras-factor-three, 10627172
+
+firm secondary-dimension-scramble-mask, 10862467
+
+firm blue-noise-temporal-cycle, 13
+
+firm blue-noise-default-tile-size, 16
+
+firm blue-noise-plastic-alpha-one, 0.7548776662466927
+
+firm blue-noise-plastic-alpha-two, 0.5698402909980532
+
+firm blue-noise-golden-ratio, 0.6180339887498949
+
+firm roughness-minimum-bound, 0.01
+
+firm roughness-maximum-bound, 1.0
+
+firm roughness-decay-base, 0.62
+
+firm indirect-first-bounce-resolution-limit, 256
+
+firm indirect-deep-bounce-resolution-limit, 31
+
+# Two-dimensional Owen-scrambled Sobol sample pair in
+# `[0, 1)^2`.
+form sobol-sample-2d
+  link x, like float
+  link y, like float
+
+# Square row-major toroidal blue-noise screen mask tile with
+# normalized values in `[0, 1)`.
+form blue-noise-tile
+  link size, like number
+  link frame-index, like number
+  link values, like list float
+
+  task sample-pixel
+    take self
+    take pixel-x, like number
+    take pixel-y, like number
+    like float
+
+    case is-maximum(self.size, 0)
+      back 0.0
+
+    firm wrapped-x
+      wrap-positive-number
+        bind value, pixel-x
+        bind modulus, self.size
+
+    firm wrapped-y
+      wrap-positive-number
+        bind value, pixel-y
+        bind modulus, self.size
+
+    firm offset, add(multiply(wrapped-y, self.size), wrapped-x)
+
+    case is-minimum(offset, self.values.length)
+      back 0.0
+
+    back self.values.get(offset)
+
+task wrap-positive-number, mark private
+  take value, like number
+  take modulus, like number
+  like number
+
+  case is-maximum(modulus, 0)
+    back 0
+
+  firm remainder, modulo(value, modulus)
+
+  case is-below(remainder, 0)
+    back add(remainder, modulus)
+
+  back remainder
+
+task wrap-24-bit, mark private
+  take value, like number
+  like number
+
+  back
+    wrap-positive-number
+      bind value
+      bind modulus, sobol-domain-size
+
+task integer-halve, mark private
+  take value, like number
+  like number
+
+  firm remainder, modulo(value, 2)
+  back divide(subtract(value, remainder), 2)
+
+task fractional-part, mark private
+  take value, like float
+  like float
+
+  case not(is-finite(value))
+    back 0.0
+
+  firm fraction, subtract(value, round-down(value))
+
+  case is-below(fraction, 0.0)
+    back 0.0
+  case is-minimum(fraction, 1.0)
+    back 0.0
+
+  back fraction
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task xor-24-bit, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  flex left-bits, wrap-24-bit(left)
+  flex right-bits, wrap-24-bit(right)
+  flex combined, 0
+  flex bit-weight, 1
+  flex bit-index, 0
+
+  walk case, is-below(bit-index, 24)
+    firm left-bit, modulo(left-bits, 2)
+    firm right-bit, modulo(right-bits, 2)
+
+    case is-different(left-bit, right-bit)
+      save combined, add(combined, bit-weight)
+
+    save left-bits, integer-halve(left-bits)
+    save right-bits, integer-halve(right-bits)
+    save bit-weight, multiply(bit-weight, 2)
+    save bit-index, add(bit-index, 1)
+
+  back combined
+
+task bit-reverse-24-bit, mark private
+  take value, like number
+  like number
+
+  flex remaining, wrap-24-bit(value)
+  flex reversed, 0
+  flex bit-index, 0
+
+  walk case, is-below(bit-index, 24)
+    firm lowest-bit, modulo(remaining, 2)
+    save reversed, add(multiply(reversed, 2), lowest-bit)
+    save remaining, integer-halve(remaining)
+    save bit-index, add(bit-index, 1)
+
+  back reversed
+
+task power-of-two-integer, mark private
+  take exponent, like number
+  like number
+
+  flex product, 1
+  flex step, 0
+
+  walk case, is-below(step, exponent)
+    save product, multiply(product, 2)
+    save step, add(step, 1)
+
+  back product
+
+task bit-at-position, mark private
+  take value, like number
+  take position, like number
+  like number
+
+  flex shifted, value
+  flex step, 0
+
+  walk case, is-below(step, position)
+    save shifted, integer-halve(shifted)
+    save step, add(step, 1)
+
+  back modulo(shifted, 2)
+
+task gray-code-24-bit, mark private
+  take index, like number
+  like number
+
+  firm wrapped, wrap-24-bit(index)
+  firm shifted, integer-halve(wrapped)
+
+  back
+    xor-24-bit
+      bind left, wrapped
+      bind right, shifted
+
+# Compute the exact Joe-Kuo Sobol direction integer for
+# dimension `1..7` and Gray-code index `gray-index`, aligned to
+# 24 bits.
+task evaluate-sobol-polynomial-dimension, mark private
+  take gray-index, like number
+  take degree, like number
+  take polynomial-bits, like number
+  take initial-directions, like list number
+  like number
+
+  flex direction-values, make list
+
+  walk initial-directions
+    take initial-value
+
+    direction-values.push(initial-value)
+
+  flex remaining, gray-index
+  flex bit-index, 0
+  flex accumulated, 0
+  flex shift-scale, 8388608
+
+  walk case, is-below(bit-index, 24)
+    case is-above(remaining, 0)
+      case is-minimum(bit-index, direction-values.length)
+        firm previous-index, subtract(bit-index, degree)
+        firm previous-direction, direction-values.get(previous-index)
+        firm degree-scale, power-of-two-integer(degree)
+
+        flex next-direction
+          xor-24-bit
+            bind left, multiply(degree-scale, previous-direction)
+            bind right, previous-direction
+
+        flex tap-index, 1
+
+        walk case, is-below(tap-index, degree)
+          firm polynomial-bit-position, subtract(subtract(degree, 1), tap-index)
+
+          firm coefficient
+            bit-at-position
+              bind value, polynomial-bits
+              bind position, polynomial-bit-position
+
+          case is-same(coefficient, 1)
+            firm tap-direction, direction-values.get(subtract(bit-index, tap-index))
+            firm tap-scale, power-of-two-integer(tap-index)
+
+            save next-direction
+              xor-24-bit
+                bind left, next-direction
+                bind right, multiply(tap-scale, tap-direction)
+
+          save tap-index, add(tap-index, 1)
+
+        direction-values.push(next-direction)
+
+      firm current-bit, modulo(remaining, 2)
+
+      case is-same(current-bit, 1)
+        firm scaled-direction
+          multiply(direction-values.get(bit-index), shift-scale)
+
+        save accumulated
+          xor-24-bit
+            bind left, accumulated
+            bind right, scaled-direction
+
+      save remaining, integer-halve(remaining)
+      save shift-scale, integer-halve(shift-scale)
+
+    save bit-index, add(bit-index, 1)
+
+  back accumulated
+
+task build-initial-directions, mark private
+  take count, like number
+  take first, like number
+  take second, like number
+  take third, like number
+  take fourth, like number
+  take fifth, like number
+  like list number
+
+  flex values, make list
+
+  case is-minimum(count, 1)
+    values.push(first)
+
+  case is-minimum(count, 2)
+    values.push(second)
+
+  case is-minimum(count, 3)
+    values.push(third)
+
+  case is-minimum(count, 4)
+    values.push(fourth)
+
+  case is-minimum(count, 5)
+    values.push(fifth)
+
+  back values
+
+task evaluate-unscrambled-sobol-24-bit, mark private
+  take sample-index, like number
+  take dimension-slot, like number
+  like number
+
+  firm gray-index, gray-code-24-bit(sample-index)
+
+  sift dimension-slot
+    case 0
+      back bit-reverse-24-bit(gray-index)
+
+    case 1
+      firm initial-one
+        build-initial-directions
+          bind count, 1
+          bind first, 1
+          bind second, 0
+          bind third, 0
+          bind fourth, 0
+          bind fifth, 0
+
+      back
+        evaluate-sobol-polynomial-dimension
+          bind gray-index
+          bind degree, 1
+          bind polynomial-bits, 0
+          bind initial-directions, initial-one
+
+    case 2
+      firm initial-two
+        build-initial-directions
+          bind count, 2
+          bind first, 1
+          bind second, 3
+          bind third, 0
+          bind fourth, 0
+          bind fifth, 0
+
+      back
+        evaluate-sobol-polynomial-dimension
+          bind gray-index
+          bind degree, 2
+          bind polynomial-bits, 1
+          bind initial-directions, initial-two
+
+    case 3
+      firm initial-three
+        build-initial-directions
+          bind count, 3
+          bind first, 1
+          bind second, 3
+          bind third, 1
+          bind fourth, 0
+          bind fifth, 0
+
+      back
+        evaluate-sobol-polynomial-dimension
+          bind gray-index
+          bind degree, 3
+          bind polynomial-bits, 1
+          bind initial-directions, initial-three
+
+    case 4
+      firm initial-four
+        build-initial-directions
+          bind count, 3
+          bind first, 1
+          bind second, 1
+          bind third, 1
+          bind fourth, 0
+          bind fifth, 0
+
+      back
+        evaluate-sobol-polynomial-dimension
+          bind gray-index
+          bind degree, 3
+          bind polynomial-bits, 2
+          bind initial-directions, initial-four
+
+    case 5
+      firm initial-five
+        build-initial-directions
+          bind count, 4
+          bind first, 1
+          bind second, 1
+          bind third, 3
+          bind fourth, 3
+          bind fifth, 0
+
+      back
+        evaluate-sobol-polynomial-dimension
+          bind gray-index
+          bind degree, 4
+          bind polynomial-bits, 1
+          bind initial-directions, initial-five
+
+    case 6
+      firm initial-six
+        build-initial-directions
+          bind count, 4
+          bind first, 1
+          bind second, 3
+          bind third, 5
+          bind fourth, 13
+          bind fifth, 0
+
+      back
+        evaluate-sobol-polynomial-dimension
+          bind gray-index
+          bind degree, 4
+          bind polynomial-bits, 4
+          bind initial-directions, initial-six
+
+    miss
+      firm initial-seven
+        build-initial-directions
+          bind count, 5
+          bind first, 1
+          bind second, 1
+          bind third, 5
+          bind fourth, 5
+          bind fifth, 17
+
+      back
+        evaluate-sobol-polynomial-dimension
+          bind gray-index
+          bind degree, 5
+          bind polynomial-bits, 2
+          bind initial-directions, initial-seven
+
+# Portable 24-bit Laine-Karras lower-triangular permutation
+# hash. Every step is bijective modulo every power of two `2^k`
+# (`1 <= k <= 24`), so applying it to a bit-reversed radical
+# inverse yields an exact tree-preserving Owen scramble without
+# host-specific bitwise ops.
+task owen-laine-karras-scramble
+  take value, like number
+  take seed, like number
+  like number
+
+  firm wrapped-seed, wrap-24-bit(seed)
+
+  flex state, wrap-24-bit(add(wrap-24-bit(value), wrapped-seed))
+
+  save state
+    xor-24-bit
+      bind left, state
+      bind right, wrap-24-bit(multiply(state, laine-karras-factor-one))
+
+  save state, wrap-24-bit(add(state, wrapped-seed))
+  firm seed-high-remainder, modulo(wrapped-seed, 4096)
+
+  firm seed-high-bits
+    divide(subtract(wrapped-seed, seed-high-remainder), 4096)
+
+  firm odd-multiplier, add(multiply(seed-high-bits, 2), 1)
+
+  save state, wrap-24-bit(multiply(state, odd-multiplier))
+
+  save state
+    xor-24-bit
+      bind left, state
+      bind right, wrap-24-bit(multiply(state, laine-karras-factor-two))
+
+  save state
+    xor-24-bit
+      bind left, state
+      bind right, wrap-24-bit(multiply(state, laine-karras-factor-three))
+
+  back state
+
+# Sample one Owen-scrambled Sobol coordinate in `[0, 1)` for
+# `sample-index` and `dimension` (`0..7`, wrapping cleanly with
+# dimension-decorrelated scramble seeds for higher dimensions).
+task sample-owen-sobol-dimension
+  take sample-index, like number
+  take dimension, like number
+  take seed, like number
+  like float
+
+  firm dimension-slot
+    wrap-positive-number
+      bind value, dimension
+      bind modulus, 8
+
+  firm unscrambled
+    evaluate-unscrambled-sobol-24-bit
+      bind sample-index
+      bind dimension-slot
+
+  firm reversed, bit-reverse-24-bit(unscrambled)
+
+  firm dimension-seed
+    xor-24-bit
+      bind left, wrap-24-bit(seed)
+      bind right, wrap-24-bit(multiply(add(dimension, 1), 2654435))
+
+  firm scrambled-reversed
+    owen-laine-karras-scramble
+      bind value, reversed
+      bind seed, dimension-seed
+
+  firm scrambled, bit-reverse-24-bit(scrambled-reversed)
+  back divide(to-decimal(scrambled), sobol-domain-scale)
+
+# Sample a stratified 2D Owen-scrambled Sobol `(0, m, 2)`-net
+# pair `(x, y)` in `[0, 1)^2` using independent Owen scramblings
+# for dimensions 0 and 1.
+task sample-owen-sobol-2d
+  take sample-index, like number
+  take seed, like number
+  like sobol-sample-2d
+
+  firm sample-x
+    sample-owen-sobol-dimension
+      bind sample-index
+      bind dimension, 0
+      bind seed
+
+  firm secondary-seed
+    xor-24-bit
+      bind left, wrap-24-bit(seed)
+      bind right, secondary-dimension-scramble-mask
+
+  firm sample-y
+    sample-owen-sobol-dimension
+      bind sample-index
+      bind dimension, 1
+      bind seed, secondary-seed
+
+  back
+    make sobol-sample-2d
+      bind x, sample-x
+      bind y, sample-y
+
+# Evaluate one pixel of a temporally stable 13-frame toroidal
+# blue-noise screen mask combining Interleaved Gradient Noise
+# with R2 plastic-constant phase jitter and golden-ratio
+# Cranley-Patterson temporal rotation.
+task evaluate-toroidal-blue-noise
+  take pixel-x, like number
+  take pixel-y, like number
+  take frame-index, like number
+  take tile-size, like number
+  like float
+
+  flex effective-tile-size, tile-size
+
+  case is-maximum(effective-tile-size, 0)
+    save effective-tile-size, blue-noise-default-tile-size
+
+  firm wrapped-x
+    wrap-positive-number
+      bind value, pixel-x
+      bind modulus, effective-tile-size
+
+  firm wrapped-y
+    wrap-positive-number
+      bind value, pixel-y
+      bind modulus, effective-tile-size
+
+  firm frame-slot
+    wrap-positive-number
+      bind value, frame-index
+      bind modulus, blue-noise-temporal-cycle
+
+  firm frame-decimal, to-decimal(frame-slot)
+
+  firm jitter-x
+    multiply 72.647094
+      fractional-part(multiply(blue-noise-plastic-alpha-one, frame-decimal))
+
+  firm jitter-y
+    multiply 72.647094
+      fractional-part(multiply(blue-noise-plastic-alpha-two, frame-decimal))
+
+  firm sample-x, add(to-decimal(wrapped-x), jitter-x)
+  firm sample-y, add(to-decimal(wrapped-y), jitter-y)
+
+  firm gradient-phase
+    fractional-part
+      add multiply(0.06711056, sample-x), multiply(0.00583715, sample-y)
+
+  firm gradient-value
+    fractional-part(multiply(52.9829189, gradient-phase))
+
+  firm temporal-rotation, multiply(blue-noise-golden-ratio, frame-decimal)
+  back fractional-part(add(gradient-value, temporal-rotation))
+
+# Build a `tile-size x tile-size` row-major toroidal blue-noise
+# screen mask for one frame of the 13-frame temporal cycle.
+task build-blue-noise-tile
+  take tile-size, like number
+  take frame-index, like number
+  like blue-noise-tile
+
+  case is-maximum(tile-size, 0)
+    flex empty-values, make list
+
+    back
+      make blue-noise-tile
+        bind size, 0
+        bind frame-index
+        bind values, empty-values
+
+  flex values, make list
+  flex row, 0
+
+  walk case, is-below(row, tile-size)
+    flex column, 0
+
+    walk case, is-below(column, tile-size)
+      firm pixel-value
+        evaluate-toroidal-blue-noise
+          bind pixel-x, column
+          bind pixel-y, row
+          bind frame-index
+          bind tile-size
+
+      values.push(pixel-value)
+
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  back
+    make blue-noise-tile
+      bind size, tile-size
+      bind frame-index
+      bind values
+
+# Path-space Filter-Glossy roughness regularization: preserves
+# primary-bounce sharpness (`bounce-depth <= 0`), monotonically
+# raises the minimum microfacet roughness floor on indirect
+# bounces to eliminate specular caustic fireflies without
+# darkening diffuse surfaces, and clamps the result to
+# `[0.01, 1.0]`.
+task regularize-indirect-roughness
+  take material-roughness, like float
+  take bounce-depth, like number
+  take filter-glossy-strength, like float
+  like float
+
+  flex sanitized-roughness, material-roughness
+
+  case not(is-finite(sanitized-roughness))
+    save sanitized-roughness, 0.5
+
+  firm clamped-roughness
+    clamp-float
+      bind value, sanitized-roughness
+      bind minimum-value, roughness-minimum-bound
+      bind maximum-value, roughness-maximum-bound
+
+  case is-maximum(bounce-depth, 0)
+    back clamped-roughness
+
+  flex sanitized-strength, filter-glossy-strength
+
+  case not(is-finite(sanitized-strength))
+    save sanitized-strength, 0.0
+
+  firm clamped-strength
+    clamp-float
+      bind value, sanitized-strength
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm decay, power(roughness-decay-base, to-decimal(bounce-depth))
+  firm bounce-floor, multiply(clamped-strength, subtract(1.0, decay))
+  firm regularized, maximum-float(clamped-roughness, bounce-floor)
+
+  back
+    clamp-float
+      bind value, regularized
+      bind minimum-value, roughness-minimum-bound
+      bind maximum-value, roughness-maximum-bound
+
+# Compute the indirect-bounce texture mipmap level: returns mip
+# `0` on primary rays, bounds bounce `1` to `<= 256x256`, and
+# clamps indirect bounces `>= 2` to a cache-resident `<= 31x31`
+# texel cap.
+task compute-indirect-mipmap-level
+  take texture-width, like number
+  take texture-height, like number
+  take bounce-depth, like number
+  like number
+
+  firm maximum-extent, maximum-number(texture-width, texture-height)
+
+  case
+    or
+      is-maximum(maximum-extent, 1)
+      is-maximum(bounce-depth, 0)
+
+    back 0
+
+  flex resolution-limit, indirect-deep-bounce-resolution-limit
+
+  case is-same(bounce-depth, 1)
+    save resolution-limit, indirect-first-bounce-resolution-limit
+
+  flex current-extent, maximum-extent
+  flex mipmap-level, 0
+  flex step-index, 0
+
+  walk case, is-below(step-index, 32)
+    case is-above(current-extent, resolution-limit)
+      save current-extent, integer-halve(current-extent)
+      save mipmap-level, add(mipmap-level, 1)
+
+    save step-index, add(step-index, 1)
+
+  back mipmap-level

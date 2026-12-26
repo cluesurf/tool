@@ -293,11 +293,28 @@ pub struct RenderMetrics {
 
 const PATH_TRACER_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/reference_path_tracer.wgsl"));
 const WORLD_PATH_TRACER_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/world_path_tracer.wgsl"));
+const PICK_PROBE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/pick_probe.wgsl"));
+
+/// Zero-vendoring runtime OIDN 2.x library discovery using pure-Fate candidate paths.
+pub fn probe_oidn_runtime_library() -> Option<String> {
+    let env_override = std::env::var("CLUESURF_OIDN_LIB").unwrap_or_default();
+    let candidates = crate::host_oidn_candidate_library_paths(env_override);
+    for candidate in candidates.borrow().iter() {
+        if Path::new(candidate).is_file() {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
 
 pub struct PathTracerEngine {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     uniform_buffer: wgpu::Buffer,
+    pick_bgl: wgpu::BindGroupLayout,
+    pick_pipeline: wgpu::ComputePipeline,
+    pick_output_buf: wgpu::Buffer,
+    pick_readback_buf: wgpu::Buffer,
 }
 
 impl PathTracerEngine {
@@ -310,14 +327,15 @@ impl PathTracerEngine {
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
             count: None,
         };
+        let uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pt.bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0, visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
+                uniform_entry,
                 storage_entry(1, true), storage_entry(2, true), storage_entry(3, true), storage_entry(4, true),
                 storage_entry(5, true), storage_entry(6, true), storage_entry(7, true), storage_entry(8, false),
             ],
@@ -333,7 +351,36 @@ impl PathTracerEngine {
             label: Some("pt.uniforms"), size: std::mem::size_of::<PathTracerUniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        Self { bind_group_layout, pipeline, uniform_buffer }
+        let pick_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pt.pick_probe_wgsl"), source: wgpu::ShaderSource::Wgsl(PICK_PROBE_WGSL.into()),
+        });
+        let pick_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pt.pick_bgl"),
+            entries: &[
+                uniform_entry,
+                storage_entry(1, true), storage_entry(2, true), storage_entry(3, true),
+                storage_entry(4, true), storage_entry(5, true), storage_entry(6, false),
+            ],
+        });
+        let pick_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pt.pick_pipeline_layout"), bind_group_layouts: &[Some(&pick_bgl)], immediate_size: 0,
+        });
+        let pick_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pt.pick_compute_pipeline"), layout: Some(&pick_pipeline_layout), module: &pick_shader,
+            entry_point: Some("csPickProbe"), compilation_options: Default::default(), cache: None,
+        });
+        let pick_output_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pt.pick_output"), size: 64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+        });
+        let pick_readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pt.pick_readback"), size: 64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+        });
+        Self {
+            bind_group_layout, pipeline, uniform_buffer,
+            pick_bgl, pick_pipeline, pick_output_buf, pick_readback_buf,
+        }
     }
 
     pub fn create_accum_buffer(&self, device: &wgpu::Device, width: u32, height: u32) -> wgpu::Buffer {
@@ -436,6 +483,129 @@ impl PathTracerEngine {
         &self, device: &wgpu::Device, queue: &wgpu::Queue, accum_buffer: &wgpu::Buffer, width: u32, height: u32,
     ) -> Result<Vec<[f32; 4]>> {
         readback_vec4_buffer(device, queue, accum_buffer, (width as usize) * (height as usize))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_pixel(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &PhysicalSceneData,
+        gpu_scene: &GpuSceneBuffers,
+        width: u32,
+        height: u32,
+        px: u32,
+        py: u32,
+    ) -> Result<String> {
+        let safe_w = width.max(1);
+        let safe_h = height.max(1);
+        let cx = px.min(safe_w - 1);
+        let cy = py.min(safe_h - 1);
+        let (origin, forward, right, up) = scene.camera.basis();
+        let tan_half_fov = (scene.camera.fov_degrees.to_radians() * 0.5).tan();
+        let aspect = (safe_w as f32) / (safe_h as f32);
+        let env = &scene.environment;
+        let sun_dir = Vec3::from_array(env.sun_direction).normalize_or_zero();
+        let sun_sum = env.sun_color[0] + env.sun_color[1] + env.sun_color[2];
+        let sun_enabled = if !env.is_uniform_furnace && sun_sum > 1e-4 { 1.0 } else { 0.0 };
+        let uniforms = PathTracerUniforms {
+            cam_origin_fov: [origin.x, origin.y, origin.z, tan_half_fov],
+            cam_forward_aspect: [forward.x, forward.y, forward.z, aspect],
+            cam_right_aperture: [right.x, right.y, right.z, scene.camera.aperture],
+            cam_up_focus: [up.x, up.y, up.z, scene.camera.focus_distance],
+            viewport_samples: [safe_w, safe_h, 0, 1],
+            region_bounds: [cx, cy, cx + 1, cy + 1],
+            counts_flags: [gpu_scene.num_lights, 1, env.is_uniform_furnace as u32, 0],
+            sky_color_sun_rad: [env.sky_color[0], env.sky_color[1], env.sky_color[2], env.sun_angular_radius_deg.to_radians().cos()],
+            ground_color_clamp: [env.ground_color[0], env.ground_color[1], env.ground_color[2], 0.0],
+            sun_dir_enabled: [sun_dir.x, sun_dir.y, sun_dir.z, sun_enabled],
+            sun_color_exposure: [env.sun_color[0], env.sun_color[1], env.sun_color[2], env.exposure],
+            vol_min_majorant: [0.0; 4],
+            vol_max_phase_g: [0.0; 4],
+            vol_dims_pad: [1, 1, 1, 0],
+            vol_albedo_emit: [0.0; 4],
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pt.pick_bg"),
+            layout: &self.pick_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.uniform_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: gpu_scene.bvh_nodes_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: gpu_scene.prim_refs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: gpu_scene.triangles_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: gpu_scene.analytic_prims_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: gpu_scene.materials_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: self.pick_output_buf.as_entire_binding() },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pt.pick_encoder") });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pt.pick_pass"), timestamp_writes: None });
+            pass.set_pipeline(&self.pick_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&self.pick_output_buf, 0, &self.pick_readback_buf, 0, 64);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = self.pick_readback_buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().context("Waiting for GPU pick-probe readback")?.context("Mapping pick-probe readback buffer")?;
+        let mut raw = [0.0_f32; 16];
+        {
+            let data = slice.get_mapped_range().map_err(|e| anyhow::anyhow!("Map pick-probe range failed: {e:?}"))?;
+            raw.copy_from_slice(bytemuck::cast_slice(&data));
+        }
+        self.pick_readback_buf.unmap();
+
+        let hit = raw[3] >= 0.0;
+        let prim_idx = if hit { raw[7].round() as i64 } else { -1 };
+        let mat_idx = if hit { raw[8].round() as i64 } else { -1 };
+        let albedo = if hit {
+            scene.materials.get(mat_idx.max(0) as usize).map(|mat| {
+                let wetness = mat.environment_state[0].clamp(0.0, 1.0);
+                let porosity = mat.environment_state[1].clamp(0.0, 1.0);
+                let darken = 1.0 - 0.55 * wetness * porosity;
+                [
+                    (mat.base_color_roughness[0] * darken) as f64,
+                    (mat.base_color_roughness[1] * darken) as f64,
+                    (mat.base_color_roughness[2] * darken) as f64,
+                ]
+            }).unwrap_or([0.0; 3])
+        } else {
+            [0.0; 3]
+        };
+        let probe = crate::PickProbeResult {
+            pixel_x: cx as i64,
+            pixel_y: cy as i64,
+            hit,
+            distance: if hit { raw[3] as f64 } else { -1.0 },
+            world_x: raw[0] as f64,
+            world_y: raw[1] as f64,
+            world_z: raw[2] as f64,
+            shading_normal_x: raw[4] as f64,
+            shading_normal_y: raw[5] as f64,
+            shading_normal_z: raw[6] as f64,
+            geometric_normal_x: raw[4] as f64,
+            geometric_normal_y: raw[5] as f64,
+            geometric_normal_z: raw[6] as f64,
+            primitive_index: prim_idx,
+            material_index: mat_idx,
+            albedo_r: albedo[0],
+            albedo_g: albedo[1],
+            albedo_b: albedo[2],
+            roughness: raw[9] as f64,
+            metallic: raw[10] as f64,
+            direct_luminance: raw[11] as f64,
+            sky_luminance: raw[15] as f64,
+            recommended_key_light_x: raw[12] as f64,
+            recommended_key_light_y: raw[13] as f64,
+            recommended_key_light_z: raw[14] as f64,
+        };
+        Ok(crate::host_render_pick_probe_json(&probe))
     }
 }
 
@@ -1581,10 +1751,14 @@ pub fn run_world_pathtrace_suite(
         let linear = readback_vec4_buffer(device, queue, &accum, (width * height) as usize)?;
         let mut rgb_in = Vec::with_capacity(linear.len() * 3);
         for px in &linear { rgb_in.push(px[0] as f64); rgb_in.push(px[1] as f64); rgb_in.push(px[2] as f64); }
-        let denoised: Vec<f64> = if video_spec.is_some() {
-            if let Some(ref prev) = prev_denoised { crate::denoise_cinema_frame(prev, &rgb_in, width as i64, height as i64, 0.28, 1.6).borrow().clone() }
-            else { crate::denoise_hdr_buffer(&rgb_in, width as i64, height as i64) }
-        } else { crate::denoise_hdr_buffer(&rgb_in, width as i64, height as i64) };
+        let spatial_rc = crate::host_denoise_hdr_atrous_3level(&rgb_in, width as i64, height as i64, 0.25, true);
+        let denoised: Vec<f64> = match (video_spec.is_some(), prev_denoised.as_deref()) {
+            (true, Some(prev)) => {
+                let spatial = spatial_rc.borrow();
+                crate::denoise_cinema_frame(prev, spatial.as_slice(), width as i64, height as i64, 0.28, 1.6).borrow().clone()
+            }
+            _ => spatial_rc.borrow().clone(),
+        };
         if video_spec.is_some() { prev_denoised = Some(denoised.clone()); }
         let flat_rgba: Vec<f64> = denoised.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 1.0]).collect();
         let rgba: Vec<u8> = crate::tonemap_and_measure_hdr_buffer(&flat_rgba, width as i64, height as i64, li.exposure as f64)

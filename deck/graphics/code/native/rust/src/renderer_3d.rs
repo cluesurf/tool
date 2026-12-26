@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::assets::{InstanceRaw, Vertex};
@@ -11,6 +12,16 @@ use crate::InteractiveCamera;
 const SKY_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/sky.wgsl"));
 const SCENE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/scene.wgsl"));
 const COMPOSITE_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/composite.wgsl"));
+const IMPOSTOR_WGSL: &str = include_str!(concat!(env!("OUT_DIR"), "/impostor.wgsl"));
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct ImpostorUniform { atlas_params: [f32; 4], foliage_tint: [f32; 4] }
+
+const IMPOSTOR_GRID: u32 = 8;
+trait FateF64List { fn to_f64_vec(&self) -> Vec<f64>; }
+impl FateF64List for Vec<f64> { fn to_f64_vec(&self) -> Vec<f64> { self.clone() } }
+impl FateF64List for std::rc::Rc<std::cell::RefCell<Vec<f64>>> { fn to_f64_vec(&self) -> Vec<f64> { self.borrow().clone() } }
 
 pub struct Renderer3d {
     pub material_bgl: wgpu::BindGroupLayout,
@@ -32,8 +43,27 @@ pub struct Renderer3d {
     scene_foliage_pipeline: wgpu::RenderPipeline,
     scene_water_pipeline: wgpu::RenderPipeline,
     scene_emissive_pipeline: wgpu::RenderPipeline,
+    impostor_frame_bg: wgpu::BindGroup,
+    impostor_bg: wgpu::BindGroup,
+    impostor_pipeline: wgpu::RenderPipeline,
+    impostor_atlas: (wgpu::Texture, wgpu::Texture, wgpu::Buffer, AtomicBool),
     composite_pipeline: wgpu::RenderPipeline,
     static_cascade_sun: Mutex<Option<[f32; 3]>>,
+}
+
+fn upload_impostor_atlas(queue: &wgpu::Queue, albedo_tex: &wgpu::Texture, normal_tex: &wgpu::Texture, uniform_buf: &wgpu::Buffer) {
+    let atlas = crate::host_bake_canopy_octahedral_atlas(3.2, 14.0, 0.14, 0.26, 0.10, 0.78, IMPOSTOR_GRID as i64);
+    let (af, nf, tf, of) = (atlas.albedo_data.to_f64_vec(), atlas.normal_data.to_f64_vec(), atlas.thickness_data.to_f64_vec(), atlas.opacity_data.to_f64_vec());
+    let byte = |v: f64| (v * 255.0).clamp(0.0, 255.0) as u8;
+    let (mut alb, mut nrm) = (Vec::with_capacity(256), Vec::with_capacity(256));
+    for c in 0..(IMPOSTOR_GRID * IMPOSTOR_GRID) as usize {
+        alb.extend_from_slice(&[byte(af[c * 3]), byte(af[c * 3 + 1]), byte(af[c * 3 + 2]), byte(of[c])]);
+        nrm.extend_from_slice(&[byte(nf[c * 3] * 0.5 + 0.5), byte(nf[c * 3 + 1] * 0.5 + 0.5), byte(nf[c * 3 + 2] * 0.5 + 0.5), byte(tf[c] / 14.0)]);
+    }
+    let ext = wgpu::Extent3d { width: IMPOSTOR_GRID, height: IMPOSTOR_GRID, depth_or_array_layers: 1 };
+    let lay = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(IMPOSTOR_GRID * 4), rows_per_image: Some(IMPOSTOR_GRID) };
+    for (tex, data) in [(albedo_tex, &alb), (normal_tex, &nrm)] { queue.write_texture(wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, data, lay, ext); }
+    queue.write_buffer(uniform_buf, 0, bytemuck::bytes_of(&ImpostorUniform { atlas_params: [IMPOSTOR_GRID as f32, 1.0 / (IMPOSTOR_GRID as f32), 0.38, 1.08], foliage_tint: [1.0, 1.0, 1.0, 0.32] }));
 }
 
 fn cols_f64_to_mat4_arr(cols: &[f64]) -> [[f32; 4]; 4] {
@@ -345,6 +375,26 @@ impl Renderer3d {
             device, &scene_layout, &scene_shader, "r3d.scene_volumetric_fire", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), Some(wgpu::Face::Back), false, wgpu::CompareFunction::LessEqual, false,
         );
 
+        let imp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("term.slang.impostor"), source: wgpu::ShaderSource::Wgsl(IMPOSTOR_WGSL.into()) });
+        let imp_frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("r3d.imp_frame_bgl"), entries: &[bgl_uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)] });
+        let impostor_frame_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("r3d.imp_frame_bg"), layout: &imp_frame_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }] });
+        let imp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("r3d.imp_bgl"), entries: &[bgl_uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), bgl_tex_2d(1), bgl_tex_2d(2), bgl_sampler(3, wgpu::SamplerBindingType::Filtering)] });
+        let imp_buf = make_uniform_buf(device, "r3d.imp_uniform", std::mem::size_of::<ImpostorUniform>() as u64);
+        let mk_imp_tex = |l| device.create_texture(&wgpu::TextureDescriptor { label: Some(l), size: wgpu::Extent3d { width: IMPOSTOR_GRID, height: IMPOSTOR_GRID, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let (imp_alb, imp_nrm) = (mk_imp_tex("r3d.imp_alb"), mk_imp_tex("r3d.imp_nrm"));
+        let (imp_av, imp_nv) = (imp_alb.create_view(&Default::default()), imp_nrm.create_view(&Default::default()));
+        let impostor_bg = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("r3d.imp_bg"), layout: &imp_bgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: imp_buf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&imp_av) }, wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&imp_nv) }, wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&clamp_sampler) }] });
+        let imp_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("r3d.imp_layout"), bind_group_layouts: &[Some(&imp_frame_bgl), Some(&imp_bgl)], immediate_size: 0 });
+        let imp_vbl = wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<InstanceRaw>() as wgpu::BufferAddress, step_mode: wgpu::VertexStepMode::Instance, attributes: &[wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x4 }, wgpu::VertexAttribute { offset: 16, shader_location: 1, format: wgpu::VertexFormat::Float32x4 }] };
+        let impostor_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("r3d.impostor_octahedral"), layout: Some(&imp_layout),
+            vertex: wgpu::VertexState { module: &imp_shader, entry_point: Some("vsImpostor"), compilation_options: Default::default(), buffers: &[Some(imp_vbl)] },
+            fragment: Some(wgpu::FragmentState { module: &imp_shader, entry_point: Some("fsImpostor"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: wgpu::TextureFormat::Depth32Float, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Less), stencil: Default::default(), bias: Default::default() }),
+            multisample: wgpu::MultisampleState { count: MSAA_SAMPLE_COUNT, mask: !0, alpha_to_coverage_enabled: MSAA_SAMPLE_COUNT > 1 }, multiview_mask: None, cache: None,
+        });
+
         let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("r3d.composite_layout"),
             bind_group_layouts: &[Some(&composite_bgl)],
@@ -387,6 +437,10 @@ impl Renderer3d {
             scene_foliage_pipeline,
             scene_water_pipeline,
             scene_emissive_pipeline,
+            impostor_frame_bg,
+            impostor_bg,
+            impostor_pipeline,
+            impostor_atlas: (imp_alb, imp_nrm, imp_buf, AtomicBool::new(false)),
             composite_pipeline,
             static_cascade_sun: Mutex::new(None),
         }
@@ -484,6 +538,8 @@ impl Renderer3d {
             ],
         });
 
+        if !self.impostor_atlas.3.swap(true, Ordering::AcqRel) { upload_impostor_atlas(queue, &self.impostor_atlas.0, &self.impostor_atlas.1, &self.impostor_atlas.2); }
+
         // Pure-Fate 5-tier 60 FPS frustum/Tree64 culling + front-to-back TBDR sorting
         let tan_hf = (camera.field_of_view_degrees.to_radians() * 0.5).tan();
         let vh = targets.render_height.max(1) as f64;
@@ -494,14 +550,27 @@ impl Renderer3d {
         let mut tmp_inst: Vec<InstanceRaw> = Vec::new();
         for batch in &scene.batches {
             bx.push(batch.batch_center.x as f64); by.push(batch.batch_center.y as f64); bz.push(batch.batch_center.z as f64);
-            let is_fol = scene.assets[batch.asset_index].materials[scene.assets[batch.asset_index].primitives[batch.primitive_index].material_index].is_alpha_masked;
+            let prim = &scene.assets[batch.asset_index].primitives[batch.primitive_index];
+            let is_fol = scene.assets[batch.asset_index].materials[prim.material_index].is_alpha_masked;
             let (fol_flags, gcov_flags): (Vec<bool>, Vec<bool>) = (vec![is_fol; batch.sphere_r.len()], batch.sphere_r.iter().map(|&r| r < 1.25).collect());
-            let codes = crate::host_cull_world_octahedral_60fps(&plan.view_projection, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, &fol_flags, &gcov_flags, 4.5, 10.0, 18.0, 22.0, 95.0, 8.0);
+            let codes = crate::host_cull_world_octahedral_60fps(&plan.view_projection, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, &fol_flags, &gcov_flags, 4.5, 10.0, 18.0, 48.0, 95.0, 8.0);
             tmp_inst.clear();
             let mut ranges = [(0u32, 0u32); 5];
+            let ext = prim.max_bounds - prim.min_bounds;
             for lod in 0..5usize {
                 let start = tmp_inst.len() as u32;
-                for (idx, &code) in codes.borrow().iter().enumerate() { if code == lod as i64 { tmp_inst.push(batch.instances[idx]); } }
+                for (idx, &code) in codes.borrow().iter().enumerate() {
+                    if code != lod as i64 { continue; }
+                    if lod == 4 && is_fol {
+                        let mut imp = batch.instances[idx];
+                        let len3 = |c: [f32; 4]| (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                        let (r, h) = ((0.5 * (ext.x * len3(imp.model_col_0)).max(ext.z * len3(imp.model_col_2))).max(0.5), (ext.y * len3(imp.model_col_1)).max(0.5));
+                        let (yaw, tint) = ((-imp.model_col_0[2]).atan2(imp.model_col_0[0]), ((imp.instance_tint[0] + imp.instance_tint[1] + imp.instance_tint[2]) / 3.0).max(0.15));
+                        imp.model_col_0 = [batch.sphere_cx[idx] as f32, batch.sphere_cy[idx] as f32 - 0.5 * h, batch.sphere_cz[idx] as f32, r];
+                        imp.model_col_1 = [h, yaw, tint, (idx as f32) * 1.37];
+                        tmp_inst.push(imp);
+                    } else { tmp_inst.push(batch.instances[idx]); }
+                }
                 ranges[lod] = (start, tmp_inst.len() as u32);
             }
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.instance_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
@@ -587,9 +656,10 @@ impl Renderer3d {
                 main_pass.draw_indexed(0..massif_prim.index_count, 0, 0..1);
             }
 
-            // Opaque scanned assets first, then foliage, sorted front-to-back (pure-Fate 5-tier LOD0..3 + Tree64)
+            // Opaque scanned assets first, then foliage (LOD0..3 meshes + LOD4 octahedral impostors)
             for pass_masked in [false, true] {
                 if pass_masked { main_pass.set_pipeline(&self.scene_foliage_pipeline); }
+                let max_lod = if pass_masked { 4usize } else { 5usize };
                 for &bi in &sorted_order {
                     let batch = &scene.batches[bi];
                     let asset = &scene.assets[batch.asset_index];
@@ -597,16 +667,28 @@ impl Renderer3d {
                     let material = &asset.materials[primitive.material_index];
                     if material.is_alpha_masked != pass_masked { continue; }
                     let lods = main_lod_ranges[bi];
-                    if lods.iter().all(|&(s, e)| s == e) { continue; }
+                    if lods[..max_lod].iter().all(|&(s, e)| s == e) { continue; }
                     main_pass.set_bind_group(1, &material.bind_group, &[]);
                     main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
                     main_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
                     main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    for lod in 0..5usize {
+                    for lod in 0..max_lod {
                         let (s, e) = lods[lod];
                         let (io, ic) = primitive.lod_ranges[lod];
                         if s < e && ic > 0 { main_pass.draw_indexed(io..io + ic, 0, s..e); }
                     }
+                }
+            }
+            main_pass.set_pipeline(&self.impostor_pipeline);
+            main_pass.set_bind_group(0, &self.impostor_frame_bg, &[]);
+            main_pass.set_bind_group(1, &self.impostor_bg, &[]);
+            for &bi in &sorted_order {
+                let b = &scene.batches[bi];
+                let a = &scene.assets[b.asset_index];
+                let (s, e) = main_lod_ranges[bi][4];
+                if s < e && a.materials[a.primitives[b.primitive_index].material_index].is_alpha_masked {
+                    main_pass.set_vertex_buffer(0, b.instance_buffer.slice(..));
+                    main_pass.draw(0..6, s..e);
                 }
             }
 

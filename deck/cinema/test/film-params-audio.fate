@@ -1,0 +1,376 @@
+# Deterministic verification suite for
+# `@tool/cinema/camera/film-params` and
+# `@tool/cinema/camera/audio-master`:
+#   1. Mutating a `domain-look` parameter invalidates only `look`
+#      while keeping `geometry` and `simulation` digests bit-identical
+#   2. Mutating a `domain-geometry` parameter invalidates `geometry`
+#      without touching `audio`, while `domain-all` invalidates all 6
+#      domains and in-place replacement avoids duplicate keys
+#   3. `BeatGrid` locks 24 fps frame 24 to exact sample 48000 (1.0 s)
+#      and beat 2.0 at 120 BPM with exact round-trip closure
+#   4. `master-audio-to-target-lufs` raises a quiet -28 dBFS sine wave
+#      within +/- 0.6 LU of -14.0 LUFS, holds peak <= -1.0 dBTP, and
+#      guarantees 0 clipped samples even on an overloaded 3.5x input
+mark stable
+
+load @fate/base/float
+  find absolute
+  find pi
+  find power
+  find sine
+  find to-decimal
+
+load @fate/base/json
+  find is-object, name is-json-object
+  find parse, name parse-json
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/cinema/camera/audio-master
+  find beat-grid
+  find beat-to-frame-index
+  find frame-to-audio-sample
+  find master-audio-to-target-lufs
+  find measure-integrated-lufs
+  find render-loudness-report-json
+  find sample-to-beat-phase
+
+load @tool/cinema/camera/film-params
+  find compute-domain-digests
+  find compute-invalidation-flags
+  find domain-all
+  find domain-audio
+  find domain-camera
+  find domain-edit
+  find domain-geometry
+  find domain-look
+  find domain-simulation
+  find has-any-invalidation
+  find make-film-parameter-set
+  find render-invalidation-json
+  find set-film-parameter
+
+task build-sine-wave, mark private
+  take sample-count, like number
+  take sample-rate, like number
+  take frequency-hertz, like float
+  take peak-amplitude, like float
+  like list float
+
+  flex samples, like list float
+    make list
+
+  firm rate-float, to-decimal(sample-rate)
+
+  firm angular-step
+    divide(multiply(multiply(2.0, pi()), frequency-hertz), rate-float)
+
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, sample-count)
+    firm phase, multiply(angular-step, to-decimal(sample-index))
+
+    samples.push(multiply(peak-amplitude, sine(phase)))
+
+    save sample-index, add(sample-index, 1)
+
+  back samples
+
+test 'domain-look mutation invalidates only look and keeps geometry intact'
+  firm base-set, make-film-parameter-set()
+
+  firm with-geometry
+    set-film-parameter
+      bind set, base-set
+      bind key, 'terrain.lod-bias'
+      bind domain, make domain-geometry
+      bind value-text, 'high'
+      bind numeric-value, 1.0
+
+  firm with-simulation
+    set-film-parameter
+      bind set, with-geometry
+      bind key, 'wind.gust-speed'
+      bind domain, make domain-simulation
+      bind value-text, 'breeze'
+      bind numeric-value, 4.5
+
+  firm with-look
+    set-film-parameter
+      bind set, with-simulation
+      bind key, 'grade.exposure-ev'
+      bind domain, make domain-look
+      bind value-text, 'neutral'
+      bind numeric-value, 0.0
+
+  firm with-camera
+    set-film-parameter
+      bind set, with-look
+      bind key, 'lens.focal-length'
+      bind domain, make domain-camera
+      bind value-text, '35mm'
+      bind numeric-value, 35.0
+
+  firm with-edit
+    set-film-parameter
+      bind set, with-camera
+      bind key, 'cut.in-frame'
+      bind domain, make domain-edit
+      bind value-text, 'act-one'
+      bind numeric-value, 0.0
+
+  firm baseline-set
+    set-film-parameter
+      bind set, with-edit
+      bind key, 'mix.target-lufs'
+      bind domain, make domain-audio
+      bind value-text, 'streaming'
+      bind numeric-value, -14.0
+
+  firm baseline-digests, compute-domain-digests(baseline-set)
+
+  firm look-tweaked-set
+    set-film-parameter
+      bind set, baseline-set
+      bind key, 'grade.exposure-ev'
+      bind domain, make domain-look
+      bind value-text, 'warm-twilight'
+      bind numeric-value, 0.75
+
+  firm look-tweaked-digests, compute-domain-digests(look-tweaked-set)
+
+  firm flags
+    compute-invalidation-flags(baseline-digests, look-tweaked-digests)
+
+  want is-same(look-tweaked-set.entries.length, 6)
+  want flags.rebuild-look
+  want not(flags.rebuild-geometry)
+  want not(flags.rebuild-simulation)
+  want not(flags.rebuild-camera)
+  want not(flags.rebuild-edit)
+  want not(flags.rebuild-audio)
+  want has-any-invalidation(flags)
+  want
+    is-same baseline-digests.geometry-digest
+      look-tweaked-digests.geometry-digest
+  want
+    is-same baseline-digests.simulation-digest
+      look-tweaked-digests.simulation-digest
+  want
+    is-different baseline-digests.look-digest
+      look-tweaked-digests.look-digest
+  want
+    is-different baseline-digests.combined-digest
+      look-tweaked-digests.combined-digest
+
+  firm no-change-flags
+    compute-invalidation-flags(baseline-digests, baseline-digests)
+
+  want not(has-any-invalidation(no-change-flags))
+
+test 'domain-geometry isolates audio while domain-all invalidates all six domains'
+  firm empty-set, make-film-parameter-set()
+
+  firm step-one
+    set-film-parameter
+      bind set, empty-set
+      bind key, 'mesh.subdivision'
+      bind domain, make domain-geometry
+      bind value-text, 'level-3'
+      bind numeric-value, 3.0
+
+  firm step-two
+    set-film-parameter
+      bind set, step-one
+      bind key, 'mix.master-ceiling'
+      bind domain, make domain-audio
+      bind value-text, 'broadcast'
+      bind numeric-value, -1.0
+
+  firm baseline-set
+    set-film-parameter
+      bind set, step-two
+      bind key, 'global.seed'
+      bind domain, make domain-all
+      bind value-text, 'seed-42'
+      bind numeric-value, 42.0
+
+  firm baseline-digests, compute-domain-digests(baseline-set)
+
+  firm geometry-changed-set
+    set-film-parameter
+      bind set, baseline-set
+      bind key, 'mesh.subdivision'
+      bind domain, make domain-geometry
+      bind value-text, 'level-4'
+      bind numeric-value, 4.0
+
+  firm geometry-digests, compute-domain-digests(geometry-changed-set)
+
+  firm geometry-flags
+    compute-invalidation-flags(baseline-digests, geometry-digests)
+
+  want geometry-flags.rebuild-geometry
+  want not(geometry-flags.rebuild-audio)
+  want not(geometry-flags.rebuild-look)
+  want not(geometry-flags.rebuild-simulation)
+  want not(geometry-flags.rebuild-camera)
+  want not(geometry-flags.rebuild-edit)
+
+  firm global-changed-set
+    set-film-parameter
+      bind set, baseline-set
+      bind key, 'global.seed'
+      bind domain, make domain-all
+      bind value-text, 'seed-99'
+      bind numeric-value, 99.0
+
+  firm global-digests, compute-domain-digests(global-changed-set)
+
+  firm global-flags
+    compute-invalidation-flags(baseline-digests, global-digests)
+
+  want global-flags.rebuild-geometry
+  want global-flags.rebuild-simulation
+  want global-flags.rebuild-look
+  want global-flags.rebuild-camera
+  want global-flags.rebuild-edit
+  want global-flags.rebuild-audio
+
+  firm json-payload
+    render-invalidation-json(global-digests, global-flags)
+
+  firm parsed-json, parse-json(json-payload)
+
+  want is-json-object(parsed-json)
+  want contains(json-payload, '"rebuild":')
+  want contains(json-payload, '"geometry":true')
+
+test 'beat-grid locks 24 fps frame 24 to sample 48000 and beat 2.0 at 120 BPM'
+  firm cinema-grid
+    make beat-grid
+      bind beats-per-minute, 120.0
+      bind sample-rate, 48000
+      bind frames-per-second, 24
+      bind offset-seconds, 0.0
+
+  firm sample-at-frame-24, frame-to-audio-sample(cinema-grid, 24)
+  firm beat-at-sample-48000, sample-to-beat-phase(cinema-grid, 48000)
+  firm frame-at-beat-2, beat-to-frame-index(cinema-grid, 2.0)
+
+  want is-same(sample-at-frame-24, 48000)
+  want is-below(absolute(subtract(beat-at-sample-48000, 2.0)), 0.000001)
+  want is-same(frame-at-beat-2, 24)
+
+  firm high-frame-rate-grid
+    make beat-grid
+      bind beats-per-minute, 120.0
+      bind sample-rate, 48000
+      bind frames-per-second, 60
+      bind offset-seconds, 0.5
+
+  want is-same(frame-to-audio-sample(high-frame-rate-grid, 60), 72000)
+  want is-same(beat-to-frame-index(high-frame-rate-grid, 2.0), 90)
+
+  firm high-rate-beat, sample-to-beat-phase(high-frame-rate-grid, 72000)
+
+  want is-below(absolute(subtract(high-rate-beat, 2.0)), 0.000001)
+
+test 'master-audio-to-target-lufs normalizes -28 dBFS sine wave to -14 LUFS'
+  firm quiet-peak, power(10.0, divide(-28.0, 20.0))
+
+  firm quiet-samples
+    build-sine-wave
+      bind sample-count, 24000
+      bind sample-rate, 48000
+      bind frequency-hertz, 1000.0
+      bind peak-amplitude, quiet-peak
+
+  firm before-report, measure-integrated-lufs(quiet-samples, 48000)
+
+  want is-below(before-report.integrated-lufs, -27.0)
+  want not(before-report.passes-broadcast-specification)
+
+  firm mastered
+    master-audio-to-target-lufs
+      bind samples, quiet-samples
+      bind sample-rate, 48000
+      bind target-lufs, -14.0
+      bind ceiling-dbtp, -1.0
+
+  want is-same(mastered.samples.length, 24000)
+  want is-above(mastered.applied-gain-db, 10.0)
+  want is-below(absolute(subtract(mastered.final-lufs, -14.0)), 0.6)
+  want is-maximum(mastered.final-peak-dbtp, -1.0)
+  want is-same(mastered.clipped-sample-count, 0)
+
+  firm after-report, measure-integrated-lufs(mastered.samples, 48000)
+
+  want after-report.passes-broadcast-specification
+
+  firm loudness-json, render-loudness-report-json(after-report)
+  firm parsed-loudness, parse-json(loudness-json)
+
+  want is-json-object(parsed-loudness)
+  want contains(loudness-json, '"integrated_lufs":')
+
+test 'master-audio-to-target-lufs prevents all clipping on overloaded 3.5x peak inputs'
+  firm overloaded-sine
+    build-sine-wave
+      bind sample-count, 24000
+      bind sample-rate, 48000
+      bind frequency-hertz, 1000.0
+      bind peak-amplitude, 3.5
+
+  firm overloaded-before, measure-integrated-lufs(overloaded-sine, 48000)
+
+  want is-above(overloaded-before.clipped-sample-count, 0)
+  want not(overloaded-before.passes-broadcast-specification)
+
+  firm mastered-overloaded
+    master-audio-to-target-lufs
+      bind samples, overloaded-sine
+      bind sample-rate, 48000
+      bind target-lufs, -14.0
+      bind ceiling-dbtp, -1.0
+
+  want is-same(mastered-overloaded.clipped-sample-count, 0)
+  want is-maximum(mastered-overloaded.final-peak-dbtp, -1.0)
+  want
+    is-below(absolute(subtract(mastered-overloaded.final-lufs, -14.0)), 0.6)
+
+  # Also test a quiet -28 dBFS bed spiked with 3.5x transient
+  # bursts so the soft-knee brickwall limiter is actively
+  # engaged.
+  firm quiet-peak, power(10.0, divide(-28.0, 20.0))
+
+  flex spiked-samples
+    build-sine-wave
+      bind sample-count, 24000
+      bind sample-rate, 48000
+      bind frequency-hertz, 1000.0
+      bind peak-amplitude, quiet-peak
+
+  flex spike-offset, 0
+
+  walk case, is-below(spike-offset, 8)
+    spiked-samples.push(3.5)
+    spiked-samples.push(-3.5)
+
+    save spike-offset, add(spike-offset, 1)
+
+  firm mastered-spiked
+    master-audio-to-target-lufs
+      bind samples, spiked-samples
+      bind sample-rate, 48000
+      bind target-lufs, -14.0
+      bind ceiling-dbtp, -1.0
+
+  want is-same(mastered-spiked.clipped-sample-count, 0)
+  want is-maximum(mastered-spiked.final-peak-dbtp, -1.0)
+  want
+    is-below(absolute(subtract(mastered-spiked.final-lufs, -14.0)), 0.6)
