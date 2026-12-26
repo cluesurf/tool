@@ -35,12 +35,52 @@ pub(crate) fn load_hdr_equirect(path: &Path) -> Result<(u32, u32, Vec<u16>, Vec3
 
     let floats: &[f32] = bytemuck::cast_slice(&rgb_bytes);
     let floats_f64: Vec<f64> = floats.iter().map(|&v| v as f64).collect();
-    let packed = crate::pack_hdri_float_pixels(&floats_f64, width as i64, height as i64);
+    let max_radiance = floats_f64
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0_f64, f64::max);
+    let (packed, peak_dir, peak_color, fog_color) = if max_radiance > 60_000.0 {
+        let split = crate::host_separate_daylight_rgbe_sun_sky(
+            &floats_f64,
+            width as i64,
+            height as i64,
+            50_000.0,
+        );
+        let packed = crate::pack_hdri_float_pixels(&split.cleaned_sky_rgb, width as i64, height as i64);
+        let summary = crate::extract_sky_light_summary(&packed.downsampled_rgb, packed.sample_width, packed.sample_height);
+        let split_dir = Vec3::new(
+            split.sun_direction_x as f32,
+            split.sun_direction_y as f32,
+            split.sun_direction_z as f32,
+        )
+        .normalize_or_zero();
+        let peak_dir = if split_dir.length_squared() > 1e-6 {
+            split_dir
+        } else {
+            Vec3::new(summary.sun_direction_x as f32, summary.sun_direction_y as f32, summary.sun_direction_z as f32)
+        };
+        let beam_max = split.sun_beam_red.max(split.sun_beam_green).max(split.sun_beam_blue);
+        let peak_color = if beam_max > 1e-6 {
+            Vec3::new(
+                (split.sun_beam_red / beam_max) as f32,
+                (split.sun_beam_green / beam_max) as f32,
+                (split.sun_beam_blue / beam_max) as f32,
+            )
+        } else {
+            Vec3::new(summary.sun_color_red as f32, summary.sun_color_green as f32, summary.sun_color_blue as f32)
+        };
+        let fog_color = Vec3::new(summary.fog_color_red as f32, summary.fog_color_green as f32, summary.fog_color_blue as f32);
+        (packed, peak_dir, peak_color, fog_color)
+    } else {
+        let packed = crate::pack_hdri_float_pixels(&floats_f64, width as i64, height as i64);
+        let summary = crate::extract_sky_light_summary(&packed.downsampled_rgb, packed.sample_width, packed.sample_height);
+        let peak_dir = Vec3::new(summary.sun_direction_x as f32, summary.sun_direction_y as f32, summary.sun_direction_z as f32);
+        let peak_color = Vec3::new(summary.sun_color_red as f32, summary.sun_color_green as f32, summary.sun_color_blue as f32);
+        let fog_color = Vec3::new(summary.fog_color_red as f32, summary.fog_color_green as f32, summary.fog_color_blue as f32);
+        (packed, peak_dir, peak_color, fog_color)
+    };
     let half_rgba: Vec<u16> = packed.half_rgba_u16.iter().map(|&v| v as u16).collect();
-    let summary = crate::extract_sky_light_summary(&packed.downsampled_rgb, packed.sample_width, packed.sample_height);
-    let peak_dir = Vec3::new(summary.sun_direction_x as f32, summary.sun_direction_y as f32, summary.sun_direction_z as f32);
-    let peak_color = Vec3::new(summary.sun_color_red as f32, summary.sun_color_green as f32, summary.sun_color_blue as f32);
-    let fog_color = Vec3::new(summary.fog_color_red as f32, summary.fog_color_green as f32, summary.fog_color_blue as f32);
     Ok((width, height, half_rgba, peak_dir, peak_color, fog_color))
 }
 

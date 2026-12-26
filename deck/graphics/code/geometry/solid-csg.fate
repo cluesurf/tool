@@ -1,0 +1,2398 @@
+# Pure-Fate surgical local constructive solid geometry (CSG)
+# modeling and inside/outside classification kernel: closed
+# outward-wound solid builders, adaptive 2D `(y, z)` bucketed
+# `ray-grid-index` acceleration structure with deterministic
+# symbolic-offset `+X` Moller-Trumbore parity ray-casting,
+# surgical local bounding-box face isolation, planar triangle
+# clipping, exact boolean union/subtract/intersect operations,
+# degenerate dust culling, and origin-shifted signed volume.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find round-down
+  find round-up
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Indexed closed triangle mesh represented in
+# structure-of-arrays vertex layout matching
+# `audit-mesh-watertightness`.
+form solid-mesh
+  link vertices-x, like list float
+  link vertices-y, like list float
+  link vertices-z, like list float
+  link triangle-indices, like list number
+
+# Adaptive 2D `(y, z)` bucketed acceleration grid storing
+# triangle indices per cell in contiguous CSR prefix-offset
+# ranges for expected O(1) `+X` parity queries.
+form ray-grid-index
+  link cell-count-y, like number
+  link cell-count-z, like number
+  link minimum-y, like float
+  link minimum-z, like float
+  link inverse-cell-y, like float
+  link inverse-cell-z, like float
+  link bucket-starts, like list number
+  link bucket-triangles, like list number
+
+# World-space 3D axis-aligned bounding box of a solid mesh.
+form solid-bounds
+  link minimum-x, like float
+  link minimum-y, like float
+  link minimum-z, like float
+  link maximum-x, like float
+  link maximum-y, like float
+  link maximum-z, like float
+  link is-empty, like boolean
+
+# Surgical partition of one operand's triangle indices into
+# faces overlapping the opposing operand's bounding box and far
+# untouched faces passed through without splitting.
+form triangle-isolation-partition
+  link isolated-triangles, like list number
+  link untouched-triangles, like list number
+  link isolated-face-count, like number
+  link untouched-face-count, like number
+
+# Output bundle of a surgical solid boolean operation.
+form csg-operation-result
+  link mesh, like solid-mesh
+  link isolated-face-count, like number
+  link untouched-face-count, like number
+  link dropped-dust-triangles, like number
+  link signed-volume, like float
+
+form triangle-record, mark private
+  link first-x, like float
+  link first-y, like float
+  link first-z, like float
+  link second-x, like float
+  link second-y, like float
+  link second-z, like float
+  link third-x, like float
+  link third-y, like float
+  link third-z, like float
+
+form splitting-plane, mark private
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+  link offset, like float
+
+# ---- Scalar and Bucket Helpers ----
+
+task minimum-solid-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-solid-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-solid-float, mark private
+  take value, like float
+  take lower-bound, like float
+  take upper-bound, like float
+  like float
+
+  case is-below(value, lower-bound)
+    back lower-bound
+  case is-above(value, upper-bound)
+    back upper-bound
+
+  back value
+
+task clamp-solid-number, mark private
+  take value, like number
+  take lower-bound, like number
+  take upper-bound, like number
+  like number
+
+  case is-below(value, lower-bound)
+    back lower-bound
+  case is-above(value, upper-bound)
+    back upper-bound
+
+  back value
+
+task clamp-grid-cell, mark private
+  take coordinate, like float
+  take origin, like float
+  take inverse-step, like float
+  take last-cell, like number
+  like number
+
+  firm scaled, multiply(subtract(coordinate, origin), inverse-step)
+  firm cell, to-number(round-down(scaled))
+
+  back
+    clamp-solid-number
+      bind value, cell
+      bind lower-bound, 0
+      bind upper-bound, last-cell
+
+task make-empty-solid-mesh, mark private
+  like solid-mesh
+
+  flex vertices-x, like list float
+    make list
+
+  flex vertices-y, like list float
+    make list
+
+  flex vertices-z, like list float
+    make list
+
+  flex triangle-indices, like list number
+    make list
+
+  back
+    make solid-mesh
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind triangle-indices
+
+task compute-prefix-starts, mark private
+  take bucket-counts, like list number
+  like list number
+
+  flex starts, like list number
+    make list
+
+  flex running-offset, 0
+
+  starts.push(0)
+
+  flex bucket-index, 0
+
+  walk case, is-below(bucket-index, bucket-counts.length)
+    save running-offset
+      add(running-offset, bucket-counts.get(bucket-index))
+
+    starts.push(running-offset)
+
+    save bucket-index, add(bucket-index, 1)
+
+  back starts
+
+task push-mesh-vertex, mark private
+  take vertices-x, like list float
+  take vertices-y, like list float
+  take vertices-z, like list float
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+  like number
+
+  firm vertex-index, vertices-x.length
+
+  vertices-x.push(point-x)
+  vertices-y.push(point-y)
+  vertices-z.push(point-z)
+
+  back vertex-index
+
+task push-mesh-triangle, mark private
+  take triangle-indices, like list number
+  take first-index, like number
+  take second-index, like number
+  take third-index, like number
+  like number
+
+  triangle-indices.push(first-index)
+  triangle-indices.push(second-index)
+  triangle-indices.push(third-index)
+
+  back triangle-indices.length
+
+# ---- Primitive Solid Builders ----
+
+# Build a closed, consistently outward-wound axis-aligned solid
+# box centered at `(center-x, center-y, center-z)` with exact
+# signed volume `width * height * depth`.
+task make-solid-box
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take width, like float
+  take height, like float
+  take depth, like float
+  like solid-mesh
+
+  case
+    or
+      is-maximum(width, 0.0)
+      is-maximum(height, 0.0)
+      is-maximum(depth, 0.0)
+
+    back make-empty-solid-mesh()
+
+  firm half-width, multiply(width, 0.5)
+  firm half-height, multiply(height, 0.5)
+  firm half-depth, multiply(depth, 0.5)
+  firm low-x, subtract(center-x, half-width)
+  firm high-x, add(center-x, half-width)
+  firm low-y, subtract(center-y, half-height)
+  firm high-y, add(center-y, half-height)
+  firm low-z, subtract(center-z, half-depth)
+  firm high-z, add(center-z, half-depth)
+
+  flex vertices-x, like list float
+    make list
+
+  flex vertices-y, like list float
+    make list
+
+  flex vertices-z, like list float
+    make list
+
+  # 8 unique shared box corners (0..7).
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, low-x
+    bind point-y, low-y
+    bind point-z, low-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, high-x
+    bind point-y, low-y
+    bind point-z, low-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, high-x
+    bind point-y, high-y
+    bind point-z, low-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, low-x
+    bind point-y, high-y
+    bind point-z, low-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, low-x
+    bind point-y, low-y
+    bind point-z, high-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, high-x
+    bind point-y, low-y
+    bind point-z, high-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, high-x
+    bind point-y, high-y
+    bind point-z, high-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, low-x
+    bind point-y, high-y
+    bind point-z, high-z
+
+  # 12 outward-wound watertight triangles (36 directed edges).
+  flex triangle-indices, like list number
+    make list
+      0, 3, 2, 0, 2, 1, 4, 5
+      6, 4, 6, 7, 0, 1, 5, 0
+      5, 4, 3, 7, 6, 3, 6, 2
+      0, 4, 7, 0, 7, 3, 1, 2
+      6, 1, 6, 5
+
+  back
+    make solid-mesh
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind triangle-indices
+
+# Build a closed, consistently outward-wound regular octahedron
+# centered at `(center-x, center-y, center-z)` with circumradius
+# `radius` and exact signed volume `(4 / 3) * radius^3`.
+task make-solid-octahedron
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take radius, like float
+  like solid-mesh
+
+  case is-maximum(radius, 0.0)
+    back make-empty-solid-mesh()
+
+  flex vertices-x, like list float
+    make list
+
+  flex vertices-y, like list float
+    make list
+
+  flex vertices-z, like list float
+    make list
+
+  # 6 shared axial vertices: +X, -X, +Y, -Y, +Z, -Z.
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, add(center-x, radius)
+    bind point-y, center-y
+    bind point-z, center-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, subtract(center-x, radius)
+    bind point-y, center-y
+    bind point-z, center-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, center-x
+    bind point-y, add(center-y, radius)
+    bind point-z, center-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, center-x
+    bind point-y, subtract(center-y, radius)
+    bind point-z, center-z
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, center-x
+    bind point-y, center-y
+    bind point-z, add(center-z, radius)
+
+  push-mesh-vertex
+    bind vertices-x
+    bind vertices-y
+    bind vertices-z
+    bind point-x, center-x
+    bind point-y, center-y
+    bind point-z, subtract(center-z, radius)
+
+  # 8 outward-wound watertight triangles (24 directed edges).
+  flex triangle-indices, like list number
+    make list
+      2, 4, 0, 2, 0, 5, 2, 5
+      1, 2, 1, 4, 3, 0, 4, 3
+      5, 0, 3, 1, 5, 3, 4, 1
+
+  back
+    make solid-mesh
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind triangle-indices
+
+# ---- Bounds and Signed Volume ----
+
+# Compute the 3D axis-aligned bounding box of a `solid-mesh`,
+# expanded symmetrically on every axis by `padding`.
+task compute-solid-bounds
+  take mesh, like solid-mesh
+  take padding, like float
+  like solid-bounds
+
+  firm vertex-count, mesh.vertices-x.length
+  firm triangle-count, divide(mesh.triangle-indices.length, 3)
+
+  case
+    or
+      is-maximum(vertex-count, 0)
+      is-maximum(triangle-count, 0)
+
+    back
+      make solid-bounds
+        bind minimum-x, 0.0
+        bind minimum-y, 0.0
+        bind minimum-z, 0.0
+        bind maximum-x, 0.0
+        bind maximum-y, 0.0
+        bind maximum-z, 0.0
+        bind is-empty, true
+
+  firm first-vertex, mesh.triangle-indices.get(0)
+
+  flex minimum-x, mesh.vertices-x.get(first-vertex)
+  flex minimum-y, mesh.vertices-y.get(first-vertex)
+  flex minimum-z, mesh.vertices-z.get(first-vertex)
+  flex maximum-x, minimum-x
+  flex maximum-y, minimum-y
+  flex maximum-z, minimum-z
+  flex index-cursor, 0
+
+  walk case, is-below(index-cursor, mesh.triangle-indices.length)
+    firm vertex-index, mesh.triangle-indices.get(index-cursor)
+    firm point-x, mesh.vertices-x.get(vertex-index)
+    firm point-y, mesh.vertices-y.get(vertex-index)
+    firm point-z, mesh.vertices-z.get(vertex-index)
+    save minimum-x, minimum-solid-float(minimum-x, point-x)
+    save minimum-y, minimum-solid-float(minimum-y, point-y)
+    save minimum-z, minimum-solid-float(minimum-z, point-z)
+    save maximum-x, maximum-solid-float(maximum-x, point-x)
+    save maximum-y, maximum-solid-float(maximum-y, point-y)
+    save maximum-z, maximum-solid-float(maximum-z, point-z)
+    save index-cursor, add(index-cursor, 1)
+
+  firm safe-padding, maximum-solid-float(padding, 0.0)
+
+  back
+    make solid-bounds
+      bind minimum-x, subtract(minimum-x, safe-padding)
+      bind minimum-y, subtract(minimum-y, safe-padding)
+      bind minimum-z, subtract(minimum-z, safe-padding)
+      bind maximum-x, add(maximum-x, safe-padding)
+      bind maximum-y, add(maximum-y, safe-padding)
+      bind maximum-z, add(maximum-z, safe-padding)
+      bind is-empty, false
+
+# Compute the exact origin-shifted signed volume of a closed
+# outward-wound `solid-mesh` using tetrahedral divergence
+# summation `sum((a - o) . ((b - o) x (c - o))) / 6`.
+task compute-solid-signed-volume
+  take mesh, like solid-mesh
+  like float
+
+  firm triangle-count, divide(mesh.triangle-indices.length, 3)
+
+  case
+    or
+      is-maximum(triangle-count, 0)
+      is-absent(mesh.vertices-x)
+
+    back 0.0
+
+  firm anchor-vertex, mesh.triangle-indices.get(0)
+  firm origin-x, mesh.vertices-x.get(anchor-vertex)
+  firm origin-y, mesh.vertices-y.get(anchor-vertex)
+  firm origin-z, mesh.vertices-z.get(anchor-vertex)
+
+  flex six-times-volume, 0.0
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm base-index, multiply(triangle-index, 3)
+    firm first-index, mesh.triangle-indices.get(base-index)
+    firm second-index, mesh.triangle-indices.get(add(base-index, 1))
+    firm third-index, mesh.triangle-indices.get(add(base-index, 2))
+    firm ax, subtract(mesh.vertices-x.get(first-index), origin-x)
+    firm ay, subtract(mesh.vertices-y.get(first-index), origin-y)
+    firm az, subtract(mesh.vertices-z.get(first-index), origin-z)
+    firm bx, subtract(mesh.vertices-x.get(second-index), origin-x)
+    firm by, subtract(mesh.vertices-y.get(second-index), origin-y)
+    firm bz, subtract(mesh.vertices-z.get(second-index), origin-z)
+    firm cx, subtract(mesh.vertices-x.get(third-index), origin-x)
+    firm cy, subtract(mesh.vertices-y.get(third-index), origin-y)
+    firm cz, subtract(mesh.vertices-z.get(third-index), origin-z)
+    firm cross-x, subtract(multiply(by, cz), multiply(bz, cy))
+    firm cross-y, subtract(multiply(bz, cx), multiply(bx, cz))
+    firm cross-z, subtract(multiply(bx, cy), multiply(by, cx))
+
+    firm determinant
+      add multiply(ax, cross-x)
+        add(multiply(ay, cross-y), multiply(az, cross-z))
+
+    save six-times-volume, add(six-times-volume, determinant)
+    save triangle-index, add(triangle-index, 1)
+
+  back divide(six-times-volume, 6.0)
+
+# ---- Adaptive 2D (y, z) RayGrid Classifier ----
+
+task count-triangle-grid-cells, mark private
+  take bucket-counts, like list number
+  take cell-count-y, like number
+  take start-cell-y, like number
+  take limit-cell-y, like number
+  take start-cell-z, like number
+  take limit-cell-z, like number
+  like number
+
+  flex cell-z, start-cell-z
+
+  walk case, is-below(cell-z, limit-cell-z)
+    firm row-offset, multiply(cell-z, cell-count-y)
+    flex cell-y, start-cell-y
+
+    walk case, is-below(cell-y, limit-cell-y)
+      firm bucket-index, add(row-offset, cell-y)
+
+      bucket-counts.set
+        bind index, bucket-index
+        bind value, add(bucket-counts.get(bucket-index), 1)
+
+      save cell-y, add(cell-y, 1)
+
+    save cell-z, add(cell-z, 1)
+
+  back bucket-counts.length
+
+task scatter-triangle-grid-cells, mark private
+  take bucket-triangles, like list number
+  take write-cursors, like list number
+  take triangle-index, like number
+  take cell-count-y, like number
+  take start-cell-y, like number
+  take limit-cell-y, like number
+  take start-cell-z, like number
+  take limit-cell-z, like number
+  like number
+
+  flex cell-z, start-cell-z
+
+  walk case, is-below(cell-z, limit-cell-z)
+    firm row-offset, multiply(cell-z, cell-count-y)
+    flex cell-y, start-cell-y
+
+    walk case, is-below(cell-y, limit-cell-y)
+      firm bucket-index, add(row-offset, cell-y)
+      firm destination, write-cursors.get(bucket-index)
+
+      bucket-triangles.set
+        bind index, destination
+        bind value, triangle-index
+
+      write-cursors.set
+        bind index, bucket-index
+        bind value, add(destination, 1)
+
+      save cell-y, add(cell-y, 1)
+
+    save cell-z, add(cell-z, 1)
+
+  back bucket-triangles.length
+
+task make-zero-number-list, mark private
+  take count, like number
+  like list number
+
+  flex values, like list number
+    make list
+
+  flex item-index, 0
+
+  walk case, is-below(item-index, count)
+    values.push(0)
+
+    save item-index, add(item-index, 1)
+
+  back values
+
+task copy-prefix-cursors, mark private
+  take bucket-starts, like list number
+  take cell-count, like number
+  like list number
+
+  flex cursors, like list number
+    make list
+
+  flex cursor-index, 0
+
+  walk case, is-below(cursor-index, cell-count)
+    cursors.push(bucket-starts.get(cursor-index))
+
+    save cursor-index, add(cursor-index, 1)
+
+  back cursors
+
+task count-mesh-grid-buckets, mark private
+  take mesh, like solid-mesh
+  take triangle-count, like number
+  take bounds, like solid-bounds
+  take cell-count-y, like number
+  take last-cell-y, like number
+  take last-cell-z, like number
+  take inverse-cell-y, like float
+  take inverse-cell-z, like float
+  take bucket-counts, like list number
+  like number
+
+  flex count-triangle-index, 0
+
+  walk case, is-below(count-triangle-index, triangle-count)
+    firm base-index, multiply(count-triangle-index, 3)
+    firm first-index, mesh.triangle-indices.get(base-index)
+    firm second-index, mesh.triangle-indices.get(add(base-index, 1))
+    firm third-index, mesh.triangle-indices.get(add(base-index, 2))
+    firm ay, mesh.vertices-y.get(first-index)
+    firm az, mesh.vertices-z.get(first-index)
+    firm by, mesh.vertices-y.get(second-index)
+    firm bz, mesh.vertices-z.get(second-index)
+    firm cy, mesh.vertices-y.get(third-index)
+    firm cz, mesh.vertices-z.get(third-index)
+
+    firm triangle-minimum-y
+      minimum-solid-float(ay, minimum-solid-float(by, cy))
+
+    firm triangle-maximum-y
+      maximum-solid-float(ay, maximum-solid-float(by, cy))
+
+    firm triangle-minimum-z
+      minimum-solid-float(az, minimum-solid-float(bz, cz))
+
+    firm triangle-maximum-z
+      maximum-solid-float(az, maximum-solid-float(bz, cz))
+
+    firm start-cell-y
+      clamp-grid-cell
+        bind coordinate, triangle-minimum-y
+        bind origin, bounds.minimum-y
+        bind inverse-step, inverse-cell-y
+        bind last-cell, last-cell-y
+
+    firm end-cell-y
+      clamp-grid-cell
+        bind coordinate, triangle-maximum-y
+        bind origin, bounds.minimum-y
+        bind inverse-step, inverse-cell-y
+        bind last-cell, last-cell-y
+
+    firm start-cell-z
+      clamp-grid-cell
+        bind coordinate, triangle-minimum-z
+        bind origin, bounds.minimum-z
+        bind inverse-step, inverse-cell-z
+        bind last-cell, last-cell-z
+
+    firm end-cell-z
+      clamp-grid-cell
+        bind coordinate, triangle-maximum-z
+        bind origin, bounds.minimum-z
+        bind inverse-step, inverse-cell-z
+        bind last-cell, last-cell-z
+
+    firm limit-cell-y, add(end-cell-y, 1)
+    firm limit-cell-z, add(end-cell-z, 1)
+
+    count-triangle-grid-cells
+      bind bucket-counts
+      bind cell-count-y
+      bind start-cell-y
+      bind limit-cell-y
+      bind start-cell-z
+      bind limit-cell-z
+
+    save count-triangle-index, add(count-triangle-index, 1)
+
+  back bucket-counts.length
+
+task scatter-mesh-grid-buckets, mark private
+  take mesh, like solid-mesh
+  take triangle-count, like number
+  take bounds, like solid-bounds
+  take cell-count-y, like number
+  take last-cell-y, like number
+  take last-cell-z, like number
+  take inverse-cell-y, like float
+  take inverse-cell-z, like float
+  take bucket-triangles, like list number
+  take write-cursors, like list number
+  like number
+
+  flex scatter-triangle-index, 0
+
+  walk case, is-below(scatter-triangle-index, triangle-count)
+    firm base-index, multiply(scatter-triangle-index, 3)
+    firm first-index, mesh.triangle-indices.get(base-index)
+    firm second-index, mesh.triangle-indices.get(add(base-index, 1))
+    firm third-index, mesh.triangle-indices.get(add(base-index, 2))
+    firm ay, mesh.vertices-y.get(first-index)
+    firm az, mesh.vertices-z.get(first-index)
+    firm by, mesh.vertices-y.get(second-index)
+    firm bz, mesh.vertices-z.get(second-index)
+    firm cy, mesh.vertices-y.get(third-index)
+    firm cz, mesh.vertices-z.get(third-index)
+
+    firm triangle-minimum-y
+      minimum-solid-float(ay, minimum-solid-float(by, cy))
+
+    firm triangle-maximum-y
+      maximum-solid-float(ay, maximum-solid-float(by, cy))
+
+    firm triangle-minimum-z
+      minimum-solid-float(az, minimum-solid-float(bz, cz))
+
+    firm triangle-maximum-z
+      maximum-solid-float(az, maximum-solid-float(bz, cz))
+
+    firm start-cell-y
+      clamp-grid-cell
+        bind coordinate, triangle-minimum-y
+        bind origin, bounds.minimum-y
+        bind inverse-step, inverse-cell-y
+        bind last-cell, last-cell-y
+
+    firm end-cell-y
+      clamp-grid-cell
+        bind coordinate, triangle-maximum-y
+        bind origin, bounds.minimum-y
+        bind inverse-step, inverse-cell-y
+        bind last-cell, last-cell-y
+
+    firm start-cell-z
+      clamp-grid-cell
+        bind coordinate, triangle-minimum-z
+        bind origin, bounds.minimum-z
+        bind inverse-step, inverse-cell-z
+        bind last-cell, last-cell-z
+
+    firm end-cell-z
+      clamp-grid-cell
+        bind coordinate, triangle-maximum-z
+        bind origin, bounds.minimum-z
+        bind inverse-step, inverse-cell-z
+        bind last-cell, last-cell-z
+
+    firm limit-cell-y, add(end-cell-y, 1)
+    firm limit-cell-z, add(end-cell-z, 1)
+
+    scatter-triangle-grid-cells
+      bind bucket-triangles
+      bind write-cursors
+      bind triangle-index, scatter-triangle-index
+      bind cell-count-y
+      bind start-cell-y
+      bind limit-cell-y
+      bind start-cell-z
+      bind limit-cell-z
+
+    save scatter-triangle-index, add(scatter-triangle-index, 1)
+
+  back bucket-triangles.length
+
+task build-populated-ray-grid-index, mark private
+  take mesh, like solid-mesh
+  take triangle-count, like number
+  like ray-grid-index
+
+  firm bounds
+    compute-solid-bounds
+      bind mesh
+      bind padding, 0.00001
+
+  firm span-y
+    maximum-solid-float subtract(bounds.maximum-y, bounds.minimum-y)
+      0.000001
+
+  firm span-z
+    maximum-solid-float subtract(bounds.maximum-z, bounds.minimum-z)
+      0.000001
+
+  firm target-cells
+    maximum-solid-float(1.0, divide(to-decimal(triangle-count), 2.0))
+
+  firm aspect-ratio
+    clamp-solid-float
+      bind value, divide(span-y, span-z)
+      bind lower-bound, 0.25
+      bind upper-bound, 4.0
+
+  firm cell-count-y
+    clamp-solid-number
+      bind value
+        to-number(round-up(square-root(multiply(target-cells, aspect-ratio))))
+      bind lower-bound, 1
+      bind upper-bound, 128
+
+  firm cell-count-z
+    clamp-solid-number
+      bind value
+        to-number(round-up(square-root(divide(target-cells, aspect-ratio))))
+      bind lower-bound, 1
+      bind upper-bound, 128
+
+  firm inverse-cell-y, divide(to-decimal(cell-count-y), span-y)
+  firm inverse-cell-z, divide(to-decimal(cell-count-z), span-z)
+  firm cell-count, multiply(cell-count-y, cell-count-z)
+  firm last-cell-y, subtract(cell-count-y, 1)
+  firm last-cell-z, subtract(cell-count-z, 1)
+  firm bucket-counts, make-zero-number-list(cell-count)
+
+  # Pass 1: Count per-cell triangle overlaps in O(sum overlaps).
+  count-mesh-grid-buckets
+    bind mesh
+    bind triangle-count
+    bind bounds
+    bind cell-count-y
+    bind last-cell-y
+    bind last-cell-z
+    bind inverse-cell-y
+    bind inverse-cell-z
+    bind bucket-counts
+
+  # Pass 2: Build contiguous CSR prefix-offset starts and write
+  # cursors.
+  firm bucket-starts, compute-prefix-starts(bucket-counts)
+  firm total-entries, bucket-starts.get(cell-count)
+  firm write-cursors, copy-prefix-cursors(bucket-starts, cell-count)
+  firm bucket-triangles, make-zero-number-list(total-entries)
+
+  # Pass 3: Scatter triangle indices into bucket cells.
+  scatter-mesh-grid-buckets
+    bind mesh
+    bind triangle-count
+    bind bounds
+    bind cell-count-y
+    bind last-cell-y
+    bind last-cell-z
+    bind inverse-cell-y
+    bind inverse-cell-z
+    bind bucket-triangles
+    bind write-cursors
+
+  back
+    make ray-grid-index
+      bind cell-count-y
+      bind cell-count-z
+      bind minimum-y, bounds.minimum-y
+      bind minimum-z, bounds.minimum-z
+      bind inverse-cell-y
+      bind inverse-cell-z
+      bind bucket-starts
+      bind bucket-triangles
+
+# Build an adaptive 2D `(y, z)` bucketed acceleration grid over
+# a `solid-mesh`, capping average triangles per cell so `+X`
+# inside/outside parity queries run in expected O(1) time.
+task build-ray-grid-index
+  take mesh, like solid-mesh
+  like ray-grid-index
+
+  firm triangle-count, divide(mesh.triangle-indices.length, 3)
+
+  case
+    or
+      is-maximum(triangle-count, 0)
+      is-absent(mesh.vertices-x)
+
+    flex empty-starts, like list number
+      make list
+
+    flex empty-triangles, like list number
+      make list
+
+    back
+      make ray-grid-index
+        bind cell-count-y, 0
+        bind cell-count-z, 0
+        bind minimum-y, 0.0
+        bind minimum-z, 0.0
+        bind inverse-cell-y, 0.0
+        bind inverse-cell-z, 0.0
+        bind bucket-starts, empty-starts
+        bind bucket-triangles, empty-triangles
+
+  back
+    build-populated-ray-grid-index
+      bind mesh
+      bind triangle-count
+
+task ray-hits-triangle-positive-x, mark private
+  take mesh, like solid-mesh
+  take triangle-index, like number
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  like boolean
+
+  firm parallel-epsilon, 0.000000000001
+  firm base-index, multiply(triangle-index, 3)
+  firm first-index, mesh.triangle-indices.get(base-index)
+  firm second-index, mesh.triangle-indices.get(add(base-index, 1))
+  firm third-index, mesh.triangle-indices.get(add(base-index, 2))
+  firm ax, mesh.vertices-x.get(first-index)
+  firm ay, mesh.vertices-y.get(first-index)
+  firm az, mesh.vertices-z.get(first-index)
+  firm edge-one-x, subtract(mesh.vertices-x.get(second-index), ax)
+  firm edge-one-y, subtract(mesh.vertices-y.get(second-index), ay)
+  firm edge-one-z, subtract(mesh.vertices-z.get(second-index), az)
+  firm edge-two-x, subtract(mesh.vertices-x.get(third-index), ax)
+  firm edge-two-y, subtract(mesh.vertices-y.get(third-index), ay)
+  firm edge-two-z, subtract(mesh.vertices-z.get(third-index), az)
+
+  # For ray direction D = (1, 0, 0), p = D x edge2 = (0,
+  # -edge2.z, edge2.y).
+  firm p-y, subtract(0.0, edge-two-z)
+  firm p-z, edge-two-y
+
+  firm determinant
+    add(multiply(edge-one-y, p-y), multiply(edge-one-z, p-z))
+
+  case is-maximum(absolute(determinant), parallel-epsilon)
+    back false
+
+  firm inverse-determinant, divide(1.0, determinant)
+  firm delta-x, subtract(origin-x, ax)
+  firm delta-y, subtract(origin-y, ay)
+  firm delta-z, subtract(origin-z, az)
+
+  firm barycentric-u
+    multiply add(multiply(delta-y, p-y), multiply(delta-z, p-z))
+      inverse-determinant
+
+  case
+    or
+      is-below(barycentric-u, 0.0)
+      is-above(barycentric-u, 1.0)
+
+    back false
+
+  firm q-x
+    subtract(multiply(delta-y, edge-one-z), multiply(delta-z, edge-one-y))
+
+  firm q-y
+    subtract(multiply(delta-z, edge-one-x), multiply(delta-x, edge-one-z))
+
+  firm q-z
+    subtract(multiply(delta-x, edge-one-y), multiply(delta-y, edge-one-x))
+
+  firm barycentric-v, multiply(q-x, inverse-determinant)
+
+  case
+    or
+      is-below(barycentric-v, 0.0)
+      is-above(add(barycentric-u, barycentric-v), 1.0)
+
+    back false
+
+  firm hit-distance
+    multiply
+      add multiply(edge-two-x, q-x)
+        add(multiply(edge-two-y, q-y), multiply(edge-two-z, q-z))
+      inverse-determinant
+
+  back is-above(hit-distance, 0.0)
+
+task count-bucket-ray-crossings, mark private
+  take mesh, like solid-mesh
+  take bucket-triangles, like list number
+  take range-start, like number
+  take range-end, like number
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  like number
+
+  flex crossing-count, 0
+  flex slot-index, range-start
+
+  walk case, is-below(slot-index, range-end)
+    firm triangle-index, bucket-triangles.get(slot-index)
+
+    case
+      ray-hits-triangle-positive-x
+        bind mesh
+        bind triangle-index
+        bind origin-x
+        bind origin-y
+        bind origin-z
+
+      save crossing-count, add(crossing-count, 1)
+
+    save slot-index, add(slot-index, 1)
+
+  back crossing-count
+
+# Cast a deterministic symbolic-offset `+X` ray
+# `(x, y + 1.37e-7, z + 2.91e-7)` strictly against triangles in
+# the query point's `(y, z)` cell of `grid` using positive
+# Moller-Trumbore hits (`t > 0`) and return odd-crossing parity.
+task classify-point-in-solid
+  take mesh, like solid-mesh
+  take grid, like ray-grid-index
+  take query-x, like float
+  take query-y, like float
+  take query-z, like float
+  like boolean
+
+  case
+    or
+      is-maximum(grid.cell-count-y, 0)
+      is-maximum(grid.cell-count-z, 0)
+
+    back false
+
+  firm origin-x, query-x
+  firm origin-y, add(query-y, 0.000000137)
+  firm origin-z, add(query-z, 0.000000291)
+
+  firm scaled-y
+    multiply(subtract(origin-y, grid.minimum-y), grid.inverse-cell-y)
+
+  firm scaled-z
+    multiply(subtract(origin-z, grid.minimum-z), grid.inverse-cell-z)
+
+  case
+    or
+      is-below(scaled-y, 0.0)
+      is-below(scaled-z, 0.0)
+
+    back false
+
+  firm cell-y, to-number(round-down(scaled-y))
+  firm cell-z, to-number(round-down(scaled-z))
+
+  case
+    or
+      is-below(cell-y, 0)
+      is-minimum(cell-y, grid.cell-count-y)
+      is-below(cell-z, 0)
+      is-minimum(cell-z, grid.cell-count-z)
+
+    back false
+
+  firm bucket-index, add(multiply(cell-z, grid.cell-count-y), cell-y)
+  firm range-start, grid.bucket-starts.get(bucket-index)
+  firm range-end, grid.bucket-starts.get(add(bucket-index, 1))
+
+  firm crossing-count
+    count-bucket-ray-crossings
+      bind mesh
+      bind bucket-triangles, grid.bucket-triangles
+      bind range-start
+      bind range-end
+      bind origin-x
+      bind origin-y
+      bind origin-z
+
+  back is-same(modulo(crossing-count, 2), 1)
+
+# ---- Surgical Local AABB Isolation ----
+
+# Partition `mesh` triangles in O(T) time into faces whose 3D
+# bounding box overlaps `target-bounds` (`isolated-triangles`)
+# and far faces completely outside `target-bounds`
+# (`untouched-triangles`).
+task isolate-near-triangles
+  take mesh, like solid-mesh
+  take target-bounds, like solid-bounds
+  like triangle-isolation-partition
+
+  firm triangle-count, divide(mesh.triangle-indices.length, 3)
+
+  flex isolated-triangles, like list number
+    make list
+
+  flex untouched-triangles, like list number
+    make list
+
+  case
+    or
+      is-maximum(triangle-count, 0)
+      target-bounds.is-empty
+
+    flex empty-cursor, 0
+
+    walk case, is-below(empty-cursor, triangle-count)
+      untouched-triangles.push(empty-cursor)
+
+      save empty-cursor, add(empty-cursor, 1)
+
+    back
+      make triangle-isolation-partition
+        bind isolated-triangles
+        bind untouched-triangles
+        bind isolated-face-count, 0
+        bind untouched-face-count, untouched-triangles.length
+
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm base-index, multiply(triangle-index, 3)
+    firm first-index, mesh.triangle-indices.get(base-index)
+    firm second-index, mesh.triangle-indices.get(add(base-index, 1))
+    firm third-index, mesh.triangle-indices.get(add(base-index, 2))
+    firm ax, mesh.vertices-x.get(first-index)
+    firm ay, mesh.vertices-y.get(first-index)
+    firm az, mesh.vertices-z.get(first-index)
+    firm bx, mesh.vertices-x.get(second-index)
+    firm by, mesh.vertices-y.get(second-index)
+    firm bz, mesh.vertices-z.get(second-index)
+    firm cx, mesh.vertices-x.get(third-index)
+    firm cy, mesh.vertices-y.get(third-index)
+    firm cz, mesh.vertices-z.get(third-index)
+
+    firm triangle-minimum-x
+      minimum-solid-float(ax, minimum-solid-float(bx, cx))
+
+    firm triangle-maximum-x
+      maximum-solid-float(ax, maximum-solid-float(bx, cx))
+
+    firm triangle-minimum-y
+      minimum-solid-float(ay, minimum-solid-float(by, cy))
+
+    firm triangle-maximum-y
+      maximum-solid-float(ay, maximum-solid-float(by, cy))
+
+    firm triangle-minimum-z
+      minimum-solid-float(az, minimum-solid-float(bz, cz))
+
+    firm triangle-maximum-z
+      maximum-solid-float(az, maximum-solid-float(bz, cz))
+
+    firm overlaps
+      and
+        is-maximum(triangle-minimum-x, target-bounds.maximum-x)
+        is-minimum(triangle-maximum-x, target-bounds.minimum-x)
+        is-maximum(triangle-minimum-y, target-bounds.maximum-y)
+        is-minimum(triangle-maximum-y, target-bounds.minimum-y)
+        is-maximum(triangle-minimum-z, target-bounds.maximum-z)
+        is-minimum(triangle-maximum-z, target-bounds.minimum-z)
+
+    fork
+      case overlaps
+        isolated-triangles.push(triangle-index)
+      miss
+        untouched-triangles.push(triangle-index)
+
+    save triangle-index, add(triangle-index, 1)
+
+  back
+    make triangle-isolation-partition
+      bind isolated-triangles
+      bind untouched-triangles
+      bind isolated-face-count, isolated-triangles.length
+      bind untouched-face-count, untouched-triangles.length
+
+# ---- Planar Triangle Splitting and Fragment Classification ----
+
+task read-triangle-record, mark private
+  take mesh, like solid-mesh
+  take triangle-index, like number
+  like triangle-record
+
+  firm base-index, multiply(triangle-index, 3)
+  firm first-index, mesh.triangle-indices.get(base-index)
+  firm second-index, mesh.triangle-indices.get(add(base-index, 1))
+  firm third-index, mesh.triangle-indices.get(add(base-index, 2))
+
+  back
+    make triangle-record
+      bind first-x, mesh.vertices-x.get(first-index)
+      bind first-y, mesh.vertices-y.get(first-index)
+      bind first-z, mesh.vertices-z.get(first-index)
+      bind second-x, mesh.vertices-x.get(second-index)
+      bind second-y, mesh.vertices-y.get(second-index)
+      bind second-z, mesh.vertices-z.get(second-index)
+      bind third-x, mesh.vertices-x.get(third-index)
+      bind third-y, mesh.vertices-y.get(third-index)
+      bind third-z, mesh.vertices-z.get(third-index)
+
+task triangle-area, mark private
+  take triangle, like triangle-record
+  like float
+
+  firm edge-one-x, subtract(triangle.second-x, triangle.first-x)
+  firm edge-one-y, subtract(triangle.second-y, triangle.first-y)
+  firm edge-one-z, subtract(triangle.second-z, triangle.first-z)
+  firm edge-two-x, subtract(triangle.third-x, triangle.first-x)
+  firm edge-two-y, subtract(triangle.third-y, triangle.first-y)
+  firm edge-two-z, subtract(triangle.third-z, triangle.first-z)
+
+  firm cross-x
+    subtract multiply(edge-one-y, edge-two-z)
+      multiply(edge-one-z, edge-two-y)
+
+  firm cross-y
+    subtract multiply(edge-one-z, edge-two-x)
+      multiply(edge-one-x, edge-two-z)
+
+  firm cross-z
+    subtract multiply(edge-one-x, edge-two-y)
+      multiply(edge-one-y, edge-two-x)
+
+  firm squared-magnitude
+    add multiply(cross-x, cross-x)
+      add(multiply(cross-y, cross-y), multiply(cross-z, cross-z))
+
+  back multiply(0.5, square-root(squared-magnitude))
+
+task triangle-is-finite, mark private
+  take triangle, like triangle-record
+  like boolean
+
+  back
+    and
+      is-finite(triangle.first-x)
+      is-finite(triangle.first-y)
+      is-finite(triangle.first-z)
+      is-finite(triangle.second-x)
+      is-finite(triangle.second-y)
+      is-finite(triangle.second-z)
+      is-finite(triangle.third-x)
+      is-finite(triangle.third-y)
+      is-finite(triangle.third-z)
+
+task signed-distance-to-plane, mark private
+  take plane, like splitting-plane
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+  like float
+
+  firm projection
+    add multiply(plane.normal-x, point-x)
+      add(multiply(plane.normal-y, point-y), multiply(plane.normal-z, point-z))
+
+  back subtract(projection, plane.offset)
+
+task classify-plane-side, mark private
+  take distance, like float
+  like number
+
+  firm plane-epsilon, 0.000000001
+
+  case is-above(distance, plane-epsilon)
+    back 1
+  case is-below(distance, subtract(0.0, plane-epsilon))
+    back -1
+
+  back 0
+
+task append-two-way-split, mark private
+  take output, like list triangle-record
+  take anchor-x, like float
+  take anchor-y, like float
+  take anchor-z, like float
+  take left-x, like float
+  take left-y, like float
+  take left-z, like float
+  take right-x, like float
+  take right-y, like float
+  take right-z, like float
+  take left-distance, like float
+  take right-distance, like float
+  like number
+
+  firm factor
+    divide(left-distance, subtract(left-distance, right-distance))
+
+  firm split-x, add(left-x, multiply(subtract(right-x, left-x), factor))
+  firm split-y, add(left-y, multiply(subtract(right-y, left-y), factor))
+  firm split-z, add(left-z, multiply(subtract(right-z, left-z), factor))
+
+  output.push
+    make triangle-record
+      bind first-x, anchor-x
+      bind first-y, anchor-y
+      bind first-z, anchor-z
+      bind second-x, left-x
+      bind second-y, left-y
+      bind second-z, left-z
+      bind third-x, split-x
+      bind third-y, split-y
+      bind third-z, split-z
+
+  output.push
+    make triangle-record
+      bind first-x, anchor-x
+      bind first-y, anchor-y
+      bind first-z, anchor-z
+      bind second-x, split-x
+      bind second-y, split-y
+      bind second-z, split-z
+      bind third-x, right-x
+      bind third-y, right-y
+      bind third-z, right-z
+
+  back output.length
+
+task append-three-way-split, mark private
+  take output, like list triangle-record
+  take lone-x, like float
+  take lone-y, like float
+  take lone-z, like float
+  take second-x, like float
+  take second-y, like float
+  take second-z, like float
+  take third-x, like float
+  take third-y, like float
+  take third-z, like float
+  take lone-distance, like float
+  take second-distance, like float
+  take third-distance, like float
+  like number
+
+  firm first-factor
+    divide(lone-distance, subtract(lone-distance, second-distance))
+
+  firm second-factor
+    divide(lone-distance, subtract(lone-distance, third-distance))
+
+  firm cut-one-x
+    add(lone-x, multiply(subtract(second-x, lone-x), first-factor))
+
+  firm cut-one-y
+    add(lone-y, multiply(subtract(second-y, lone-y), first-factor))
+
+  firm cut-one-z
+    add(lone-z, multiply(subtract(second-z, lone-z), first-factor))
+
+  firm cut-two-x
+    add(lone-x, multiply(subtract(third-x, lone-x), second-factor))
+
+  firm cut-two-y
+    add(lone-y, multiply(subtract(third-y, lone-y), second-factor))
+
+  firm cut-two-z
+    add(lone-z, multiply(subtract(third-z, lone-z), second-factor))
+
+  output.push
+    make triangle-record
+      bind first-x, lone-x
+      bind first-y, lone-y
+      bind first-z, lone-z
+      bind second-x, cut-one-x
+      bind second-y, cut-one-y
+      bind second-z, cut-one-z
+      bind third-x, cut-two-x
+      bind third-y, cut-two-y
+      bind third-z, cut-two-z
+
+  output.push
+    make triangle-record
+      bind first-x, cut-one-x
+      bind first-y, cut-one-y
+      bind first-z, cut-one-z
+      bind second-x
+      bind second-y
+      bind second-z
+      bind third-x
+      bind third-y
+      bind third-z
+
+  output.push
+    make triangle-record
+      bind first-x, cut-one-x
+      bind first-y, cut-one-y
+      bind first-z, cut-one-z
+      bind second-x, third-x
+      bind second-y, third-y
+      bind second-z, third-z
+      bind third-x, cut-two-x
+      bind third-y, cut-two-y
+      bind third-z, cut-two-z
+
+  back output.length
+
+task split-triangle-by-plane, mark private
+  take output, like list triangle-record
+  take triangle, like triangle-record
+  take plane, like splitting-plane
+  like number
+
+  firm distance-one
+    signed-distance-to-plane
+      bind plane
+      bind point-x, triangle.first-x
+      bind point-y, triangle.first-y
+      bind point-z, triangle.first-z
+
+  firm distance-two
+    signed-distance-to-plane
+      bind plane
+      bind point-x, triangle.second-x
+      bind point-y, triangle.second-y
+      bind point-z, triangle.second-z
+
+  firm distance-three
+    signed-distance-to-plane
+      bind plane
+      bind point-x, triangle.third-x
+      bind point-y, triangle.third-y
+      bind point-z, triangle.third-z
+
+  firm side-one, classify-plane-side(distance-one)
+  firm side-two, classify-plane-side(distance-two)
+  firm side-three, classify-plane-side(distance-three)
+
+  firm has-positive
+    or
+      is-same(side-one, 1)
+      is-same(side-two, 1)
+      is-same(side-three, 1)
+
+  firm has-negative
+    or
+      is-same(side-one, -1)
+      is-same(side-two, -1)
+      is-same(side-three, -1)
+
+  case or(not(has-positive), not(has-negative))
+    output.push(triangle)
+    back output.length
+
+  # Case 1: Exactly one vertex lies on the splitting plane.
+  case is-same(side-one, 0)
+    back
+      append-two-way-split
+        bind output
+        bind anchor-x, triangle.first-x
+        bind anchor-y, triangle.first-y
+        bind anchor-z, triangle.first-z
+        bind left-x, triangle.second-x
+        bind left-y, triangle.second-y
+        bind left-z, triangle.second-z
+        bind right-x, triangle.third-x
+        bind right-y, triangle.third-y
+        bind right-z, triangle.third-z
+        bind left-distance, distance-two
+        bind right-distance, distance-three
+
+  case is-same(side-two, 0)
+    back
+      append-two-way-split
+        bind output
+        bind anchor-x, triangle.second-x
+        bind anchor-y, triangle.second-y
+        bind anchor-z, triangle.second-z
+        bind left-x, triangle.third-x
+        bind left-y, triangle.third-y
+        bind left-z, triangle.third-z
+        bind right-x, triangle.first-x
+        bind right-y, triangle.first-y
+        bind right-z, triangle.first-z
+        bind left-distance, distance-three
+        bind right-distance, distance-one
+
+  case is-same(side-three, 0)
+    back
+      append-two-way-split
+        bind output
+        bind anchor-x, triangle.third-x
+        bind anchor-y, triangle.third-y
+        bind anchor-z, triangle.third-z
+        bind left-x, triangle.first-x
+        bind left-y, triangle.first-y
+        bind left-z, triangle.first-z
+        bind right-x, triangle.second-x
+        bind right-y, triangle.second-y
+        bind right-z, triangle.second-z
+        bind left-distance, distance-one
+        bind right-distance, distance-two
+
+  # Case 2: One lone vertex lies strictly opposite the other
+  # two.
+  case is-same(side-two, side-three)
+    back
+      append-three-way-split
+        bind output
+        bind lone-x, triangle.first-x
+        bind lone-y, triangle.first-y
+        bind lone-z, triangle.first-z
+        bind second-x, triangle.second-x
+        bind second-y, triangle.second-y
+        bind second-z, triangle.second-z
+        bind third-x, triangle.third-x
+        bind third-y, triangle.third-y
+        bind third-z, triangle.third-z
+        bind lone-distance, distance-one
+        bind second-distance, distance-two
+        bind third-distance, distance-three
+
+  case is-same(side-three, side-one)
+    back
+      append-three-way-split
+        bind output
+        bind lone-x, triangle.second-x
+        bind lone-y, triangle.second-y
+        bind lone-z, triangle.second-z
+        bind second-x, triangle.third-x
+        bind second-y, triangle.third-y
+        bind second-z, triangle.third-z
+        bind third-x, triangle.first-x
+        bind third-y, triangle.first-y
+        bind third-z, triangle.first-z
+        bind lone-distance, distance-two
+        bind second-distance, distance-three
+        bind third-distance, distance-one
+
+  back
+    append-three-way-split
+      bind output
+      bind lone-x, triangle.third-x
+      bind lone-y, triangle.third-y
+      bind lone-z, triangle.third-z
+      bind second-x, triangle.first-x
+      bind second-y, triangle.first-y
+      bind second-z, triangle.first-z
+      bind third-x, triangle.second-x
+      bind third-y, triangle.second-y
+      bind third-z, triangle.second-z
+      bind lone-distance, distance-three
+      bind second-distance, distance-one
+      bind third-distance, distance-two
+
+task build-bounds-planes, mark private
+  take bounds, like solid-bounds
+  like list splitting-plane
+
+  firm minimum-x-plane
+    make splitting-plane
+      bind normal-x, 1.0
+      bind normal-y, 0.0
+      bind normal-z, 0.0
+      bind offset, bounds.minimum-x
+
+  firm maximum-x-plane
+    make splitting-plane
+      bind normal-x, 1.0
+      bind normal-y, 0.0
+      bind normal-z, 0.0
+      bind offset, bounds.maximum-x
+
+  firm minimum-y-plane
+    make splitting-plane
+      bind normal-x, 0.0
+      bind normal-y, 1.0
+      bind normal-z, 0.0
+      bind offset, bounds.minimum-y
+
+  firm maximum-y-plane
+    make splitting-plane
+      bind normal-x, 0.0
+      bind normal-y, 1.0
+      bind normal-z, 0.0
+      bind offset, bounds.maximum-y
+
+  firm minimum-z-plane
+    make splitting-plane
+      bind normal-x, 0.0
+      bind normal-y, 0.0
+      bind normal-z, 1.0
+      bind offset, bounds.minimum-z
+
+  firm maximum-z-plane
+    make splitting-plane
+      bind normal-x, 0.0
+      bind normal-y, 0.0
+      bind normal-z, 1.0
+      bind offset, bounds.maximum-z
+
+  back
+    make list
+      minimum-x-plane
+      maximum-x-plane
+      minimum-y-plane
+      maximum-y-plane
+      minimum-z-plane
+      maximum-z-plane
+
+task planes-are-coincident, mark private
+  take first, like splitting-plane
+  take second, like splitting-plane
+  like boolean
+
+  firm tolerance, 0.00001
+
+  firm same-direction
+    and
+      is-below(absolute(subtract(first.normal-x, second.normal-x)), tolerance)
+      is-below(absolute(subtract(first.normal-y, second.normal-y)), tolerance)
+      is-below(absolute(subtract(first.normal-z, second.normal-z)), tolerance)
+      is-below(absolute(subtract(first.offset, second.offset)), tolerance)
+
+  case same-direction
+    back true
+
+  back
+    and
+      is-below(absolute(add(first.normal-x, second.normal-x)), tolerance)
+      is-below(absolute(add(first.normal-y, second.normal-y)), tolerance)
+      is-below(absolute(add(first.normal-z, second.normal-z)), tolerance)
+      is-below(absolute(add(first.offset, second.offset)), tolerance)
+
+task has-coincident-plane, mark private
+  take planes, like list splitting-plane
+  take candidate, like splitting-plane
+  like boolean
+
+  walk planes
+    take existing
+
+    case planes-are-coincident(existing, candidate)
+      back true
+
+  back false
+
+task maybe-append-opposing-plane, mark private
+  take planes, like list splitting-plane
+  take opposing-mesh, like solid-mesh
+  take opposing-triangle-index, like number
+  take triangle-minimum-x, like float
+  take triangle-maximum-x, like float
+  like number
+
+  firm maximum-plane-count, 30
+  firm axis-tolerance, 0.99999
+  firm normal-epsilon, 0.0000000001
+
+  case is-minimum(planes.length, maximum-plane-count)
+    back planes.length
+
+  firm opposing-triangle
+    read-triangle-record(opposing-mesh, opposing-triangle-index)
+
+  firm opposing-minimum-x
+    minimum-solid-float opposing-triangle.first-x
+      minimum-solid-float(opposing-triangle.second-x, opposing-triangle.third-x)
+
+  firm opposing-maximum-x
+    maximum-solid-float opposing-triangle.first-x
+      maximum-solid-float(opposing-triangle.second-x, opposing-triangle.third-x)
+
+  case
+    or
+      is-above(triangle-minimum-x, opposing-maximum-x)
+      is-below(triangle-maximum-x, opposing-minimum-x)
+
+    back planes.length
+
+  firm edge-one-x
+    subtract(opposing-triangle.second-x, opposing-triangle.first-x)
+
+  firm edge-one-y
+    subtract(opposing-triangle.second-y, opposing-triangle.first-y)
+
+  firm edge-one-z
+    subtract(opposing-triangle.second-z, opposing-triangle.first-z)
+
+  firm edge-two-x
+    subtract(opposing-triangle.third-x, opposing-triangle.first-x)
+
+  firm edge-two-y
+    subtract(opposing-triangle.third-y, opposing-triangle.first-y)
+
+  firm edge-two-z
+    subtract(opposing-triangle.third-z, opposing-triangle.first-z)
+
+  firm raw-x
+    subtract multiply(edge-one-y, edge-two-z)
+      multiply(edge-one-z, edge-two-y)
+
+  firm raw-y
+    subtract multiply(edge-one-z, edge-two-x)
+      multiply(edge-one-x, edge-two-z)
+
+  firm raw-z
+    subtract multiply(edge-one-x, edge-two-y)
+      multiply(edge-one-y, edge-two-x)
+
+  firm magnitude
+    square-root
+      add multiply(raw-x, raw-x)
+        add(multiply(raw-y, raw-y), multiply(raw-z, raw-z))
+
+  case is-maximum(magnitude, normal-epsilon)
+    back planes.length
+
+  firm inverse-magnitude, divide(1.0, magnitude)
+  firm normal-x, multiply(raw-x, inverse-magnitude)
+  firm normal-y, multiply(raw-y, inverse-magnitude)
+  firm normal-z, multiply(raw-z, inverse-magnitude)
+
+  firm is-axis-aligned
+    or
+      is-above(absolute(normal-x), axis-tolerance)
+      is-above(absolute(normal-y), axis-tolerance)
+      is-above(absolute(normal-z), axis-tolerance)
+
+  case is-axis-aligned
+    back planes.length
+
+  firm plane-offset
+    add multiply(normal-x, opposing-triangle.first-x)
+      add multiply(normal-y, opposing-triangle.first-y)
+        multiply(normal-z, opposing-triangle.first-z)
+
+  firm candidate
+    make splitting-plane
+      bind normal-x
+      bind normal-y
+      bind normal-z
+      bind offset, plane-offset
+
+  case not(has-coincident-plane(planes, candidate))
+    planes.push(candidate)
+
+  back planes.length
+
+task append-cell-opposing-planes, mark private
+  take planes, like list splitting-plane
+  take opposing-mesh, like solid-mesh
+  take opposing-grid, like ray-grid-index
+  take bucket-index, like number
+  take triangle-minimum-x, like float
+  take triangle-maximum-x, like float
+  like number
+
+  firm range-start, opposing-grid.bucket-starts.get(bucket-index)
+  firm range-end, opposing-grid.bucket-starts.get(add(bucket-index, 1))
+  flex slot-index, range-start
+
+  walk case, is-below(slot-index, range-end)
+    maybe-append-opposing-plane
+      bind planes
+      bind opposing-mesh
+      bind opposing-triangle-index
+        opposing-grid.bucket-triangles.get(slot-index)
+      bind triangle-minimum-x
+      bind triangle-maximum-x
+
+    save slot-index, add(slot-index, 1)
+
+  back planes.length
+
+task append-grid-opposing-planes, mark private
+  take planes, like list splitting-plane
+  take opposing-mesh, like solid-mesh
+  take opposing-grid, like ray-grid-index
+  take start-cell-y, like number
+  take limit-cell-y, like number
+  take start-cell-z, like number
+  take limit-cell-z, like number
+  take triangle-minimum-x, like float
+  take triangle-maximum-x, like float
+  like number
+
+  flex cell-z, start-cell-z
+
+  walk case, is-below(cell-z, limit-cell-z)
+    firm row-offset, multiply(cell-z, opposing-grid.cell-count-y)
+    flex cell-y, start-cell-y
+
+    walk case, is-below(cell-y, limit-cell-y)
+      firm bucket-index, add(row-offset, cell-y)
+
+      append-cell-opposing-planes
+        bind planes
+        bind opposing-mesh
+        bind opposing-grid
+        bind bucket-index
+        bind triangle-minimum-x
+        bind triangle-maximum-x
+
+      save cell-y, add(cell-y, 1)
+
+    save cell-z, add(cell-z, 1)
+
+  back planes.length
+
+task collect-local-splitting-planes, mark private
+  take source-triangle, like triangle-record
+  take opposing-mesh, like solid-mesh
+  take opposing-grid, like ray-grid-index
+  take opposing-bounds-planes, like list splitting-plane
+  like list splitting-plane
+
+  flex planes, like list splitting-plane
+    make list
+
+  walk opposing-bounds-planes
+    take base-plane
+
+    planes.push(base-plane)
+
+  case
+    or
+      is-maximum(opposing-grid.cell-count-y, 0)
+      is-maximum(opposing-grid.cell-count-z, 0)
+
+    back planes
+
+  firm triangle-minimum-x
+    minimum-solid-float source-triangle.first-x
+      minimum-solid-float(source-triangle.second-x, source-triangle.third-x)
+
+  firm triangle-maximum-x
+    maximum-solid-float source-triangle.first-x
+      maximum-solid-float(source-triangle.second-x, source-triangle.third-x)
+
+  firm triangle-minimum-y
+    minimum-solid-float source-triangle.first-y
+      minimum-solid-float(source-triangle.second-y, source-triangle.third-y)
+
+  firm triangle-maximum-y
+    maximum-solid-float source-triangle.first-y
+      maximum-solid-float(source-triangle.second-y, source-triangle.third-y)
+
+  firm triangle-minimum-z
+    minimum-solid-float source-triangle.first-z
+      minimum-solid-float(source-triangle.second-z, source-triangle.third-z)
+
+  firm triangle-maximum-z
+    maximum-solid-float source-triangle.first-z
+      maximum-solid-float(source-triangle.second-z, source-triangle.third-z)
+
+  firm last-cell-y, subtract(opposing-grid.cell-count-y, 1)
+  firm last-cell-z, subtract(opposing-grid.cell-count-z, 1)
+
+  firm start-cell-y
+    clamp-grid-cell
+      bind coordinate, triangle-minimum-y
+      bind origin, opposing-grid.minimum-y
+      bind inverse-step, opposing-grid.inverse-cell-y
+      bind last-cell, last-cell-y
+
+  firm end-cell-y
+    clamp-grid-cell
+      bind coordinate, triangle-maximum-y
+      bind origin, opposing-grid.minimum-y
+      bind inverse-step, opposing-grid.inverse-cell-y
+      bind last-cell, last-cell-y
+
+  firm start-cell-z
+    clamp-grid-cell
+      bind coordinate, triangle-minimum-z
+      bind origin, opposing-grid.minimum-z
+      bind inverse-step, opposing-grid.inverse-cell-z
+      bind last-cell, last-cell-z
+
+  firm end-cell-z
+    clamp-grid-cell
+      bind coordinate, triangle-maximum-z
+      bind origin, opposing-grid.minimum-z
+      bind inverse-step, opposing-grid.inverse-cell-z
+      bind last-cell, last-cell-z
+
+  firm limit-cell-y, add(end-cell-y, 1)
+  firm limit-cell-z, add(end-cell-z, 1)
+
+  append-grid-opposing-planes
+    bind planes
+    bind opposing-mesh
+    bind opposing-grid
+    bind start-cell-y
+    bind limit-cell-y
+    bind start-cell-z
+    bind limit-cell-z
+    bind triangle-minimum-x
+    bind triangle-maximum-x
+
+  back planes
+
+task clip-triangle-against-planes, mark private
+  take source-triangle, like triangle-record
+  take planes, like list splitting-plane
+  like list triangle-record
+
+  flex fragments, like list triangle-record
+    make list
+
+  fragments.push(source-triangle)
+
+  firm maximum-fragments, 64
+  flex plane-index, 0
+
+  walk case
+    and
+      is-below(plane-index, planes.length)
+      is-below(fragments.length, maximum-fragments)
+
+    firm plane, planes.get(plane-index)
+
+    flex next-fragments, like list triangle-record
+      make list
+
+    flex fragment-index, 0
+
+    walk case, is-below(fragment-index, fragments.length)
+      split-triangle-by-plane
+        bind output, next-fragments
+        bind triangle, fragments.get(fragment-index)
+        bind plane
+
+      save fragment-index, add(fragment-index, 1)
+
+    save fragments, next-fragments
+    save plane-index, add(plane-index, 1)
+
+  back fragments
+
+# Classify one triangle fragment relative to `opposing-mesh`:
+#   0 = strictly outside
+#   1 = strictly inside
+#   2 = coplanar same-facing
+#   3 = coplanar opposite-facing
+task classify-fragment-relation, mark private
+  take fragment, like triangle-record
+  take opposing-mesh, like solid-mesh
+  take opposing-grid, like ray-grid-index
+  like number
+
+  firm one-third, 0.3333333333333333
+
+  firm centroid-x
+    multiply add(fragment.first-x, add(fragment.second-x, fragment.third-x))
+      one-third
+
+  firm centroid-y
+    multiply add(fragment.first-y, add(fragment.second-y, fragment.third-y))
+      one-third
+
+  firm centroid-z
+    multiply add(fragment.first-z, add(fragment.second-z, fragment.third-z))
+      one-third
+
+  firm edge-one-x, subtract(fragment.second-x, fragment.first-x)
+  firm edge-one-y, subtract(fragment.second-y, fragment.first-y)
+  firm edge-one-z, subtract(fragment.second-z, fragment.first-z)
+  firm edge-two-x, subtract(fragment.third-x, fragment.first-x)
+  firm edge-two-y, subtract(fragment.third-y, fragment.first-y)
+  firm edge-two-z, subtract(fragment.third-z, fragment.first-z)
+
+  firm raw-x
+    subtract multiply(edge-one-y, edge-two-z)
+      multiply(edge-one-z, edge-two-y)
+
+  firm raw-y
+    subtract multiply(edge-one-z, edge-two-x)
+      multiply(edge-one-x, edge-two-z)
+
+  firm raw-z
+    subtract multiply(edge-one-x, edge-two-y)
+      multiply(edge-one-y, edge-two-x)
+
+  firm magnitude
+    square-root
+      add multiply(raw-x, raw-x)
+        add(multiply(raw-y, raw-y), multiply(raw-z, raw-z))
+
+  case is-maximum(magnitude, 0.0000000001)
+    back 0
+
+  firm nudge, divide(0.00001, magnitude)
+  firm offset-x, multiply(raw-x, nudge)
+  firm offset-y, multiply(raw-y, nudge)
+  firm offset-z, multiply(raw-z, nudge)
+
+  firm outside-probe-inside
+    classify-point-in-solid
+      bind mesh, opposing-mesh
+      bind grid, opposing-grid
+      bind query-x, add(centroid-x, offset-x)
+      bind query-y, add(centroid-y, offset-y)
+      bind query-z, add(centroid-z, offset-z)
+
+  firm inside-probe-inside
+    classify-point-in-solid
+      bind mesh, opposing-mesh
+      bind grid, opposing-grid
+      bind query-x, subtract(centroid-x, offset-x)
+      bind query-y, subtract(centroid-y, offset-y)
+      bind query-z, subtract(centroid-z, offset-z)
+
+  case and(outside-probe-inside, inside-probe-inside)
+    back 1
+
+  case
+    and
+      not(outside-probe-inside)
+      not(inside-probe-inside)
+
+    back 0
+
+  case
+    and
+      not(outside-probe-inside)
+      inside-probe-inside
+
+    back 2
+
+  back 3
+
+# Operation codes: 0 = union, 1 = subtract, 2 = intersect.
+# Operand role: `is-first-operand` = true for A, false for B.
+task should-keep-fragment, mark private
+  take operation-code, like number
+  take is-first-operand, like boolean
+  take relation, like number
+  like boolean
+
+  # Union (A U B): A keeps outside + coplanar-same; B keeps
+  # outside.
+  case is-same(operation-code, 0)
+    case is-first-operand
+      back or(is-same(relation, 0), is-same(relation, 2))
+
+    back is-same(relation, 0)
+
+  # Subtract (A \ B): A keeps outside + coplanar-opposite; B
+  # keeps inside (flipped).
+  case is-same(operation-code, 1)
+    case is-first-operand
+      back or(is-same(relation, 0), is-same(relation, 3))
+
+    back is-same(relation, 1)
+
+  # Intersect (A ^ B): A keeps inside + coplanar-same; B keeps
+  # inside.
+  case is-first-operand
+    back or(is-same(relation, 1), is-same(relation, 2))
+
+  back is-same(relation, 1)
+
+task should-keep-untouched, mark private
+  take operation-code, like number
+  take is-first-operand, like boolean
+  like boolean
+
+  case is-same(operation-code, 0)
+    back true
+  case is-same(operation-code, 1)
+    back is-first-operand
+
+  back false
+
+task emit-triangle-record, mark private
+  take vertices-x, like list float
+  take vertices-y, like list float
+  take vertices-z, like list float
+  take triangle-indices, like list number
+  take triangle, like triangle-record
+  take flip-winding, like boolean
+  like boolean
+
+  firm dust-area-threshold, 0.0000000001
+
+  case
+    or
+      not(triangle-is-finite(triangle))
+      is-below(triangle-area(triangle), dust-area-threshold)
+
+    back false
+
+  firm index-a
+    push-mesh-vertex
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind point-x, triangle.first-x
+      bind point-y, triangle.first-y
+      bind point-z, triangle.first-z
+
+  firm index-b
+    push-mesh-vertex
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind point-x, triangle.second-x
+      bind point-y, triangle.second-y
+      bind point-z, triangle.second-z
+
+  firm index-c
+    push-mesh-vertex
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind point-x, triangle.third-x
+      bind point-y, triangle.third-y
+      bind point-z, triangle.third-z
+
+  fork
+    case flip-winding
+      push-mesh-triangle
+        bind triangle-indices
+        bind first-index, index-a
+        bind second-index, index-c
+        bind third-index, index-b
+    miss
+      push-mesh-triangle
+        bind triangle-indices
+        bind first-index, index-a
+        bind second-index, index-b
+        bind third-index, index-c
+
+  back true
+
+task process-operand-triangles, mark private
+  take output-x, like list float
+  take output-y, like list float
+  take output-z, like list float
+  take output-indices, like list number
+  take source-mesh, like solid-mesh
+  take source-partition, like triangle-isolation-partition
+  take opposing-mesh, like solid-mesh
+  take opposing-grid, like ray-grid-index
+  take opposing-bounds-planes, like list splitting-plane
+  take operation-code, like number
+  take is-first-operand, like boolean
+  take flip-winding, like boolean
+  like number
+
+  flex dropped-count, 0
+
+  # Carry far untouched triangles straight through when kept.
+  case should-keep-untouched(operation-code, is-first-operand)
+    walk source-partition.untouched-triangles
+      take triangle-index
+
+      firm triangle, read-triangle-record(source-mesh, triangle-index)
+
+      firm emitted
+        emit-triangle-record
+          bind vertices-x, output-x
+          bind vertices-y, output-y
+          bind vertices-z, output-z
+          bind triangle-indices, output-indices
+          bind triangle
+          bind flip-winding
+
+      case not(emitted)
+        save dropped-count, add(dropped-count, 1)
+
+  # Surgically clip and classify only isolated overlapping
+  # faces.
+  walk source-partition.isolated-triangles
+    take triangle-index
+
+    firm source-triangle, read-triangle-record(source-mesh, triangle-index)
+
+    firm local-planes
+      collect-local-splitting-planes
+        bind source-triangle
+        bind opposing-mesh
+        bind opposing-grid
+        bind opposing-bounds-planes
+
+    firm fragments
+      clip-triangle-against-planes
+        bind source-triangle
+        bind planes, local-planes
+
+    walk fragments
+      take fragment
+
+      firm dust-area-threshold, 0.0000000001
+
+      fork
+        case
+          or
+            not(triangle-is-finite(fragment))
+            is-below(triangle-area(fragment), dust-area-threshold)
+
+          save dropped-count, add(dropped-count, 1)
+        miss
+          firm relation
+            classify-fragment-relation
+              bind fragment
+              bind opposing-mesh
+              bind opposing-grid
+
+          case
+            should-keep-fragment
+              bind operation-code
+              bind is-first-operand
+              bind relation
+
+            firm emitted
+              emit-triangle-record
+                bind vertices-x, output-x
+                bind vertices-y, output-y
+                bind vertices-z, output-z
+                bind triangle-indices, output-indices
+                bind triangle, fragment
+                bind flip-winding
+
+            case not(emitted)
+              save dropped-count, add(dropped-count, 1)
+
+  back dropped-count
+
+task run-solid-boolean, mark private
+  take first-solid, like solid-mesh
+  take second-solid, like solid-mesh
+  take operation-code, like number
+  like csg-operation-result
+
+  firm isolation-padding, 0.0001
+
+  firm first-bounds
+    compute-solid-bounds
+      bind mesh, first-solid
+      bind padding, isolation-padding
+
+  firm second-bounds
+    compute-solid-bounds
+      bind mesh, second-solid
+      bind padding, isolation-padding
+
+  firm first-exact-bounds
+    compute-solid-bounds
+      bind mesh, first-solid
+      bind padding, 0.0
+
+  firm second-exact-bounds
+    compute-solid-bounds
+      bind mesh, second-solid
+      bind padding, 0.0
+
+  firm first-partition
+    isolate-near-triangles
+      bind mesh, first-solid
+      bind target-bounds, second-bounds
+
+  firm second-partition
+    isolate-near-triangles
+      bind mesh, second-solid
+      bind target-bounds, first-bounds
+
+  firm first-grid, build-ray-grid-index(first-solid)
+  firm second-grid, build-ray-grid-index(second-solid)
+  firm first-bounds-planes, build-bounds-planes(first-exact-bounds)
+  firm second-bounds-planes, build-bounds-planes(second-exact-bounds)
+
+  flex output-x, like list float
+    make list
+
+  flex output-y, like list float
+    make list
+
+  flex output-z, like list float
+    make list
+
+  flex output-indices, like list number
+    make list
+
+  firm dropped-first
+    process-operand-triangles
+      bind output-x
+      bind output-y
+      bind output-z
+      bind output-indices
+      bind source-mesh, first-solid
+      bind source-partition, first-partition
+      bind opposing-mesh, second-solid
+      bind opposing-grid, second-grid
+      bind opposing-bounds-planes, second-bounds-planes
+      bind operation-code
+      bind is-first-operand, true
+      bind flip-winding, false
+
+  firm flip-second, is-same(operation-code, 1)
+
+  firm dropped-second
+    process-operand-triangles
+      bind output-x
+      bind output-y
+      bind output-z
+      bind output-indices
+      bind source-mesh, second-solid
+      bind source-partition, second-partition
+      bind opposing-mesh, first-solid
+      bind opposing-grid, first-grid
+      bind opposing-bounds-planes, first-bounds-planes
+      bind operation-code
+      bind is-first-operand, false
+      bind flip-winding, flip-second
+
+  firm output-mesh
+    make solid-mesh
+      bind vertices-x, output-x
+      bind vertices-y, output-y
+      bind vertices-z, output-z
+      bind triangle-indices, output-indices
+
+  firm signed-volume, compute-solid-signed-volume(output-mesh)
+
+  back
+    make csg-operation-result
+      bind mesh, output-mesh
+      bind isolated-face-count
+        add first-partition.isolated-face-count
+          second-partition.isolated-face-count
+      bind untouched-face-count
+        add first-partition.untouched-face-count
+          second-partition.untouched-face-count
+      bind dropped-dust-triangles, add(dropped-first, dropped-second)
+      bind signed-volume
+
+# ---- Public Solid Boolean Operations ----
+
+# Compute the surgical local CSG union
+# `first-solid U second-solid`.
+task boolean-union-solids
+  take first-solid, like solid-mesh
+  take second-solid, like solid-mesh
+  like csg-operation-result
+
+  back
+    run-solid-boolean
+      bind first-solid
+      bind second-solid
+      bind operation-code, 0
+
+# Compute the surgical local CSG subtraction
+# `first-solid \ second-solid`, flipping retained cutter faces
+# to preserve outward winding.
+task boolean-subtract-solids
+  take first-solid, like solid-mesh
+  take second-solid, like solid-mesh
+  like csg-operation-result
+
+  back
+    run-solid-boolean
+      bind first-solid
+      bind second-solid
+      bind operation-code, 1
+
+# Compute the surgical local CSG intersection
+# `first-solid ^ second-solid`.
+task boolean-intersect-solids
+  take first-solid, like solid-mesh
+  take second-solid, like solid-mesh
+  like csg-operation-result
+
+  back
+    run-solid-boolean
+      bind first-solid
+      bind second-solid
+      bind operation-code, 2

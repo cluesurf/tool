@@ -1,0 +1,335 @@
+# Pure-Fate verification suite for Owen-scrambled bit-reversed
+# Sobol quasi-Monte-Carlo sampling, toroidal blue-noise screen
+# masks, path-space Filter-Glossy roughness regularization, and
+# indirect bounce mipmap clamping.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/sobol-blue-noise
+  find build-blue-noise-tile
+  find compute-indirect-mipmap-level
+  find evaluate-toroidal-blue-noise
+  find owen-laine-karras-scramble
+  find regularize-indirect-roughness
+  find sample-owen-sobol-2d
+  find sample-owen-sobol-dimension
+
+test 'sample-owen-sobol-2d stratifies 64 samples with balanced mean'
+  flex sum-x, 0.0
+  flex sum-y, 0.0
+  flex stratum-counts-first-eight, make list
+  flex stratum-counts-all-sixty-four, make list
+  flex cell-counts-2d, make list
+  flex initial-index, 0
+
+  walk case, is-below(initial-index, 8)
+    stratum-counts-first-eight.push(0)
+    stratum-counts-all-sixty-four.push(0)
+
+    save initial-index, add(initial-index, 1)
+
+  flex initial-cell, 0
+
+  walk case, is-below(initial-cell, 64)
+    cell-counts-2d.push(0)
+
+    save initial-cell, add(initial-cell, 1)
+
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, 64)
+    firm point
+      sample-owen-sobol-2d
+        bind sample-index
+        bind seed, 424242
+
+    want is-finite(point.x)
+    want is-finite(point.y)
+    want is-minimum(point.x, 0.0)
+    want is-below(point.x, 1.0)
+    want is-minimum(point.y, 0.0)
+    want is-below(point.y, 1.0)
+
+    save sum-x, add(sum-x, point.x)
+    save sum-y, add(sum-y, point.y)
+    firm stratum-x, to-number(round-down(multiply(point.x, 8.0)))
+    firm stratum-y, to-number(round-down(multiply(point.y, 8.0)))
+
+    case is-below(sample-index, 8)
+      save stratum-counts-first-eight.{stratum-x}
+        add(stratum-counts-first-eight.get(stratum-x), 1)
+
+    save stratum-counts-all-sixty-four.{stratum-x}
+      add(stratum-counts-all-sixty-four.get(stratum-x), 1)
+
+    firm cell-index, add(multiply(stratum-y, 8), stratum-x)
+    save cell-counts-2d.{cell-index}, add(cell-counts-2d.get(cell-index), 1)
+    save sample-index, add(sample-index, 1)
+
+  firm mean-x, divide(sum-x, 64.0)
+  firm mean-y, divide(sum-y, 64.0)
+
+  want is-maximum(absolute(subtract(mean-x, 0.5)), 0.03)
+  want is-maximum(absolute(subtract(mean-y, 0.5)), 0.03)
+
+  # First 8 samples cover every 1/8 stratum exactly once in dim
+  # 0, and all 64 samples place exactly 8 samples in every 1/8
+  # stratum.
+  flex stratum-check, 0
+
+  walk case, is-below(stratum-check, 8)
+    want is-same(stratum-counts-first-eight.get(stratum-check), 1)
+    want is-same(stratum-counts-all-sixty-four.get(stratum-check), 8)
+
+    save stratum-check, add(stratum-check, 1)
+
+  # The 2D `(0, 6, 2)`-net puts exactly 1 sample in every 1/8 x
+  # 1/8 cell.
+  flex cell-check, 0
+
+  walk case, is-below(cell-check, 64)
+    want is-same(cell-counts-2d.get(cell-check), 1)
+
+    save cell-check, add(cell-check, 1)
+
+test 'owen-laine-karras-scramble stratifies all 8 Sobol dimensions'
+  firm scrambled-a
+    owen-laine-karras-scramble
+      bind value, 12345
+      bind seed, 999
+
+  firm scrambled-b
+    owen-laine-karras-scramble
+      bind value, 12346
+      bind seed, 999
+
+  want is-minimum(scrambled-a, 0)
+  want is-below(scrambled-a, 16777216)
+  want is-different(scrambled-a, scrambled-b)
+
+  # Every Sobol dimension 0..7 is a valid 1D (0, 3, 1)-net over
+  # 8 samples.
+  flex dimension, 0
+
+  walk case, is-below(dimension, 8)
+    flex seen, make list
+    flex initial-bucket, 0
+
+    walk case, is-below(initial-bucket, 8)
+      seen.push(0)
+
+      save initial-bucket, add(initial-bucket, 1)
+
+    flex sample-index, 0
+
+    walk case, is-below(sample-index, 8)
+      firm coordinate
+        sample-owen-sobol-dimension
+          bind sample-index
+          bind dimension
+          bind seed, 777123
+
+      want is-minimum(coordinate, 0.0)
+      want is-below(coordinate, 1.0)
+
+      firm bucket, to-number(round-down(multiply(coordinate, 8.0)))
+      save seen.{bucket}, add(seen.get(bucket), 1)
+      save sample-index, add(sample-index, 1)
+
+    flex check-bucket, 0
+
+    walk case, is-below(check-bucket, 8)
+      want is-same(seen.get(check-bucket), 1)
+
+      save check-bucket, add(check-bucket, 1)
+
+    save dimension, add(dimension, 1)
+
+test 'build-blue-noise-tile 16x16 is toroidal and high-pass'
+  firm tile
+    build-blue-noise-tile
+      bind tile-size, 16
+      bind frame-index, 0
+
+  want is-same(tile.size, 16)
+  want is-same(tile.values.length, 256)
+
+  flex total-value, 0.0
+  flex adjacent-difference-sum, 0.0
+  flex adjacent-pair-count, 0
+  flex row, 0
+
+  walk case, is-below(row, 16)
+    flex column, 0
+
+    walk case, is-below(column, 16)
+      firm current, tile.sample-pixel(column, row)
+      firm right-neighbor, tile.sample-pixel(add(column, 1), row)
+      firm down-neighbor, tile.sample-pixel(column, add(row, 1))
+
+      want is-finite(current)
+      want is-minimum(current, 0.0)
+      want is-below(current, 1.0)
+
+      save total-value, add(total-value, current)
+
+      save adjacent-difference-sum
+        add adjacent-difference-sum
+          add absolute(subtract(current, right-neighbor))
+            absolute(subtract(current, down-neighbor))
+
+      save adjacent-pair-count, add(adjacent-pair-count, 2)
+      save column, add(column, 1)
+
+    save row, add(row, 1)
+
+  firm mean-value, divide(total-value, 256.0)
+
+  firm average-adjacent-difference
+    divide(adjacent-difference-sum, to-decimal(adjacent-pair-count))
+
+  want is-above(mean-value, 0.42)
+  want is-below(mean-value, 0.58)
+  want is-above(average-adjacent-difference, 0.25)
+
+  # Toroidal wrap-around and 13-frame temporal cycle stability.
+  firm wrapped-same
+    evaluate-toroidal-blue-noise
+      bind pixel-x, 19
+      bind pixel-y, 21
+      bind frame-index, 13
+      bind tile-size, 16
+
+  firm base-sample, tile.sample-pixel(3, 5)
+
+  want is-below(absolute(subtract(wrapped-same, base-sample)), 0.000001)
+
+  firm next-frame-sample
+    evaluate-toroidal-blue-noise
+      bind pixel-x, 3
+      bind pixel-y, 5
+      bind frame-index, 1
+      bind tile-size, 16
+
+  want is-above(absolute(subtract(next-frame-sample, base-sample)), 0.05)
+
+test 'regularize-indirect-roughness rises monotonically on indirect bounces'
+  firm primary-sharp
+    regularize-indirect-roughness
+      bind material-roughness, 0.04
+      bind bounce-depth, 0
+      bind filter-glossy-strength, 1.0
+
+  want is-below(absolute(subtract(primary-sharp, 0.04)), 0.000001)
+
+  firm bounce-one
+    regularize-indirect-roughness
+      bind material-roughness, 0.04
+      bind bounce-depth, 1
+      bind filter-glossy-strength, 1.0
+
+  firm bounce-two
+    regularize-indirect-roughness
+      bind material-roughness, 0.04
+      bind bounce-depth, 2
+      bind filter-glossy-strength, 1.0
+
+  firm bounce-three
+    regularize-indirect-roughness
+      bind material-roughness, 0.04
+      bind bounce-depth, 3
+      bind filter-glossy-strength, 1.0
+
+  firm bounce-four
+    regularize-indirect-roughness
+      bind material-roughness, 0.04
+      bind bounce-depth, 4
+      bind filter-glossy-strength, 1.0
+
+  want is-above(bounce-one, primary-sharp)
+  want is-above(bounce-two, bounce-one)
+  want is-above(bounce-three, bounce-two)
+  want is-above(bounce-four, bounce-three)
+  want is-maximum(bounce-four, 1.0)
+
+  # Clamps out-of-range inputs cleanly into `[0.01, 1.0]` and
+  # never lowers an already-rough diffuse surface.
+  firm clamped-low
+    regularize-indirect-roughness
+      bind material-roughness, 0.0
+      bind bounce-depth, 0
+      bind filter-glossy-strength, 1.0
+
+  firm clamped-high
+    regularize-indirect-roughness
+      bind material-roughness, 2.5
+      bind bounce-depth, 3
+      bind filter-glossy-strength, 1.0
+
+  firm diffuse-preserved
+    regularize-indirect-roughness
+      bind material-roughness, 0.92
+      bind bounce-depth, 2
+      bind filter-glossy-strength, 1.0
+
+  want is-below(absolute(subtract(clamped-low, 0.01)), 0.000001)
+  want is-below(absolute(subtract(clamped-high, 1.0)), 0.000001)
+  want is-below(absolute(subtract(diffuse-preserved, 0.92)), 0.000001)
+
+test 'compute-indirect-mipmap-level clamps deep bounces to 31x31'
+  firm primary-mip
+    compute-indirect-mipmap-level
+      bind texture-width, 2048
+      bind texture-height, 2048
+      bind bounce-depth, 0
+
+  firm bounce-one-mip
+    compute-indirect-mipmap-level
+      bind texture-width, 2048
+      bind texture-height, 2048
+      bind bounce-depth, 1
+
+  firm bounce-two-mip
+    compute-indirect-mipmap-level
+      bind texture-width, 2048
+      bind texture-height, 2048
+      bind bounce-depth, 2
+
+  firm bounce-four-mip
+    compute-indirect-mipmap-level
+      bind texture-width, 2048
+      bind texture-height, 2048
+      bind bounce-depth, 4
+
+  want is-same(primary-mip, 0)
+  want is-above(bounce-one-mip, 0)
+  want is-below(bounce-one-mip, bounce-two-mip)
+  want is-minimum(bounce-two-mip, 7)
+  want is-same(bounce-two-mip, 7)
+  want is-same(bounce-four-mip, 7)
+
+  # Exact 31x31 resolution boundary: 31 stays at mip 0, 32 drops
+  # to mip 1.
+  firm limit-boundary-fit
+    compute-indirect-mipmap-level
+      bind texture-width, 31
+      bind texture-height, 31
+      bind bounce-depth, 2
+
+  firm limit-boundary-over
+    compute-indirect-mipmap-level
+      bind texture-width, 32
+      bind texture-height, 32
+      bind bounce-depth, 2
+
+  want is-same(limit-boundary-fit, 0)
+  want is-same(limit-boundary-over, 1)

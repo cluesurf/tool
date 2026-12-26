@@ -1,0 +1,500 @@
+# Planetary `.rack` and `.slab` tile streaming scheduler with
+# double-precision floating-origin rebasing for
+# `@tool/world/studio`: preserves sub-millimeter local precision
+# at planetary radii (6,371 km+), scores tiles by projected
+# angular size and velocity lookahead prefetch, enforces strict
+# byte budgets with deterministic O(N log N) priority ordering
+# and stale-LRU eviction, and emits compact JSON telemetry via
+# declarative `lace`.
+mark stable
+
+load @fate/base/float
+  find square-root
+  find to-decimal
+
+load @fate/base/json
+  find format
+  find from-text
+
+load @fate/base/list
+  find list
+
+# Container format discriminators for `planetary-tile-record`.
+firm container-kind-rack, 0
+
+firm container-kind-slab, 1
+
+# Residency lifecycle states for `planetary-tile-record`.
+firm residency-unloaded, 0
+
+firm residency-queued, 1
+
+firm residency-resident, 2
+
+# Double-precision planetary floating origin frame preventing
+# 32-bit float precision loss at planetary coordinates.
+form floating-origin-frame
+  link origin-x, like float
+  link origin-y, like float
+  link origin-z, like float
+  link rebase-threshold-meters, like float
+  link rebase-count, like number
+
+# Local camera-relative coordinate derived from a planetary
+# floating origin frame.
+form local-coordinate-3d
+  link x, like float
+  link y, like float
+  link z, like float
+
+# One planetary tile backed by `.rack` (`0`) or `.slab` (`1`)
+# storage with residency and LRU frame state.
+form planetary-tile-record
+  link tile-identity, like text
+  link cell-resolution, like number
+  link container-kind, like number
+  link center-x, like float
+  link center-y, like float
+  link center-z, like float
+  link radius-meters, like float
+  link byte-size, like number
+  link residency-state, like number
+  link last-used-frame, like number
+  link priority-score, like float
+
+# Deterministic streaming decision emitted for one frame under a
+# strict byte residency budget.
+form stream-budget-plan
+  link budget-bytes, like number
+  link resident-bytes, like number
+  link load-queue-identities, like list text
+  link evict-identities, like list text
+  link active-tile-count, like number
+
+task clamp-stream-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task maximum-stream-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+# Rebase the double-precision floating origin to the camera
+# position whenever camera drift reaches or exceeds
+# `rebase-threshold-meters`.
+task maybe-rebase-floating-origin
+  take frame, like floating-origin-frame
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  like floating-origin-frame
+
+  firm delta-x, subtract(camera-x, frame.origin-x)
+  firm delta-y, subtract(camera-y, frame.origin-y)
+  firm delta-z, subtract(camera-z, frame.origin-z)
+
+  firm distance-squared
+    add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+      multiply(delta-z, delta-z)
+
+  firm drift-distance, square-root(distance-squared)
+  flex safe-threshold, frame.rebase-threshold-meters
+
+  case is-maximum(safe-threshold, 0.0)
+    save safe-threshold, 512.0
+
+  case is-minimum(drift-distance, safe-threshold)
+    back
+      make floating-origin-frame
+        bind origin-x, camera-x
+        bind origin-y, camera-y
+        bind origin-z, camera-z
+        bind rebase-threshold-meters, safe-threshold
+        bind rebase-count, add(frame.rebase-count, 1)
+
+  back frame
+
+# Convert a double-precision planetary world coordinate into a
+# small local offset relative to `frame`, preserving
+# sub-millimeter precision even at 6,371,000 m Earth radius.
+task world-to-local-coordinate
+  take frame, like floating-origin-frame
+  take world-x, like float
+  take world-y, like float
+  take world-z, like float
+  like local-coordinate-3d
+
+  back
+    make local-coordinate-3d
+      bind x, subtract(world-x, frame.origin-x)
+      bind y, subtract(world-y, frame.origin-y)
+      bind z, subtract(world-z, frame.origin-z)
+
+# Score a planetary tile by projected angular size at the
+# current camera pose plus velocity lookahead prefetch along
+# `velocity * prefetch-horizon-seconds`.
+task compute-planetary-tile-priority
+  take tile, like planetary-tile-record
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take velocity-x, like float
+  take velocity-y, like float
+  take velocity-z, like float
+  take prefetch-horizon-seconds, like float
+  like float
+
+  firm delta-x, subtract(tile.center-x, camera-x)
+  firm delta-y, subtract(tile.center-y, camera-y)
+  firm delta-z, subtract(tile.center-z, camera-z)
+
+  firm current-distance-squared
+    add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+      multiply(delta-z, delta-z)
+
+  firm current-distance, square-root(current-distance-squared)
+
+  firm safe-current-distance
+    clamp-stream-float
+      bind value, current-distance
+      bind minimum-value, 0.25
+      bind maximum-value, 100000000.0
+
+  firm safe-radius
+    clamp-stream-float
+      bind value, tile.radius-meters
+      bind minimum-value, 0.5
+      bind maximum-value, 10000000.0
+
+  firm current-angular
+    divide(safe-radius, add(safe-current-distance, 1.0))
+
+  firm safe-horizon
+    clamp-stream-float
+      bind value, prefetch-horizon-seconds
+      bind minimum-value, 0.0
+      bind maximum-value, 60.0
+
+  firm predicted-x, add(camera-x, multiply(velocity-x, safe-horizon))
+  firm predicted-y, add(camera-y, multiply(velocity-y, safe-horizon))
+  firm predicted-z, add(camera-z, multiply(velocity-z, safe-horizon))
+  firm predicted-delta-x, subtract(tile.center-x, predicted-x)
+  firm predicted-delta-y, subtract(tile.center-y, predicted-y)
+  firm predicted-delta-z, subtract(tile.center-z, predicted-z)
+
+  firm predicted-distance-squared
+    add
+      add multiply(predicted-delta-x, predicted-delta-x)
+        multiply(predicted-delta-y, predicted-delta-y)
+      multiply(predicted-delta-z, predicted-delta-z)
+
+  firm predicted-distance, square-root(predicted-distance-squared)
+
+  firm safe-predicted-distance
+    clamp-stream-float
+      bind value, predicted-distance
+      bind minimum-value, 0.25
+      bind maximum-value, 100000000.0
+
+  firm predicted-angular
+    divide(safe-radius, add(safe-predicted-distance, 1.0))
+
+  firm speed-squared
+    add
+      add(multiply(velocity-x, velocity-x), multiply(velocity-y, velocity-y))
+      multiply(velocity-z, velocity-z)
+
+  firm speed, square-root(speed-squared)
+  flex lookahead-multiplier, 1.0
+
+  case
+    and
+      is-above(speed, 0.0001)
+      is-above(safe-horizon, 0.0)
+      is-above(current-distance, 0.0001)
+
+    firm velocity-dot
+      add add(multiply(delta-x, velocity-x), multiply(delta-y, velocity-y))
+        multiply(delta-z, velocity-z)
+
+    firm raw-alignment
+      divide(velocity-dot, multiply(current-distance, speed))
+
+    firm clamped-alignment
+      clamp-stream-float
+        bind value, raw-alignment
+        bind minimum-value, -1.0
+        bind maximum-value, 1.0
+
+    save lookahead-multiplier, add(1.0, multiply(0.5, clamped-alignment))
+
+  firm combined-angular
+    add(current-angular, multiply(0.75, predicted-angular))
+
+  back multiply(combined-angular, multiply(lookahead-multiplier, 100.0))
+
+# Deterministic descending priority ordering; ties prefer more
+# recently used tiles so stale LRU entries sink to the tail and
+# evict first.
+task planetary-tile-precedes, mark private
+  take left, like planetary-tile-record
+  take right, like planetary-tile-record
+  like boolean
+
+  case is-above(left.priority-score, right.priority-score)
+    back true
+  case is-below(left.priority-score, right.priority-score)
+    back false
+  case is-above(left.last-used-frame, right.last-used-frame)
+    back true
+  case is-below(left.last-used-frame, right.last-used-frame)
+    back false
+  case is-above(left.residency-state, right.residency-state)
+    back true
+  case is-below(left.residency-state, right.residency-state)
+    back false
+  case is-below(left.byte-size, right.byte-size)
+    back true
+  case is-above(left.byte-size, right.byte-size)
+    back false
+
+  back is-minimum(left.cell-resolution, right.cell-resolution)
+
+# O(N log N) iterative bottom-up merge sort ordering planetary
+# tiles from highest to lowest priority without recursion or
+# quadratic passes.
+task sort-planetary-tiles-by-priority, mark private
+  take tiles, like list planetary-tile-record
+  like list planetary-tile-record
+
+  firm count, tiles.length
+
+  case is-maximum(count, 1)
+    back tiles
+
+  flex current, like list planetary-tile-record
+    make list
+
+  walk tiles
+    take entry
+
+    current.push(entry)
+
+  flex width, 1
+  flex pass-index, 0
+
+  walk case, is-below(pass-index, 63)
+    case is-below(width, count)
+      flex next-pass, like list planetary-tile-record
+        make list
+
+      firm span, multiply(width, 2)
+      firm block-count, divide(add(count, subtract(span, 1)), span)
+      flex block-index, 0
+
+      walk case, is-below(block-index, block-count)
+        firm left-start, multiply(block-index, span)
+        flex middle, add(left-start, width)
+
+        case is-above(middle, count)
+          save middle, count
+
+        flex right-end, add(left-start, span)
+
+        case is-above(right-end, count)
+          save right-end, count
+
+        firm segment-length, subtract(right-end, left-start)
+        flex left-cursor, left-start
+        flex right-cursor, middle
+        flex merge-step, 0
+
+        walk case, is-below(merge-step, segment-length)
+          fork
+            case is-minimum(left-cursor, middle)
+              next-pass.push(current.get(right-cursor))
+
+              save right-cursor, add(right-cursor, 1)
+            case is-minimum(right-cursor, right-end)
+              next-pass.push(current.get(left-cursor))
+
+              save left-cursor, add(left-cursor, 1)
+            case
+              planetary-tile-precedes current.get(left-cursor)
+                current.get(right-cursor)
+
+              next-pass.push(current.get(left-cursor))
+
+              save left-cursor, add(left-cursor, 1)
+            miss
+              next-pass.push(current.get(right-cursor))
+
+              save right-cursor, add(right-cursor, 1)
+
+          save merge-step, add(merge-step, 1)
+
+        save block-index, add(block-index, 1)
+
+      save current, next-pass
+      save width, span
+
+    save pass-index, add(pass-index, 1)
+
+  back current
+
+# Score all candidate planetary tiles with projected angular
+# size, velocity lookahead, and resident LRU recency hysteresis,
+# sort in O(N log N), select highest-priority tiles within
+# `budget-bytes`, and emit ordered load and eviction queues.
+task schedule-planetary-stream-step
+  take tiles, like list planetary-tile-record
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take velocity-x, like float
+  take velocity-y, like float
+  take velocity-z, like float
+  take frame-index, like number
+  take budget-bytes, like number
+  take prefetch-horizon-seconds, like float
+  like stream-budget-plan
+
+  firm safe-budget, maximum-stream-number(budget-bytes, 0)
+
+  flex scored-tiles, like list planetary-tile-record
+    make list
+
+  walk tiles
+    take tile
+
+    firm safe-bytes, maximum-stream-number(tile.byte-size, 0)
+
+    firm base-priority
+      compute-planetary-tile-priority
+        bind tile
+        bind camera-x
+        bind camera-y
+        bind camera-z
+        bind velocity-x
+        bind velocity-y
+        bind velocity-z
+        bind prefetch-horizon-seconds
+
+    flex effective-priority, base-priority
+
+    case is-same(tile.residency-state, residency-resident)
+      firm frame-age
+        maximum-stream-number(subtract(frame-index, tile.last-used-frame), 0)
+
+      firm recency-hysteresis
+        divide(0.25, add(1.0, multiply(0.05, to-decimal(frame-age))))
+
+      save effective-priority, add(effective-priority, recency-hysteresis)
+
+    scored-tiles.push
+      make planetary-tile-record
+        bind tile-identity, tile.tile-identity
+        bind cell-resolution, tile.cell-resolution
+        bind container-kind, tile.container-kind
+        bind center-x, tile.center-x
+        bind center-y, tile.center-y
+        bind center-z, tile.center-z
+        bind radius-meters, tile.radius-meters
+        bind byte-size, safe-bytes
+        bind residency-state, tile.residency-state
+        bind last-used-frame, tile.last-used-frame
+        bind priority-score, effective-priority
+
+  firm ordered-tiles, sort-planetary-tiles-by-priority(scored-tiles)
+
+  flex load-queue-identities, like list text
+    make list
+
+  flex rejected-residents, like list text
+    make list
+
+  flex resident-bytes, 0
+  flex active-tile-count, 0
+
+  walk ordered-tiles
+    take tile
+
+    firm projected-bytes, add(resident-bytes, tile.byte-size)
+
+    fork
+      case is-maximum(projected-bytes, safe-budget)
+        save resident-bytes, projected-bytes
+        save active-tile-count, add(active-tile-count, 1)
+
+        case is-different(tile.residency-state, residency-resident)
+          load-queue-identities.push(tile.tile-identity)
+      case is-same(tile.residency-state, residency-resident)
+        rejected-residents.push(tile.tile-identity)
+
+  # Reverse evicted identities so the lowest-priority stalest
+  # LRU resident tile appears first for immediate eviction.
+  flex evict-identities, like list text
+    make list
+
+  firm rejected-count, rejected-residents.length
+  flex reverse-step, 0
+
+  walk case, is-below(reverse-step, rejected-count)
+    firm source-index, subtract(subtract(rejected-count, 1), reverse-step)
+
+    evict-identities.push(rejected-residents.get(source-index))
+
+    save reverse-step, add(reverse-step, 1)
+
+  back
+    make stream-budget-plan
+      bind budget-bytes, safe-budget
+      bind resident-bytes
+      bind load-queue-identities
+      bind evict-identities
+      bind active-tile-count
+
+# Encode a tile identity string as a quoted RFC 8259 JSON string.
+task quote-stream-identity, mark private
+  take identity, like text
+  like text
+
+  back format(from-text(identity))
+
+# Emit compact machine-readable RFC 8259 JSON telemetry for a
+# `stream-budget-plan` via declarative streaming `lace`.
+lace render-stream-plan-json
+  mark braces, 2
+  take plan, like stream-budget-plan
+
+  '{"budget_bytes":{{plan.budget-bytes}},'
+  '"resident_bytes":{{plan.resident-bytes}},'
+  '"active_tile_count":{{plan.active-tile-count}},'
+  '"load_queue_identities":['
+  walk plan.load-queue-identities
+    take identity
+
+    join ','
+    '{{quote-stream-identity(identity)}}'
+  '],"evict_identities":['
+  walk plan.evict-identities
+    take identity
+
+    join ','
+    '{{quote-stream-identity(identity)}}'
+  ']}'

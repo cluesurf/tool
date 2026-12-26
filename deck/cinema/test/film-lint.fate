@@ -1,0 +1,548 @@
+# Deterministic verification suite for
+# `@tool/cinema/camera/film-lint`:
+#   1. Smooth 10-frame camera trajectory with ground clearance passes
+#      with 0 errors and 0 warnings
+#   2. Declared cut frame suppresses false teleport errors while
+#      undeclared jump triggers `teleport`, 180-degree whip triggers
+#      `snap`, oscillating motion triggers `jiggle`, entering a
+#      boulder triggers `obstacle-clip`, dipping under ground
+#      triggers `terrain-clip`, and NaN triggers `non-finite`
+#   3. CPU 8-corner AABB `scout-subject-framing` computes positive
+#      signed pixel margin for a centered hero boulder, negative
+#      margin for an out-of-frame subject, exact peak-velocity frame,
+#      and 4 deterministic still-frame indices
+#   4. Declarative `lace` `render-film-lint-json` produces valid
+#      RFC 8259 JSON containing `"passed"`, `"error_count"`, and
+#      `"peak_velocity_frame"`
+mark stable
+
+load @fate/base/float
+  find absolute
+  find to-decimal
+
+load @fate/base/json
+  find is-object, name is-json-object
+  find parse, name parse-json
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/cinema/camera/film-lint
+  find camera-pose-sample
+  find lint-camera-trajectory
+  find lint-violation
+  find obstacle-box
+  find render-film-lint-json
+  find scout-subject-framing
+
+task make-pose, mark private
+  take frame-index, like number
+  take time-seconds, like float
+  take position-x, like float
+  take position-y, like float
+  take position-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take field-of-view-degrees, like float
+  like camera-pose-sample
+
+  back
+    make camera-pose-sample
+      bind frame-index
+      bind time-seconds
+      bind position-x
+      bind position-y
+      bind position-z
+      bind target-x
+      bind target-y
+      bind target-z
+      bind field-of-view-degrees
+
+task has-violation-kind, mark private
+  take violations, like list lint-violation
+  take expected-kind, like text
+  take expected-frame, like number
+  like boolean
+
+  firm violation-count, violations.length
+  flex index, 0
+
+  walk case, is-below(index, violation-count)
+    firm entry, violations.get(index)
+
+    case
+      and
+        is-same(entry.kind, expected-kind)
+        is-same(entry.frame-index, expected-frame)
+
+      back true
+
+    save index, add(index, 1)
+
+  back false
+
+test 'smooth 10-frame trajectory with ground clearance passes cleanly'
+  flex samples, like list camera-pose-sample
+    make list
+
+  flex terrain-heights, like list float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, 10)
+    firm time-seconds, divide(to-decimal(index), 24.0)
+    firm position-x, multiply(to-decimal(index), 0.12)
+
+    samples.push
+      make-pose
+        bind frame-index, index
+        bind time-seconds
+        bind position-x
+        bind position-y, 1.8
+        bind position-z, 6.0
+        bind target-x, 0.5
+        bind target-y, 1.2
+        bind target-z, 0.0
+        bind field-of-view-degrees, 45.0
+
+    terrain-heights.push(0.5)
+
+    save index, add(index, 1)
+
+  flex empty-cuts, like list number
+    make list
+
+  flex empty-obstacles, like list obstacle-box
+    make list
+
+  firm report
+    lint-camera-trajectory
+      bind samples
+      bind cut-frames, empty-cuts
+      bind obstacles, empty-obstacles
+      bind terrain-heights
+      bind maximum-speed-meters-per-second, 10.0
+      bind maximum-yaw-degrees-per-frame, 20.0
+      bind clearance-meters, 0.4
+
+  want report.passed
+  want is-same(report.checked-frames, 10)
+  want is-same(report.error-count, 0)
+  want is-same(report.warning-count, 0)
+  want is-absent(report.violations)
+
+test 'declared cut passes while teleport, snap, jiggle, and clips trigger'
+  flex samples, like list camera-pose-sample
+    make list
+
+  flex terrain-heights, like list float
+    make list
+
+  # Frame 0: clean starting pose.
+  samples.push
+    make-pose
+      bind frame-index, 0
+      bind time-seconds, 0.0
+      bind position-x, 0.0
+      bind position-y, 2.0
+      bind position-z, 8.0
+      bind target-x, 0.0
+      bind target-y, 1.5
+      bind target-z, 0.0
+      bind field-of-view-degrees, 45.0
+
+  terrain-heights.push(0.0)
+
+  # Frame 1: declared hard cut 25 m away (must NOT trigger
+  # teleport or snap).
+  samples.push
+    make-pose
+      bind frame-index, 1
+      bind time-seconds, 0.0416667
+      bind position-x, 25.0
+      bind position-y, 2.0
+      bind position-z, 8.0
+      bind target-x, 25.0
+      bind target-y, 1.5
+      bind target-z, 0.0
+      bind field-of-view-degrees, 45.0
+
+  terrain-heights.push(0.0)
+
+  # Frame 2: undeclared 10 m teleport.
+  samples.push
+    make-pose
+      bind frame-index, 2
+      bind time-seconds, 0.0833333
+      bind position-x, 35.0
+      bind position-y, 2.0
+      bind position-z, 8.0
+      bind target-x, 35.0
+      bind target-y, 1.5
+      bind target-z, 0.0
+      bind field-of-view-degrees, 45.0
+
+  terrain-heights.push(0.0)
+
+  # Frame 3: small smooth step (+0.15 m X) with 180-degree look
+  # whip (snap).
+  samples.push
+    make-pose
+      bind frame-index, 3
+      bind time-seconds, 0.125
+      bind position-x, 35.15
+      bind position-y, 2.0
+      bind position-z, 8.0
+      bind target-x, 35.15
+      bind target-y, 1.5
+      bind target-z, 16.0
+      bind field-of-view-degrees, 45.0
+
+  terrain-heights.push(0.0)
+
+  # Frame 4: reverse direction (-0.15 m X) to form 3-frame
+  # jiggle at frame 3.
+  samples.push
+    make-pose
+      bind frame-index, 4
+      bind time-seconds, 0.1666667
+      bind position-x, 35.0
+      bind position-y, 2.0
+      bind position-z, 8.0
+      bind target-x, 35.0
+      bind target-y, 1.5
+      bind target-z, 16.0
+      bind field-of-view-degrees, 45.0
+
+  terrain-heights.push(0.0)
+
+  # Frame 5: step into boulder obstacle box AND below terrain
+  # clearance.
+  samples.push
+    make-pose
+      bind frame-index, 5
+      bind time-seconds, 0.2083333
+      bind position-x, 35.0
+      bind position-y, 1.1
+      bind position-z, 8.0
+      bind target-x, 35.0
+      bind target-y, 1.1
+      bind target-z, 16.0
+      bind field-of-view-degrees, 45.0
+
+  terrain-heights.push(1.0)
+
+  # Frame 6: non-finite NaN coordinate.
+  samples.push
+    make-pose
+      bind frame-index, 6
+      bind time-seconds, 0.25
+      bind position-x, divide(0.0, 0.0)
+      bind position-y, 2.0
+      bind position-z, 8.0
+      bind target-x, 35.0
+      bind target-y, 1.5
+      bind target-z, 16.0
+      bind field-of-view-degrees, 45.0
+
+  terrain-heights.push(0.0)
+
+  flex cut-frames, like list number
+    make list
+
+  cut-frames.push(1)
+
+  flex obstacles, like list obstacle-box
+    make list
+
+  obstacles.push
+    make obstacle-box
+      bind name, 'granite-boulder-01'
+      bind minimum-x, 34.5
+      bind minimum-y, 0.0
+      bind minimum-z, 7.5
+      bind maximum-x, 35.5
+      bind maximum-y, 1.5
+      bind maximum-z, 8.5
+
+  firm report
+    lint-camera-trajectory
+      bind samples
+      bind cut-frames
+      bind obstacles
+      bind terrain-heights
+      bind maximum-speed-meters-per-second, 10.0
+      bind maximum-yaw-degrees-per-frame, 25.0
+      bind clearance-meters, 0.3
+
+  want not(report.passed)
+  want is-same(report.checked-frames, 7)
+
+  # Frame 1 was declared as a cut: must NOT trigger teleport or
+  # snap.
+  want
+    not
+      has-violation-kind
+        bind violations, report.violations
+        bind expected-kind, 'teleport'
+        bind expected-frame, 1
+  want
+    not
+      has-violation-kind
+        bind violations, report.violations
+        bind expected-kind, 'snap'
+        bind expected-frame, 1
+
+  # Motion defects at frames 2 and 3.
+  want
+    has-violation-kind
+      bind violations, report.violations
+      bind expected-kind, 'teleport'
+      bind expected-frame, 2
+  want
+    has-violation-kind
+      bind violations, report.violations
+      bind expected-kind, 'snap'
+      bind expected-frame, 3
+  want
+    has-violation-kind
+      bind violations, report.violations
+      bind expected-kind, 'jiggle'
+      bind expected-frame, 3
+
+  # Clearance and non-finite defects at frames 5 and 6.
+  want
+    has-violation-kind
+      bind violations, report.violations
+      bind expected-kind, 'obstacle-clip'
+      bind expected-frame, 5
+  want
+    has-violation-kind
+      bind violations, report.violations
+      bind expected-kind, 'terrain-clip'
+      bind expected-frame, 5
+  want
+    has-violation-kind
+      bind violations, report.violations
+      bind expected-kind, 'non-finite'
+      bind expected-frame, 6
+  want is-minimum(report.error-count, 5)
+  want is-minimum(report.warning-count, 1)
+
+test 'scout-subject-framing measures margins, clips, peak velocity, and stills'
+  # Centered hero boulder around origin ([-0.8, 0.0, -0.8] to
+  # [0.8, 1.6, 0.8]).
+  flex centered-samples, like list camera-pose-sample
+    make list
+      make-pose
+        bind frame-index, 10
+        bind time-seconds, 0.0
+        bind position-x, 0.0
+        bind position-y, 1.0
+        bind position-z, 8.0
+        bind target-x, 0.0
+        bind target-y, 0.8
+        bind target-z, 0.0
+        bind field-of-view-degrees, 45.0
+      make-pose
+        bind frame-index, 11
+        bind time-seconds, 0.1
+        bind position-x, 0.1
+        bind position-y, 1.0
+        bind position-z, 7.8
+        bind target-x, 0.0
+        bind target-y, 0.8
+        bind target-z, 0.0
+        bind field-of-view-degrees, 45.0
+
+  # Fast dolly burst on frame 12 (1.5 m in 0.1 s = 15 m/s).
+  centered-samples.push
+    make-pose
+      bind frame-index, 12
+      bind time-seconds, 0.2
+      bind position-x, 0.1
+      bind position-y, 1.0
+      bind position-z, 6.3
+      bind target-x, 0.0
+      bind target-y, 0.8
+      bind target-z, 0.0
+      bind field-of-view-degrees, 45.0
+
+  centered-samples.push
+    make-pose
+      bind frame-index, 13
+      bind time-seconds, 0.3
+      bind position-x, 0.1
+      bind position-y, 1.0
+      bind position-z, 6.1
+      bind target-x, 0.0
+      bind target-y, 0.8
+      bind target-z, 0.0
+      bind field-of-view-degrees, 45.0
+
+  firm centered-scout
+    scout-subject-framing
+      bind samples, centered-samples
+      bind subject-minimum-x, -0.8
+      bind subject-minimum-y, 0.0
+      bind subject-minimum-z, -0.8
+      bind subject-maximum-x, 0.8
+      bind subject-maximum-y, 1.6
+      bind subject-maximum-z, 0.8
+      bind viewport-width, 1920
+      bind viewport-height, 1080
+
+  want is-same(centered-scout.frame-count, 4)
+  want is-above(centered-scout.minimum-signed-pixel-margin, 50.0)
+  want is-same(centered-scout.subject-clipped-frames, 0)
+  want is-same(centered-scout.peak-velocity-frame, 12)
+  want
+    is-below
+      absolute(subtract(centered-scout.peak-velocity-meters-per-second, 15.0))
+      0.05
+  want is-above(centered-scout.recommended-zoom-factor, 0.1)
+  want is-same(centered-scout.suggested-still-frames.length, 4)
+  want is-same(centered-scout.suggested-still-frames.get(0), 10)
+  want is-same(centered-scout.suggested-still-frames.get(1), 12)
+  want is-same(centered-scout.suggested-still-frames.get(2), 13)
+  want is-same(centered-scout.suggested-still-frames.get(3), 13)
+
+  # Out-of-frame subject shifted far to the right (+40 m X).
+  firm clipped-scout
+    scout-subject-framing
+      bind samples, centered-samples
+      bind subject-minimum-x, 38.0
+      bind subject-minimum-y, 0.0
+      bind subject-minimum-z, -1.0
+      bind subject-maximum-x, 42.0
+      bind subject-maximum-y, 2.0
+      bind subject-maximum-z, 1.0
+      bind viewport-width, 1920
+      bind viewport-height, 1080
+
+  want is-below(clipped-scout.minimum-signed-pixel-margin, 0.0)
+  want is-same(clipped-scout.subject-clipped-frames, 4)
+  want is-below(clipped-scout.recommended-zoom-factor, 1.0)
+
+test 'render-film-lint-json emits valid JSON with expected fields'
+  mark roam
+
+  firm samples, like list camera-pose-sample
+    make list
+      make-pose
+        bind frame-index, 0
+        bind time-seconds, 0.0
+        bind position-x, 0.0
+        bind position-y, 1.5
+        bind position-z, 7.0
+        bind target-x, 0.0
+        bind target-y, 1.0
+        bind target-z, 0.0
+        bind field-of-view-degrees, 45.0
+      make-pose
+        bind frame-index, 1
+        bind time-seconds, 0.1
+        bind position-x, 0.0
+        bind position-y, 1.5
+        bind position-z, 6.5
+        bind target-x, 0.0
+        bind target-y, 1.0
+        bind target-z, 0.0
+        bind field-of-view-degrees, 45.0
+
+  flex empty-cuts, like list number
+    make list
+
+  flex empty-obstacles, like list obstacle-box
+    make list
+
+  firm terrain-heights, like list float
+    make list, 0.0, 0.0
+
+  firm lint-report
+    lint-camera-trajectory
+      bind samples
+      bind cut-frames, empty-cuts
+      bind obstacles, empty-obstacles
+      bind terrain-heights
+      bind maximum-speed-meters-per-second, 10.0
+      bind maximum-yaw-degrees-per-frame, 20.0
+      bind clearance-meters, 0.3
+
+  firm scout-report
+    scout-subject-framing
+      bind samples
+      bind subject-minimum-x, -0.5
+      bind subject-minimum-y, 0.0
+      bind subject-minimum-z, -0.5
+      bind subject-maximum-x, 0.5
+      bind subject-maximum-y, 1.5
+      bind subject-maximum-z, 0.5
+      bind viewport-width, 1280
+      bind viewport-height, 720
+
+  firm json-text
+    render-film-lint-json
+      bind lint-report
+      bind scout-report
+
+  # Strict RFC 8259 parse validation (throws on any malformed
+  # JSON).
+  firm parsed, parse-json(json-text)
+
+  want is-json-object(parsed)
+  want contains(json-text, '"passed":true')
+  want contains(json-text, '"error_count":0')
+  want contains(json-text, '"peak_velocity_frame":1')
+  want contains(json-text, '"suggested_still_frames":[0,1,1,1]')
+
+  # Also verify serialized violations array on a failing report.
+  firm jump-samples, like list camera-pose-sample
+    make list
+      make-pose
+        bind frame-index, 0
+        bind time-seconds, 0.0
+        bind position-x, 0.0
+        bind position-y, 1.5
+        bind position-z, 7.0
+        bind target-x, 0.0
+        bind target-y, 1.0
+        bind target-z, 0.0
+        bind field-of-view-degrees, 45.0
+      make-pose
+        bind frame-index, 1
+        bind time-seconds, 0.1
+        bind position-x, 12.0
+        bind position-y, 1.5
+        bind position-z, 7.0
+        bind target-x, 12.0
+        bind target-y, 1.0
+        bind target-z, 0.0
+        bind field-of-view-degrees, 45.0
+
+  firm failing-lint
+    lint-camera-trajectory
+      bind samples, jump-samples
+      bind cut-frames, empty-cuts
+      bind obstacles, empty-obstacles
+      bind terrain-heights
+      bind maximum-speed-meters-per-second, 10.0
+      bind maximum-yaw-degrees-per-frame, 20.0
+      bind clearance-meters, 0.3
+
+  firm failing-json
+    render-film-lint-json
+      bind lint-report, failing-lint
+      bind scout-report
+
+  firm parsed-failing, parse-json(failing-json)
+
+  want is-json-object(parsed-failing)
+  want contains(failing-json, '"passed":false')
+  want contains(failing-json, '"error_count":1')
+  want contains(failing-json, '"kind":"teleport"')

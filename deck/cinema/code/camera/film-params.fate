@@ -1,0 +1,405 @@
+# Pure-Fate typed film parameter override and domain
+# invalidation engine for `@tool/cinema/camera`:
+#   - Six explicit build domains (`geometry`, `simulation`, `look`,
+#     `camera`, `edit`, `audio`) plus `domain-all`
+#   - Portable 48-bit split-radix FNV/polynomial digests that stay
+#     bit-identical across JavaScript, Rust, Swift, and Kotlin
+#   - Fine-grained invalidation flags so look tweaks skip BVH and
+#     physics rebuilds while `domain-all` invalidates every stage
+#   - Declarative streaming `lace` JSON reporter
+mark stable
+
+load @fate/base/bit
+  find bitwise-exclusive-or
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find logarithm-10
+  find power
+  find round
+  find round-down
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Cache invalidation domain owned by a film parameter.
+form parameter-domain
+  case domain-all
+  case domain-geometry
+  case domain-simulation
+  case domain-look
+  case domain-camera
+  case domain-edit
+  case domain-audio
+
+# Single typed parameter entry in a film parameter override set.
+form film-parameter-entry
+  link key, like text
+  link domain, like parameter-domain
+  link value-text, like text
+  link numeric-value, like float
+
+# Ordered collection of typed film parameter entries.
+form film-parameter-set
+  link entries, like list film-parameter-entry
+
+# Deterministic 48-bit digests for each pipeline stage plus the
+# combined parameter set digest.
+form domain-digest-bundle
+  link geometry-digest, like number
+  link simulation-digest, like number
+  link look-digest, like number
+  link camera-digest, like number
+  link edit-digest, like number
+  link audio-digest, like number
+  link combined-digest, like number
+
+# Stage rebuild flags computed by comparing two digest bundles.
+form invalidation-flags
+  link rebuild-geometry, like boolean
+  link rebuild-simulation, like boolean
+  link rebuild-look, like boolean
+  link rebuild-camera, like boolean
+  link rebuild-edit, like boolean
+  link rebuild-audio, like boolean
+
+# Advance a 48-bit portable FNV/polynomial state by one 24-bit
+# token using split 24-bit arithmetic so every intermediate
+# stays strictly inside 53-bit exact integers across all
+# backends.
+task mix-digest-token, mark private
+  take state, like number
+  take token, like number
+  like number
+
+  firm masked-token, modulo(token, 16777216)
+  firm mixed, bitwise-exclusive-or(state, masked-token)
+  firm low-part, modulo(mixed, 16777216)
+  firm high-part, divide(subtract(mixed, low-part), 16777216)
+  firm low-product, multiply(low-part, 16777619)
+  firm high-scaled, modulo(multiply(high-part, 16777619), 16777216)
+  firm high-product, multiply(high-scaled, 16777216)
+
+  back modulo(add(low-product, high-product), 281474976710656)
+
+# Mix a 48-bit digest value (as two 24-bit halves) into a state.
+task mix-digest-48, mark private
+  take state, like number
+  take digest, like number
+  like number
+
+  firm low-half, modulo(digest, 16777216)
+  firm high-half, divide(subtract(digest, low-half), 16777216)
+  firm after-low, mix-digest-token(state, low-half)
+
+  back mix-digest-token(after-low, high-half)
+
+# Hash a UTF-8 text string in one O(N) byte pass.
+task mix-text-digest, mark private
+  take initial-state, like number
+  take value, like text
+  like number
+
+  firm raw-bytes, bytes-from-text(value)
+  firm byte-count, bytes-length(raw-bytes)
+
+  flex state, mix-digest-token(initial-state, byte-count)
+  flex byte-index, 0
+
+  walk case, is-below(byte-index, byte-count)
+    firm octet
+      byte-at-or
+        bind value, raw-bytes
+        bind index, byte-index
+        bind fallback, 0
+
+    save state, mix-digest-token(state, octet)
+    save byte-index, add(byte-index, 1)
+
+  back state
+
+# Hash a floating-point value portably with sign, magnitude, and
+# micro-unit quantization while guarding large and non-finite
+# inputs.
+task mix-float-digest, mark private
+  take initial-state, like number
+  take value, like float
+  like number
+
+  case not(is-finite(value))
+    back mix-digest-token(initial-state, 16777213)
+
+  firm sign-token
+    fork
+      case is-below(value, 0.0)
+        2
+      miss
+        1
+
+  firm after-sign, mix-digest-token(initial-state, sign-token)
+  firm magnitude, absolute(value)
+
+  case is-above(magnitude, 1000000000.0)
+    firm exponent-float, round-down(logarithm-10(magnitude))
+    firm exponent-token, add(to-number(exponent-float), 1024)
+    firm mantissa-scale, power(10.0, exponent-float)
+    firm normalized-mantissa, divide(magnitude, mantissa-scale)
+
+    firm mantissa-scaled
+      to-number(round(multiply(normalized-mantissa, 1000000.0)))
+
+    firm after-exponent, mix-digest-token(after-sign, exponent-token)
+    back mix-digest-token(after-exponent, mantissa-scaled)
+
+  firm quantized, to-number(round(multiply(magnitude, 1000000.0)))
+  firm low-chunk, modulo(quantized, 16777216)
+  firm high-chunk, divide(subtract(quantized, low-chunk), 16777216)
+  firm after-low, mix-digest-token(after-sign, low-chunk)
+
+  back mix-digest-token(after-low, high-chunk)
+
+# Compute a deterministic 48-bit digest for a single parameter
+# entry.
+task compute-entry-digest, mark private
+  take entry, like film-parameter-entry
+  like number
+
+  firm seed-state, 146959810393466
+  firm after-open, mix-digest-token(seed-state, 257)
+  firm after-key, mix-text-digest(after-open, entry.key)
+  firm after-key-split, mix-digest-token(after-key, 258)
+  firm after-text, mix-text-digest(after-key-split, entry.value-text)
+  firm after-text-split, mix-digest-token(after-text, 259)
+
+  back mix-float-digest(after-text-split, entry.numeric-value)
+
+# Construct an empty film parameter override set.
+task make-film-parameter-set
+  like film-parameter-set
+
+  flex empty-entries, like list film-parameter-entry
+    make list
+
+  back
+    make film-parameter-set
+      bind entries, empty-entries
+
+# Insert or replace a typed parameter entry by key in one O(N)
+# pass.
+task set-film-parameter
+  take set, like film-parameter-set
+  take key, like text
+  take domain, like parameter-domain
+  take value-text, like text
+  take numeric-value, like float
+  like film-parameter-set
+
+  firm replacement
+    make film-parameter-entry
+      bind key
+      bind domain
+      bind value-text
+      bind numeric-value
+
+  flex updated-entries, like list film-parameter-entry
+    make list
+
+  firm entry-count, set.entries.length
+
+  flex entry-index, 0
+  flex replaced, false
+
+  walk case, is-below(entry-index, entry-count)
+    firm current, set.entries.get(entry-index)
+
+    fork
+      case is-same(current.key, key)
+        updated-entries.push(replacement)
+
+        save replaced, true
+      miss
+        updated-entries.push(current)
+
+    save entry-index, add(entry-index, 1)
+
+  case not(replaced)
+    updated-entries.push(replacement)
+
+  back
+    make film-parameter-set
+      bind entries, updated-entries
+
+# Compute deterministic 48-bit per-domain and combined digests
+# for a parameter set. Entries in `domain-all` fold into every
+# stage; single-domain entries touch only their own stage and
+# the combined digest.
+task compute-domain-digests
+  take set, like film-parameter-set
+  like domain-digest-bundle
+
+  firm basis, 146959810393466
+
+  flex geometry-digest, mix-digest-token(basis, 1)
+  flex simulation-digest, mix-digest-token(basis, 2)
+  flex look-digest, mix-digest-token(basis, 3)
+  flex camera-digest, mix-digest-token(basis, 4)
+  flex edit-digest, mix-digest-token(basis, 5)
+  flex audio-digest, mix-digest-token(basis, 6)
+  firm entry-count, set.entries.length
+  flex entry-index, 0
+
+  walk case, is-below(entry-index, entry-count)
+    firm entry, set.entries.get(entry-index)
+    firm entry-digest, compute-entry-digest(entry)
+
+    sift entry.domain
+      case domain-all
+        save geometry-digest, mix-digest-48(geometry-digest, entry-digest)
+        save simulation-digest, mix-digest-48(simulation-digest, entry-digest)
+        save look-digest, mix-digest-48(look-digest, entry-digest)
+        save camera-digest, mix-digest-48(camera-digest, entry-digest)
+        save edit-digest, mix-digest-48(edit-digest, entry-digest)
+        save audio-digest, mix-digest-48(audio-digest, entry-digest)
+
+      case domain-geometry
+        save geometry-digest, mix-digest-48(geometry-digest, entry-digest)
+      case domain-simulation
+        save simulation-digest, mix-digest-48(simulation-digest, entry-digest)
+      case domain-look
+        save look-digest, mix-digest-48(look-digest, entry-digest)
+      case domain-camera
+        save camera-digest, mix-digest-48(camera-digest, entry-digest)
+      case domain-edit
+        save edit-digest, mix-digest-48(edit-digest, entry-digest)
+      case domain-audio
+        save audio-digest, mix-digest-48(audio-digest, entry-digest)
+
+    save entry-index, add(entry-index, 1)
+
+  firm combined-seed, mix-digest-token(basis, 7)
+  firm after-geometry, mix-digest-48(combined-seed, geometry-digest)
+  firm after-simulation, mix-digest-48(after-geometry, simulation-digest)
+  firm after-look, mix-digest-48(after-simulation, look-digest)
+  firm after-camera, mix-digest-48(after-look, camera-digest)
+  firm after-edit, mix-digest-48(after-camera, edit-digest)
+  firm combined-digest, mix-digest-48(after-edit, audio-digest)
+
+  back
+    make domain-digest-bundle
+      bind geometry-digest
+      bind simulation-digest
+      bind look-digest
+      bind camera-digest
+      bind edit-digest
+      bind audio-digest
+      bind combined-digest
+
+# Compare two domain digest bundles to determine which pipeline
+# stages require rebuilds.
+task compute-invalidation-flags
+  take previous-digests, like domain-digest-bundle
+  take next-digests, like domain-digest-bundle
+  like invalidation-flags
+
+  firm rebuild-geometry
+    is-different previous-digests.geometry-digest
+      next-digests.geometry-digest
+
+  firm rebuild-simulation
+    is-different previous-digests.simulation-digest
+      next-digests.simulation-digest
+
+  firm rebuild-look
+    is-different(previous-digests.look-digest, next-digests.look-digest)
+
+  firm rebuild-camera
+    is-different(previous-digests.camera-digest, next-digests.camera-digest)
+
+  firm rebuild-edit
+    is-different(previous-digests.edit-digest, next-digests.edit-digest)
+
+  firm rebuild-audio
+    is-different(previous-digests.audio-digest, next-digests.audio-digest)
+
+  back
+    make invalidation-flags
+      bind rebuild-geometry
+      bind rebuild-simulation
+      bind rebuild-look
+      bind rebuild-camera
+      bind rebuild-edit
+      bind rebuild-audio
+
+# Return true when at least one pipeline stage needs rebuilding.
+task has-any-invalidation
+  take flags, like invalidation-flags
+  like boolean
+
+  back
+    or
+      flags.rebuild-geometry
+      flags.rebuild-simulation
+      flags.rebuild-look
+      flags.rebuild-camera
+      flags.rebuild-edit
+      flags.rebuild-audio
+
+# Emit domain digests and invalidation flags as compact JSON.
+lace render-invalidation-json
+  mark braces, 2
+  take digests, like domain-digest-bundle
+  take flags, like invalidation-flags
+
+  '{"digests":{'
+  '"geometry":{{digests.geometry-digest}},'
+  '"simulation":{{digests.simulation-digest}},'
+  '"look":{{digests.look-digest}},'
+  '"camera":{{digests.camera-digest}},'
+  '"edit":{{digests.edit-digest}},'
+  '"audio":{{digests.audio-digest}},'
+  '"combined":{{digests.combined-digest}}'
+  '},"rebuild":{'
+  '"geometry":'
+  fork
+    case flags.rebuild-geometry
+      'true'
+    miss
+      'false'
+  ',"simulation":'
+  fork
+    case flags.rebuild-simulation
+      'true'
+    miss
+      'false'
+  ',"look":'
+  fork
+    case flags.rebuild-look
+      'true'
+    miss
+      'false'
+  ',"camera":'
+  fork
+    case flags.rebuild-camera
+      'true'
+    miss
+      'false'
+  ',"edit":'
+  fork
+    case flags.rebuild-edit
+      'true'
+    miss
+      'false'
+  ',"audio":'
+  fork
+    case flags.rebuild-audio
+      'true'
+    miss
+      'false'
+  '}}'

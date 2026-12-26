@@ -1,0 +1,1434 @@
+# Pure-Fate sparse 8^3-brick signed distance field sculpting and
+# Surface Nets mesh extraction engine for volcanic rock arches,
+# karst caves, cliffs, and overhangs: exact 1-Lipschitz
+# primitives and Quilez polynomial smooth CSG combinators,
+# two-stage Lipschitz brick culling (brick center then 4^3
+# sub-octants), and crack-free Surface Nets extraction with
+# canonical O(1) cell hashing across brick boundaries.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+# Composable 1-Lipschitz signed distance field expression tree.
+form sdf-shape
+  case sdf-sphere
+    link center-x, like float
+    link center-y, like float
+    link center-z, like float
+    link radius, like float
+  case sdf-box
+    link center-x, like float
+    link center-y, like float
+    link center-z, like float
+    link half-x, like float
+    link half-y, like float
+    link half-z, like float
+  case sdf-torus
+    link center-x, like float
+    link center-y, like float
+    link center-z, like float
+    link major-radius, like float
+    link minor-radius, like float
+  case sdf-smooth-union
+    link left, like sdf-shape
+    link right, like sdf-shape
+    link smooth-radius, like float
+  case sdf-smooth-subtract
+    link base, like sdf-shape
+    link cutter, like sdf-shape
+    link smooth-radius, like float
+
+# Summary of two-stage Lipschitz culling across a 3D grid of
+# 8^3-voxel SDF bricks, with surviving brick coordinates packed
+# as flat `[brick-x, brick-y, brick-z, ...]` in canonical
+# `(brick-z, brick-y, brick-x)` order.
+form sparse-brick-cull-result
+  link total-bricks, like number
+  link active-bricks, like number
+  link culled-stage-one, like number
+  link culled-stage-two, like number
+  link active-brick-coords, like list number
+
+# Extracted watertight triangle mesh from sparse Surface Nets
+# with central-difference unit normals and brick culling
+# telemetry.
+form sparse-sdf-mesh
+  link vertices-x, like list float
+  link vertices-y, like list float
+  link vertices-z, like list float
+  link normals-x, like list float
+  link normals-y, like list float
+  link normals-z, like list float
+  link triangle-indices, like list number
+  link active-brick-count, like number
+  link culled-brick-count, like number
+  link triangle-count, like number
+
+form brick-vector-3, mark private
+  link x, like float
+  link y, like float
+  link z, like float
+
+form edge-crossing-accumulator, mark private
+  link sum-x, like float
+  link sum-y, like float
+  link sum-z, like float
+  link count, like number
+
+form cell-hash-table, mark private
+  link keys-x, like list number
+  link keys-y, like list number
+  link keys-z, like list number
+  link values, like list number
+  link size, like number
+
+task minimum-brick-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-brick-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task maximum-brick-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task absolute-brick-number, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back subtract(0, value)
+
+  back value
+
+task clamp-brick-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task has-sign-change, mark private
+  take first-value, like float
+  take second-value, like float
+  like boolean
+
+  firm first-inside, is-below(first-value, 0.0)
+  firm second-inside, is-below(second-value, 0.0)
+
+  back
+    or
+      and first-inside, not(second-inside)
+      and not(first-inside), second-inside
+
+# Exact Quilez quadratic polynomial smooth minimum (1-Lipschitz
+# when both input fields are 1-Lipschitz).
+task smooth-minimum-quilez, mark private
+  take left-distance, like float
+  take right-distance, like float
+  take smooth-radius, like float
+  like float
+
+  case is-maximum(smooth-radius, 0.000001)
+    back minimum-brick-float(left-distance, right-distance)
+
+  firm difference, absolute(subtract(left-distance, right-distance))
+
+  firm overlap
+    maximum-brick-float(subtract(smooth-radius, difference), 0.0)
+
+  firm normalized, divide(overlap, smooth-radius)
+
+  firm blend-offset
+    multiply multiply(multiply(normalized, normalized), smooth-radius), 0.25
+
+  back
+    subtract minimum-brick-float(left-distance, right-distance)
+      blend-offset
+
+# Evaluate any `sdf-shape` tree at world coordinates
+# `(x, y, z)`. Preserves a strict 1-Lipschitz signed distance
+# bound across all primitives and Quilez polynomial smooth CSG
+# combinators.
+task evaluate-sdf-shape
+  take shape, like sdf-shape
+  take x, like float
+  take y, like float
+  take z, like float
+  like float
+
+  sift shape
+    case sdf-sphere
+      take center-x
+      take center-y
+      take center-z
+      take radius
+
+      firm delta-x, subtract(x, center-x)
+      firm delta-y, subtract(y, center-y)
+      firm delta-z, subtract(z, center-z)
+
+      firm squared-distance
+        add multiply(delta-x, delta-x)
+          add(multiply(delta-y, delta-y), multiply(delta-z, delta-z))
+
+      back subtract(square-root(squared-distance), radius)
+
+    case sdf-box
+      take center-x
+      take center-y
+      take center-z
+      take half-x
+      take half-y
+      take half-z
+
+      firm offset-x, subtract(absolute(subtract(x, center-x)), half-x)
+      firm offset-y, subtract(absolute(subtract(y, center-y)), half-y)
+      firm offset-z, subtract(absolute(subtract(z, center-z)), half-z)
+      firm outside-x, maximum-brick-float(offset-x, 0.0)
+      firm outside-y, maximum-brick-float(offset-y, 0.0)
+      firm outside-z, maximum-brick-float(offset-z, 0.0)
+
+      firm outside-squared
+        add multiply(outside-x, outside-x)
+          add multiply(outside-y, outside-y), multiply(outside-z, outside-z)
+
+      firm inside-distance
+        minimum-brick-float
+          maximum-brick-float offset-x, maximum-brick-float(offset-y, offset-z)
+          0.0
+
+      back add(square-root(outside-squared), inside-distance)
+
+    case sdf-torus
+      take center-x
+      take center-y
+      take center-z
+      take major-radius
+      take minor-radius
+
+      firm delta-x, subtract(x, center-x)
+      firm delta-y, subtract(y, center-y)
+      firm delta-z, subtract(z, center-z)
+
+      firm radial-xz
+        square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+
+      firm tube-x, subtract(radial-xz, major-radius)
+
+      firm tube-squared
+        add(multiply(tube-x, tube-x), multiply(delta-y, delta-y))
+
+      back subtract(square-root(tube-squared), minor-radius)
+
+    case sdf-smooth-union
+      take left
+      take right
+      take smooth-radius
+
+      firm left-distance
+        evaluate-sdf-shape
+          bind shape, left
+          bind x
+          bind y
+          bind z
+
+      firm right-distance
+        evaluate-sdf-shape
+          bind shape, right
+          bind x
+          bind y
+          bind z
+
+      back
+        smooth-minimum-quilez
+          bind left-distance
+          bind right-distance
+          bind smooth-radius
+
+    case sdf-smooth-subtract
+      take base
+      take cutter
+      take smooth-radius
+
+      firm base-distance
+        evaluate-sdf-shape
+          bind shape, base
+          bind x
+          bind y
+          bind z
+
+      firm cutter-distance
+        evaluate-sdf-shape
+          bind shape, cutter
+          bind x
+          bind y
+          bind z
+
+      back
+        subtract 0.0
+          smooth-minimum-quilez
+            bind left-distance, subtract(0.0, base-distance)
+            bind right-distance, cutter-distance
+            bind smooth-radius
+
+task evaluate-sdf-shape-normal, mark private
+  take shape, like sdf-shape
+  take x, like float
+  take y, like float
+  take z, like float
+  take epsilon, like float
+  like brick-vector-3
+
+  firm step, maximum-brick-float(epsilon, 0.0001)
+
+  firm sample-x-plus
+    evaluate-sdf-shape
+      bind shape
+      bind x, add(x, step)
+      bind y
+      bind z
+
+  firm sample-x-minus
+    evaluate-sdf-shape
+      bind shape
+      bind x, subtract(x, step)
+      bind y
+      bind z
+
+  firm sample-y-plus
+    evaluate-sdf-shape
+      bind shape
+      bind x
+      bind y, add(y, step)
+      bind z
+
+  firm sample-y-minus
+    evaluate-sdf-shape
+      bind shape
+      bind x
+      bind y, subtract(y, step)
+      bind z
+
+  firm sample-z-plus
+    evaluate-sdf-shape
+      bind shape
+      bind x
+      bind y
+      bind z, add(z, step)
+
+  firm sample-z-minus
+    evaluate-sdf-shape
+      bind shape
+      bind x
+      bind y
+      bind z, subtract(z, step)
+
+  firm gradient-x, subtract(sample-x-plus, sample-x-minus)
+  firm gradient-y, subtract(sample-y-plus, sample-y-minus)
+  firm gradient-z, subtract(sample-z-plus, sample-z-minus)
+
+  firm length-squared
+    add multiply(gradient-x, gradient-x)
+      add multiply(gradient-y, gradient-y), multiply(gradient-z, gradient-z)
+
+  firm gradient-length, square-root(length-squared)
+
+  case is-maximum(gradient-length, 0.000000000001)
+    back
+      make brick-vector-3
+        bind x, 0.0
+        bind y, 1.0
+        bind z, 0.0
+
+  firm inverse-length, divide(1.0, gradient-length)
+
+  back
+    make brick-vector-3
+      bind x, multiply(gradient-x, inverse-length)
+      bind y, multiply(gradient-y, inverse-length)
+      bind z, multiply(gradient-z, inverse-length)
+
+task brick-has-active-octant, mark private
+  take shape, like sdf-shape
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take voxel-size, like float
+  take brick-x, like number
+  take brick-y, like number
+  take brick-z, like number
+  take stage-two-threshold, like float
+  like boolean
+
+  firm base-voxel-x, multiply(brick-x, 8)
+  firm base-voxel-y, multiply(brick-y, 8)
+  firm base-voxel-z, multiply(brick-z, 8)
+  flex octant-z, 0
+
+  walk case, is-below(octant-z, 2)
+    firm center-voxel-z, add(base-voxel-z, add(multiply(octant-z, 4), 2))
+
+    firm world-z
+      add(origin-z, multiply(to-decimal(center-voxel-z), voxel-size))
+
+    flex octant-y, 0
+
+    walk case, is-below(octant-y, 2)
+      firm center-voxel-y, add(base-voxel-y, add(multiply(octant-y, 4), 2))
+
+      firm world-y
+        add(origin-y, multiply(to-decimal(center-voxel-y), voxel-size))
+
+      flex octant-x, 0
+
+      walk case, is-below(octant-x, 2)
+        firm center-voxel-x, add(base-voxel-x, add(multiply(octant-x, 4), 2))
+
+        firm world-x
+          add(origin-x, multiply(to-decimal(center-voxel-x), voxel-size))
+
+        firm octant-distance
+          evaluate-sdf-shape
+            bind shape
+            bind x, world-x
+            bind y, world-y
+            bind z, world-z
+
+        case is-maximum(absolute(octant-distance), stage-two-threshold)
+          back true
+
+        save octant-x, add(octant-x, 1)
+
+      save octant-y, add(octant-y, 1)
+
+    save octant-z, add(octant-z, 1)
+
+  back false
+
+# Two-stage Lipschitz brick culling over a grid of
+# `(bricks-x, bricks-y, bricks-z)` 8^3-voxel bricks starting at
+# `(origin-x, origin-y, origin-z)` with spacing `voxel-size`.
+# Stage 1 tests the brick center against `4*sqrt(3)*h + 1.5*h`;
+# Stage 2 tests the 8 4^3 octant centers against
+# `2*sqrt(3)*h + 1.5*h`.
+task cull-active-sdf-bricks
+  take shape, like sdf-shape
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take voxel-size, like float
+  take bricks-x, like number
+  take bricks-y, like number
+  take bricks-z, like number
+  like sparse-brick-cull-result
+
+  flex active-brick-coords, like list number
+    make list
+
+  case
+    or
+      is-maximum(bricks-x, 0)
+      is-maximum(bricks-y, 0)
+      is-maximum(bricks-z, 0)
+      is-maximum(voxel-size, 0.0)
+
+    back
+      make sparse-brick-cull-result
+        bind total-bricks, 0
+        bind active-bricks, 0
+        bind culled-stage-one, 0
+        bind culled-stage-two, 0
+        bind active-brick-coords
+
+  firm root-three, square-root(3.0)
+  firm margin, multiply(1.5, voxel-size)
+
+  firm half-brick-diagonal
+    multiply(multiply(4.0, root-three), voxel-size)
+
+  firm half-octant-diagonal
+    multiply(multiply(2.0, root-three), voxel-size)
+
+  firm stage-one-threshold, add(half-brick-diagonal, margin)
+  firm stage-two-threshold, add(half-octant-diagonal, margin)
+  firm total-bricks, multiply(multiply(bricks-x, bricks-y), bricks-z)
+
+  flex active-bricks, 0
+  flex culled-stage-one, 0
+  flex culled-stage-two, 0
+  flex brick-z, 0
+
+  walk case, is-below(brick-z, bricks-z)
+    firm center-voxel-z, add(multiply(brick-z, 8), 4)
+
+    firm center-z
+      add(origin-z, multiply(to-decimal(center-voxel-z), voxel-size))
+
+    flex brick-y, 0
+
+    walk case, is-below(brick-y, bricks-y)
+      firm center-voxel-y, add(multiply(brick-y, 8), 4)
+
+      firm center-y
+        add(origin-y, multiply(to-decimal(center-voxel-y), voxel-size))
+
+      flex brick-x, 0
+
+      walk case, is-below(brick-x, bricks-x)
+        firm center-voxel-x, add(multiply(brick-x, 8), 4)
+
+        firm center-x
+          add(origin-x, multiply(to-decimal(center-voxel-x), voxel-size))
+
+        firm center-distance
+          evaluate-sdf-shape
+            bind shape
+            bind x, center-x
+            bind y, center-y
+            bind z, center-z
+
+        fork
+          case is-above(absolute(center-distance), stage-one-threshold)
+            save culled-stage-one, add(culled-stage-one, 1)
+          miss
+            firm has-active-octant
+              brick-has-active-octant
+                bind shape
+                bind origin-x
+                bind origin-y
+                bind origin-z
+                bind voxel-size
+                bind brick-x
+                bind brick-y
+                bind brick-z
+                bind stage-two-threshold
+
+            fork
+              case has-active-octant
+                save active-bricks, add(active-bricks, 1)
+
+                active-brick-coords.push(brick-x)
+                active-brick-coords.push(brick-y)
+                active-brick-coords.push(brick-z)
+              miss
+                save culled-stage-two, add(culled-stage-two, 1)
+
+        save brick-x, add(brick-x, 1)
+
+      save brick-y, add(brick-y, 1)
+
+    save brick-z, add(brick-z, 1)
+
+  back
+    make sparse-brick-cull-result
+      bind total-bricks
+      bind active-bricks
+      bind culled-stage-one
+      bind culled-stage-two
+      bind active-brick-coords
+
+task sample-brick-corners, mark private
+  take shape, like sdf-shape
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take voxel-size, like float
+  take brick-x, like number
+  take brick-y, like number
+  take brick-z, like number
+  like list float
+
+  flex corner-values, like list float
+    make list
+
+  firm base-voxel-x, multiply(brick-x, 8)
+  firm base-voxel-y, multiply(brick-y, 8)
+  firm base-voxel-z, multiply(brick-z, 8)
+  flex local-z, 0
+
+  walk case, is-below(local-z, 9)
+    firm global-z, add(base-voxel-z, local-z)
+    firm world-z, add(origin-z, multiply(to-decimal(global-z), voxel-size))
+    flex local-y, 0
+
+    walk case, is-below(local-y, 9)
+      firm global-y, add(base-voxel-y, local-y)
+      firm world-y, add(origin-y, multiply(to-decimal(global-y), voxel-size))
+      flex local-x, 0
+
+      walk case, is-below(local-x, 9)
+        firm global-x, add(base-voxel-x, local-x)
+        firm world-x, add(origin-x, multiply(to-decimal(global-x), voxel-size))
+
+        corner-values.push
+          evaluate-sdf-shape
+            bind shape
+            bind x, world-x
+            bind y, world-y
+            bind z, world-z
+
+        save local-x, add(local-x, 1)
+
+      save local-y, add(local-y, 1)
+
+    save local-z, add(local-z, 1)
+
+  back corner-values
+
+task accumulate-edge-crossing, mark private
+  take accumulator, like edge-crossing-accumulator
+  take start-x, like float
+  take start-y, like float
+  take start-z, like float
+  take end-x, like float
+  take end-y, like float
+  take end-z, like float
+  take start-value, like float
+  take end-value, like float
+  like edge-crossing-accumulator
+
+  case not(has-sign-change(start-value, end-value))
+    back accumulator
+
+  firm denominator, subtract(start-value, end-value)
+  flex fraction, 0.5
+
+  case is-above(absolute(denominator), 0.000000000001)
+    save fraction
+      clamp-brick-float
+        bind value, divide(start-value, denominator)
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+  firm crossing-x
+    add(start-x, multiply(fraction, subtract(end-x, start-x)))
+
+  firm crossing-y
+    add(start-y, multiply(fraction, subtract(end-y, start-y)))
+
+  firm crossing-z
+    add(start-z, multiply(fraction, subtract(end-z, start-z)))
+
+  back
+    make edge-crossing-accumulator
+      bind sum-x, add(accumulator.sum-x, crossing-x)
+      bind sum-y, add(accumulator.sum-y, crossing-y)
+      bind sum-z, add(accumulator.sum-z, crossing-z)
+      bind count, add(accumulator.count, 1)
+
+task compute-surface-net-local-point, mark private
+  take corner-000, like float
+  take corner-100, like float
+  take corner-010, like float
+  take corner-110, like float
+  take corner-001, like float
+  take corner-101, like float
+  take corner-011, like float
+  take corner-111, like float
+  like brick-vector-3
+
+  flex accumulator
+    make edge-crossing-accumulator
+      bind sum-x, 0.0
+      bind sum-y, 0.0
+      bind sum-z, 0.0
+      bind count, 0
+
+  # Four X-aligned cube edges.
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 0.0
+      bind start-y, 0.0
+      bind start-z, 0.0
+      bind end-x, 1.0
+      bind end-y, 0.0
+      bind end-z, 0.0
+      bind start-value, corner-000
+      bind end-value, corner-100
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 0.0
+      bind start-y, 1.0
+      bind start-z, 0.0
+      bind end-x, 1.0
+      bind end-y, 1.0
+      bind end-z, 0.0
+      bind start-value, corner-010
+      bind end-value, corner-110
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 0.0
+      bind start-y, 0.0
+      bind start-z, 1.0
+      bind end-x, 1.0
+      bind end-y, 0.0
+      bind end-z, 1.0
+      bind start-value, corner-001
+      bind end-value, corner-101
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 0.0
+      bind start-y, 1.0
+      bind start-z, 1.0
+      bind end-x, 1.0
+      bind end-y, 1.0
+      bind end-z, 1.0
+      bind start-value, corner-011
+      bind end-value, corner-111
+
+  # Four Y-aligned cube edges.
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 0.0
+      bind start-y, 0.0
+      bind start-z, 0.0
+      bind end-x, 0.0
+      bind end-y, 1.0
+      bind end-z, 0.0
+      bind start-value, corner-000
+      bind end-value, corner-010
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 1.0
+      bind start-y, 0.0
+      bind start-z, 0.0
+      bind end-x, 1.0
+      bind end-y, 1.0
+      bind end-z, 0.0
+      bind start-value, corner-100
+      bind end-value, corner-110
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 0.0
+      bind start-y, 0.0
+      bind start-z, 1.0
+      bind end-x, 0.0
+      bind end-y, 1.0
+      bind end-z, 1.0
+      bind start-value, corner-001
+      bind end-value, corner-011
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 1.0
+      bind start-y, 0.0
+      bind start-z, 1.0
+      bind end-x, 1.0
+      bind end-y, 1.0
+      bind end-z, 1.0
+      bind start-value, corner-101
+      bind end-value, corner-111
+
+  # Four Z-aligned cube edges.
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 0.0
+      bind start-y, 0.0
+      bind start-z, 0.0
+      bind end-x, 0.0
+      bind end-y, 0.0
+      bind end-z, 1.0
+      bind start-value, corner-000
+      bind end-value, corner-001
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 1.0
+      bind start-y, 0.0
+      bind start-z, 0.0
+      bind end-x, 1.0
+      bind end-y, 0.0
+      bind end-z, 1.0
+      bind start-value, corner-100
+      bind end-value, corner-101
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 0.0
+      bind start-y, 1.0
+      bind start-z, 0.0
+      bind end-x, 0.0
+      bind end-y, 1.0
+      bind end-z, 1.0
+      bind start-value, corner-010
+      bind end-value, corner-011
+
+  save accumulator
+    accumulate-edge-crossing
+      bind accumulator
+      bind start-x, 1.0
+      bind start-y, 1.0
+      bind start-z, 0.0
+      bind end-x, 1.0
+      bind end-y, 1.0
+      bind end-z, 1.0
+      bind start-value, corner-110
+      bind end-value, corner-111
+
+  case is-maximum(accumulator.count, 0)
+    back
+      make brick-vector-3
+        bind x, 0.5
+        bind y, 0.5
+        bind z, 0.5
+
+  firm inverse-count, divide(1.0, to-decimal(accumulator.count))
+
+  back
+    make brick-vector-3
+      bind x
+        clamp-brick-float
+          bind value, multiply(accumulator.sum-x, inverse-count)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+      bind y
+        clamp-brick-float
+          bind value, multiply(accumulator.sum-y, inverse-count)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+      bind z
+        clamp-brick-float
+          bind value, multiply(accumulator.sum-z, inverse-count)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+task hash-cell-coordinate, mark private
+  take cell-x, like number
+  take cell-y, like number
+  take cell-z, like number
+  take table-size, like number
+  like number
+
+  firm key-x, modulo(absolute-brick-number(cell-x), 1048576)
+  firm key-y, modulo(absolute-brick-number(cell-y), 1048576)
+  firm key-z, modulo(absolute-brick-number(cell-z), 1048576)
+
+  firm mixed
+    add multiply(key-x, 73856093)
+      add(multiply(key-y, 19349663), multiply(key-z, 83492791))
+
+  back modulo(mixed, table-size)
+
+task find-insert-cell-slot, mark private
+  take table-values, like list number
+  take table-size, like number
+  take cell-x, like number
+  take cell-y, like number
+  take cell-z, like number
+  like number
+
+  flex slot
+    hash-cell-coordinate
+      bind cell-x
+      bind cell-y
+      bind cell-z
+      bind table-size
+
+  flex probe-count, 0
+
+  walk case, is-below(probe-count, table-size)
+    case is-same(table-values.get(slot), -1)
+      back slot
+
+    save slot, modulo(add(slot, 1), table-size)
+    save probe-count, add(probe-count, 1)
+
+  back -1
+
+task lookup-cell-vertex, mark private
+  take table, like cell-hash-table
+  take cell-x, like number
+  take cell-y, like number
+  take cell-z, like number
+  like number
+
+  flex slot
+    hash-cell-coordinate
+      bind cell-x
+      bind cell-y
+      bind cell-z
+      bind table-size, table.size
+
+  flex probe-count, 0
+
+  walk case, is-below(probe-count, table.size)
+    firm stored-vertex, table.values.get(slot)
+
+    case is-same(stored-vertex, -1)
+      back -1
+
+    case
+      and
+        is-same(table.keys-x.get(slot), cell-x)
+        is-same(table.keys-y.get(slot), cell-y)
+        is-same(table.keys-z.get(slot), cell-z)
+
+      back stored-vertex
+
+    save slot, modulo(add(slot, 1), table.size)
+    save probe-count, add(probe-count, 1)
+
+  back -1
+
+task count-inside-corners, mark private
+  take corner-000, like float
+  take corner-100, like float
+  take corner-010, like float
+  take corner-110, like float
+  take corner-001, like float
+  take corner-101, like float
+  take corner-011, like float
+  take corner-111, like float
+  like number
+
+  flex count, 0
+
+  case is-below(corner-000, 0.0)
+    save count, add(count, 1)
+
+  case is-below(corner-100, 0.0)
+    save count, add(count, 1)
+
+  case is-below(corner-010, 0.0)
+    save count, add(count, 1)
+
+  case is-below(corner-110, 0.0)
+    save count, add(count, 1)
+
+  case is-below(corner-001, 0.0)
+    save count, add(count, 1)
+
+  case is-below(corner-101, 0.0)
+    save count, add(count, 1)
+
+  case is-below(corner-011, 0.0)
+    save count, add(count, 1)
+
+  case is-below(corner-111, 0.0)
+    save count, add(count, 1)
+
+  back count
+
+# Extract a crack-free, consistently oriented Surface Nets
+# triangle mesh from active 8^3 SDF bricks with canonical O(1)
+# cell vertex welding across brick boundaries and central-
+# difference unit normals.
+task extract-sparse-sdf-mesh
+  take shape, like sdf-shape
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take voxel-size, like float
+  take bricks-x, like number
+  take bricks-y, like number
+  take bricks-z, like number
+  like sparse-sdf-mesh
+
+  firm cull-result
+    cull-active-sdf-bricks
+      bind shape
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind voxel-size
+      bind bricks-x
+      bind bricks-y
+      bind bricks-z
+
+  firm active-brick-count, cull-result.active-bricks
+
+  firm culled-brick-count
+    subtract(cull-result.total-bricks, active-brick-count)
+
+  flex vertices-x, like list float
+    make list
+
+  flex vertices-y, like list float
+    make list
+
+  flex vertices-z, like list float
+    make list
+
+  flex normals-x, like list float
+    make list
+
+  flex normals-y, like list float
+    make list
+
+  flex normals-z, like list float
+    make list
+
+  flex triangle-indices, like list number
+    make list
+
+  case is-maximum(active-brick-count, 0)
+    back
+      make sparse-sdf-mesh
+        bind vertices-x
+        bind vertices-y
+        bind vertices-z
+        bind normals-x
+        bind normals-y
+        bind normals-z
+        bind triangle-indices
+        bind active-brick-count
+        bind culled-brick-count
+        bind triangle-count, 0
+
+  flex cell-xs, like list number
+    make list
+
+  flex cell-ys, like list number
+    make list
+
+  flex cell-zs, like list number
+    make list
+
+  flex edge-axes, like list number
+    make list
+
+  flex edge-cell-xs, like list number
+    make list
+
+  flex edge-cell-ys, like list number
+    make list
+
+  flex edge-cell-zs, like list number
+    make list
+
+  flex edge-flips, like list number
+    make list
+
+  firm normal-epsilon
+    maximum-brick-float(multiply(voxel-size, 0.25), 0.0001)
+
+  flex brick-index, 0
+
+  walk case, is-below(brick-index, active-brick-count)
+    firm coordinate-base, multiply(brick-index, 3)
+    firm brick-x, cull-result.active-brick-coords.get(coordinate-base)
+
+    firm brick-y
+      cull-result.active-brick-coords.get(add(coordinate-base, 1))
+
+    firm brick-z
+      cull-result.active-brick-coords.get(add(coordinate-base, 2))
+
+    firm corner-values
+      sample-brick-corners
+        bind shape
+        bind origin-x
+        bind origin-y
+        bind origin-z
+        bind voxel-size
+        bind brick-x
+        bind brick-y
+        bind brick-z
+
+    firm base-cell-x, multiply(brick-x, 8)
+    firm base-cell-y, multiply(brick-y, 8)
+    firm base-cell-z, multiply(brick-z, 8)
+    flex local-z, 0
+
+    walk case, is-below(local-z, 8)
+      firm global-z, add(base-cell-z, local-z)
+      firm plane-zero, multiply(local-z, 81)
+      firm plane-one, multiply(add(local-z, 1), 81)
+      flex local-y, 0
+
+      walk case, is-below(local-y, 8)
+        firm global-y, add(base-cell-y, local-y)
+        firm row-zero, multiply(local-y, 9)
+        firm row-one, multiply(add(local-y, 1), 9)
+        flex local-x, 0
+
+        walk case, is-below(local-x, 8)
+          firm global-x, add(base-cell-x, local-x)
+          firm next-x, add(local-x, 1)
+
+          firm corner-000
+            corner-values.get(add(add(plane-zero, row-zero), local-x))
+
+          firm corner-100
+            corner-values.get(add(add(plane-zero, row-zero), next-x))
+
+          firm corner-010
+            corner-values.get(add(add(plane-zero, row-one), local-x))
+
+          firm corner-110
+            corner-values.get(add(add(plane-zero, row-one), next-x))
+
+          firm corner-001
+            corner-values.get(add(add(plane-one, row-zero), local-x))
+
+          firm corner-101
+            corner-values.get(add(add(plane-one, row-zero), next-x))
+
+          firm corner-011
+            corner-values.get(add(add(plane-one, row-one), local-x))
+
+          firm corner-111, corner-values.get(add(add(plane-one, row-one), next-x))
+
+          firm inside-count
+            count-inside-corners
+              bind corner-000
+              bind corner-100
+              bind corner-010
+              bind corner-110
+              bind corner-001
+              bind corner-101
+              bind corner-011
+              bind corner-111
+
+          case
+            and
+              is-above(inside-count, 0)
+              is-below(inside-count, 8)
+
+            firm local-point
+              compute-surface-net-local-point
+                bind corner-000
+                bind corner-100
+                bind corner-010
+                bind corner-110
+                bind corner-001
+                bind corner-101
+                bind corner-011
+                bind corner-111
+
+            firm world-x
+              add origin-x
+                multiply(add(to-decimal(global-x), local-point.x), voxel-size)
+
+            firm world-y
+              add origin-y
+                multiply(add(to-decimal(global-y), local-point.y), voxel-size)
+
+            firm world-z
+              add origin-z
+                multiply(add(to-decimal(global-z), local-point.z), voxel-size)
+
+            firm normal
+              evaluate-sdf-shape-normal
+                bind shape
+                bind x, world-x
+                bind y, world-y
+                bind z, world-z
+                bind epsilon, normal-epsilon
+
+            vertices-x.push(world-x)
+            vertices-y.push(world-y)
+            vertices-z.push(world-z)
+            normals-x.push(normal.x)
+            normals-y.push(normal.y)
+            normals-z.push(normal.z)
+            cell-xs.push(global-x)
+            cell-ys.push(global-y)
+            cell-zs.push(global-z)
+
+            flex flip-flag, 1
+
+            case is-below(corner-000, 0.0)
+              save flip-flag, 0
+
+            case
+              and
+                is-minimum(global-y, 1)
+                is-minimum(global-z, 1)
+                has-sign-change(corner-000, corner-100)
+
+              edge-axes.push(0)
+              edge-cell-xs.push(global-x)
+              edge-cell-ys.push(global-y)
+              edge-cell-zs.push(global-z)
+              edge-flips.push(flip-flag)
+
+            case
+              and
+                is-minimum(global-x, 1)
+                is-minimum(global-z, 1)
+                has-sign-change(corner-000, corner-010)
+
+              edge-axes.push(1)
+              edge-cell-xs.push(global-x)
+              edge-cell-ys.push(global-y)
+              edge-cell-zs.push(global-z)
+              edge-flips.push(flip-flag)
+
+            case
+              and
+                is-minimum(global-x, 1)
+                is-minimum(global-y, 1)
+                has-sign-change(corner-000, corner-001)
+
+              edge-axes.push(2)
+              edge-cell-xs.push(global-x)
+              edge-cell-ys.push(global-y)
+              edge-cell-zs.push(global-z)
+              edge-flips.push(flip-flag)
+
+          save local-x, add(local-x, 1)
+
+        save local-y, add(local-y, 1)
+
+      save local-z, add(local-z, 1)
+
+    save brick-index, add(brick-index, 1)
+
+  # Build O(1) open-addressing hash table mapping canonical
+  # `(global-x, global-y, global-z)` cells to vertex indices.
+  firm vertex-count, cell-xs.length
+  firm table-size, maximum-brick-number(64, multiply(vertex-count, 4))
+
+  flex table-keys-x, like list number
+    make list
+
+  flex table-keys-y, like list number
+    make list
+
+  flex table-keys-z, like list number
+    make list
+
+  flex table-values, like list number
+    make list
+
+  flex initialize-index, 0
+
+  walk case, is-below(initialize-index, table-size)
+    table-keys-x.push(0)
+    table-keys-y.push(0)
+    table-keys-z.push(0)
+    table-values.push(-1)
+
+    save initialize-index, add(initialize-index, 1)
+
+  flex insert-index, 0
+
+  walk case, is-below(insert-index, vertex-count)
+    firm insert-cell-x, cell-xs.get(insert-index)
+    firm insert-cell-y, cell-ys.get(insert-index)
+    firm insert-cell-z, cell-zs.get(insert-index)
+
+    firm insert-slot
+      find-insert-cell-slot
+        bind table-values
+        bind table-size
+        bind cell-x, insert-cell-x
+        bind cell-y, insert-cell-y
+        bind cell-z, insert-cell-z
+
+    case is-minimum(insert-slot, 0)
+      table-keys-x.set
+        bind index, insert-slot
+        bind value, insert-cell-x
+
+      table-keys-y.set
+        bind index, insert-slot
+        bind value, insert-cell-y
+
+      table-keys-z.set
+        bind index, insert-slot
+        bind value, insert-cell-z
+
+      table-values.set
+        bind index, insert-slot
+        bind value, insert-index
+
+    save insert-index, add(insert-index, 1)
+
+  firm cell-table
+    make cell-hash-table
+      bind keys-x, table-keys-x
+      bind keys-y, table-keys-y
+      bind keys-z, table-keys-z
+      bind values, table-values
+      bind size, table-size
+
+  # Emit one welded quad (two triangles) per sign-changing
+  # canonical edge, automatically bridging all brick seams.
+  firm edge-count, edge-axes.length
+  flex edge-index, 0
+
+  walk case, is-below(edge-index, edge-count)
+    firm axis, edge-axes.get(edge-index)
+    firm cell-x, edge-cell-xs.get(edge-index)
+    firm cell-y, edge-cell-ys.get(edge-index)
+    firm cell-z, edge-cell-zs.get(edge-index)
+    firm flip-winding, edge-flips.get(edge-index)
+    flex vertex-a, -1
+    flex vertex-b, -1
+    flex vertex-c, -1
+    flex vertex-d, -1
+
+    fork
+      case is-same(axis, 0)
+        save vertex-a
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x
+            bind cell-y, subtract(cell-y, 1)
+            bind cell-z, subtract(cell-z, 1)
+
+        save vertex-b
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x
+            bind cell-y
+            bind cell-z, subtract(cell-z, 1)
+
+        save vertex-c
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x
+            bind cell-y
+            bind cell-z
+
+        save vertex-d
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x
+            bind cell-y, subtract(cell-y, 1)
+            bind cell-z
+      case is-same(axis, 1)
+        save vertex-a
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x, subtract(cell-x, 1)
+            bind cell-y
+            bind cell-z, subtract(cell-z, 1)
+
+        save vertex-b
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x, subtract(cell-x, 1)
+            bind cell-y
+            bind cell-z
+
+        save vertex-c
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x
+            bind cell-y
+            bind cell-z
+
+        save vertex-d
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x
+            bind cell-y
+            bind cell-z, subtract(cell-z, 1)
+      miss
+        save vertex-a
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x, subtract(cell-x, 1)
+            bind cell-y, subtract(cell-y, 1)
+            bind cell-z
+
+        save vertex-b
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x
+            bind cell-y, subtract(cell-y, 1)
+            bind cell-z
+
+        save vertex-c
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x
+            bind cell-y
+            bind cell-z
+
+        save vertex-d
+          lookup-cell-vertex
+            bind table, cell-table
+            bind cell-x, subtract(cell-x, 1)
+            bind cell-y
+            bind cell-z
+
+    case
+      and
+        is-minimum(vertex-a, 0)
+        is-minimum(vertex-b, 0)
+        is-minimum(vertex-c, 0)
+        is-minimum(vertex-d, 0)
+
+      fork
+        case is-same(flip-winding, 0)
+          triangle-indices.push(vertex-a)
+          triangle-indices.push(vertex-b)
+          triangle-indices.push(vertex-c)
+          triangle-indices.push(vertex-a)
+          triangle-indices.push(vertex-c)
+          triangle-indices.push(vertex-d)
+        miss
+          triangle-indices.push(vertex-a)
+          triangle-indices.push(vertex-c)
+          triangle-indices.push(vertex-b)
+          triangle-indices.push(vertex-a)
+          triangle-indices.push(vertex-d)
+          triangle-indices.push(vertex-c)
+
+    save edge-index, add(edge-index, 1)
+
+  back
+    make sparse-sdf-mesh
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind normals-x
+      bind normals-y
+      bind normals-z
+      bind triangle-indices
+      bind active-brick-count
+      bind culled-brick-count
+      bind triangle-count, divide(triangle-indices.length, 3)

@@ -1,0 +1,1304 @@
+# Pure-Fate Apple Silicon hardware MetalRT architecture planner:
+# dual-partition content-addressed SLRU BLAS cache policy, exact
+# f64 cubic determinant motion-transform invertibility
+# validator, and 39-flag Metal PSO specialization bitmask
+# planner with declarative `lace` binary archive cache key
+# formatting.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find square-root
+
+load @fate/base/list
+  find list
+
+# Protected static partition budget: 160 MiB.
+firm blas-static-budget-bytes, 167772160
+
+# Protected SLRU segment cap inside static partition: 128 MiB.
+firm blas-protected-budget-bytes, 134217728
+
+# Dedicated animated motion BLAS partition budget: 32 MiB.
+firm blas-motion-budget-bytes, 33554432
+
+# Dedicated animated motion BLAS slot cap.
+firm blas-motion-slot-limit, 16
+
+# Static BLAS slot cap so static + motion never exceeds 256.
+firm blas-static-slot-limit, 240
+
+# Protected SLRU segment slot cap inside static partition.
+firm blas-protected-slot-limit, 192
+
+# Combined maximum resident BLAS entries across both partitions.
+firm blas-maximum-total-entries, 256
+
+# Minimum non-singular determinant magnitude across `[0, 1]`.
+firm motion-singularity-epsilon, 0.000000001
+
+# Leading-coefficient threshold for derivative degree reduction.
+firm derivative-zero-epsilon, 0.000000000001
+
+# ---- Part 1: Content-Addressed SLRU BLAS Cache Policy ----
+
+# One resident bottom-level acceleration structure entry tracked
+# by content-addressed key rather than pointer address.
+form blas-cache-entry
+  link content-key, like text
+  link byte-size, like number
+  link is-motion, like boolean
+  link is-protected, like boolean
+  link last-used-tick, like number
+  link hit-count, like number
+
+# Dual-partition SLRU BLAS cache state isolating animated motion
+# builds from static terrain, boulder, and tree acceleration
+# structures.
+form blas-cache-state
+  link static-budget-bytes, like number
+  link motion-budget-bytes, like number
+  link static-slot-limit, like number
+  link motion-slot-limit, like number
+  link maximum-total-entries, like number
+  link static-bytes-used, like number
+  link motion-bytes-used, like number
+  link static-entries, like list blas-cache-entry
+  link motion-entries, like list blas-cache-entry
+  link hits, like number
+  link misses, like number
+  link static-evictions, like number
+  link motion-evictions, like number
+  link clock-tick, like number
+
+# Construct an empty dual-partition SLRU BLAS cache enforcing
+# 160 MiB static + 32 MiB / 16-slot motion budgets (256 total).
+task make-blas-cache-state
+  like blas-cache-state
+
+  firm empty-static, like list blas-cache-entry
+    make list
+
+  firm empty-motion, like list blas-cache-entry
+    make list
+
+  back
+    make blas-cache-state
+      bind static-budget-bytes, blas-static-budget-bytes
+      bind motion-budget-bytes, blas-motion-budget-bytes
+      bind static-slot-limit, blas-static-slot-limit
+      bind motion-slot-limit, blas-motion-slot-limit
+      bind maximum-total-entries, blas-maximum-total-entries
+      bind static-bytes-used, 0
+      bind motion-bytes-used, 0
+      bind static-entries, empty-static
+      bind motion-entries, empty-motion
+      bind hits, 0
+      bind misses, 0
+      bind static-evictions, 0
+      bind motion-evictions, 0
+      bind clock-tick, 0
+
+task clone-blas-entries, mark private
+  take entries, like list blas-cache-entry
+  like list blas-cache-entry
+
+  flex copied, like list blas-cache-entry
+    make list
+
+  walk entries
+    take entry
+
+    copied.push(entry)
+
+  back copied
+
+task find-blas-entry-index, mark private
+  take entries, like list blas-cache-entry
+  take content-key, like text
+  like number
+
+  flex index, 0
+
+  walk case, is-below(index, entries.length)
+    case is-same(entries.get(index).content-key, content-key)
+      back index
+
+    save index, add(index, 1)
+
+  back -1
+
+task find-oldest-blas-index, mark private
+  take entries, like list blas-cache-entry
+  like number
+
+  case is-absent(entries)
+    back -1
+
+  flex victim-index, 0
+  flex victim-tick, entries.get(0).last-used-tick
+  flex index, 1
+
+  walk case, is-below(index, entries.length)
+    firm candidate-tick, entries.get(index).last-used-tick
+
+    case is-below(candidate-tick, victim-tick)
+      save victim-index, index
+      save victim-tick, candidate-tick
+
+    save index, add(index, 1)
+
+  back victim-index
+
+task find-slru-static-victim-index, mark private
+  take entries, like list blas-cache-entry
+  like number
+
+  flex probationary-victim, -1
+  flex probationary-tick, 0
+  flex protected-victim, -1
+  flex protected-tick, 0
+  flex index, 0
+
+  walk case, is-below(index, entries.length)
+    firm entry, entries.get(index)
+
+    case
+      and
+        entry.is-protected
+        or
+          is-below(protected-victim, 0)
+          is-below(entry.last-used-tick, protected-tick)
+
+      save protected-victim, index
+      save protected-tick, entry.last-used-tick
+
+    case
+      and
+        not(entry.is-protected)
+        or
+          is-below(probationary-victim, 0)
+          is-below(entry.last-used-tick, probationary-tick)
+
+      save probationary-victim, index
+      save probationary-tick, entry.last-used-tick
+
+    save index, add(index, 1)
+
+  case is-minimum(probationary-victim, 0)
+    back probationary-victim
+
+  back protected-victim
+
+task remove-blas-entry-at, mark private
+  take entries, like list blas-cache-entry
+  take remove-index, like number
+  like list blas-cache-entry
+
+  flex remaining, like list blas-cache-entry
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, entries.length)
+    case is-different(index, remove-index)
+      remaining.push(entries.get(index))
+
+    save index, add(index, 1)
+
+  back remaining
+
+task replace-blas-entry-at, mark private
+  take entries, like list blas-cache-entry
+  take replace-index, like number
+  take replacement, like blas-cache-entry
+  like list blas-cache-entry
+
+  flex updated, like list blas-cache-entry
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, entries.length)
+    fork
+      case is-same(index, replace-index)
+        updated.push(replacement)
+      miss
+        updated.push(entries.get(index))
+
+    save index, add(index, 1)
+
+  back updated
+
+task find-demotable-protected-index, mark private
+  take entries, like list blas-cache-entry
+  take keep-key, like text
+  like number
+
+  flex oldest-index, -1
+  flex oldest-tick, 0
+  flex index, 0
+
+  walk case, is-below(index, entries.length)
+    firm entry, entries.get(index)
+
+    case
+      and
+        entry.is-protected
+        is-different(entry.content-key, keep-key)
+        or
+          is-below(oldest-index, 0)
+          is-below(entry.last-used-tick, oldest-tick)
+
+      save oldest-index, index
+      save oldest-tick, entry.last-used-tick
+
+    save index, add(index, 1)
+
+  back oldest-index
+
+task enforce-protected-segment-capacity, mark private
+  take entries, like list blas-cache-entry
+  take keep-key, like text
+  like list blas-cache-entry
+
+  flex current, clone-blas-entries(entries)
+  flex protected-count, 0
+  flex protected-bytes, 0
+
+  walk current
+    take entry
+
+    case entry.is-protected
+      save protected-count, add(protected-count, 1)
+      save protected-bytes, add(protected-bytes, entry.byte-size)
+
+  firm demote-limit, current.length
+  flex demote-step, 0
+
+  walk case, is-below(demote-step, demote-limit)
+    firm over-slots, is-above(protected-count, blas-protected-slot-limit)
+    firm over-bytes, is-above(protected-bytes, blas-protected-budget-bytes)
+
+    case not(or(over-slots, over-bytes))
+      back current
+
+    firm victim-index, find-demotable-protected-index(current, keep-key)
+
+    case is-below(victim-index, 0)
+      back current
+
+    firm victim, current.get(victim-index)
+
+    firm demoted
+      make blas-cache-entry
+        bind content-key, victim.content-key
+        bind byte-size, victim.byte-size
+        bind is-motion, victim.is-motion
+        bind is-protected, false
+        bind last-used-tick, victim.last-used-tick
+        bind hit-count, victim.hit-count
+
+    save current
+      replace-blas-entry-at
+        bind entries, current
+        bind replace-index, victim-index
+        bind replacement, demoted
+
+    save protected-count, subtract(protected-count, 1)
+    save protected-bytes, subtract(protected-bytes, victim.byte-size)
+    save demote-step, add(demote-step, 1)
+
+  back current
+
+# Return true when `content-key` is currently resident in either
+# the static or motion BLAS cache partition.
+task has-blas-cache-entry
+  take state, like blas-cache-state
+  take content-key, like text
+  like boolean
+
+  case
+    is-minimum(find-blas-entry-index(state.static-entries, content-key), 0)
+    back true
+  case
+    is-minimum(find-blas-entry-index(state.motion-entries, content-key), 0)
+    back true
+
+  back false
+
+task admit-motion-blas-entry, mark private
+  take state, like blas-cache-state
+  take content-key, like text
+  take byte-size, like number
+  take next-tick, like number
+  like blas-cache-state
+
+  firm next-static, clone-blas-entries(state.static-entries)
+  flex next-motion, clone-blas-entries(state.motion-entries)
+
+  case
+    or
+      is-absent(content-key)
+      is-below(byte-size, 0)
+      is-above(byte-size, state.motion-budget-bytes)
+
+    back
+      make blas-cache-state
+        bind static-budget-bytes, state.static-budget-bytes
+        bind motion-budget-bytes, state.motion-budget-bytes
+        bind static-slot-limit, state.static-slot-limit
+        bind motion-slot-limit, state.motion-slot-limit
+        bind maximum-total-entries, state.maximum-total-entries
+        bind static-bytes-used, state.static-bytes-used
+        bind motion-bytes-used, state.motion-bytes-used
+        bind static-entries, next-static
+        bind motion-entries, next-motion
+        bind hits, state.hits
+        bind misses, add(state.misses, 1)
+        bind static-evictions, state.static-evictions
+        bind motion-evictions, state.motion-evictions
+        bind clock-tick, next-tick
+
+  firm existing-index, find-blas-entry-index(next-motion, content-key)
+
+  case is-minimum(existing-index, 0)
+    firm existing, next-motion.get(existing-index)
+
+    firm refreshed
+      make blas-cache-entry
+        bind content-key, existing.content-key
+        bind byte-size, existing.byte-size
+        bind is-motion, true
+        bind is-protected, false
+        bind last-used-tick, next-tick
+        bind hit-count, add(existing.hit-count, 1)
+
+    firm updated-motion
+      replace-blas-entry-at
+        bind entries, next-motion
+        bind replace-index, existing-index
+        bind replacement, refreshed
+
+    back
+      make blas-cache-state
+        bind static-budget-bytes, state.static-budget-bytes
+        bind motion-budget-bytes, state.motion-budget-bytes
+        bind static-slot-limit, state.static-slot-limit
+        bind motion-slot-limit, state.motion-slot-limit
+        bind maximum-total-entries, state.maximum-total-entries
+        bind static-bytes-used, state.static-bytes-used
+        bind motion-bytes-used, state.motion-bytes-used
+        bind static-entries, next-static
+        bind motion-entries, updated-motion
+        bind hits, add(state.hits, 1)
+        bind misses, state.misses
+        bind static-evictions, state.static-evictions
+        bind motion-evictions, state.motion-evictions
+        bind clock-tick, next-tick
+
+  flex next-motion-bytes, state.motion-bytes-used
+  flex next-motion-evictions, state.motion-evictions
+  firm eviction-limit, next-motion.length
+  flex eviction-step, 0
+
+  walk case, is-below(eviction-step, eviction-limit)
+    firm at-slot-limit
+      is-minimum(next-motion.length, state.motion-slot-limit)
+
+    firm over-byte-budget
+      and
+        is-present(next-motion)
+        is-above(add(next-motion-bytes, byte-size), state.motion-budget-bytes)
+
+    case or(at-slot-limit, over-byte-budget)
+      firm victim-index, find-oldest-blas-index(next-motion)
+      firm victim, next-motion.get(victim-index)
+      save next-motion, remove-blas-entry-at(next-motion, victim-index)
+      save next-motion-bytes, subtract(next-motion-bytes, victim.byte-size)
+      save next-motion-evictions, add(next-motion-evictions, 1)
+
+    save eviction-step, add(eviction-step, 1)
+
+  next-motion.push
+    make blas-cache-entry
+      bind content-key
+      bind byte-size
+      bind is-motion, true
+      bind is-protected, false
+      bind last-used-tick, next-tick
+      bind hit-count, 0
+
+  save next-motion-bytes, add(next-motion-bytes, byte-size)
+
+  back
+    make blas-cache-state
+      bind static-budget-bytes, state.static-budget-bytes
+      bind motion-budget-bytes, state.motion-budget-bytes
+      bind static-slot-limit, state.static-slot-limit
+      bind motion-slot-limit, state.motion-slot-limit
+      bind maximum-total-entries, state.maximum-total-entries
+      bind static-bytes-used, state.static-bytes-used
+      bind motion-bytes-used, next-motion-bytes
+      bind static-entries, next-static
+      bind motion-entries, next-motion
+      bind hits, state.hits
+      bind misses, add(state.misses, 1)
+      bind static-evictions, state.static-evictions
+      bind motion-evictions, next-motion-evictions
+      bind clock-tick, next-tick
+
+task admit-static-blas-entry, mark private
+  take state, like blas-cache-state
+  take content-key, like text
+  take byte-size, like number
+  take next-tick, like number
+  like blas-cache-state
+
+  flex next-static, clone-blas-entries(state.static-entries)
+  firm next-motion, clone-blas-entries(state.motion-entries)
+
+  case
+    or
+      is-absent(content-key)
+      is-below(byte-size, 0)
+      is-above(byte-size, state.static-budget-bytes)
+
+    back
+      make blas-cache-state
+        bind static-budget-bytes, state.static-budget-bytes
+        bind motion-budget-bytes, state.motion-budget-bytes
+        bind static-slot-limit, state.static-slot-limit
+        bind motion-slot-limit, state.motion-slot-limit
+        bind maximum-total-entries, state.maximum-total-entries
+        bind static-bytes-used, state.static-bytes-used
+        bind motion-bytes-used, state.motion-bytes-used
+        bind static-entries, next-static
+        bind motion-entries, next-motion
+        bind hits, state.hits
+        bind misses, add(state.misses, 1)
+        bind static-evictions, state.static-evictions
+        bind motion-evictions, state.motion-evictions
+        bind clock-tick, next-tick
+
+  firm existing-index, find-blas-entry-index(next-static, content-key)
+
+  case is-minimum(existing-index, 0)
+    firm existing, next-static.get(existing-index)
+
+    firm promoted
+      make blas-cache-entry
+        bind content-key, existing.content-key
+        bind byte-size, existing.byte-size
+        bind is-motion, false
+        bind is-protected, true
+        bind last-used-tick, next-tick
+        bind hit-count, add(existing.hit-count, 1)
+
+    firm replaced-static
+      replace-blas-entry-at
+        bind entries, next-static
+        bind replace-index, existing-index
+        bind replacement, promoted
+
+    firm balanced-static
+      enforce-protected-segment-capacity(replaced-static, content-key)
+
+    back
+      make blas-cache-state
+        bind static-budget-bytes, state.static-budget-bytes
+        bind motion-budget-bytes, state.motion-budget-bytes
+        bind static-slot-limit, state.static-slot-limit
+        bind motion-slot-limit, state.motion-slot-limit
+        bind maximum-total-entries, state.maximum-total-entries
+        bind static-bytes-used, state.static-bytes-used
+        bind motion-bytes-used, state.motion-bytes-used
+        bind static-entries, balanced-static
+        bind motion-entries, next-motion
+        bind hits, add(state.hits, 1)
+        bind misses, state.misses
+        bind static-evictions, state.static-evictions
+        bind motion-evictions, state.motion-evictions
+        bind clock-tick, next-tick
+
+  flex next-static-bytes, state.static-bytes-used
+  flex next-static-evictions, state.static-evictions
+  firm eviction-limit, next-static.length
+  flex eviction-step, 0
+
+  walk case, is-below(eviction-step, eviction-limit)
+    firm at-slot-limit
+      is-minimum(next-static.length, state.static-slot-limit)
+
+    firm over-byte-budget
+      and
+        is-present(next-static)
+        is-above(add(next-static-bytes, byte-size), state.static-budget-bytes)
+
+    case or(at-slot-limit, over-byte-budget)
+      firm victim-index, find-slru-static-victim-index(next-static)
+      firm victim, next-static.get(victim-index)
+      save next-static, remove-blas-entry-at(next-static, victim-index)
+      save next-static-bytes, subtract(next-static-bytes, victim.byte-size)
+      save next-static-evictions, add(next-static-evictions, 1)
+
+    save eviction-step, add(eviction-step, 1)
+
+  next-static.push
+    make blas-cache-entry
+      bind content-key
+      bind byte-size
+      bind is-motion, false
+      bind is-protected, false
+      bind last-used-tick, next-tick
+      bind hit-count, 0
+
+  save next-static-bytes, add(next-static-bytes, byte-size)
+
+  back
+    make blas-cache-state
+      bind static-budget-bytes, state.static-budget-bytes
+      bind motion-budget-bytes, state.motion-budget-bytes
+      bind static-slot-limit, state.static-slot-limit
+      bind motion-slot-limit, state.motion-slot-limit
+      bind maximum-total-entries, state.maximum-total-entries
+      bind static-bytes-used, next-static-bytes
+      bind motion-bytes-used, state.motion-bytes-used
+      bind static-entries, next-static
+      bind motion-entries, next-motion
+      bind hits, state.hits
+      bind misses, add(state.misses, 1)
+      bind static-evictions, next-static-evictions
+      bind motion-evictions, state.motion-evictions
+      bind clock-tick, next-tick
+
+# Admit or touch a content-addressed BLAS entry inside its
+# assigned partition. Motion admissions never evict static
+# partition assets.
+task admit-blas-cache-entry
+  take state, like blas-cache-state
+  take content-key, like text
+  take byte-size, like number
+  take is-motion, like boolean
+  like blas-cache-state
+
+  firm next-tick, add(state.clock-tick, 1)
+
+  case is-motion
+    back
+      admit-motion-blas-entry
+        bind state
+        bind content-key
+        bind byte-size
+        bind next-tick
+
+  back
+    admit-static-blas-entry
+      bind state
+      bind content-key
+      bind byte-size
+      bind next-tick
+
+# ---- Part 2: Exact Cubic Motion Transform Invertibility ----
+
+form matrix-row-3
+  link x, like float
+  link y, like float
+  link z, like float
+
+# Exact invertibility report for a linearly interpolated
+# 2-keyframe 3x3 MetalRT motion transform over `[0, 1]`.
+form motion-invertibility-report
+  link invertible, like boolean
+  link minimum-abs-determinant, like float
+  link sign-flip-detected, like boolean
+  link critical-t-a, like float
+  link critical-t-b, like float
+
+task make-row-from-matrix, mark private
+  take entries, like list float
+  take row-index, like number
+  like matrix-row-3
+
+  firm offset, multiply(row-index, 3)
+
+  back
+    make matrix-row-3
+      bind x, entries.get(offset)
+      bind y, entries.get(add(offset, 1))
+      bind z, entries.get(add(offset, 2))
+
+task subtract-matrix-row, mark private
+  take left, like matrix-row-3
+  take right, like matrix-row-3
+  like matrix-row-3
+
+  back
+    make matrix-row-3
+      bind x, subtract(left.x, right.x)
+      bind y, subtract(left.y, right.y)
+      bind z, subtract(left.z, right.z)
+
+task determinant-of-rows, mark private
+  take row-zero, like matrix-row-3
+  take row-one, like matrix-row-3
+  take row-two, like matrix-row-3
+  like float
+
+  firm minor-zero
+    subtract(multiply(row-one.y, row-two.z), multiply(row-one.z, row-two.y))
+
+  firm minor-one
+    subtract(multiply(row-one.x, row-two.z), multiply(row-one.z, row-two.x))
+
+  firm minor-two
+    subtract(multiply(row-one.x, row-two.y), multiply(row-one.y, row-two.x))
+
+  back
+    add
+      subtract multiply(row-zero.x, minor-zero)
+        multiply(row-zero.y, minor-one)
+      multiply(row-zero.z, minor-two)
+
+task evaluate-cubic-determinant, mark private
+  take constant-term, like float
+  take linear-term, like float
+  take quadratic-term, like float
+  take cubic-term, like float
+  take parameter-t, like float
+  like float
+
+  firm inner-cubic, add(quadratic-term, multiply(parameter-t, cubic-term))
+
+  firm inner-quadratic
+    add(linear-term, multiply(parameter-t, inner-cubic))
+
+  back add(constant-term, multiply(parameter-t, inner-quadratic))
+
+task is-valid-matrix-9, mark private
+  take entries, like list float
+  like boolean
+
+  case is-different(entries.length, 9)
+    back false
+
+  flex index, 0
+
+  walk case, is-below(index, 9)
+    case not(is-finite(entries.get(index)))
+      back false
+
+    save index, add(index, 1)
+
+  back true
+
+task has-opposite-sign, mark private
+  take left, like float
+  take right, like float
+  like boolean
+
+  back
+    or
+      and is-above(left, 0.0), is-below(right, 0.0)
+      and is-below(left, 0.0), is-above(right, 0.0)
+
+# Validate that the linearly interpolated 3x3 motion transform
+# `M(t) = A + t * (B - A)` remains strictly invertible across
+# the entire shutter interval `t in [0, 1]` using exact f64
+# cofactor expansion of `p(t) = det(M(t))` and quadratic
+# derivative roots.
+task validate-motion-transform-invertible
+  take matrix-a, like list float
+  take matrix-b, like list float
+  like motion-invertibility-report
+
+  case
+    or
+      not(is-valid-matrix-9(matrix-a))
+      not(is-valid-matrix-9(matrix-b))
+
+    back
+      make motion-invertibility-report
+        bind invertible, false
+        bind minimum-abs-determinant, 0.0
+        bind sign-flip-detected, false
+        bind critical-t-a, -1.0
+        bind critical-t-b, -1.0
+
+  firm row-a0, make-row-from-matrix(matrix-a, 0)
+  firm row-a1, make-row-from-matrix(matrix-a, 1)
+  firm row-a2, make-row-from-matrix(matrix-a, 2)
+  firm row-b0, make-row-from-matrix(matrix-b, 0)
+  firm row-b1, make-row-from-matrix(matrix-b, 1)
+  firm row-b2, make-row-from-matrix(matrix-b, 2)
+  firm row-d0, subtract-matrix-row(row-b0, row-a0)
+  firm row-d1, subtract-matrix-row(row-b1, row-a1)
+  firm row-d2, subtract-matrix-row(row-b2, row-a2)
+
+  # Exact multilinearity expansion: det(A + t * D) = c0 + c1*t +
+  # c2*t^2 + c3*t^3.
+  firm coefficient-0
+    determinant-of-rows
+      bind row-zero, row-a0
+      bind row-one, row-a1
+      bind row-two, row-a2
+
+  firm coefficient-1-a
+    determinant-of-rows
+      bind row-zero, row-d0
+      bind row-one, row-a1
+      bind row-two, row-a2
+
+  firm coefficient-1-b
+    determinant-of-rows
+      bind row-zero, row-a0
+      bind row-one, row-d1
+      bind row-two, row-a2
+
+  firm coefficient-1-c
+    determinant-of-rows
+      bind row-zero, row-a0
+      bind row-one, row-a1
+      bind row-two, row-d2
+
+  firm coefficient-1
+    add(add(coefficient-1-a, coefficient-1-b), coefficient-1-c)
+
+  firm coefficient-2-a
+    determinant-of-rows
+      bind row-zero, row-a0
+      bind row-one, row-d1
+      bind row-two, row-d2
+
+  firm coefficient-2-b
+    determinant-of-rows
+      bind row-zero, row-d0
+      bind row-one, row-a1
+      bind row-two, row-d2
+
+  firm coefficient-2-c
+    determinant-of-rows
+      bind row-zero, row-d0
+      bind row-one, row-d1
+      bind row-two, row-a2
+
+  firm coefficient-2
+    add(add(coefficient-2-a, coefficient-2-b), coefficient-2-c)
+
+  firm coefficient-3
+    determinant-of-rows
+      bind row-zero, row-d0
+      bind row-one, row-d1
+      bind row-two, row-d2
+
+  # Solve derivative p'(t) = 3*c3*t^2 + 2*c2*t + c1 = 0 for all
+  # interior critical points strictly inside (0, 1).
+  firm derivative-a, multiply(3.0, coefficient-3)
+  firm derivative-b, multiply(2.0, coefficient-2)
+  firm derivative-c, coefficient-1
+
+  flex critical-t-a, -1.0
+  flex critical-t-b, -1.0
+
+  fork
+    case is-above(absolute(derivative-a), derivative-zero-epsilon)
+      firm discriminant
+        subtract multiply(derivative-b, derivative-b)
+          multiply(multiply(4.0, derivative-a), derivative-c)
+
+      case is-minimum(discriminant, 0.0)
+        firm root-span, square-root(discriminant)
+        firm denominator, multiply(2.0, derivative-a)
+
+        firm root-first
+          divide(subtract(subtract(0.0, derivative-b), root-span), denominator)
+
+        firm root-second
+          divide(add(subtract(0.0, derivative-b), root-span), denominator)
+
+        flex low-root, root-first
+        flex high-root, root-second
+
+        case is-above(low-root, high-root)
+          save low-root, root-second
+          save high-root, root-first
+
+        case
+          and
+            is-above(low-root, 0.0)
+            is-below(low-root, 1.0)
+
+          save critical-t-a, low-root
+
+        case
+          and
+            is-above(high-root, 0.0)
+            is-below(high-root, 1.0)
+
+          fork
+            case is-below(critical-t-a, 0.0)
+              save critical-t-a, high-root
+            miss
+              save critical-t-b, high-root
+    case is-above(absolute(derivative-b), derivative-zero-epsilon)
+      firm linear-root, divide(subtract(0.0, derivative-c), derivative-b)
+
+      case
+        and
+          is-above(linear-root, 0.0)
+          is-below(linear-root, 1.0)
+
+        save critical-t-a, linear-root
+
+  # Collect ordered partition points across [0, 1].
+  flex sample-values, like list float
+    make list
+
+  sample-values.push(coefficient-0)
+
+  case is-above(critical-t-a, 0.0)
+    sample-values.push
+      evaluate-cubic-determinant
+        bind constant-term, coefficient-0
+        bind linear-term, coefficient-1
+        bind quadratic-term, coefficient-2
+        bind cubic-term, coefficient-3
+        bind parameter-t, critical-t-a
+
+  case is-above(critical-t-b, 0.0)
+    sample-values.push
+      evaluate-cubic-determinant
+        bind constant-term, coefficient-0
+        bind linear-term, coefficient-1
+        bind quadratic-term, coefficient-2
+        bind cubic-term, coefficient-3
+        bind parameter-t, critical-t-b
+
+  sample-values.push
+    evaluate-cubic-determinant
+      bind constant-term, coefficient-0
+      bind linear-term, coefficient-1
+      bind quadratic-term, coefficient-2
+      bind cubic-term, coefficient-3
+      bind parameter-t, 1.0
+
+  firm sample-count, sample-values.length
+
+  flex minimum-abs-determinant, absolute(sample-values.get(0))
+  flex sign-flip-detected, false
+  flex sample-index, 1
+
+  walk case, is-below(sample-index, sample-count)
+    firm previous-value, sample-values.get(subtract(sample-index, 1))
+    firm current-value, sample-values.get(sample-index)
+    firm current-magnitude, absolute(current-value)
+
+    case is-below(current-magnitude, minimum-abs-determinant)
+      save minimum-abs-determinant, current-magnitude
+
+    case has-opposite-sign(previous-value, current-value)
+      save sign-flip-detected, true
+      save minimum-abs-determinant, 0.0
+
+    save sample-index, add(sample-index, 1)
+
+  firm invertible
+    and
+      not(sign-flip-detected)
+      is-above(minimum-abs-determinant, motion-singularity-epsilon)
+
+  back
+    make motion-invertibility-report
+      bind invertible
+      bind minimum-abs-determinant
+      bind sign-flip-detected
+      bind critical-t-a
+      bind critical-t-b
+
+# ---- Part 3: 39-Flag Metal PSO Feature Specialization ----
+
+# Surface BSDF and microgeometry flags (low-mask bits 0..15).
+form pso-surface-features
+  link has-glass-transmission, like boolean
+  link has-clear-coat, like boolean
+  link has-thin-film-interference, like boolean
+  link has-anisotropic-specular, like boolean
+  link has-fuzz-sheen, like boolean
+  link has-metallic-conductor, like boolean
+  link has-spectral-dispersion, like boolean
+  link has-alpha-cutout, like boolean
+  link has-normal-mapping, like boolean
+  link has-texture-sampling, like boolean
+  link has-triplanar-projection, like boolean
+  link has-displacement-micro-detail, like boolean
+  link has-emissive-surfaces, like boolean
+  link has-double-sided-foliage, like boolean
+  link has-horizon-micro-shadows, like boolean
+  link has-slope-variance-roughness, like boolean
+
+# Transport, media, curves, motion, lights, and lens flags
+# (low-mask bits 16..31).
+form pso-transport-features
+  link has-homogeneous-volumetrics, like boolean
+  link has-heterogeneous-media, like boolean
+  link has-subsurface-scattering, like boolean
+  link has-motion-blur, like boolean
+  link has-hair-fiber-scattering, like boolean
+  link has-curve-strands, like boolean
+  link has-spectral-hero-wavelength, like boolean
+  link has-analytic-primitives, like boolean
+  link has-instanced-transforms, like boolean
+  link has-environment-map, like boolean
+  link has-physical-sky-sun, like boolean
+  link has-point-spot-lights, like boolean
+  link has-area-portal-lights, like boolean
+  link has-light-tree-sampling, like boolean
+  link has-depth-of-field, like boolean
+  link has-chromatic-lens, like boolean
+
+# Integrator and auxiliary pass flags (high-mask bits 0..6,
+# global bits 32..38).
+form pso-integrator-features
+  link has-russian-roulette, like boolean
+  link has-path-guiding, like boolean
+  link has-caustic-manifold, like boolean
+  link has-auxiliary-albedo-normal, like boolean
+  link has-motion-vectors-pass, like boolean
+  link has-object-identifier-pass, like boolean
+  link has-adaptive-sampling, like boolean
+
+# 39 boolean scene feature flags driving MetalRT pipeline
+# function constant specialization and binary archive lookup.
+form pso-feature-set
+  link surface, like pso-surface-features
+  link transport, like pso-transport-features
+  link integrator, like pso-integrator-features
+
+# Packed 39-bit Metal PSO feature specialization bitmask split
+# into 32-bit `low-mask` and 7-bit `high-mask`.
+form pso-feature-mask
+  link low-mask, like number
+  link high-mask, like number
+  link active-flag-count, like number
+
+# Return baseline surface flags (bits 0..15) all disabled.
+task make-default-pso-surface-features
+  like pso-surface-features
+
+  back
+    make pso-surface-features
+      bind has-glass-transmission, false
+      bind has-clear-coat, false
+      bind has-thin-film-interference, false
+      bind has-anisotropic-specular, false
+      bind has-fuzz-sheen, false
+      bind has-metallic-conductor, false
+      bind has-spectral-dispersion, false
+      bind has-alpha-cutout, false
+      bind has-normal-mapping, false
+      bind has-texture-sampling, false
+      bind has-triplanar-projection, false
+      bind has-displacement-micro-detail, false
+      bind has-emissive-surfaces, false
+      bind has-double-sided-foliage, false
+      bind has-horizon-micro-shadows, false
+      bind has-slope-variance-roughness, false
+
+# Return baseline transport flags (bits 16..31) all disabled.
+task make-default-pso-transport-features
+  like pso-transport-features
+
+  back
+    make pso-transport-features
+      bind has-homogeneous-volumetrics, false
+      bind has-heterogeneous-media, false
+      bind has-subsurface-scattering, false
+      bind has-motion-blur, false
+      bind has-hair-fiber-scattering, false
+      bind has-curve-strands, false
+      bind has-spectral-hero-wavelength, false
+      bind has-analytic-primitives, false
+      bind has-instanced-transforms, false
+      bind has-environment-map, false
+      bind has-physical-sky-sun, false
+      bind has-point-spot-lights, false
+      bind has-area-portal-lights, false
+      bind has-light-tree-sampling, false
+      bind has-depth-of-field, false
+      bind has-chromatic-lens, false
+
+# Return baseline integrator flags (bits 32..38) all disabled.
+task make-default-pso-integrator-features
+  like pso-integrator-features
+
+  back
+    make pso-integrator-features
+      bind has-russian-roulette, false
+      bind has-path-guiding, false
+      bind has-caustic-manifold, false
+      bind has-auxiliary-albedo-normal, false
+      bind has-motion-vectors-pass, false
+      bind has-object-identifier-pass, false
+      bind has-adaptive-sampling, false
+
+# Return a baseline `pso-feature-set` with all 39 flags
+# disabled.
+task make-default-pso-feature-set
+  like pso-feature-set
+
+  back
+    make pso-feature-set
+      bind surface, make-default-pso-surface-features()
+      bind transport, make-default-pso-transport-features()
+      bind integrator, make-default-pso-integrator-features()
+
+task flag-bit-value, mark private
+  take enabled, like boolean
+  take weight, like number
+  like number
+
+  case enabled
+    back weight
+
+  back 0
+
+task flag-count-value, mark private
+  take enabled, like boolean
+  like number
+
+  case enabled
+    back 1
+
+  back 0
+
+# Pack all 39 boolean feature flags into a deterministic 32-bit
+# `low-mask`, 7-bit `high-mask`, and active flag population
+# count.
+task pack-pso-feature-mask
+  take features, like pso-feature-set
+  like pso-feature-mask
+
+  firm surface, features.surface
+  firm transport, features.transport
+  firm integrator, features.integrator
+
+  firm surface-flags, like list boolean
+    make list
+      surface.has-glass-transmission
+      surface.has-clear-coat
+      surface.has-thin-film-interference
+      surface.has-anisotropic-specular
+      surface.has-fuzz-sheen
+      surface.has-metallic-conductor
+      surface.has-spectral-dispersion
+      surface.has-alpha-cutout
+      surface.has-normal-mapping
+      surface.has-texture-sampling
+      surface.has-triplanar-projection
+      surface.has-displacement-micro-detail
+      surface.has-emissive-surfaces
+      surface.has-double-sided-foliage
+      surface.has-horizon-micro-shadows
+      surface.has-slope-variance-roughness
+
+  firm transport-flags, like list boolean
+    make list
+      transport.has-homogeneous-volumetrics
+      transport.has-heterogeneous-media
+      transport.has-subsurface-scattering
+      transport.has-motion-blur
+      transport.has-hair-fiber-scattering
+      transport.has-curve-strands
+      transport.has-spectral-hero-wavelength
+      transport.has-analytic-primitives
+      transport.has-instanced-transforms
+      transport.has-environment-map
+      transport.has-physical-sky-sun
+      transport.has-point-spot-lights
+      transport.has-area-portal-lights
+      transport.has-light-tree-sampling
+      transport.has-depth-of-field
+      transport.has-chromatic-lens
+
+  firm high-flags, like list boolean
+    make list
+      integrator.has-russian-roulette
+      integrator.has-path-guiding
+      integrator.has-caustic-manifold
+      integrator.has-auxiliary-albedo-normal
+      integrator.has-motion-vectors-pass
+      integrator.has-object-identifier-pass
+      integrator.has-adaptive-sampling
+
+  flex low-mask, 0
+  flex high-mask, 0
+  flex active-flag-count, 0
+  flex bit-weight, 1
+  flex surface-index, 0
+
+  walk case, is-below(surface-index, surface-flags.length)
+    firm enabled, surface-flags.get(surface-index)
+    save low-mask, add(low-mask, flag-bit-value(enabled, bit-weight))
+
+    save active-flag-count
+      add(active-flag-count, flag-count-value(enabled))
+
+    save bit-weight, multiply(bit-weight, 2)
+    save surface-index, add(surface-index, 1)
+
+  flex transport-index, 0
+
+  walk case, is-below(transport-index, transport-flags.length)
+    firm enabled, transport-flags.get(transport-index)
+    save low-mask, add(low-mask, flag-bit-value(enabled, bit-weight))
+
+    save active-flag-count
+      add(active-flag-count, flag-count-value(enabled))
+
+    save bit-weight, multiply(bit-weight, 2)
+    save transport-index, add(transport-index, 1)
+
+  flex high-weight, 1
+  flex high-index, 0
+
+  walk case, is-below(high-index, high-flags.length)
+    firm enabled, high-flags.get(high-index)
+    save high-mask, add(high-mask, flag-bit-value(enabled, high-weight))
+
+    save active-flag-count
+      add(active-flag-count, flag-count-value(enabled))
+
+    save high-weight, multiply(high-weight, 2)
+    save high-index, add(high-index, 1)
+
+  back
+    make pso-feature-mask
+      bind low-mask
+      bind high-mask
+      bind active-flag-count
+
+# Classify a `pso-feature-set` into `'surface-only'` when no
+# participating media, subsurface scattering, motion blur,
+# spectral transport, caustic manifolds, or path guiding are
+# enabled, or `'full-transport'` otherwise.
+task classify-pso-library-tier
+  take features, like pso-feature-set
+  like text
+
+  case
+    or
+      features.transport.has-homogeneous-volumetrics
+      features.transport.has-heterogeneous-media
+      features.transport.has-subsurface-scattering
+      features.transport.has-motion-blur
+      features.transport.has-spectral-hero-wavelength
+      features.integrator.has-caustic-manifold
+      features.integrator.has-path-guiding
+
+    back 'full-transport'
+
+  back 'surface-only'
+
+# ---- Declarative `lace` Metal Binary Archive Key Emitter ----
+
+# Extract `digit-count` hexadecimal nibbles (`0..15`) in
+# most-significant-first order for fixed-width archive key
+# formatting.
+task extract-hex-nibbles
+  take value, like number
+  take digit-count, like number
+  like list number
+
+  flex reversed, like list number
+    make list
+
+  flex remaining, value
+  flex step, 0
+
+  walk case, is-below(step, digit-count)
+    firm nibble, modulo(remaining, 16)
+
+    reversed.push(nibble)
+
+    save remaining, divide(subtract(remaining, nibble), 16)
+    save step, add(step, 1)
+
+  flex ordered, like list number
+    make list
+
+  firm total-digits, reversed.length
+  flex output-step, 0
+
+  walk case, is-below(output-step, total-digits)
+    firm source-index, subtract(subtract(total-digits, 1), output-step)
+
+    ordered.push(reversed.get(source-index))
+
+    save output-step, add(output-step, 1)
+
+  back ordered
+
+lace emit-hex-nibble
+  take nibble, like number
+
+  sift nibble
+    case 0
+      '0'
+    case 1
+      '1'
+    case 2
+      '2'
+    case 3
+      '3'
+    case 4
+      '4'
+    case 5
+      '5'
+    case 6
+      '6'
+    case 7
+      '7'
+    case 8
+      '8'
+    case 9
+      '9'
+    case 10
+      'a'
+    case 11
+      'b'
+    case 12
+      'c'
+    case 13
+      'd'
+    case 14
+      'e'
+    case 15
+      'f'
+    miss '0'
+
+lace emit-fixed-hex
+  take value, like number
+  take digit-count, like number
+
+  firm nibbles, extract-hex-nibbles(value, digit-count)
+  walk nibbles
+    take nibble
+
+    lace
+      emit-hex-nibble(nibble)
+
+# Emit a deterministic Metal binary archive cache key for one
+# 39-flag `pso-feature-set` using declarative streaming `lace`.
+lace format-pso-variant-key
+  take features, like pso-feature-set
+
+  firm tier, classify-pso-library-tier(features)
+  firm mask, pack-pso-feature-mask(features)
+  'metalrt-pso-{tier}-h'
+  lace
+    emit-fixed-hex(mask.high-mask, 2)
+  '-l'
+  lace
+    emit-fixed-hex(mask.low-mask, 8)
+  '-f{mask.active-flag-count}'
