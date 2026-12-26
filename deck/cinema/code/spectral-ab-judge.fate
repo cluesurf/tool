@@ -1,0 +1,962 @@
+# Objective octave-spectrum A/B material and render judge
+# (`@tool/cinema/spectral-ab-judge`).
+#
+# Evaluates physical surface fidelity between a reference
+# material or render and a candidate output across four
+# complementary quantitative axes:
+#   1. Dyadic difference-of-Gaussians octave energy spectrum in decibels
+#   2. Height/luminance slope-magnitude octave spectrum in decibels
+#   3. Structure-tensor grain orientation
+#      (`0.5 * atan2(2*Jxy, Jxx - Jyy)`) and coherence
+#   4. 4-bin luminance-stratified RGB centroid palette distance
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-tangent-of
+  find logarithm-10
+  find pi
+  find power
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+task clamp-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Energy comparison for one dyadic spatial-frequency octave
+# band.
+form octave-band-energy
+  link octave-index, like number
+  link scale-pixels, like float
+  link reference-energy, like float
+  link candidate-energy, like float
+  link distance-decibels, like float
+
+# Structure-tensor anisotropy and gradient summary for
+# directional surface grain.
+form grain-structure-summary
+  link dominant-angle-radians, like float
+  link anisotropy-coherence, like float
+  link mean-gradient-magnitude, like float
+
+# Complete quantitative A/B verdict comparing candidate surface
+# against reference.
+form material-ab-verdict
+  link luminance-mean-delta, like float
+  link luminance-std-delta, like float
+  link luminance-spectral-distance-db, like float
+  link slope-spectral-distance-db, like float
+  link grain-angle-error-radians, like float
+  link grain-anisotropy-delta, like float
+  link palette-distance, like float
+  link worst-octave-index, like number
+  link worst-octave-distance-db, like float
+  link octave-bands, like list octave-band-energy
+  link passed, like boolean
+
+form scalar-statistics, mark private
+  link mean-value, like float
+  link standard-deviation, like float
+
+form palette-centroids, mark private
+  link red-values, like list float
+  link green-values, like list float
+  link blue-values, like list float
+
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-coordinate, mark private
+  take coordinate, like number
+  take limit, like number
+  like number
+
+  case is-below(coordinate, 0)
+    back 0
+
+  firm highest, subtract(limit, 1)
+
+  case is-above(coordinate, highest)
+    back highest
+
+  back coordinate
+
+# Separable 3-tap binomial smoothing (`[0.25, 0.5, 0.25]`
+# horizontal then vertical) forming one dyadic Gaussian pyramid
+# smoothing step in O(width * height).
+task smooth-scalar-level, mark private
+  take width, like number
+  take height, like number
+  take values, like list float
+  like list float
+
+  flex horizontal, like list float
+    make list
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    firm row-offset, multiply(pixel-y, width)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm left-x, clamp-coordinate(subtract(pixel-x, 1), width)
+      firm right-x, clamp-coordinate(add(pixel-x, 1), width)
+      firm left-value, values.get(add(row-offset, left-x))
+      firm center-value, values.get(add(row-offset, pixel-x))
+      firm right-value, values.get(add(row-offset, right-x))
+
+      firm blended
+        add multiply(0.5, center-value)
+          multiply(0.25, add(left-value, right-value))
+
+      horizontal.push(blended)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  flex smoothed, like list float
+    make list
+
+  save pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    firm up-y, clamp-coordinate(subtract(pixel-y, 1), height)
+    firm down-y, clamp-coordinate(add(pixel-y, 1), height)
+    firm up-offset, multiply(up-y, width)
+    firm center-offset, multiply(pixel-y, width)
+    firm down-offset, multiply(down-y, width)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm up-value, horizontal.get(add(up-offset, pixel-x))
+      firm center-value, horizontal.get(add(center-offset, pixel-x))
+      firm down-value, horizontal.get(add(down-offset, pixel-x))
+
+      firm blended
+        add multiply(0.5, center-value)
+          multiply(0.25, add(up-value, down-value))
+
+      smoothed.push(blended)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  back smoothed
+
+# Box-downsample a smoothed scalar level by 2x along both axes.
+task downsample-scalar-level, mark private
+  take width, like number
+  take height, like number
+  take values, like list float
+  like list float
+
+  firm next-width, maximum-number(divide(width, 2), 1)
+  firm next-height, maximum-number(divide(height, 2), 1)
+
+  flex downsampled, like list float
+    make list
+
+  flex target-y, 0
+
+  walk case, is-below(target-y, next-height)
+    firm source-y-first, clamp-coordinate(multiply(target-y, 2), height)
+
+    firm source-y-second
+      clamp-coordinate(add(multiply(target-y, 2), 1), height)
+
+    firm row-first, multiply(source-y-first, width)
+    firm row-second, multiply(source-y-second, width)
+    flex target-x, 0
+
+    walk case, is-below(target-x, next-width)
+      firm source-x-first, clamp-coordinate(multiply(target-x, 2), width)
+
+      firm source-x-second
+        clamp-coordinate(add(multiply(target-x, 2), 1), width)
+
+      firm sample-top-left, values.get(add(row-first, source-x-first))
+      firm sample-top-right, values.get(add(row-first, source-x-second))
+      firm sample-bottom-left, values.get(add(row-second, source-x-first))
+      firm sample-bottom-right, values.get(add(row-second, source-x-second))
+      firm top-pair, add(sample-top-left, sample-top-right)
+      firm bottom-pair, add(sample-bottom-left, sample-bottom-right)
+      firm block-mean, multiply(0.25, add(top-pair, bottom-pair))
+
+      downsampled.push(block-mean)
+
+      save target-x, add(target-x, 1)
+
+    save target-y, add(target-y, 1)
+
+  back downsampled
+
+# Build a dyadic box-filtered Gaussian pyramid and compute
+# band-pass difference-of-Gaussians mean squared energy for each
+# spatial octave.
+task compute-octave-energy-spectrum
+  take width, like number
+  take height, like number
+  take values, like list float
+  take octave-count, like number
+  like list float
+
+  flex energies, like list float
+    make list
+
+  firm safe-octaves, maximum-number(octave-count, 1)
+  firm expected-pixels, multiply(width, height)
+
+  case
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-below(values.length, expected-pixels)
+
+    flex zero-index, 0
+
+    walk case, is-below(zero-index, safe-octaves)
+      energies.push(0.0)
+
+      save zero-index, add(zero-index, 1)
+
+    back energies
+
+  flex level-width, width
+  flex level-height, height
+
+  flex current-values, like list float
+    make list
+
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, expected-pixels)
+    current-values.push(values.get(copy-index))
+
+    save copy-index, add(copy-index, 1)
+
+  flex octave-index, 0
+
+  walk case, is-below(octave-index, safe-octaves)
+    firm level-pixels, multiply(level-width, level-height)
+
+    fork
+      case
+        and
+          is-maximum(level-width, 1)
+          is-maximum(level-height, 1)
+
+        energies.push(0.0)
+      miss
+        firm smoothed
+          smooth-scalar-level
+            bind width, level-width
+            bind height, level-height
+            bind values, current-values
+
+        flex energy-sum, 0.0
+        flex pixel-index, 0
+
+        walk case, is-below(pixel-index, level-pixels)
+          firm band-detail
+            subtract(current-values.get(pixel-index), smoothed.get(pixel-index))
+
+          save energy-sum, add(energy-sum, multiply(band-detail, band-detail))
+          save pixel-index, add(pixel-index, 1)
+
+        energies.push(divide(energy-sum, to-decimal(level-pixels)))
+
+        save current-values
+          downsample-scalar-level
+            bind width, level-width
+            bind height, level-height
+            bind values, smoothed
+
+        save level-width, maximum-number(divide(level-width, 2), 1)
+        save level-height, maximum-number(divide(level-height, 2), 1)
+
+    save octave-index, add(octave-index, 1)
+
+  back energies
+
+# Compute per-pixel central-difference slope magnitude
+# `sqrt(gx^2 + gy^2)` over a flat height or luminance image.
+task compute-slope-magnitude-field
+  take width, like number
+  take height, like number
+  take values, like list float
+  like list float
+
+  flex slopes, like list float
+    make list
+
+  firm expected-pixels, multiply(width, height)
+
+  case
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-below(values.length, expected-pixels)
+
+    back slopes
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    firm up-y, clamp-coordinate(subtract(pixel-y, 1), height)
+    firm down-y, clamp-coordinate(add(pixel-y, 1), height)
+    firm span-y, to-decimal(maximum-number(subtract(down-y, up-y), 1))
+    firm row-offset, multiply(pixel-y, width)
+    firm up-offset, multiply(up-y, width)
+    firm down-offset, multiply(down-y, width)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm left-x, clamp-coordinate(subtract(pixel-x, 1), width)
+      firm right-x, clamp-coordinate(add(pixel-x, 1), width)
+      firm span-x, to-decimal(maximum-number(subtract(right-x, left-x), 1))
+      firm right-sample, values.get(add(row-offset, right-x))
+      firm left-sample, values.get(add(row-offset, left-x))
+      firm down-sample, values.get(add(down-offset, pixel-x))
+      firm up-sample, values.get(add(up-offset, pixel-x))
+      firm gradient-x, divide(subtract(right-sample, left-sample), span-x)
+      firm gradient-y, divide(subtract(down-sample, up-sample), span-y)
+
+      firm gradient-squared
+        add(multiply(gradient-x, gradient-x), multiply(gradient-y, gradient-y))
+
+      slopes.push(square-root(gradient-squared))
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  back slopes
+
+# Compute the global structure tensor `[Jxx, Jxy, Jyy]` over
+# central-difference image gradients to recover dominant
+# orientation `0.5 * atan2(2*Jxy, Jxx - Jyy)` and anisotropy
+# coherence `sqrt((Jxx - Jyy)^2 + 4*Jxy^2) / (Jxx + Jyy + eps)`.
+task compute-grain-anisotropy
+  take width, like number
+  take height, like number
+  take values, like list float
+  like grain-structure-summary
+
+  firm expected-pixels, multiply(width, height)
+
+  case
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-below(values.length, expected-pixels)
+
+    back
+      make grain-structure-summary
+        bind dominant-angle-radians, 0.0
+        bind anisotropy-coherence, 0.0
+        bind mean-gradient-magnitude, 0.0
+
+  flex tensor-xx, 0.0
+  flex tensor-xy, 0.0
+  flex tensor-yy, 0.0
+  flex gradient-magnitude-sum, 0.0
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    firm up-y, clamp-coordinate(subtract(pixel-y, 1), height)
+    firm down-y, clamp-coordinate(add(pixel-y, 1), height)
+    firm span-y, to-decimal(maximum-number(subtract(down-y, up-y), 1))
+    firm row-offset, multiply(pixel-y, width)
+    firm up-offset, multiply(up-y, width)
+    firm down-offset, multiply(down-y, width)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm left-x, clamp-coordinate(subtract(pixel-x, 1), width)
+      firm right-x, clamp-coordinate(add(pixel-x, 1), width)
+      firm span-x, to-decimal(maximum-number(subtract(right-x, left-x), 1))
+      firm right-sample, values.get(add(row-offset, right-x))
+      firm left-sample, values.get(add(row-offset, left-x))
+      firm down-sample, values.get(add(down-offset, pixel-x))
+      firm up-sample, values.get(add(up-offset, pixel-x))
+      firm gradient-x, divide(subtract(right-sample, left-sample), span-x)
+      firm gradient-y, divide(subtract(down-sample, up-sample), span-y)
+
+      firm gradient-squared
+        add(multiply(gradient-x, gradient-x), multiply(gradient-y, gradient-y))
+
+      save tensor-xx, add(tensor-xx, multiply(gradient-x, gradient-x))
+      save tensor-xy, add(tensor-xy, multiply(gradient-x, gradient-y))
+      save tensor-yy, add(tensor-yy, multiply(gradient-y, gradient-y))
+
+      save gradient-magnitude-sum
+        add(gradient-magnitude-sum, square-root(gradient-squared))
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  firm difference-axis, subtract(tensor-xx, tensor-yy)
+  firm trace, add(tensor-xx, tensor-yy)
+
+  firm dominant-angle
+    multiply(0.5, arc-tangent-of(multiply(2.0, tensor-xy), difference-axis))
+
+  firm anisotropy-numerator
+    square-root
+      add multiply(difference-axis, difference-axis)
+        multiply(4.0, multiply(tensor-xy, tensor-xy))
+
+  firm coherence
+    clamp-float
+      bind value, divide(anisotropy-numerator, add(trace, 0.000000001))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make grain-structure-summary
+      bind dominant-angle-radians, dominant-angle
+      bind anisotropy-coherence, coherence
+      bind mean-gradient-magnitude
+        divide(gradient-magnitude-sum, to-decimal(expected-pixels))
+
+task extract-luminance-field, mark private
+  take rgb-values, like list float
+  take pixel-count, like number
+  like list float
+
+  flex luminance, like list float
+    make list
+
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 3)
+    firm red, rgb-values.get(offset)
+    firm green, rgb-values.get(add(offset, 1))
+    firm blue, rgb-values.get(add(offset, 2))
+
+    firm pixel-luminance
+      add add(multiply(0.2126, red), multiply(0.7152, green))
+        multiply(0.0722, blue)
+
+    luminance.push(pixel-luminance)
+
+    save pixel-index, add(pixel-index, 1)
+
+  back luminance
+
+task compute-scalar-statistics, mark private
+  take values, like list float
+  like scalar-statistics
+
+  case is-absent(values)
+    back
+      make scalar-statistics
+        bind mean-value, 0.0
+        bind standard-deviation, 0.0
+
+  flex sum, 0.0
+  flex index, 0
+
+  walk case, is-below(index, values.length)
+    save sum, add(sum, values.get(index))
+    save index, add(index, 1)
+
+  firm mean-value, divide(sum, to-decimal(values.length))
+
+  flex variance-sum, 0.0
+  save index, 0
+
+  walk case, is-below(index, values.length)
+    firm delta, subtract(values.get(index), mean-value)
+    save variance-sum, add(variance-sum, multiply(delta, delta))
+    save index, add(index, 1)
+
+  back
+    make scalar-statistics
+      bind mean-value
+      bind standard-deviation
+        square-root(divide(variance-sum, to-decimal(values.length)))
+
+task build-stratified-palette, mark private
+  take rgb-values, like list float
+  like palette-centroids
+
+  firm pixel-count, divide(rgb-values.length, 3)
+
+  flex red-sums, like list float
+    make list
+
+  flex green-sums, like list float
+    make list
+
+  flex blue-sums, like list float
+    make list
+
+  flex bin-counts, like list number
+    make list
+
+  flex bin-index, 0
+
+  walk case, is-below(bin-index, 4)
+    red-sums.push(0.0)
+    green-sums.push(0.0)
+    blue-sums.push(0.0)
+    bin-counts.push(0)
+
+    save bin-index, add(bin-index, 1)
+
+  case is-maximum(pixel-count, 0)
+    back
+      make palette-centroids
+        bind red-values, red-sums
+        bind green-values, green-sums
+        bind blue-values, blue-sums
+
+  flex luminance, like list float
+    make list
+
+  flex minimum-luminance, 1000000000.0
+  flex maximum-luminance, -1000000000.0
+  flex global-red-sum, 0.0
+  flex global-green-sum, 0.0
+  flex global-blue-sum, 0.0
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 3)
+    firm red, rgb-values.get(offset)
+    firm green, rgb-values.get(add(offset, 1))
+    firm blue, rgb-values.get(add(offset, 2))
+
+    firm pixel-luminance
+      add add(multiply(0.2126, red), multiply(0.7152, green))
+        multiply(0.0722, blue)
+
+    luminance.push(pixel-luminance)
+
+    save global-red-sum, add(global-red-sum, red)
+    save global-green-sum, add(global-green-sum, green)
+    save global-blue-sum, add(global-blue-sum, blue)
+
+    case is-below(pixel-luminance, minimum-luminance)
+      save minimum-luminance, pixel-luminance
+
+    case is-above(pixel-luminance, maximum-luminance)
+      save maximum-luminance, pixel-luminance
+
+    save pixel-index, add(pixel-index, 1)
+
+  firm luminance-span, subtract(maximum-luminance, minimum-luminance)
+  firm global-red-mean, divide(global-red-sum, to-decimal(pixel-count))
+
+  firm global-green-mean
+    divide(global-green-sum, to-decimal(pixel-count))
+
+  firm global-blue-mean, divide(global-blue-sum, to-decimal(pixel-count))
+  save pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 3)
+    firm pixel-luminance, luminance.get(pixel-index)
+    flex chosen-bin, 0
+
+    case is-above(luminance-span, 0.00000001)
+      firm scaled
+        multiply 4.0
+          divide(subtract(pixel-luminance, minimum-luminance), luminance-span)
+
+      save chosen-bin
+        minimum-number(maximum-number(to-number(round-down(scaled)), 0), 3)
+
+    save red-sums.{chosen-bin}
+      add(red-sums.get(chosen-bin), rgb-values.get(offset))
+
+    save green-sums.{chosen-bin}
+      add(green-sums.get(chosen-bin), rgb-values.get(add(offset, 1)))
+
+    save blue-sums.{chosen-bin}
+      add(blue-sums.get(chosen-bin), rgb-values.get(add(offset, 2)))
+
+    save bin-counts.{chosen-bin}, add(bin-counts.get(chosen-bin), 1)
+    save pixel-index, add(pixel-index, 1)
+
+  flex red-centroids, like list float
+    make list
+
+  flex green-centroids, like list float
+    make list
+
+  flex blue-centroids, like list float
+    make list
+
+  save bin-index, 0
+
+  walk case, is-below(bin-index, 4)
+    firm count, bin-counts.get(bin-index)
+
+    fork
+      case is-above(count, 0)
+        firm count-decimal, to-decimal(count)
+
+        red-centroids.push(divide(red-sums.get(bin-index), count-decimal))
+        green-centroids.push(divide(green-sums.get(bin-index), count-decimal))
+        blue-centroids.push(divide(blue-sums.get(bin-index), count-decimal))
+      miss
+        red-centroids.push(global-red-mean)
+        green-centroids.push(global-green-mean)
+        blue-centroids.push(global-blue-mean)
+
+    save bin-index, add(bin-index, 1)
+
+  back
+    make palette-centroids
+      bind red-values, red-centroids
+      bind green-values, green-centroids
+      bind blue-values, blue-centroids
+
+# Compare two linear RGB buffers via deterministic 4-bin
+# luminance-stratified RGB centroid Euclidean distance.
+task compute-palette-distance
+  take reference-rgb, like list float
+  take candidate-rgb, like list float
+  like float
+
+  firm reference-palette, build-stratified-palette(reference-rgb)
+  firm candidate-palette, build-stratified-palette(candidate-rgb)
+
+  flex distance-sum, 0.0
+  flex bin-index, 0
+
+  walk case, is-below(bin-index, 4)
+    firm delta-red
+      subtract candidate-palette.red-values.get(bin-index)
+        reference-palette.red-values.get(bin-index)
+
+    firm delta-green
+      subtract candidate-palette.green-values.get(bin-index)
+        reference-palette.green-values.get(bin-index)
+
+    firm delta-blue
+      subtract candidate-palette.blue-values.get(bin-index)
+        reference-palette.blue-values.get(bin-index)
+
+    firm squared-distance
+      add
+        add(multiply(delta-red, delta-red), multiply(delta-green, delta-green))
+        multiply(delta-blue, delta-blue)
+
+    save distance-sum, add(distance-sum, square-root(squared-distance))
+    save bin-index, add(bin-index, 1)
+
+  back divide(distance-sum, 4.0)
+
+task energy-distance-decibels, mark private
+  take reference-energy, like float
+  take candidate-energy, like float
+  like float
+
+  firm floor-value, 0.0000001
+
+  firm ratio
+    divide add(maximum-float(candidate-energy, 0.0), floor-value)
+      add(maximum-float(reference-energy, 0.0), floor-value)
+
+  back absolute(multiply(10.0, logarithm-10(ratio)))
+
+task orientation-error-radians, mark private
+  take reference-angle, like float
+  take candidate-angle, like float
+  like float
+
+  firm pi-value, pi()
+  flex difference, absolute(subtract(candidate-angle, reference-angle))
+
+  walk case, is-above(difference, pi-value)
+    save difference, subtract(difference, pi-value)
+
+  firm complement, subtract(pi-value, difference)
+
+  case is-below(complement, difference)
+    back complement
+
+  back difference
+
+task select-octave-count, mark private
+  take width, like number
+  take height, like number
+  like number
+
+  flex smallest-dimension, minimum-number(width, height)
+  flex octaves, 1
+
+  walk case
+    and
+      is-above(smallest-dimension, 2)
+      is-below(octaves, 6)
+
+    save smallest-dimension, divide(smallest-dimension, 2)
+    save octaves, add(octaves, 1)
+
+  back octaves
+
+# Execute the full octave-spectrum A/B material and render audit
+# across luminance spectra, height-slope spectra, grain
+# structure tensor, and stratified RGB palette centroids.
+task judge-material-ab
+  take width, like number
+  take height, like number
+  take reference-rgb, like list float
+  take candidate-rgb, like list float
+  take reference-height, like list float
+  take candidate-height, like list float
+  take maximum-spectral-db, like float
+  take maximum-palette-distance, like float
+  like material-ab-verdict
+
+  firm pixel-count, multiply(width, height)
+  firm expected-rgb-floats, multiply(pixel-count, 3)
+
+  case
+    or
+      is-maximum(width, 0)
+      is-maximum(height, 0)
+      is-below(reference-rgb.length, expected-rgb-floats)
+      is-below(candidate-rgb.length, expected-rgb-floats)
+
+    flex empty-bands, like list octave-band-energy
+      make list
+
+    back
+      make material-ab-verdict
+        bind luminance-mean-delta, 0.0
+        bind luminance-std-delta, 0.0
+        bind luminance-spectral-distance-db, 0.0
+        bind slope-spectral-distance-db, 0.0
+        bind grain-angle-error-radians, 0.0
+        bind grain-anisotropy-delta, 0.0
+        bind palette-distance, 0.0
+        bind worst-octave-index, 0
+        bind worst-octave-distance-db, 0.0
+        bind octave-bands, empty-bands
+        bind passed, false
+
+  firm reference-luminance
+    extract-luminance-field(reference-rgb, pixel-count)
+
+  firm candidate-luminance
+    extract-luminance-field(candidate-rgb, pixel-count)
+
+  firm reference-stats, compute-scalar-statistics(reference-luminance)
+  firm candidate-stats, compute-scalar-statistics(candidate-luminance)
+
+  firm luminance-mean-delta
+    absolute
+      subtract(candidate-stats.mean-value, reference-stats.mean-value)
+
+  firm luminance-std-delta
+    absolute
+      subtract(candidate-stats.standard-deviation, reference-stats.standard-deviation)
+
+  firm octave-count, select-octave-count(width, height)
+
+  firm reference-luminance-spectrum
+    compute-octave-energy-spectrum
+      bind width
+      bind height
+      bind values, reference-luminance
+      bind octave-count
+
+  firm candidate-luminance-spectrum
+    compute-octave-energy-spectrum
+      bind width
+      bind height
+      bind values, candidate-luminance
+      bind octave-count
+
+  flex octave-bands, like list octave-band-energy
+    make list
+
+  flex luminance-db-sum, 0.0
+  flex worst-octave-index, 0
+  flex worst-octave-distance-db, 0.0
+  flex octave-index, 0
+
+  walk case, is-below(octave-index, octave-count)
+    firm reference-energy, reference-luminance-spectrum.get(octave-index)
+    firm candidate-energy, candidate-luminance-spectrum.get(octave-index)
+
+    firm band-distance
+      energy-distance-decibels(reference-energy, candidate-energy)
+
+    firm band
+      make octave-band-energy
+        bind octave-index
+        bind scale-pixels, power(2.0, to-decimal(octave-index))
+        bind reference-energy
+        bind candidate-energy
+        bind distance-decibels, band-distance
+
+    octave-bands.push(band)
+
+    save luminance-db-sum, add(luminance-db-sum, band-distance)
+
+    case is-above(band-distance, worst-octave-distance-db)
+      save worst-octave-distance-db, band-distance
+      save worst-octave-index, octave-index
+
+    save octave-index, add(octave-index, 1)
+
+  firm luminance-spectral-distance-db
+    divide(luminance-db-sum, to-decimal(octave-count))
+
+  firm use-height-buffers
+    and
+      is-minimum(reference-height.length, pixel-count)
+      is-minimum(candidate-height.length, pixel-count)
+
+  firm reference-slope-source
+    fork
+      case use-height-buffers
+        reference-height
+      miss
+        reference-luminance
+
+  firm candidate-slope-source
+    fork
+      case use-height-buffers
+        candidate-height
+      miss
+        candidate-luminance
+
+  firm reference-slope-field
+    compute-slope-magnitude-field
+      bind width
+      bind height
+      bind values, reference-slope-source
+
+  firm candidate-slope-field
+    compute-slope-magnitude-field
+      bind width
+      bind height
+      bind values, candidate-slope-source
+
+  firm reference-slope-spectrum
+    compute-octave-energy-spectrum
+      bind width
+      bind height
+      bind values, reference-slope-field
+      bind octave-count
+
+  firm candidate-slope-spectrum
+    compute-octave-energy-spectrum
+      bind width
+      bind height
+      bind values, candidate-slope-field
+      bind octave-count
+
+  flex slope-db-sum, 0.0
+  save octave-index, 0
+
+  walk case, is-below(octave-index, octave-count)
+    firm slope-band-db
+      energy-distance-decibels reference-slope-spectrum.get(octave-index)
+        candidate-slope-spectrum.get(octave-index)
+
+    save slope-db-sum, add(slope-db-sum, slope-band-db)
+    save octave-index, add(octave-index, 1)
+
+  firm slope-spectral-distance-db
+    divide(slope-db-sum, to-decimal(octave-count))
+
+  firm reference-grain
+    compute-grain-anisotropy
+      bind width
+      bind height
+      bind values, reference-luminance
+
+  firm candidate-grain
+    compute-grain-anisotropy
+      bind width
+      bind height
+      bind values, candidate-luminance
+
+  firm grain-angle-error-radians
+    orientation-error-radians reference-grain.dominant-angle-radians
+      candidate-grain.dominant-angle-radians
+
+  firm coherence-difference
+    subtract candidate-grain.anisotropy-coherence
+      reference-grain.anisotropy-coherence
+
+  firm grain-anisotropy-delta, absolute(coherence-difference)
+
+  firm palette-distance
+    compute-palette-distance(reference-rgb, candidate-rgb)
+
+  firm passed
+    and
+      is-maximum(luminance-spectral-distance-db, maximum-spectral-db)
+      is-maximum(slope-spectral-distance-db, maximum-spectral-db)
+      is-maximum(worst-octave-distance-db, maximum-spectral-db)
+      is-maximum(palette-distance, maximum-palette-distance)
+
+  back
+    make material-ab-verdict
+      bind luminance-mean-delta
+      bind luminance-std-delta
+      bind luminance-spectral-distance-db
+      bind slope-spectral-distance-db
+      bind grain-angle-error-radians
+      bind grain-anisotropy-delta
+      bind palette-distance
+      bind worst-octave-index
+      bind worst-octave-distance-db
+      bind octave-bands
+      bind passed

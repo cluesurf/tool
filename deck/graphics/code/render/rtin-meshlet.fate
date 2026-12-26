@@ -1,0 +1,964 @@
+# Pure-Fate Evans/Kirkpatrick/Townsend (2001) RTIN bottom-up
+# error-propagating crack-free adaptive heightfield triangulator
+# and bounded-cluster meshlet packer (`<= 64` triangles and
+# `<= 64` unique vertices per meshlet) for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-cosine
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+load @tool/graphics/render/meshlet-builder
+  find packed-meshlet-set
+
+load @tool/graphics/render/pbr-displacement-sampler
+  find displacement-heightfield
+  find sample-heightfield-bilinear
+
+# Crack-free adaptive RTIN terrain triangulation and GPU-ready
+# packed meshlet clusters matching `packed-meshlet-set` in
+# `meshlet-builder.fate`.
+form rtin-mesh-result
+  link vertices-x, like list float
+  link vertices-y, like list float
+  link vertices-z, like list float
+  link triangle-indices, like list number
+  link triangle-count, like number
+  link vertex-count, like number
+  link meshlets, like packed-meshlet-set
+
+task minimum-rtin-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-rtin-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-rtin-number, mark private
+  take value, like number
+  take lower, like number
+  take upper, like number
+  like number
+
+  case is-below(value, lower)
+    back lower
+  case is-above(value, upper)
+    back upper
+
+  back value
+
+task minimum-rtin-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-rtin-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task absolute-integer-difference, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  firm difference, subtract(left, right)
+
+  case is-below(difference, 0)
+    back subtract(0, difference)
+
+  back difference
+
+task resolve-rtin-grid-size, mark private
+  take width, like number
+  take height, like number
+  like number
+
+  firm target, maximum-rtin-number(width, height)
+  flex span, 2
+
+  walk case
+    and
+      is-below(add(span, 1), target)
+      is-below(span, 256)
+
+    save span, multiply(span, 2)
+
+  back add(span, 1)
+
+task sample-rtin-grid-elevations, mark private
+  take field, like displacement-heightfield
+  take grid-size, like number
+  like list float
+
+  flex elevations, like list float
+    make list
+
+  firm exact-match
+    and
+      is-same(field.width, grid-size)
+      is-same(field.height, grid-size)
+
+  firm span-float, to-decimal(subtract(grid-size, 1))
+  flex row-index, 0
+
+  walk case, is-below(row-index, grid-size)
+    firm v-coordinate, divide(to-decimal(row-index), span-float)
+    flex column-index, 0
+
+    walk case, is-below(column-index, grid-size)
+      flex elevation, field.base-elevation-meters
+
+      fork
+        case exact-match
+          firm sample-index, add(multiply(row-index, grid-size), column-index)
+          firm normalized, field.samples.get(sample-index)
+
+          save elevation
+            add field.base-elevation-meters
+              multiply(normalized, field.amplitude-meters)
+        miss
+          firm u-coordinate, divide(to-decimal(column-index), span-float)
+
+          firm sampled
+            sample-heightfield-bilinear
+              bind field
+              bind u, u-coordinate
+              bind v, v-coordinate
+              bind wrap-tiling, false
+
+          save elevation, sampled.elevation-meters
+
+      elevations.push(elevation)
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back elevations
+
+task sample-feature-lock-value, mark private
+  take feature-lock-mask, like list float
+  take field-width, like number
+  take field-height, like number
+  take grid-size, like number
+  take grid-x, like number
+  take grid-y, like number
+  like float
+
+  firm grid-count, multiply(grid-size, grid-size)
+  firm field-count, multiply(field-width, field-height)
+
+  case is-minimum(feature-lock-mask.length, grid-count)
+    back feature-lock-mask.get(add(multiply(grid-y, grid-size), grid-x))
+
+  case
+    and
+      is-above(field-width, 0)
+      is-above(field-height, 0)
+      is-minimum(feature-lock-mask.length, field-count)
+
+    firm last-grid, subtract(grid-size, 1)
+
+    firm mapped-x
+      clamp-rtin-number
+        bind value
+          divide(multiply(grid-x, subtract(field-width, 1)), last-grid)
+        bind lower, 0
+        bind upper, subtract(field-width, 1)
+
+    firm mapped-y
+      clamp-rtin-number
+        bind value
+          divide(multiply(grid-y, subtract(field-height, 1)), last-grid)
+        bind lower, 0
+        bind upper, subtract(field-height, 1)
+
+    back
+      feature-lock-mask.get(add(multiply(mapped-y, field-width), mapped-x))
+
+  back 0.0
+
+task is-rtin-triangle-splittable, mark private
+  take ax, like number
+  take ay, like number
+  take bx, like number
+  take by, like number
+  like boolean
+
+  back
+    or
+      is-above(absolute-integer-difference(ax, bx), 1)
+      is-above(absolute-integer-difference(ay, by), 1)
+
+# Compute the bottom-up error-propagating RTIN error grid over a
+# `2^k + 1` square grid covering `field`. Child hypotenuse
+# errors propagate strictly up into parent hypotenuse midpoints
+# so zero T-junction cracks can ever occur, and entries with
+# `feature-lock-mask > 0.5` are boosted to force refinement
+# along sharp borders and ridges.
+task compute-rtin-error-grid
+  take field, like displacement-heightfield
+  take feature-lock-mask, like list float
+  like list float
+
+  flex error-grid, like list float
+    make list
+
+  firm expected-samples, multiply(field.width, field.height)
+
+  case
+    or
+      is-below(field.width, 2)
+      is-below(field.height, 2)
+      is-below(field.samples.length, expected-samples)
+
+    back error-grid
+
+  firm grid-size, resolve-rtin-grid-size(field.width, field.height)
+  firm span, subtract(grid-size, 1)
+  firm grid-count, multiply(grid-size, grid-size)
+  firm elevations, sample-rtin-grid-elevations(field, grid-size)
+  flex initialize-index, 0
+
+  walk case, is-below(initialize-index, grid-count)
+    error-grid.push(0.0)
+
+    save initialize-index, add(initialize-index, 1)
+
+  # Level-order BFS expansion of all splittable right-isosceles
+  # triangles so a single reverse pass visits every child
+  # diamond strictly before its parent.
+  flex queue-ax, like list number
+    make list
+
+  flex queue-ay, like list number
+    make list
+
+  flex queue-bx, like list number
+    make list
+
+  flex queue-by, like list number
+    make list
+
+  flex queue-cx, like list number
+    make list
+
+  flex queue-cy, like list number
+    make list
+
+  # Root 0: hypotenuse (span, span) -> (0, 0), right-angle apex
+  # (0, span).
+  queue-ax.push(span)
+  queue-ay.push(span)
+  queue-bx.push(0)
+  queue-by.push(0)
+  queue-cx.push(0)
+  queue-cy.push(span)
+
+  # Root 1: hypotenuse (0, 0) -> (span, span), right-angle apex
+  # (span, 0).
+  queue-ax.push(0)
+  queue-ay.push(0)
+  queue-bx.push(span)
+  queue-by.push(span)
+  queue-cx.push(span)
+  queue-cy.push(0)
+
+  flex expand-cursor, 0
+
+  walk case, is-below(expand-cursor, queue-ax.length)
+    firm ax, queue-ax.get(expand-cursor)
+    firm ay, queue-ay.get(expand-cursor)
+    firm bx, queue-bx.get(expand-cursor)
+    firm by, queue-by.get(expand-cursor)
+    firm cx, queue-cx.get(expand-cursor)
+    firm cy, queue-cy.get(expand-cursor)
+
+    firm children-splittable
+      is-rtin-triangle-splittable
+        bind ax, cx
+        bind ay, cy
+        bind bx, ax
+        bind by, ay
+
+    case children-splittable
+      firm midpoint-x, divide(add(ax, bx), 2)
+      firm midpoint-y, divide(add(ay, by), 2)
+
+      queue-ax.push(cx)
+      queue-ay.push(cy)
+      queue-bx.push(ax)
+      queue-by.push(ay)
+      queue-cx.push(midpoint-x)
+      queue-cy.push(midpoint-y)
+      queue-ax.push(bx)
+      queue-ay.push(by)
+      queue-bx.push(cx)
+      queue-by.push(cy)
+      queue-cx.push(midpoint-x)
+      queue-cy.push(midpoint-y)
+
+    save expand-cursor, add(expand-cursor, 1)
+
+  firm feature-lock-boost
+    maximum-rtin-float multiply(absolute(field.amplitude-meters), 2.0)
+      1000.0
+
+  flex reverse-cursor, subtract(queue-ax.length, 1)
+
+  walk case, is-minimum(reverse-cursor, 0)
+    firm ax, queue-ax.get(reverse-cursor)
+    firm ay, queue-ay.get(reverse-cursor)
+    firm bx, queue-bx.get(reverse-cursor)
+    firm by, queue-by.get(reverse-cursor)
+    firm cx, queue-cx.get(reverse-cursor)
+    firm cy, queue-cy.get(reverse-cursor)
+    firm midpoint-x, divide(add(ax, bx), 2)
+    firm midpoint-y, divide(add(ay, by), 2)
+    firm midpoint-index, add(multiply(midpoint-y, grid-size), midpoint-x)
+    firm height-a, elevations.get(add(multiply(ay, grid-size), ax))
+    firm height-b, elevations.get(add(multiply(by, grid-size), bx))
+    firm height-midpoint, elevations.get(midpoint-index)
+    firm interpolated-height, multiply(0.5, add(height-a, height-b))
+
+    flex local-error
+      absolute(subtract(height-midpoint, interpolated-height))
+
+    firm lock-strength
+      sample-feature-lock-value
+        bind feature-lock-mask
+        bind field-width, field.width
+        bind field-height, field.height
+        bind grid-size
+        bind grid-x, midpoint-x
+        bind grid-y, midpoint-y
+
+    case is-above(lock-strength, 0.5)
+      save local-error, maximum-rtin-float(local-error, feature-lock-boost)
+
+    flex propagated-error
+      maximum-rtin-float(error-grid.get(midpoint-index), local-error)
+
+    firm has-splittable-children
+      is-rtin-triangle-splittable
+        bind ax, cx
+        bind ay, cy
+        bind bx, ax
+        bind by, ay
+
+    case has-splittable-children
+      firm left-midpoint-x, divide(add(cx, ax), 2)
+      firm left-midpoint-y, divide(add(cy, ay), 2)
+      firm right-midpoint-x, divide(add(bx, cx), 2)
+      firm right-midpoint-y, divide(add(by, cy), 2)
+
+      firm left-error
+        error-grid.get
+          add(multiply(left-midpoint-y, grid-size), left-midpoint-x)
+
+      firm right-error
+        error-grid.get
+          add(multiply(right-midpoint-y, grid-size), right-midpoint-x)
+
+      save propagated-error
+        maximum-rtin-float propagated-error
+          maximum-rtin-float(left-error, right-error)
+
+    error-grid.set(midpoint-index, propagated-error)
+
+    save reverse-cursor, subtract(reverse-cursor, 1)
+
+  back error-grid
+
+task finalize-rtin-meshlet-cluster, mark private
+  take vertices-x, like list float
+  take vertices-y, like list float
+  take vertices-z, like list float
+  take triangle-indices, like list number
+  take start-triangle, like number
+  take triangle-count, like number
+  take lod-error, like float
+  take sphere-data, like list float
+  take cone-apex-data, like list float
+  take cone-axis-data, like list float
+  take mesh-counts, like list number
+
+  firm end-triangle, add(start-triangle, triangle-count)
+
+  flex position-sum-x, 0.0
+  flex position-sum-y, 0.0
+  flex position-sum-z, 0.0
+  flex sampled-vertices, 0
+  flex normal-sum-x, 0.0
+  flex normal-sum-y, 0.0
+  flex normal-sum-z, 0.0
+
+  flex face-normal-x, like list float
+    make list
+
+  flex face-normal-y, like list float
+    make list
+
+  flex face-normal-z, like list float
+    make list
+
+  flex triangle-cursor, start-triangle
+
+  walk case, is-below(triangle-cursor, end-triangle)
+    firm base-offset, multiply(triangle-cursor, 3)
+    firm index-0, triangle-indices.get(base-offset)
+    firm index-1, triangle-indices.get(add(base-offset, 1))
+    firm index-2, triangle-indices.get(add(base-offset, 2))
+    firm x0, vertices-x.get(index-0)
+    firm y0, vertices-y.get(index-0)
+    firm z0, vertices-z.get(index-0)
+    firm x1, vertices-x.get(index-1)
+    firm y1, vertices-y.get(index-1)
+    firm z1, vertices-z.get(index-1)
+    firm x2, vertices-x.get(index-2)
+    firm y2, vertices-y.get(index-2)
+    firm z2, vertices-z.get(index-2)
+    save position-sum-x, add(position-sum-x, add(x0, add(x1, x2)))
+    save position-sum-y, add(position-sum-y, add(y0, add(y1, y2)))
+    save position-sum-z, add(position-sum-z, add(z0, add(z1, z2)))
+    save sampled-vertices, add(sampled-vertices, 3)
+    firm edge-1-x, subtract(x1, x0)
+    firm edge-1-y, subtract(y1, y0)
+    firm edge-1-z, subtract(z1, z0)
+    firm edge-2-x, subtract(x2, x0)
+    firm edge-2-y, subtract(y2, y0)
+    firm edge-2-z, subtract(z2, z0)
+
+    firm cross-x
+      subtract(multiply(edge-1-y, edge-2-z), multiply(edge-1-z, edge-2-y))
+
+    firm cross-y
+      subtract(multiply(edge-1-z, edge-2-x), multiply(edge-1-x, edge-2-z))
+
+    firm cross-z
+      subtract(multiply(edge-1-x, edge-2-y), multiply(edge-1-y, edge-2-x))
+
+    firm cross-length
+      square-root
+        add add(multiply(cross-x, cross-x), multiply(cross-y, cross-y))
+          multiply(cross-z, cross-z)
+
+    case is-above(cross-length, 0.000001)
+      firm inverse-cross, divide(1.0, cross-length)
+      firm unit-nx, multiply(cross-x, inverse-cross)
+      firm unit-ny, multiply(cross-y, inverse-cross)
+      firm unit-nz, multiply(cross-z, inverse-cross)
+
+      face-normal-x.push(unit-nx)
+      face-normal-y.push(unit-ny)
+      face-normal-z.push(unit-nz)
+
+      save normal-sum-x, add(normal-sum-x, unit-nx)
+      save normal-sum-y, add(normal-sum-y, unit-ny)
+      save normal-sum-z, add(normal-sum-z, unit-nz)
+
+    save triangle-cursor, add(triangle-cursor, 1)
+
+  flex centroid-x, 0.0
+  flex centroid-y, 0.0
+  flex centroid-z, 0.0
+
+  case is-above(sampled-vertices, 0)
+    firm inverse-count, divide(1.0, to-decimal(sampled-vertices))
+    save centroid-x, multiply(position-sum-x, inverse-count)
+    save centroid-y, multiply(position-sum-y, inverse-count)
+    save centroid-z, multiply(position-sum-z, inverse-count)
+
+  flex radius-squared, 0.0
+  flex radius-cursor, start-triangle
+
+  walk case, is-below(radius-cursor, end-triangle)
+    firm base-offset, multiply(radius-cursor, 3)
+    flex corner-index, 0
+
+    walk case, is-below(corner-index, 3)
+      firm vertex-index, triangle-indices.get(add(base-offset, corner-index))
+      firm delta-x, subtract(vertices-x.get(vertex-index), centroid-x)
+      firm delta-y, subtract(vertices-y.get(vertex-index), centroid-y)
+      firm delta-z, subtract(vertices-z.get(vertex-index), centroid-z)
+
+      firm distance-squared
+        add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+          multiply(delta-z, delta-z)
+
+      save radius-squared
+        maximum-rtin-float(radius-squared, distance-squared)
+
+      save corner-index, add(corner-index, 1)
+
+    save radius-cursor, add(radius-cursor, 1)
+
+  firm bounding-radius, square-root(radius-squared)
+
+  firm axis-length
+    square-root
+      add
+        add(multiply(normal-sum-x, normal-sum-x), multiply(normal-sum-y, normal-sum-y))
+        multiply(normal-sum-z, normal-sum-z)
+
+  flex cone-axis-x, 0.0
+  flex cone-axis-y, 1.0
+  flex cone-axis-z, 0.0
+  flex cone-cutoff, 1.0
+
+  case is-above(axis-length, 0.000001)
+    firm inverse-axis, divide(1.0, axis-length)
+    save cone-axis-x, multiply(normal-sum-x, inverse-axis)
+    save cone-axis-y, multiply(normal-sum-y, inverse-axis)
+    save cone-axis-z, multiply(normal-sum-z, inverse-axis)
+    flex minimum-dot, 1.0
+    flex face-index, 0
+
+    walk case, is-below(face-index, face-normal-x.length)
+      firm normal-dot
+        add
+          add multiply(face-normal-x.get(face-index), cone-axis-x)
+            multiply(face-normal-y.get(face-index), cone-axis-y)
+          multiply(face-normal-z.get(face-index), cone-axis-z)
+
+      save minimum-dot, minimum-rtin-float(minimum-dot, normal-dot)
+      save face-index, add(face-index, 1)
+
+    case is-above(minimum-dot, 0.0)
+      firm clamped-dot
+        clamp-float
+          bind value, minimum-dot
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      save cone-cutoff, sine(arc-cosine(clamped-dot))
+
+  sphere-data.push(centroid-x)
+  sphere-data.push(centroid-y)
+  sphere-data.push(centroid-z)
+  sphere-data.push(bounding-radius)
+  cone-apex-data.push(centroid-x)
+  cone-apex-data.push(centroid-y)
+  cone-apex-data.push(centroid-z)
+  cone-apex-data.push(cone-cutoff)
+  cone-axis-data.push(cone-axis-x)
+  cone-axis-data.push(cone-axis-y)
+  cone-axis-data.push(cone-axis-z)
+  cone-axis-data.push(lod-error)
+  mesh-counts.push(multiply(start-triangle, 3))
+  mesh-counts.push(multiply(triangle-count, 3))
+  mesh-counts.push(0)
+  mesh-counts.push(0)
+
+task pack-rtin-meshlets-bounded, mark private
+  take vertices-x, like list float
+  take vertices-y, like list float
+  take vertices-z, like list float
+  take triangle-indices, like list number
+  take maximum-triangles-per-meshlet, like number
+  take maximum-vertices-per-meshlet, like number
+  take lod-error, like float
+  like packed-meshlet-set
+
+  flex sphere-data, like list float
+    make list
+
+  flex cone-apex-data, like list float
+    make list
+
+  flex cone-axis-data, like list float
+    make list
+
+  flex mesh-counts, like list number
+    make list
+
+  firm total-triangles, divide(triangle-indices.length, 3)
+  firm total-vertices, vertices-x.length
+
+  case
+    or
+      is-maximum(total-triangles, 0)
+      is-maximum(total-vertices, 0)
+
+    back
+      make packed-meshlet-set
+        bind meshlet-count, 0
+        bind sphere-data
+        bind cone-apex-data
+        bind cone-axis-data
+        bind mesh-counts
+
+  firm triangle-limit
+    clamp-rtin-number
+      bind value, maximum-triangles-per-meshlet
+      bind lower, 1
+      bind upper, 64
+
+  firm vertex-limit
+    clamp-rtin-number
+      bind value, maximum-vertices-per-meshlet
+      bind lower, 3
+      bind upper, 64
+
+  flex vertex-stamp, like list number
+    make list
+
+  flex stamp-initialize, 0
+
+  walk case, is-below(stamp-initialize, total-vertices)
+    vertex-stamp.push(0)
+
+    save stamp-initialize, add(stamp-initialize, 1)
+
+  flex meshlet-count, 0
+  flex current-stamp, 1
+  flex cluster-start-triangle, 0
+  flex cluster-triangle-count, 0
+  flex cluster-vertex-count, 0
+  flex triangle-cursor, 0
+
+  walk case, is-below(triangle-cursor, total-triangles)
+    firm base-offset, multiply(triangle-cursor, 3)
+    firm index-0, triangle-indices.get(base-offset)
+    firm index-1, triangle-indices.get(add(base-offset, 1))
+    firm index-2, triangle-indices.get(add(base-offset, 2))
+    flex new-vertices, 0
+
+    case is-different(vertex-stamp.get(index-0), current-stamp)
+      save new-vertices, add(new-vertices, 1)
+
+    case
+      and
+        is-different(index-1, index-0)
+        is-different(vertex-stamp.get(index-1), current-stamp)
+
+      save new-vertices, add(new-vertices, 1)
+
+    case
+      and
+        is-different(index-2, index-0)
+        is-different(index-2, index-1)
+        is-different(vertex-stamp.get(index-2), current-stamp)
+
+      save new-vertices, add(new-vertices, 1)
+
+    firm exceeds-budget
+      and
+        is-above(cluster-triangle-count, 0)
+        or
+          is-minimum(cluster-triangle-count, triangle-limit)
+          is-above(add(cluster-vertex-count, new-vertices), vertex-limit)
+
+    case exceeds-budget
+      finalize-rtin-meshlet-cluster
+        bind vertices-x
+        bind vertices-y
+        bind vertices-z
+        bind triangle-indices
+        bind start-triangle, cluster-start-triangle
+        bind triangle-count, cluster-triangle-count
+        bind lod-error
+        bind sphere-data
+        bind cone-apex-data
+        bind cone-axis-data
+        bind mesh-counts
+
+      save meshlet-count, add(meshlet-count, 1)
+      save current-stamp, add(current-stamp, 1)
+      save cluster-start-triangle, triangle-cursor
+      save cluster-triangle-count, 0
+      save cluster-vertex-count, 0
+
+    case is-different(vertex-stamp.get(index-0), current-stamp)
+      vertex-stamp.set(index-0, current-stamp)
+
+      save cluster-vertex-count, add(cluster-vertex-count, 1)
+
+    case is-different(vertex-stamp.get(index-1), current-stamp)
+      vertex-stamp.set(index-1, current-stamp)
+
+      save cluster-vertex-count, add(cluster-vertex-count, 1)
+
+    case is-different(vertex-stamp.get(index-2), current-stamp)
+      vertex-stamp.set(index-2, current-stamp)
+
+      save cluster-vertex-count, add(cluster-vertex-count, 1)
+
+    save cluster-triangle-count, add(cluster-triangle-count, 1)
+    save triangle-cursor, add(triangle-cursor, 1)
+
+  case is-above(cluster-triangle-count, 0)
+    finalize-rtin-meshlet-cluster
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind triangle-indices
+      bind start-triangle, cluster-start-triangle
+      bind triangle-count, cluster-triangle-count
+      bind lod-error
+      bind sphere-data
+      bind cone-apex-data
+      bind cone-axis-data
+      bind mesh-counts
+
+    save meshlet-count, add(meshlet-count, 1)
+
+  back
+    make packed-meshlet-set
+      bind meshlet-count
+      bind sphere-data
+      bind cone-apex-data
+      bind cone-axis-data
+      bind mesh-counts
+
+# Extract a crack-free adaptive RTIN triangle mesh from `field`
+# using the bottom-up error grid, then pack triangles in spatial
+# tree order into bounded GPU meshlets (`<= 64` triangles and
+# `<= 64` unique vertices per cluster).
+task extract-crack-free-rtin-meshlets
+  take field, like displacement-heightfield
+  take error-tolerance-meters, like float
+  take feature-lock-mask, like list float
+  take maximum-triangles-per-meshlet, like number
+  take maximum-vertices-per-meshlet, like number
+  like rtin-mesh-result
+
+  flex vertices-x, like list float
+    make list
+
+  flex vertices-y, like list float
+    make list
+
+  flex vertices-z, like list float
+    make list
+
+  flex triangle-indices, like list number
+    make list
+
+  firm expected-samples, multiply(field.width, field.height)
+
+  case
+    or
+      is-below(field.width, 2)
+      is-below(field.height, 2)
+      is-below(field.samples.length, expected-samples)
+
+    firm empty-meshlets
+      pack-rtin-meshlets-bounded
+        bind vertices-x
+        bind vertices-y
+        bind vertices-z
+        bind triangle-indices
+        bind maximum-triangles-per-meshlet
+        bind maximum-vertices-per-meshlet
+        bind lod-error, 0.0
+
+    back
+      make rtin-mesh-result
+        bind vertices-x
+        bind vertices-y
+        bind vertices-z
+        bind triangle-indices
+        bind triangle-count, 0
+        bind vertex-count, 0
+        bind meshlets, empty-meshlets
+
+  firm grid-size, resolve-rtin-grid-size(field.width, field.height)
+  firm span, subtract(grid-size, 1)
+  firm grid-count, multiply(grid-size, grid-size)
+  firm elevations, sample-rtin-grid-elevations(field, grid-size)
+  firm error-grid, compute-rtin-error-grid(field, feature-lock-mask)
+  firm safe-tolerance, maximum-rtin-float(error-tolerance-meters, 0.0)
+  firm base-step, maximum-rtin-float(field.meters-per-pixel, 0.00001)
+
+  firm step-x
+    divide multiply(base-step, to-decimal(subtract(field.width, 1)))
+      to-decimal(span)
+
+  firm step-z
+    divide multiply(base-step, to-decimal(subtract(field.height, 1)))
+      to-decimal(span)
+
+  flex vertex-slot-map, like list number
+    make list
+
+  flex map-initialize, 0
+
+  walk case, is-below(map-initialize, grid-count)
+    vertex-slot-map.push(-1)
+
+    save map-initialize, add(map-initialize, 1)
+
+  # Iterative DFS stack walks triangles in Sierpinski spatial
+  # order so consecutive emitted triangles pack naturally into
+  # tight meshlet clusters.
+  flex stack-ax, like list number
+    make list
+
+  flex stack-ay, like list number
+    make list
+
+  flex stack-bx, like list number
+    make list
+
+  flex stack-by, like list number
+    make list
+
+  flex stack-cx, like list number
+    make list
+
+  flex stack-cy, like list number
+    make list
+
+  stack-ax.push(0)
+  stack-ay.push(0)
+  stack-bx.push(span)
+  stack-by.push(span)
+  stack-cx.push(span)
+  stack-cy.push(0)
+  stack-ax.push(span)
+  stack-ay.push(span)
+  stack-bx.push(0)
+  stack-by.push(0)
+  stack-cx.push(0)
+  stack-cy.push(span)
+
+  walk case, is-present(stack-ax)
+    firm ax, stack-ax.pop()
+    firm ay, stack-ay.pop()
+    firm bx, stack-bx.pop()
+    firm by, stack-by.pop()
+    firm cx, stack-cx.pop()
+    firm cy, stack-cy.pop()
+
+    firm splittable
+      is-rtin-triangle-splittable
+        bind ax
+        bind ay
+        bind bx
+        bind by
+
+    flex should-subdivide, false
+
+    case splittable
+      firm midpoint-x, divide(add(ax, bx), 2)
+      firm midpoint-y, divide(add(ay, by), 2)
+
+      firm midpoint-error
+        error-grid.get(add(multiply(midpoint-y, grid-size), midpoint-x))
+
+      case is-above(midpoint-error, safe-tolerance)
+        save should-subdivide, true
+
+    fork
+      case should-subdivide
+        firm midpoint-x, divide(add(ax, bx), 2)
+        firm midpoint-y, divide(add(ay, by), 2)
+
+        # Push right child first so left child pops first
+        # (spatial DFS order).
+        stack-ax.push(bx)
+        stack-ay.push(by)
+        stack-bx.push(cx)
+        stack-by.push(cy)
+        stack-cx.push(midpoint-x)
+        stack-cy.push(midpoint-y)
+        stack-ax.push(cx)
+        stack-ay.push(cy)
+        stack-bx.push(ax)
+        stack-by.push(ay)
+        stack-cx.push(midpoint-x)
+        stack-cy.push(midpoint-y)
+      miss
+        firm grid-index-a, add(multiply(ay, grid-size), ax)
+        flex vertex-index-a, vertex-slot-map.get(grid-index-a)
+
+        case is-below(vertex-index-a, 0)
+          save vertex-index-a, vertices-x.length
+
+          vertex-slot-map.set(grid-index-a, vertex-index-a)
+          vertices-x.push(multiply(to-decimal(ax), step-x))
+          vertices-y.push(elevations.get(grid-index-a))
+          vertices-z.push(multiply(to-decimal(ay), step-z))
+
+        firm grid-index-b, add(multiply(by, grid-size), bx)
+        flex vertex-index-b, vertex-slot-map.get(grid-index-b)
+
+        case is-below(vertex-index-b, 0)
+          save vertex-index-b, vertices-x.length
+
+          vertex-slot-map.set(grid-index-b, vertex-index-b)
+          vertices-x.push(multiply(to-decimal(bx), step-x))
+          vertices-y.push(elevations.get(grid-index-b))
+          vertices-z.push(multiply(to-decimal(by), step-z))
+
+        firm grid-index-c, add(multiply(cy, grid-size), cx)
+        flex vertex-index-c, vertex-slot-map.get(grid-index-c)
+
+        case is-below(vertex-index-c, 0)
+          save vertex-index-c, vertices-x.length
+
+          vertex-slot-map.set(grid-index-c, vertex-index-c)
+          vertices-x.push(multiply(to-decimal(cx), step-x))
+          vertices-y.push(elevations.get(grid-index-c))
+          vertices-z.push(multiply(to-decimal(cy), step-z))
+
+        triangle-indices.push(vertex-index-a)
+        triangle-indices.push(vertex-index-b)
+        triangle-indices.push(vertex-index-c)
+
+  firm packed-meshlets
+    pack-rtin-meshlets-bounded
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind triangle-indices
+      bind maximum-triangles-per-meshlet
+      bind maximum-vertices-per-meshlet
+      bind lod-error, safe-tolerance
+
+  firm final-triangle-count, divide(triangle-indices.length, 3)
+  firm final-vertex-count, vertices-x.length
+
+  back
+    make rtin-mesh-result
+      bind vertices-x
+      bind vertices-y
+      bind vertices-z
+      bind triangle-indices
+      bind triangle-count, final-triangle-count
+      bind vertex-count, final-vertex-count
+      bind meshlets, packed-meshlets

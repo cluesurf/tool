@@ -1,0 +1,826 @@
+# Clean-Room Whole-Object Environmental Atlas Baker and Dynamic
+# Sun-Time Arc Evaluator
+# (`@tool/graphics/render/object-weathering-bake`).
+#
+# Bakes per-surface hemisphere sky visibility, bent normals,
+# first-bounce occluder albedo, dynamic east-west solar horizon
+# intervals (keeping sun lighting dynamic across time of day),
+# and physical weathering fields (rain runoff, capillary ground
+# dampness, sheltered dust, convex edge wear, moss, and lichen
+# colonization).
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+firm pi-constant, 3.141592653589793
+
+firm half-pi-constant, 1.5707963267948966
+
+firm tau-constant, 6.283185307179586
+
+# World-space surface sample on a mesh or solid object to be
+# baked.
+form object-surface-sample
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+  link height-above-ground-meters, like float
+  link local-curvature, like float
+  link porosity, like float
+
+# Baked object-space environmental and weathering texel output.
+form object-environmental-texel
+  link sky-visibility, like float
+  link bent-normal-x, like float
+  link bent-normal-y, like float
+  link bent-normal-z, like float
+  link bounce-albedo-r, like float
+  link bounce-albedo-g, like float
+  link bounce-albedo-b, like float
+  link sun-rise-sine, like float
+  link sun-set-sine, like float
+  link rain-runoff, like float
+  link capillary-dampness, like float
+  link dust-accumulation, like float
+  link edge-wear, like float
+  link moss-coverage, like float
+  link lichen-coverage, like float
+
+form occluder-ray-hit, mark private
+  link hit, like boolean
+  link index, like number
+  link distance, like float
+
+form local-basis-frame, mark private
+  link tangent-x, like float
+  link tangent-y, like float
+  link tangent-z, like float
+  link bitangent-x, like float
+  link bitangent-y, like float
+  link bitangent-z, like float
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+
+task clamp-weathering-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task clamp-weathering-unit, mark private
+  take value, like float
+  like float
+
+  back
+    clamp-weathering-float
+      bind value
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task minimum-weathering-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task mix-weathering-float, mark private
+  take start-value, like float
+  take end-value, like float
+  take factor, like float
+  like float
+
+  firm weight, clamp-weathering-unit(factor)
+
+  back
+    add(start-value, multiply(subtract(end-value, start-value), weight))
+
+task smoothstep-weathering, mark private
+  take edge-start, like float
+  take edge-end, like float
+  take value, like float
+  like float
+
+  firm span, subtract(edge-end, edge-start)
+
+  case is-maximum(absolute(span), 0.000001)
+    case is-minimum(value, edge-end)
+      back 1.0
+
+    back 0.0
+
+  firm linear-ratio
+    clamp-weathering-unit(divide(subtract(value, edge-start), span))
+
+  back
+    multiply multiply(linear-ratio, linear-ratio)
+      subtract(3.0, multiply(2.0, linear-ratio))
+
+task logistic-sigmoid, mark private
+  take argument, like float
+  like float
+
+  firm clamped
+    clamp-weathering-float
+      bind value, argument
+      bind minimum-value, -24.0
+      bind maximum-value, 24.0
+
+  back divide(1.0, add(1.0, exponent(subtract(0.0, clamped))))
+
+task build-tangent-basis, mark private
+  take raw-normal-x, like float
+  take raw-normal-y, like float
+  take raw-normal-z, like float
+  like local-basis-frame
+
+  firm length-squared
+    add
+      add(multiply(raw-normal-x, raw-normal-x), multiply(raw-normal-y, raw-normal-y))
+      multiply(raw-normal-z, raw-normal-z)
+
+  flex unit-normal-x, 0.0
+  flex unit-normal-y, 1.0
+  flex unit-normal-z, 0.0
+
+  case is-above(length-squared, 0.0000000001)
+    firm inverse-length, divide(1.0, square-root(length-squared))
+    save unit-normal-x, multiply(raw-normal-x, inverse-length)
+    save unit-normal-y, multiply(raw-normal-y, inverse-length)
+    save unit-normal-z, multiply(raw-normal-z, inverse-length)
+
+  flex reference-x, 0.0
+  flex reference-y, 1.0
+  flex reference-z, 0.0
+
+  case is-above(absolute(unit-normal-y), 0.95)
+    save reference-x, 1.0
+    save reference-y, 0.0
+    save reference-z, 0.0
+
+  firm raw-tangent-x
+    subtract multiply(reference-y, unit-normal-z)
+      multiply(reference-z, unit-normal-y)
+
+  firm raw-tangent-y
+    subtract multiply(reference-z, unit-normal-x)
+      multiply(reference-x, unit-normal-z)
+
+  firm raw-tangent-z
+    subtract multiply(reference-x, unit-normal-y)
+      multiply(reference-y, unit-normal-x)
+
+  firm tangent-xy-squared
+    add multiply(raw-tangent-x, raw-tangent-x)
+      multiply(raw-tangent-y, raw-tangent-y)
+
+  firm tangent-length
+    square-root
+      add(tangent-xy-squared, multiply(raw-tangent-z, raw-tangent-z))
+
+  firm clamped-tangent-length
+    clamp-weathering-float
+      bind value, tangent-length
+      bind minimum-value, 0.000001
+      bind maximum-value, 1000000.0
+
+  firm safe-tangent-inverse, divide(1.0, clamped-tangent-length)
+  firm tangent-x, multiply(raw-tangent-x, safe-tangent-inverse)
+  firm tangent-y, multiply(raw-tangent-y, safe-tangent-inverse)
+  firm tangent-z, multiply(raw-tangent-z, safe-tangent-inverse)
+
+  firm bitangent-x
+    subtract multiply(unit-normal-y, tangent-z)
+      multiply(unit-normal-z, tangent-y)
+
+  firm bitangent-y
+    subtract multiply(unit-normal-z, tangent-x)
+      multiply(unit-normal-x, tangent-z)
+
+  firm bitangent-z
+    subtract multiply(unit-normal-x, tangent-y)
+      multiply(unit-normal-y, tangent-x)
+
+  back
+    make local-basis-frame
+      bind tangent-x
+      bind tangent-y
+      bind tangent-z
+      bind bitangent-x
+      bind bitangent-y
+      bind bitangent-z
+      bind normal-x, unit-normal-x
+      bind normal-y, unit-normal-y
+      bind normal-z, unit-normal-z
+
+task intersect-ray-sphere-distance, mark private
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take direction-x, like float
+  take direction-y, like float
+  take direction-z, like float
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take radius, like float
+  like float
+
+  case is-maximum(radius, 0.000001)
+    back -1.0
+
+  firm offset-x, subtract(origin-x, center-x)
+  firm offset-y, subtract(origin-y, center-y)
+  firm offset-z, subtract(origin-z, center-z)
+
+  firm half-projection
+    add
+      add(multiply(offset-x, direction-x), multiply(offset-y, direction-y))
+      multiply(offset-z, direction-z)
+
+  firm offset-squared
+    add add(multiply(offset-x, offset-x), multiply(offset-y, offset-y))
+      multiply(offset-z, offset-z)
+
+  firm radial-term, subtract(offset-squared, multiply(radius, radius))
+
+  firm discriminant
+    subtract(multiply(half-projection, half-projection), radial-term)
+
+  case is-below(discriminant, 0.0)
+    back -1.0
+
+  firm root-discriminant, square-root(discriminant)
+
+  firm near-distance
+    subtract(subtract(0.0, half-projection), root-discriminant)
+
+  case is-above(near-distance, 0.0005)
+    back near-distance
+
+  firm far-distance
+    add(subtract(0.0, half-projection), root-discriminant)
+
+  case is-above(far-distance, 0.0005)
+    back far-distance
+
+  back -1.0
+
+task trace-nearest-occluder, mark private
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take direction-x, like float
+  take direction-y, like float
+  take direction-z, like float
+  take occluder-centers-x, like list float
+  take occluder-centers-y, like list float
+  take occluder-centers-z, like list float
+  take occluder-radii, like list float
+  take occluder-count, like number
+  like occluder-ray-hit
+
+  flex found-hit, false
+  flex best-index, -1
+  flex best-distance, 1000000000.0
+  flex current-index, 0
+
+  walk case, is-below(current-index, occluder-count)
+    firm hit-distance
+      intersect-ray-sphere-distance
+        bind origin-x
+        bind origin-y
+        bind origin-z
+        bind direction-x
+        bind direction-y
+        bind direction-z
+        bind center-x, occluder-centers-x.get(current-index)
+        bind center-y, occluder-centers-y.get(current-index)
+        bind center-z, occluder-centers-z.get(current-index)
+        bind radius, occluder-radii.get(current-index)
+
+    case
+      and
+        is-above(hit-distance, 0.0)
+        is-below(hit-distance, best-distance)
+
+      save found-hit, true
+      save best-index, current-index
+      save best-distance, hit-distance
+
+    save current-index, add(current-index, 1)
+
+  back
+    make occluder-ray-hit
+      bind hit, found-hit
+      bind index, best-index
+      bind distance, best-distance
+
+task trace-solar-horizon-sine, mark private
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take normal-x, like float
+  take normal-y, like float
+  take normal-z, like float
+  take arc-horizontal-x, like float
+  take arc-horizontal-z, like float
+  take occluder-centers-x, like list float
+  take occluder-centers-y, like list float
+  take occluder-centers-z, like list float
+  take occluder-radii, like list float
+  take occluder-count, like number
+  like float
+
+  firm elevation-steps, 16
+  flex step-index, 0
+
+  walk case, is-below(step-index, elevation-steps)
+    firm sample-sine
+      divide(add(to-decimal(step-index), 0.5), to-decimal(elevation-steps))
+
+    firm sample-cosine
+      square-root
+        clamp-weathering-unit(subtract(1.0, multiply(sample-sine, sample-sine)))
+
+    firm ray-x, multiply(arc-horizontal-x, sample-cosine)
+    firm ray-y, sample-sine
+    firm ray-z, multiply(arc-horizontal-z, sample-cosine)
+
+    firm normal-dot-ray
+      add add(multiply(normal-x, ray-x), multiply(normal-y, ray-y))
+        multiply(normal-z, ray-z)
+
+    case is-above(normal-dot-ray, 0.001)
+      firm occluder-result
+        trace-nearest-occluder
+          bind origin-x
+          bind origin-y
+          bind origin-z
+          bind direction-x, ray-x
+          bind direction-y, ray-y
+          bind direction-z, ray-z
+          bind occluder-centers-x
+          bind occluder-centers-y
+          bind occluder-centers-z
+          bind occluder-radii
+          bind occluder-count
+
+      case not(occluder-result.hit)
+        back divide(to-decimal(step-index), to-decimal(elevation-steps))
+
+    save step-index, add(step-index, 1)
+
+  back 1.0
+
+# Evaluate dynamic smooth sun visibility in [0.0, 1.0] from
+# baked east/west solar horizon thresholds and current sun
+# direction sine components.
+task evaluate-sun-time-visibility
+  take sun-rise-sine, like float
+  take sun-set-sine, like float
+  take sun-elevation-sine, like float
+  take sun-azimuth-cos-east, like float
+  take softness-sine, like float
+  like float
+
+  firm clamped-rise, clamp-weathering-unit(sun-rise-sine)
+  firm clamped-set, clamp-weathering-unit(sun-set-sine)
+
+  firm east-blend
+    clamp-weathering-unit(add(0.5, multiply(0.5, sun-azimuth-cos-east)))
+
+  firm horizon-threshold
+    mix-weathering-float
+      bind start-value, clamped-set
+      bind end-value, clamped-rise
+      bind factor, east-blend
+
+  case is-minimum(horizon-threshold, 0.999)
+    back 0.0
+
+  firm safe-softness
+    clamp-weathering-float
+      bind value, softness-sine
+      bind minimum-value, 0.002
+      bind maximum-value, 0.5
+
+  firm half-softness, multiply(0.5, safe-softness)
+
+  firm arc-clear
+    smoothstep-weathering
+      bind edge-start, subtract(horizon-threshold, half-softness)
+      bind edge-end, add(horizon-threshold, half-softness)
+      bind value, sun-elevation-sine
+
+  firm above-horizon
+    smoothstep-weathering
+      bind edge-start, 0.0
+      bind edge-end, safe-softness
+      bind value, sun-elevation-sine
+
+  back clamp-weathering-unit(multiply(arc-clear, above-horizon))
+
+# Bake one object-space environmental and weathering texel using
+# stratified hemisphere ray-sphere occlusion, solar arc tracing,
+# and physical moisture and colonization models.
+task bake-object-environmental-sample
+  take sample, like object-surface-sample
+  take occluder-centers-x, like list float
+  take occluder-centers-y, like list float
+  take occluder-centers-z, like list float
+  take occluder-radii, like list float
+  take occluder-albedo-r, like list float
+  take occluder-albedo-g, like list float
+  take occluder-albedo-b, like list float
+  take annual-rainfall-meters, like float
+  take north-azimuth-radians, like float
+  take exposure-years, like float
+  take ground-moisture, like float
+  like object-environmental-texel
+
+  firm frame
+    build-tangent-basis
+      bind raw-normal-x, sample.normal-x
+      bind raw-normal-y, sample.normal-y
+      bind raw-normal-z, sample.normal-z
+
+  firm count-xy
+    minimum-weathering-number occluder-centers-x.length
+      occluder-centers-y.length
+
+  firm count-zr
+    minimum-weathering-number occluder-centers-z.length
+      occluder-radii.length
+
+  firm count-rg
+    minimum-weathering-number occluder-albedo-r.length
+      occluder-albedo-g.length
+
+  firm count-geom, minimum-weathering-number(count-xy, count-zr)
+
+  firm count-color
+    minimum-weathering-number(count-rg, occluder-albedo-b.length)
+
+  firm occluder-count, minimum-weathering-number(count-geom, count-color)
+  firm ray-bias, 0.002
+
+  firm origin-x
+    add(sample.position-x, multiply(frame.normal-x, ray-bias))
+
+  firm origin-y
+    add(sample.position-y, multiply(frame.normal-y, ray-bias))
+
+  firm origin-z
+    add(sample.position-z, multiply(frame.normal-z, ray-bias))
+
+  firm ring-count, 4
+  firm sector-count, 8
+
+  flex total-weight, 0.0
+  flex visible-weight, 0.0
+  flex bent-sum-x, 0.0
+  flex bent-sum-y, 0.0
+  flex bent-sum-z, 0.0
+  flex bounce-weight, 0.0
+  flex bounce-sum-r, 0.0
+  flex bounce-sum-g, 0.0
+  flex bounce-sum-b, 0.0
+  flex ring-index, 0
+
+  walk case, is-below(ring-index, ring-count)
+    firm cosine-theta
+      divide(add(to-decimal(ring-index), 0.5), to-decimal(ring-count))
+
+    firm sine-theta
+      square-root
+        clamp-weathering-unit(subtract(1.0, multiply(cosine-theta, cosine-theta)))
+
+    flex sector-index, 0
+
+    walk case, is-below(sector-index, sector-count)
+      firm azimuth
+        multiply tau-constant
+          divide(add(to-decimal(sector-index), 0.5), to-decimal(sector-count))
+
+      firm local-x, multiply(cosine(azimuth), sine-theta)
+      firm local-y, multiply(sine(azimuth), sine-theta)
+      firm local-z, cosine-theta
+
+      firm direction-x
+        add
+          add(multiply(frame.tangent-x, local-x), multiply(frame.bitangent-x, local-y))
+          multiply(frame.normal-x, local-z)
+
+      firm direction-y
+        add
+          add(multiply(frame.tangent-y, local-x), multiply(frame.bitangent-y, local-y))
+          multiply(frame.normal-y, local-z)
+
+      firm direction-z
+        add
+          add(multiply(frame.tangent-z, local-x), multiply(frame.bitangent-z, local-y))
+          multiply(frame.normal-z, local-z)
+
+      save total-weight, add(total-weight, cosine-theta)
+
+      firm occluder-result
+        trace-nearest-occluder
+          bind origin-x
+          bind origin-y
+          bind origin-z
+          bind direction-x
+          bind direction-y
+          bind direction-z
+          bind occluder-centers-x
+          bind occluder-centers-y
+          bind occluder-centers-z
+          bind occluder-radii
+          bind occluder-count
+
+      fork
+        case occluder-result.hit
+          save bounce-weight, add(bounce-weight, cosine-theta)
+
+          save bounce-sum-r
+            add bounce-sum-r
+              multiply(occluder-albedo-r.get(occluder-result.index), cosine-theta)
+
+          save bounce-sum-g
+            add bounce-sum-g
+              multiply(occluder-albedo-g.get(occluder-result.index), cosine-theta)
+
+          save bounce-sum-b
+            add bounce-sum-b
+              multiply(occluder-albedo-b.get(occluder-result.index), cosine-theta)
+        case is-maximum(direction-y, 0.0)
+          save bounce-weight, add(bounce-weight, cosine-theta)
+          save bounce-sum-r, add(bounce-sum-r, multiply(0.18, cosine-theta))
+          save bounce-sum-g, add(bounce-sum-g, multiply(0.15, cosine-theta))
+          save bounce-sum-b, add(bounce-sum-b, multiply(0.11, cosine-theta))
+        miss
+          save visible-weight, add(visible-weight, cosine-theta)
+          save bent-sum-x, add(bent-sum-x, multiply(direction-x, cosine-theta))
+          save bent-sum-y, add(bent-sum-y, multiply(direction-y, cosine-theta))
+          save bent-sum-z, add(bent-sum-z, multiply(direction-z, cosine-theta))
+
+      save sector-index, add(sector-index, 1)
+
+    save ring-index, add(ring-index, 1)
+
+  firm safe-total
+    clamp-weathering-float
+      bind value, total-weight
+      bind minimum-value, 0.000001
+      bind maximum-value, 1000000.0
+
+  firm sky-visibility
+    clamp-weathering-unit(divide(visible-weight, safe-total))
+
+  firm bent-length-squared
+    add
+      add(multiply(bent-sum-x, bent-sum-x), multiply(bent-sum-y, bent-sum-y))
+      multiply(bent-sum-z, bent-sum-z)
+
+  flex bent-normal-x, frame.normal-x
+  flex bent-normal-y, frame.normal-y
+  flex bent-normal-z, frame.normal-z
+
+  case is-above(bent-length-squared, 0.00000001)
+    firm inverse-bent, divide(1.0, square-root(bent-length-squared))
+    save bent-normal-x, multiply(bent-sum-x, inverse-bent)
+    save bent-normal-y, multiply(bent-sum-y, inverse-bent)
+    save bent-normal-z, multiply(bent-sum-z, inverse-bent)
+
+  flex bounce-albedo-r, 0.18
+  flex bounce-albedo-g, 0.15
+  flex bounce-albedo-b, 0.11
+
+  case is-above(bounce-weight, 0.000001)
+    save bounce-albedo-r
+      clamp-weathering-unit(divide(bounce-sum-r, bounce-weight))
+
+    save bounce-albedo-g
+      clamp-weathering-unit(divide(bounce-sum-g, bounce-weight))
+
+    save bounce-albedo-b
+      clamp-weathering-unit(divide(bounce-sum-b, bounce-weight))
+
+  firm east-azimuth, add(north-azimuth-radians, half-pi-constant)
+  firm east-x, cosine(east-azimuth)
+  firm east-z, sine(east-azimuth)
+
+  firm sun-rise-sine
+    trace-solar-horizon-sine
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind normal-x, frame.normal-x
+      bind normal-y, frame.normal-y
+      bind normal-z, frame.normal-z
+      bind arc-horizontal-x, east-x
+      bind arc-horizontal-z, east-z
+      bind occluder-centers-x
+      bind occluder-centers-y
+      bind occluder-centers-z
+      bind occluder-radii
+      bind occluder-count
+
+  firm sun-set-sine
+    trace-solar-horizon-sine
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind normal-x, frame.normal-x
+      bind normal-y, frame.normal-y
+      bind normal-z, frame.normal-z
+      bind arc-horizontal-x, subtract(0.0, east-x)
+      bind arc-horizontal-z, subtract(0.0, east-z)
+      bind occluder-centers-x
+      bind occluder-centers-y
+      bind occluder-centers-z
+      bind occluder-radii
+      bind occluder-count
+
+  firm upwardness, clamp-weathering-unit(frame.normal-y)
+  firm clamped-porosity, clamp-weathering-unit(sample.porosity)
+  firm clamped-moisture, clamp-weathering-unit(ground-moisture)
+
+  firm clamped-height
+    clamp-weathering-float
+      bind value, sample.height-above-ground-meters
+      bind minimum-value, 0.0
+      bind maximum-value, 10000.0
+
+  firm clamped-years
+    clamp-weathering-float
+      bind value, exposure-years
+      bind minimum-value, 0.0
+      bind maximum-value, 10000.0
+
+  firm rainfall-scale
+    clamp-weathering-unit(divide(annual-rainfall-meters, 1.5))
+
+  firm rain-catchment
+    multiply(upwardness, add(0.25, multiply(0.75, sky-visibility)))
+
+  firm slope-drainage
+    multiply subtract(1.0, absolute(frame.normal-y))
+      add(0.3, multiply(0.7, sky-visibility))
+
+  firm combined-runoff
+    add(multiply(0.65, rain-catchment), multiply(0.35, slope-drainage))
+
+  firm rain-runoff
+    clamp-weathering-unit(multiply(rainfall-scale, combined-runoff))
+
+  firm capillary-reach, add(0.18, multiply(0.65, clamped-porosity))
+
+  firm capillary-decay
+    exponent(subtract(0.0, divide(clamped-height, capillary-reach)))
+
+  firm porous-moisture
+    multiply(clamped-moisture, add(0.25, multiply(0.75, clamped-porosity)))
+
+  firm capillary-dampness
+    clamp-weathering-unit(multiply(porous-moisture, capillary-decay))
+
+  firm shelter, subtract(1.0, sky-visibility)
+
+  firm age-maturity
+    subtract(1.0, exponent(subtract(0.0, divide(clamped-years, 12.0))))
+
+  firm dust-retention
+    multiply subtract(1.0, multiply(0.55, rain-runoff))
+      add(0.2, multiply(0.8, age-maturity))
+
+  firm dust-accumulation
+    clamp-weathering-unit
+      multiply multiply(upwardness, add(0.35, multiply(0.65, shelter)))
+        dust-retention
+
+  firm convexity, clamp-weathering-unit(sample.local-curvature)
+
+  firm concavity
+    clamp-weathering-unit(subtract(0.0, sample.local-curvature))
+
+  firm edge-wear
+    clamp-weathering-unit
+      multiply multiply(convexity, add(0.3, multiply(0.7, sky-visibility)))
+        add(0.25, multiply(0.75, age-maturity))
+
+  firm north-x, cosine(north-azimuth-radians)
+  firm north-z, sine(north-azimuth-radians)
+
+  firm north-dot
+    add multiply(frame.normal-x, north-x), multiply(frame.normal-z, north-z)
+
+  firm northness
+    clamp-weathering-unit(add(0.5, multiply(0.5, north-dot)))
+
+  firm moss-drive
+    subtract
+      add
+        add add(multiply(2.8, capillary-dampness), multiply(1.3, rain-runoff))
+          add(multiply(1.4, shelter), multiply(0.9, northness))
+        add(multiply(0.6, concavity), multiply(0.7, upwardness))
+      2.5
+
+  firm moss-coverage
+    clamp-weathering-unit
+      multiply multiply(age-maturity, logistic-sigmoid(moss-drive))
+        add(0.2, multiply(0.8, clamped-porosity))
+
+  firm lichen-drive
+    subtract
+      add add(multiply(1.5, sky-visibility), multiply(1.0, northness))
+        add(multiply(0.8, rainfall-scale), multiply(0.5, convexity))
+      add(multiply(1.2, capillary-dampness), 1.7)
+
+  firm lichen-coverage
+    clamp-weathering-unit
+      multiply multiply(age-maturity, logistic-sigmoid(lichen-drive))
+        subtract(1.0, multiply(0.75, moss-coverage))
+
+  back
+    make object-environmental-texel
+      bind sky-visibility
+      bind bent-normal-x
+      bind bent-normal-y
+      bind bent-normal-z
+      bind bounce-albedo-r
+      bind bounce-albedo-g
+      bind bounce-albedo-b
+      bind sun-rise-sine
+      bind sun-set-sine
+      bind rain-runoff
+      bind capillary-dampness
+      bind dust-accumulation
+      bind edge-wear
+      bind moss-coverage
+      bind lichen-coverage
+
+# Batch-bake an entire list of object surface samples against
+# shared occluder bounds and site climate inputs.
+task bake-object-weathering-atlas
+  take samples, like list object-surface-sample
+  take occluder-centers-x, like list float
+  take occluder-centers-y, like list float
+  take occluder-centers-z, like list float
+  take occluder-radii, like list float
+  take occluder-albedo-r, like list float
+  take occluder-albedo-g, like list float
+  take occluder-albedo-b, like list float
+  take annual-rainfall-meters, like float
+  take north-azimuth-radians, like float
+  take exposure-years, like float
+  take ground-moisture, like float
+  like list object-environmental-texel
+
+  flex texels, like list object-environmental-texel
+    make list
+
+  walk samples
+    take sample
+
+    firm baked
+      bake-object-environmental-sample
+        bind sample
+        bind occluder-centers-x
+        bind occluder-centers-y
+        bind occluder-centers-z
+        bind occluder-radii
+        bind occluder-albedo-r
+        bind occluder-albedo-g
+        bind occluder-albedo-b
+        bind annual-rainfall-meters
+        bind north-azimuth-radians
+        bind exposure-years
+        bind ground-moisture
+
+    texels.push(baked)
+
+  back texels

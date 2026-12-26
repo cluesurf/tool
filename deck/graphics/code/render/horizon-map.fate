@@ -1,0 +1,804 @@
+# Pure-Fate Max (1988) horizon elevation map baker, incremental
+# local-patch rebaker, and soft directional self-shadow
+# evaluator for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-tangent-of
+  find cosine
+  find round
+  find round-down
+  find sine
+  find square-root
+  find tau
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+load @tool/graphics/render/pbr-displacement-sampler
+  find displacement-heightfield
+
+# Quantized 2D horizon elevation map storing `sin(elevation)` in
+# `0..255` across `direction-count` evenly spaced azimuths per
+# texel at index
+# `(texel-index * direction-count + direction-index)`.
+form horizon-map
+  link width, like number
+  link height, like number
+  link direction-count, like number
+  link meters-per-pixel, like float
+  link amplitude-meters, like float
+  link elevation-sines, like list number
+  link maximum-march-texels, like number
+
+task minimum-horizon-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-horizon-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-horizon-index, mark private
+  take value, like number
+  take lower, like number
+  take upper, like number
+  like number
+
+  case is-below(value, lower)
+    back lower
+  case is-above(value, upper)
+    back upper
+
+  back value
+
+task minimum-horizon-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-horizon-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task wrap-horizon-index, mark private
+  take index, like number
+  take limit, like number
+  like number
+
+  firm remainder, modulo(index, limit)
+
+  case is-below(remainder, 0)
+    back add(remainder, limit)
+
+  back remainder
+
+task smoothstep-horizon-float, mark private
+  take edge-start, like float
+  take edge-end, like float
+  take value, like float
+  like float
+
+  firm span, subtract(edge-end, edge-start)
+
+  case is-maximum(absolute(span), 0.0000001)
+    case is-below(value, edge-start)
+      back 0.0
+
+    back 1.0
+
+  firm unit
+    clamp-float
+      bind value, divide(subtract(value, edge-start), span)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back multiply(multiply(unit, unit), subtract(3.0, multiply(2.0, unit)))
+
+task sample-heightfield-texel-bilinear, mark private
+  take field, like displacement-heightfield
+  take coordinate-x, like float
+  take coordinate-y, like float
+  take wrap-tiling, like boolean
+  like float
+
+  firm width, field.width
+  firm height, field.height
+  firm maximum-x, subtract(width, 1)
+  firm maximum-y, subtract(height, 1)
+
+  flex x-0, 0
+  flex x-1, 0
+  flex y-0, 0
+  flex y-1, 0
+  flex fraction-x, 0.0
+  flex fraction-y, 0.0
+
+  fork
+    case wrap-tiling
+      firm floor-x, round-down(coordinate-x)
+      firm floor-y, round-down(coordinate-y)
+      save fraction-x, subtract(coordinate-x, floor-x)
+      save fraction-y, subtract(coordinate-y, floor-y)
+      save x-0, wrap-horizon-index(to-number(floor-x), width)
+      save y-0, wrap-horizon-index(to-number(floor-y), height)
+      save x-1, modulo(add(x-0, 1), width)
+      save y-1, modulo(add(y-0, 1), height)
+    miss
+      firm clamped-x
+        clamp-float
+          bind value, coordinate-x
+          bind minimum-value, 0.0
+          bind maximum-value, to-decimal(maximum-x)
+
+      firm clamped-y
+        clamp-float
+          bind value, coordinate-y
+          bind minimum-value, 0.0
+          bind maximum-value, to-decimal(maximum-y)
+
+      firm floor-x, round-down(clamped-x)
+      firm floor-y, round-down(clamped-y)
+
+      save x-0
+        clamp-horizon-index
+          bind value, to-number(floor-x)
+          bind lower, 0
+          bind upper, maximum-x
+
+      save y-0
+        clamp-horizon-index
+          bind value, to-number(floor-y)
+          bind lower, 0
+          bind upper, maximum-y
+
+      save x-1
+        clamp-horizon-index
+          bind value, add(x-0, 1)
+          bind lower, 0
+          bind upper, maximum-x
+
+      save y-1
+        clamp-horizon-index
+          bind value, add(y-0, 1)
+          bind lower, 0
+          bind upper, maximum-y
+
+      save fraction-x, subtract(clamped-x, to-decimal(x-0))
+      save fraction-y, subtract(clamped-y, to-decimal(y-0))
+
+  firm sample-00, field.samples.get(add(multiply(y-0, width), x-0))
+  firm sample-10, field.samples.get(add(multiply(y-0, width), x-1))
+  firm sample-01, field.samples.get(add(multiply(y-1, width), x-0))
+  firm sample-11, field.samples.get(add(multiply(y-1, width), x-1))
+
+  firm row-0
+    add(sample-00, multiply(subtract(sample-10, sample-00), fraction-x))
+
+  firm row-1
+    add(sample-01, multiply(subtract(sample-11, sample-01), fraction-x))
+
+  back add(row-0, multiply(subtract(row-1, row-0), fraction-y))
+
+task find-maximum-height-meters, mark private
+  take field, like displacement-heightfield
+  like float
+
+  firm expected-count, multiply(field.width, field.height)
+
+  flex peak-sample, 0.0
+  flex index, 0
+
+  walk case, is-below(index, expected-count)
+    firm sample-value, field.samples.get(index)
+
+    case is-above(sample-value, peak-sample)
+      save peak-sample, sample-value
+
+    save index, add(index, 1)
+
+  back multiply(peak-sample, field.amplitude-meters)
+
+task compute-texel-direction-horizon-sine, mark private
+  take field, like displacement-heightfield
+  take origin-x, like number
+  take origin-y, like number
+  take origin-height-meters, like float
+  take headroom-meters, like float
+  take direction-x, like float
+  take direction-z, like float
+  take step-meters, like float
+  take maximum-march-texels, like number
+  take wrap-tiling, like boolean
+  like number
+
+  case is-maximum(headroom-meters, 0.0000001)
+    back 0
+
+  firm width-limit, to-decimal(subtract(field.width, 1))
+  firm height-limit, to-decimal(subtract(field.height, 1))
+  firm origin-x-float, to-decimal(origin-x)
+  firm origin-y-float, to-decimal(origin-y)
+
+  flex best-sine, 0.0
+  flex step-index, 1
+
+  walk case, is-maximum(step-index, maximum-march-texels)
+    firm step-float, to-decimal(step-index)
+    firm horizontal-distance, multiply(step-float, step-meters)
+
+    # Exact conservative Max (1988) early-exit headroom check:
+    # if `best-sine * horizontal-distance >= headroom-meters`,
+    # no farther sample in the entire heightfield can raise the
+    # horizon angle.
+    case
+      is-minimum(multiply(best-sine, horizontal-distance), headroom-meters)
+
+      save step-index, add(maximum-march-texels, 1)
+
+    case is-maximum(step-index, maximum-march-texels)
+      firm sample-x, add(origin-x-float, multiply(direction-x, step-float))
+      firm sample-y, add(origin-y-float, multiply(direction-z, step-float))
+
+      firm out-of-bounds
+        and
+          not(wrap-tiling)
+          or
+            is-below(sample-x, 0.0)
+            is-above(sample-x, width-limit)
+            is-below(sample-y, 0.0)
+            is-above(sample-y, height-limit)
+
+      fork
+        case out-of-bounds
+          save step-index, add(maximum-march-texels, 1)
+        miss
+          firm sample-normalized
+            sample-heightfield-texel-bilinear
+              bind field
+              bind coordinate-x, sample-x
+              bind coordinate-y, sample-y
+              bind wrap-tiling
+
+          firm sample-height-meters
+            multiply(sample-normalized, field.amplitude-meters)
+
+          firm delta-height, subtract(sample-height-meters, origin-height-meters)
+
+          case is-above(delta-height, 0.0)
+            firm ray-distance
+              square-root
+                add multiply(horizontal-distance, horizontal-distance)
+                  multiply(delta-height, delta-height)
+
+            case is-above(ray-distance, 0.0000001)
+              firm elevation-sine, divide(delta-height, ray-distance)
+
+              case is-above(elevation-sine, best-sine)
+                save best-sine, elevation-sine
+
+          save step-index, add(step-index, 1)
+
+  firm clamped-sine
+    clamp-float
+      bind value, best-sine
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    clamp-horizon-index
+      bind value, to-number(round(multiply(clamped-sine, 255.0)))
+      bind lower, 0
+      bind upper, 255
+
+# Bake a quantized Max (1988) horizon elevation map from a
+# displacement heightfield across `direction-count` azimuths
+# with headroom early-exit.
+task bake-horizon-map-from-heightfield
+  take field, like displacement-heightfield
+  take direction-count, like number
+  take maximum-march-texels, like number
+  take wrap-tiling, like boolean
+  like horizon-map
+
+  firm width, field.width
+  firm height, field.height
+  firm safe-directions, maximum-horizon-number(direction-count, 1)
+  firm safe-march, maximum-horizon-number(maximum-march-texels, 1)
+  firm step-meters, maximum-horizon-float(field.meters-per-pixel, 0.00001)
+  firm expected-count, multiply(width, height)
+
+  flex elevation-sines, like list number
+    make list
+
+  case
+    or
+      is-below(width, 1)
+      is-below(height, 1)
+      is-below(field.samples.length, expected-count)
+
+    back
+      make horizon-map
+        bind width, 0
+        bind height, 0
+        bind direction-count, safe-directions
+        bind meters-per-pixel, step-meters
+        bind amplitude-meters, field.amplitude-meters
+        bind elevation-sines
+        bind maximum-march-texels, safe-march
+
+  firm maximum-height-meters, find-maximum-height-meters(field)
+  firm tau-value, tau()
+  firm direction-count-float, to-decimal(safe-directions)
+
+  flex direction-cosines, like list float
+    make list
+
+  flex direction-sines, like list float
+    make list
+
+  flex direction-index, 0
+
+  walk case, is-below(direction-index, safe-directions)
+    firm azimuth
+      multiply divide(to-decimal(direction-index), direction-count-float)
+        tau-value
+
+    direction-cosines.push(cosine(azimuth))
+    direction-sines.push(sine(azimuth))
+
+    save direction-index, add(direction-index, 1)
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, height)
+    flex column-index, 0
+
+    walk case, is-below(column-index, width)
+      firm texel-index, add(multiply(row-index, width), column-index)
+
+      firm origin-height
+        multiply(field.samples.get(texel-index), field.amplitude-meters)
+
+      firm headroom
+        maximum-horizon-float subtract(maximum-height-meters, origin-height)
+          0.0
+
+      flex azimuth-index, 0
+
+      walk case, is-below(azimuth-index, safe-directions)
+        firm quantized
+          compute-texel-direction-horizon-sine
+            bind field
+            bind origin-x, column-index
+            bind origin-y, row-index
+            bind origin-height-meters, origin-height
+            bind headroom-meters, headroom
+            bind direction-x, direction-cosines.get(azimuth-index)
+            bind direction-z, direction-sines.get(azimuth-index)
+            bind step-meters
+            bind maximum-march-texels, safe-march
+            bind wrap-tiling
+
+        elevation-sines.push(quantized)
+
+        save azimuth-index, add(azimuth-index, 1)
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back
+    make horizon-map
+      bind width
+      bind height
+      bind direction-count, safe-directions
+      bind meters-per-pixel, step-meters
+      bind amplitude-meters, field.amplitude-meters
+      bind elevation-sines
+      bind maximum-march-texels, safe-march
+
+# Incrementally rebake ONLY texels inside
+# `[patch - maximum-march-texels, patch + maximum-march-texels]`
+# after a local heightfield edit, returning a new updated
+# `horizon-map` whose values match a full rebake inside the
+# dirty halo.
+task rebake-horizon-map-patch
+  take existing, like horizon-map
+  take field, like displacement-heightfield
+  take patch-x-minimum, like number
+  take patch-y-minimum, like number
+  take patch-x-maximum, like number
+  take patch-y-maximum, like number
+  take wrap-tiling, like boolean
+  like horizon-map
+
+  firm width, field.width
+  firm height, field.height
+
+  firm direction-count
+    maximum-horizon-number(existing.direction-count, 1)
+
+  firm march-texels
+    maximum-horizon-number(existing.maximum-march-texels, 1)
+
+  firm expected-entries
+    multiply(multiply(width, height), direction-count)
+
+  case
+    or
+      is-different(existing.width, width)
+      is-different(existing.height, height)
+      is-below(existing.elevation-sines.length, expected-entries)
+
+    back
+      bake-horizon-map-from-heightfield
+        bind field
+        bind direction-count
+        bind maximum-march-texels, march-texels
+        bind wrap-tiling
+
+  flex updated-sines, like list number
+    make list
+
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, expected-entries)
+    updated-sines.push(existing.elevation-sines.get(copy-index))
+
+    save copy-index, add(copy-index, 1)
+
+  firm step-meters, maximum-horizon-float(field.meters-per-pixel, 0.00001)
+  firm maximum-height-meters, find-maximum-height-meters(field)
+  firm tau-value, tau()
+  firm direction-count-float, to-decimal(direction-count)
+
+  flex direction-cosines, like list float
+    make list
+
+  flex direction-sines, like list float
+    make list
+
+  flex direction-index, 0
+
+  walk case, is-below(direction-index, direction-count)
+    firm azimuth
+      multiply divide(to-decimal(direction-index), direction-count-float)
+        tau-value
+
+    direction-cosines.push(cosine(azimuth))
+    direction-sines.push(sine(azimuth))
+
+    save direction-index, add(direction-index, 1)
+
+  firm normalized-x-low
+    minimum-horizon-number(patch-x-minimum, patch-x-maximum)
+
+  firm normalized-x-high
+    maximum-horizon-number(patch-x-minimum, patch-x-maximum)
+
+  firm normalized-y-low
+    minimum-horizon-number(patch-y-minimum, patch-y-maximum)
+
+  firm normalized-y-high
+    maximum-horizon-number(patch-y-minimum, patch-y-maximum)
+
+  firm raw-x-start, subtract(normalized-x-low, march-texels)
+  firm raw-x-end, add(normalized-x-high, march-texels)
+  firm raw-y-start, subtract(normalized-y-low, march-texels)
+  firm raw-y-end, add(normalized-y-high, march-texels)
+
+  flex loop-x-start, raw-x-start
+  flex loop-x-end, raw-x-end
+  flex loop-y-start, raw-y-start
+  flex loop-y-end, raw-y-end
+
+  fork
+    case wrap-tiling
+      case is-minimum(add(subtract(raw-x-end, raw-x-start), 1), width)
+        save loop-x-start, 0
+        save loop-x-end, subtract(width, 1)
+
+      case is-minimum(add(subtract(raw-y-end, raw-y-start), 1), height)
+        save loop-y-start, 0
+        save loop-y-end, subtract(height, 1)
+    miss
+      save loop-x-start, maximum-horizon-number(raw-x-start, 0)
+      save loop-x-end, minimum-horizon-number(raw-x-end, subtract(width, 1))
+      save loop-y-start, maximum-horizon-number(raw-y-start, 0)
+      save loop-y-end, minimum-horizon-number(raw-y-end, subtract(height, 1))
+
+  flex raw-row, loop-y-start
+
+  walk case, is-maximum(raw-row, loop-y-end)
+    firm row-index, wrap-horizon-index(raw-row, height)
+    flex raw-column, loop-x-start
+
+    walk case, is-maximum(raw-column, loop-x-end)
+      firm column-index, wrap-horizon-index(raw-column, width)
+      firm texel-index, add(multiply(row-index, width), column-index)
+
+      firm origin-height
+        multiply(field.samples.get(texel-index), field.amplitude-meters)
+
+      firm headroom
+        maximum-horizon-float subtract(maximum-height-meters, origin-height)
+          0.0
+
+      firm base-offset, multiply(texel-index, direction-count)
+      flex azimuth-index, 0
+
+      walk case, is-below(azimuth-index, direction-count)
+        firm quantized
+          compute-texel-direction-horizon-sine
+            bind field
+            bind origin-x, column-index
+            bind origin-y, row-index
+            bind origin-height-meters, origin-height
+            bind headroom-meters, headroom
+            bind direction-x, direction-cosines.get(azimuth-index)
+            bind direction-z, direction-sines.get(azimuth-index)
+            bind step-meters
+            bind maximum-march-texels, march-texels
+            bind wrap-tiling
+
+        updated-sines.set(add(base-offset, azimuth-index), quantized)
+
+        save azimuth-index, add(azimuth-index, 1)
+
+      save raw-column, add(raw-column, 1)
+
+    save raw-row, add(raw-row, 1)
+
+  back
+    make horizon-map
+      bind width
+      bind height
+      bind direction-count
+      bind meters-per-pixel, step-meters
+      bind amplitude-meters, field.amplitude-meters
+      bind elevation-sines, updated-sines
+      bind maximum-march-texels, march-texels
+
+task sample-horizon-direction-bilinear, mark private
+  take map, like horizon-map
+  take u, like float
+  take v, like float
+  take direction-index, like number
+  take wrap-tiling, like boolean
+  like float
+
+  firm width, map.width
+  firm height, map.height
+  firm direction-count, map.direction-count
+  firm maximum-x, subtract(width, 1)
+  firm maximum-y, subtract(height, 1)
+
+  flex x-0, 0
+  flex x-1, 0
+  flex y-0, 0
+  flex y-1, 0
+  flex fraction-x, 0.0
+  flex fraction-y, 0.0
+
+  fork
+    case wrap-tiling
+      firm wrapped-u, subtract(u, round-down(u))
+      firm wrapped-v, subtract(v, round-down(v))
+      firm grid-x, multiply(wrapped-u, to-decimal(width))
+      firm grid-y, multiply(wrapped-v, to-decimal(height))
+      firm floor-x, round-down(grid-x)
+      firm floor-y, round-down(grid-y)
+      save fraction-x, subtract(grid-x, floor-x)
+      save fraction-y, subtract(grid-y, floor-y)
+      save x-0, wrap-horizon-index(to-number(floor-x), width)
+      save y-0, wrap-horizon-index(to-number(floor-y), height)
+      save x-1, modulo(add(x-0, 1), width)
+      save y-1, modulo(add(y-0, 1), height)
+    miss
+      firm clamped-u
+        clamp-float
+          bind value, u
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm clamped-v
+        clamp-float
+          bind value, v
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm grid-x, multiply(clamped-u, to-decimal(maximum-x))
+      firm grid-y, multiply(clamped-v, to-decimal(maximum-y))
+      firm floor-x, round-down(grid-x)
+      firm floor-y, round-down(grid-y)
+
+      save x-0
+        clamp-horizon-index
+          bind value, to-number(floor-x)
+          bind lower, 0
+          bind upper, maximum-x
+
+      save y-0
+        clamp-horizon-index
+          bind value, to-number(floor-y)
+          bind lower, 0
+          bind upper, maximum-y
+
+      save x-1
+        clamp-horizon-index
+          bind value, add(x-0, 1)
+          bind lower, 0
+          bind upper, maximum-x
+
+      save y-1
+        clamp-horizon-index
+          bind value, add(y-0, 1)
+          bind lower, 0
+          bind upper, maximum-y
+
+      save fraction-x, subtract(grid-x, to-decimal(x-0))
+      save fraction-y, subtract(grid-y, to-decimal(y-0))
+
+  firm offset-00
+    add multiply(add(multiply(y-0, width), x-0), direction-count)
+      direction-index
+
+  firm offset-10
+    add multiply(add(multiply(y-0, width), x-1), direction-count)
+      direction-index
+
+  firm offset-01
+    add multiply(add(multiply(y-1, width), x-0), direction-count)
+      direction-index
+
+  firm offset-11
+    add multiply(add(multiply(y-1, width), x-1), direction-count)
+      direction-index
+
+  firm sine-00
+    divide(to-decimal(map.elevation-sines.get(offset-00)), 255.0)
+
+  firm sine-10
+    divide(to-decimal(map.elevation-sines.get(offset-10)), 255.0)
+
+  firm sine-01
+    divide(to-decimal(map.elevation-sines.get(offset-01)), 255.0)
+
+  firm sine-11
+    divide(to-decimal(map.elevation-sines.get(offset-11)), 255.0)
+
+  firm row-0
+    add(sine-00, multiply(subtract(sine-10, sine-00), fraction-x))
+
+  firm row-1
+    add(sine-01, multiply(subtract(sine-11, sine-01), fraction-x))
+
+  back add(row-0, multiply(subtract(row-1, row-0), fraction-y))
+
+# Evaluate soft horizon self-shadow visibility in `[0.0, 1.0]`
+# at `(u, v)` using 2-azimuth interpolation of baked horizon
+# elevation sines.
+task evaluate-horizon-map-shadow
+  take map, like horizon-map
+  take u, like float
+  take v, like float
+  take sun-direction-x, like float
+  take sun-direction-y, like float
+  take sun-direction-z, like float
+  take softness-sine, like float
+  take wrap-tiling, like boolean
+  like float
+
+  firm sun-length
+    square-root
+      add
+        add multiply(sun-direction-x, sun-direction-x)
+          multiply(sun-direction-y, sun-direction-y)
+        multiply(sun-direction-z, sun-direction-z)
+
+  case is-maximum(sun-length, 0.0000001)
+    back 0.0
+
+  firm unit-sun-x, divide(sun-direction-x, sun-length)
+  firm unit-sun-y, divide(sun-direction-y, sun-length)
+  firm unit-sun-z, divide(sun-direction-z, sun-length)
+
+  case is-maximum(unit-sun-y, 0.0)
+    back 0.0
+
+  firm expected-entries
+    multiply(multiply(map.width, map.height), map.direction-count)
+
+  case
+    or
+      is-below(map.width, 1)
+      is-below(map.height, 1)
+      is-below(map.direction-count, 1)
+      is-below(map.elevation-sines.length, expected-entries)
+
+    back 1.0
+
+  firm tau-value, tau()
+  flex azimuth, arc-tangent-of(unit-sun-z, unit-sun-x)
+
+  case is-below(azimuth, 0.0)
+    save azimuth, add(azimuth, tau-value)
+
+  firm direction-float
+    multiply(divide(azimuth, tau-value), to-decimal(map.direction-count))
+
+  firm direction-floor, round-down(direction-float)
+  firm direction-fraction, subtract(direction-float, direction-floor)
+
+  firm direction-0
+    wrap-horizon-index(to-number(direction-floor), map.direction-count)
+
+  firm direction-1, modulo(add(direction-0, 1), map.direction-count)
+
+  firm horizon-sine-0
+    sample-horizon-direction-bilinear
+      bind map
+      bind u
+      bind v
+      bind direction-index, direction-0
+      bind wrap-tiling
+
+  firm horizon-sine-1
+    sample-horizon-direction-bilinear
+      bind map
+      bind u
+      bind v
+      bind direction-index, direction-1
+      bind wrap-tiling
+
+  firm horizon-sine
+    add horizon-sine-0
+      multiply(subtract(horizon-sine-1, horizon-sine-0), direction-fraction)
+
+  firm safe-softness, maximum-horizon-float(softness-sine, 0.0001)
+
+  firm edge-lower
+    minimum-horizon-float
+      maximum-horizon-float(subtract(horizon-sine, safe-softness), 0.0)
+      0.9998
+
+  firm edge-upper
+    maximum-horizon-float
+      minimum-horizon-float(add(horizon-sine, safe-softness), 0.9999)
+      add(edge-lower, 0.0001)
+
+  back
+    smoothstep-horizon-float
+      bind edge-start, edge-lower
+      bind edge-end, edge-upper
+      bind value, unit-sun-y

@@ -1,0 +1,378 @@
+# Deterministic verification suite for
+# `@tool/cinema/spectral-ab-judge` and
+# `@tool/cinema/shader-parity-gate`:
+#   1. Identical reference and candidate pass with ~0.0 dB spectral
+#      and 0.0 palette distance
+#   2. Box-blurred candidate suffers > 2.5 dB high-frequency octave
+#      deficit and fails
+#   3. Horizontal stripes yield high anisotropy coherence (> 0.7) vs
+#      isotropic 2x2 check (< 0.3)
+#   4. CPU-vs-GPU byte parity passes <= 1/255 delta and rejects
+#      >= 2/255, NaN, and length mismatch
+mark stable
+
+load @fate/base/float
+  find absolute
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/cinema/shader-parity-gate
+  find generate-deterministic-parity-probes
+  find quantize-unit-float-to-byte
+  find verify-cpu-gpu-float-parity
+
+load @tool/cinema/spectral-ab-judge
+  find compute-grain-anisotropy
+  find judge-material-ab
+
+task clamp-pixel-index, mark private
+  take coordinate, like number
+  take limit, like number
+  like number
+
+  case is-below(coordinate, 0)
+    back 0
+
+  firm highest, subtract(limit, 1)
+
+  case is-above(coordinate, highest)
+    back highest
+
+  back coordinate
+
+task build-sharp-pattern-height, mark private
+  take width, like number
+  take height, like number
+  like list float
+
+  flex field, like list float
+    make list
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      firm checker-sign
+        fork
+          case is-same(modulo(add(pixel-x, pixel-y), 2), 0)
+            1.0
+          miss
+            -1.0
+
+      firm coarse-wave
+        multiply(0.14, sine(multiply(to-decimal(pixel-x), 0.7853981633974483)))
+
+      firm value, add(0.5, add(multiply(0.32, checker-sign), coarse-wave))
+
+      field.push(value)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  back field
+
+task build-rgb-from-height, mark private
+  take height-field, like list float
+  like list float
+
+  flex rgb, like list float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, height-field.length)
+    firm sample, height-field.get(index)
+
+    rgb.push(multiply(sample, 0.95))
+    rgb.push(multiply(sample, 0.78))
+    rgb.push(multiply(sample, 0.58))
+
+    save index, add(index, 1)
+
+  back rgb
+
+task box-blur-scalar-3x3, mark private
+  take width, like number
+  take height, like number
+  take values, like list float
+  like list float
+
+  flex blurred, like list float
+    make list
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, height)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, width)
+      flex total, 0.0
+      flex offset-y, -1
+
+      walk case, is-maximum(offset-y, 1)
+        firm sample-y, clamp-pixel-index(add(pixel-y, offset-y), height)
+        firm row-offset, multiply(sample-y, width)
+        flex offset-x, -1
+
+        walk case, is-maximum(offset-x, 1)
+          firm sample-x, clamp-pixel-index(add(pixel-x, offset-x), width)
+          save total, add(total, values.get(add(row-offset, sample-x)))
+          save offset-x, add(offset-x, 1)
+
+        save offset-y, add(offset-y, 1)
+
+      blurred.push(divide(total, 9.0))
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  back blurred
+
+test 'identical inputs pass judge-material-ab with zero spectral distance'
+  firm reference-height, build-sharp-pattern-height(16, 16)
+  firm reference-rgb, build-rgb-from-height(reference-height)
+
+  firm verdict
+    judge-material-ab
+      bind width, 16
+      bind height, 16
+      bind reference-rgb
+      bind candidate-rgb, reference-rgb
+      bind reference-height
+      bind candidate-height, reference-height
+      bind maximum-spectral-db, 1.0
+      bind maximum-palette-distance, 0.05
+
+  want verdict.passed
+  want is-below(verdict.luminance-mean-delta, 0.0001)
+  want is-below(verdict.luminance-std-delta, 0.0001)
+  want is-below(verdict.luminance-spectral-distance-db, 0.0001)
+  want is-below(verdict.slope-spectral-distance-db, 0.0001)
+  want is-below(verdict.worst-octave-distance-db, 0.0001)
+  want is-below(verdict.grain-angle-error-radians, 0.0001)
+  want is-below(verdict.grain-anisotropy-delta, 0.0001)
+  want is-below(verdict.palette-distance, 0.0001)
+  want is-same(verdict.octave-bands.length, 4)
+
+test 'box-blurred candidate has high-frequency octave deficit over 2.5 dB'
+  firm reference-height, build-sharp-pattern-height(16, 16)
+  firm reference-rgb, build-rgb-from-height(reference-height)
+
+  firm blurred-height
+    box-blur-scalar-3x3
+      bind width, 16
+      bind height, 16
+      bind values, reference-height
+
+  firm blurred-rgb, build-rgb-from-height(blurred-height)
+
+  firm verdict
+    judge-material-ab
+      bind width, 16
+      bind height, 16
+      bind reference-rgb
+      bind candidate-rgb, blurred-rgb
+      bind reference-height
+      bind candidate-height, blurred-height
+      bind maximum-spectral-db, 2.0
+      bind maximum-palette-distance, 0.25
+
+  want not(verdict.passed)
+  want is-above(verdict.worst-octave-distance-db, 2.5)
+  want is-same(verdict.worst-octave-index, 0)
+
+test 'grain anisotropy distinguishes horizontal stripes from isotropic 2x2 checkerboard'
+  flex horizontal-stripes, like list float
+    make list
+
+  flex isotropic-checker, like list float
+    make list
+
+  flex pixel-y, 0
+
+  walk case, is-below(pixel-y, 16)
+    firm stripe-value
+      add 0.5
+        multiply(0.4, sine(multiply(to-decimal(pixel-y), 1.5707963267948966)))
+
+    firm block-y, modulo(divide(pixel-y, 2), 2)
+    flex pixel-x, 0
+
+    walk case, is-below(pixel-x, 16)
+      horizontal-stripes.push(stripe-value)
+
+      firm block-x, modulo(divide(pixel-x, 2), 2)
+
+      firm checker-value
+        fork
+          case is-same(block-x, block-y)
+            0.8
+          miss
+            0.2
+
+      isotropic-checker.push(checker-value)
+
+      save pixel-x, add(pixel-x, 1)
+
+    save pixel-y, add(pixel-y, 1)
+
+  firm stripe-grain
+    compute-grain-anisotropy
+      bind width, 16
+      bind height, 16
+      bind values, horizontal-stripes
+
+  firm checker-grain
+    compute-grain-anisotropy
+      bind width, 16
+      bind height, 16
+      bind values, isotropic-checker
+
+  firm stripe-angle-error
+    absolute
+      subtract(absolute(stripe-grain.dominant-angle-radians), 1.5707963267948966)
+
+  want is-above(stripe-grain.anisotropy-coherence, 0.7)
+  want is-below(stripe-angle-error, 0.05)
+  want is-below(checker-grain.anisotropy-coherence, 0.3)
+  want is-above(checker-grain.mean-gradient-magnitude, 0.1)
+
+test 'CPU-vs-GPU parity passes <= 1 byte and fails on drift, NaN, or length'
+  want is-same(quantize-unit-float-to-byte(0.0), 0)
+  want is-same(quantize-unit-float-to-byte(1.0), 255)
+  want is-same(quantize-unit-float-to-byte(0.5), 128)
+  want is-same(quantize-unit-float-to-byte(-0.2), 0)
+  want is-same(quantize-unit-float-to-byte(1.4), 255)
+
+  flex cpu-buffer, like list float
+    make list
+
+  flex gpu-close-buffer, like list float
+    make list
+
+  flex gpu-drift-buffer, like list float
+    make list
+
+  flex gpu-nan-buffer, like list float
+    make list
+
+  flex gpu-short-buffer, like list float
+    make list
+
+  cpu-buffer.push(0.1)
+  cpu-buffer.push(0.25)
+  cpu-buffer.push(0.5)
+  cpu-buffer.push(0.75)
+  cpu-buffer.push(0.9)
+  cpu-buffer.push(0.35)
+
+  # All deltas <= 0.003 (~0.765 / 255 -> at most 1 byte).
+  gpu-close-buffer.push(0.103)
+  gpu-close-buffer.push(0.247)
+  gpu-close-buffer.push(0.502)
+  gpu-close-buffer.push(0.748)
+  gpu-close-buffer.push(0.903)
+  gpu-close-buffer.push(0.35)
+
+  # Sample 1, channel 1 drifts by +0.02 (~5 bytes).
+  gpu-drift-buffer.push(0.1)
+  gpu-drift-buffer.push(0.25)
+  gpu-drift-buffer.push(0.5)
+  gpu-drift-buffer.push(0.75)
+  gpu-drift-buffer.push(0.92)
+  gpu-drift-buffer.push(0.35)
+
+  # Sample 0, channel 2 injects NaN.
+  gpu-nan-buffer.push(0.1)
+  gpu-nan-buffer.push(0.25)
+  gpu-nan-buffer.push(divide(0.0, 0.0))
+  gpu-nan-buffer.push(0.75)
+  gpu-nan-buffer.push(0.9)
+  gpu-nan-buffer.push(0.35)
+  gpu-short-buffer.push(0.1)
+  gpu-short-buffer.push(0.25)
+  gpu-short-buffer.push(0.5)
+
+  firm close-result
+    verify-cpu-gpu-float-parity
+      bind cpu-values, cpu-buffer
+      bind gpu-values, gpu-close-buffer
+      bind channels-per-sample, 3
+      bind tolerance-bytes, 1
+
+  firm drift-result
+    verify-cpu-gpu-float-parity
+      bind cpu-values, cpu-buffer
+      bind gpu-values, gpu-drift-buffer
+      bind channels-per-sample, 3
+      bind tolerance-bytes, 1
+
+  firm nan-result
+    verify-cpu-gpu-float-parity
+      bind cpu-values, cpu-buffer
+      bind gpu-values, gpu-nan-buffer
+      bind channels-per-sample, 3
+      bind tolerance-bytes, 1
+
+  firm short-result
+    verify-cpu-gpu-float-parity
+      bind cpu-values, cpu-buffer
+      bind gpu-values, gpu-short-buffer
+      bind channels-per-sample, 3
+      bind tolerance-bytes, 1
+
+  want close-result.passed
+  want is-same(close-result.sample-count, 2)
+  want is-maximum(close-result.maximum-byte-delta, 1)
+  want is-same(close-result.nan-count, 0)
+  want not(drift-result.passed)
+  want is-minimum(drift-result.maximum-byte-delta, 2)
+  want is-same(drift-result.worst-sample-index, 1)
+  want is-same(drift-result.worst-channel-index, 1)
+  want not(nan-result.passed)
+  want is-same(nan-result.nan-count, 1)
+  want not(short-result.passed)
+
+  firm probes-first, generate-deterministic-parity-probes(16)
+  firm probes-second, generate-deterministic-parity-probes(16)
+
+  want is-same(probes-first.length, 16)
+  want
+    is-below
+      absolute(subtract(probes-first.get(0).pixel-width-meters, 0.0005))
+      0.000001
+  want
+    is-below
+      absolute(subtract(probes-first.get(15).pixel-width-meters, 5.0))
+      0.001
+  want
+    is-same(probes-first.get(7).position-x, probes-second.get(7).position-x)
+
+  firm probe-mid, probes-first.get(7)
+
+  firm normal-xy
+    add multiply(probe-mid.normal-x, probe-mid.normal-x)
+      multiply(probe-mid.normal-y, probe-mid.normal-y)
+
+  firm normal-length
+    square-root
+      add(normal-xy, multiply(probe-mid.normal-z, probe-mid.normal-z))
+
+  firm sun-xy
+    add multiply(probe-mid.sun-direction-x, probe-mid.sun-direction-x)
+      multiply(probe-mid.sun-direction-y, probe-mid.sun-direction-y)
+
+  firm sun-length
+    square-root
+      add(sun-xy, multiply(probe-mid.sun-direction-z, probe-mid.sun-direction-z))
+
+  want is-below(absolute(subtract(normal-length, 1.0)), 0.0001)
+  want is-below(absolute(subtract(sun-length, 1.0)), 0.0001)

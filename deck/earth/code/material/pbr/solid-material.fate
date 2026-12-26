@@ -1,0 +1,1100 @@
+# Clean-Room True 3D Interior Solid Material Evaluator
+# (`@tool/earth/material/pbr/solid-material`).
+#
+# Evaluates volumetric solid materials across finished, sawn,
+# and broken cuts with Nyquist pixel-width band-limiting so
+# sub-pixel octaves fade smoothly without aliasing or distant
+# sparkle.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find arc-tangent-of
+  find round-down
+  find sine
+  find square-root
+  find to-decimal
+
+load @tool/earth/material/pbr/types
+  find clamp-range
+  find clamp-unit
+  find mix-float
+
+firm solid-pi-constant, 3.141592653589793
+
+# Physical solid material families with continuous 3D volumetric
+# interiors.
+form solid-material-kind
+  case ponderosa-pine
+  case white-oak
+  case volcanic-andesite
+  case granite
+  case weathered-concrete
+  case fired-brick
+
+# World-space 3D surface evaluation query on any cut or
+# fractured solid face.
+form solid-surface-query
+  link point-x, like float
+  link point-y, like float
+  link point-z, like float
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+  link pixel-width-meters, like float
+  link face-state, like text
+  link burn-fraction, like float
+  link wetness, like float
+  link wear, like float
+  link seed, like number
+
+# Evaluated physically based solid surface sample including
+# relief and glow.
+form solid-material-sample
+  link albedo-r, like float
+  link albedo-g, like float
+  link albedo-b, like float
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+  link roughness, like float
+  link metallic, like float
+  link height-offset-meters, like float
+  link emission-r, like float
+  link emission-g, like float
+  link emission-b, like float
+
+form perturbed-normal-3d, mark private
+  link x, like float
+  link y, like float
+  link z, like float
+
+task fraction-part, mark private
+  take value, like float
+  like float
+
+  back subtract(value, round-down(value))
+
+task smoothstep-solid, mark private
+  take edge-start, like float
+  take edge-end, like float
+  take value, like float
+  like float
+
+  firm span, subtract(edge-end, edge-start)
+
+  case is-maximum(absolute(span), 0.000001)
+    case is-minimum(value, edge-end)
+      back 1.0
+
+    back 0.0
+
+  firm ratio, clamp-unit(divide(subtract(value, edge-start), span))
+
+  back
+    multiply(multiply(ratio, ratio), subtract(3.0, multiply(2.0, ratio)))
+
+# Compute Nyquist anti-aliasing octave attenuation in [0.0,
+# 1.0]. Returns 0.0 when feature-wavelength-meters <= 2.0 *
+# pixel-width-meters and fades smoothly to 1.0 by 4.0 *
+# pixel-width-meters.
+task compute-pixel-band-limit
+  take feature-wavelength-meters, like float
+  take pixel-width-meters, like float
+  like float
+
+  case is-maximum(feature-wavelength-meters, 0.0)
+    back 0.0
+  case is-maximum(pixel-width-meters, 0.0)
+    back 1.0
+
+  firm nyquist-floor, multiply(2.0, pixel-width-meters)
+  firm nyquist-ceiling, multiply(4.0, pixel-width-meters)
+
+  back
+    smoothstep-solid
+      bind edge-start, nyquist-floor
+      bind edge-end, nyquist-ceiling
+      bind value, feature-wavelength-meters
+
+task wrap-lattice-coordinate, mark private
+  take coordinate, like float
+  like float
+
+  back
+    subtract coordinate
+      multiply(1024.0, round-down(divide(coordinate, 1024.0)))
+
+task hash-lattice-point, mark private
+  take lattice-x, like float
+  take lattice-y, like float
+  take lattice-z, like float
+  take seed-offset, like float
+  like float
+
+  firm wrapped-x, wrap-lattice-coordinate(lattice-x)
+  firm wrapped-y, wrap-lattice-coordinate(lattice-y)
+  firm wrapped-z, wrap-lattice-coordinate(lattice-z)
+
+  firm phase
+    add
+      add add(multiply(wrapped-x, 127.1), multiply(wrapped-y, 311.7))
+        multiply(wrapped-z, 74.7)
+      multiply(seed-offset, 19.19)
+
+  back fraction-part(multiply(sine(phase), 43758.5453123))
+
+# Deterministic 3D lattice value noise in [0.0, 1.0].
+task evaluate-value-noise-3d
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+  take seed, like number
+  like float
+
+  firm cell-x, round-down(point-x)
+  firm cell-y, round-down(point-y)
+  firm cell-z, round-down(point-z)
+  firm local-x, subtract(point-x, cell-x)
+  firm local-y, subtract(point-y, cell-y)
+  firm local-z, subtract(point-z, cell-z)
+
+  firm fade-x
+    multiply multiply(local-x, local-x)
+      subtract(3.0, multiply(2.0, local-x))
+
+  firm fade-y
+    multiply multiply(local-y, local-y)
+      subtract(3.0, multiply(2.0, local-y))
+
+  firm fade-z
+    multiply multiply(local-z, local-z)
+      subtract(3.0, multiply(2.0, local-z))
+
+  firm seed-float, to-decimal(seed)
+
+  firm c000
+    hash-lattice-point
+      bind lattice-x, cell-x
+      bind lattice-y, cell-y
+      bind lattice-z, cell-z
+      bind seed-offset, seed-float
+
+  firm c100
+    hash-lattice-point
+      bind lattice-x, add(cell-x, 1.0)
+      bind lattice-y, cell-y
+      bind lattice-z, cell-z
+      bind seed-offset, seed-float
+
+  firm c010
+    hash-lattice-point
+      bind lattice-x, cell-x
+      bind lattice-y, add(cell-y, 1.0)
+      bind lattice-z, cell-z
+      bind seed-offset, seed-float
+
+  firm c110
+    hash-lattice-point
+      bind lattice-x, add(cell-x, 1.0)
+      bind lattice-y, add(cell-y, 1.0)
+      bind lattice-z, cell-z
+      bind seed-offset, seed-float
+
+  firm c001
+    hash-lattice-point
+      bind lattice-x, cell-x
+      bind lattice-y, cell-y
+      bind lattice-z, add(cell-z, 1.0)
+      bind seed-offset, seed-float
+
+  firm c101
+    hash-lattice-point
+      bind lattice-x, add(cell-x, 1.0)
+      bind lattice-y, cell-y
+      bind lattice-z, add(cell-z, 1.0)
+      bind seed-offset, seed-float
+
+  firm c011
+    hash-lattice-point
+      bind lattice-x, cell-x
+      bind lattice-y, add(cell-y, 1.0)
+      bind lattice-z, add(cell-z, 1.0)
+      bind seed-offset, seed-float
+
+  firm c111
+    hash-lattice-point
+      bind lattice-x, add(cell-x, 1.0)
+      bind lattice-y, add(cell-y, 1.0)
+      bind lattice-z, add(cell-z, 1.0)
+      bind seed-offset, seed-float
+
+  firm x00
+    mix-float
+      bind start-value, c000
+      bind end-value, c100
+      bind factor, fade-x
+
+  firm x10
+    mix-float
+      bind start-value, c010
+      bind end-value, c110
+      bind factor, fade-x
+
+  firm x01
+    mix-float
+      bind start-value, c001
+      bind end-value, c101
+      bind factor, fade-x
+
+  firm x11
+    mix-float
+      bind start-value, c011
+      bind end-value, c111
+      bind factor, fade-x
+
+  firm y0
+    mix-float
+      bind start-value, x00
+      bind end-value, x10
+      bind factor, fade-y
+
+  firm y1
+    mix-float
+      bind start-value, x01
+      bind end-value, x11
+      bind factor, fade-y
+
+  back
+    mix-float
+      bind start-value, y0
+      bind end-value, y1
+      bind factor, fade-z
+
+# Deterministic band-limited 3D fractal Brownian motion in [0.0,
+# 1.0]. Sub-pixel octaves fade smoothly toward 0.5 so distant
+# solids never alias.
+task evaluate-fbm-3d-band-limited
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+  take base-wavelength-meters, like float
+  take pixel-width-meters, like float
+  take octave-count, like number
+  take seed, like number
+  like float
+
+  firm safe-wavelength
+    clamp-range
+      bind value, base-wavelength-meters
+      bind minimum-value, 0.0001
+      bind maximum-value, 1000.0
+
+  flex wavelength, safe-wavelength
+  flex amplitude, 0.5
+  flex accumulator, 0.0
+  flex weight-sum, 0.0
+  flex octave-index, 0
+
+  walk case, is-below(octave-index, octave-count)
+    firm band-weight
+      compute-pixel-band-limit
+        bind feature-wavelength-meters, wavelength
+        bind pixel-width-meters
+
+    firm inverse-wavelength, divide(1.0, wavelength)
+
+    firm sample-value
+      evaluate-value-noise-3d
+        bind point-x, multiply(point-x, inverse-wavelength)
+        bind point-y, multiply(point-y, inverse-wavelength)
+        bind point-z, multiply(point-z, inverse-wavelength)
+        bind seed, add(seed, multiply(octave-index, 37))
+
+    firm filtered-sample
+      mix-float
+        bind start-value, 0.5
+        bind end-value, sample-value
+        bind factor, band-weight
+
+    save accumulator, add(accumulator, multiply(filtered-sample, amplitude))
+    save weight-sum, add(weight-sum, amplitude)
+    save wavelength, multiply(wavelength, 0.5)
+    save amplitude, multiply(amplitude, 0.5)
+    save octave-index, add(octave-index, 1)
+
+  case is-maximum(weight-sum, 0.000001)
+    back 0.5
+
+  back clamp-unit(divide(accumulator, weight-sum))
+
+task normalize-perturbed-normal, mark private
+  take base-x, like float
+  take base-y, like float
+  take base-z, like float
+  take delta-x, like float
+  take delta-y, like float
+  take delta-z, like float
+  like perturbed-normal-3d
+
+  firm combined-x, add(base-x, delta-x)
+  firm combined-y, add(base-y, delta-y)
+  firm combined-z, add(base-z, delta-z)
+
+  firm length-squared
+    add
+      add(multiply(combined-x, combined-x), multiply(combined-y, combined-y))
+      multiply(combined-z, combined-z)
+
+  case is-maximum(length-squared, 0.0000000001)
+    back
+      make perturbed-normal-3d
+        bind x, 0.0
+        bind y, 1.0
+        bind z, 0.0
+
+  firm inverse-length, divide(1.0, square-root(length-squared))
+
+  back
+    make perturbed-normal-3d
+      bind x, multiply(combined-x, inverse-length)
+      bind y, multiply(combined-y, inverse-length)
+      bind z, multiply(combined-z, inverse-length)
+
+task evaluate-wood-solid, mark private
+  take query, like solid-surface-query
+  take is-white-oak, like boolean
+  like solid-material-sample
+
+  firm burn, clamp-unit(query.burn-fraction)
+  firm wetness, clamp-unit(query.wetness)
+  firm wear, clamp-unit(query.wear)
+
+  firm wander-noise-x
+    evaluate-fbm-3d-band-limited
+      bind point-x, 0.0
+      bind point-y, query.point-y
+      bind point-z, 0.0
+      bind base-wavelength-meters, 0.45
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 11)
+
+  firm wander-noise-z
+    evaluate-fbm-3d-band-limited
+      bind point-x, 1.7
+      bind point-y, query.point-y
+      bind point-z, 2.3
+      bind base-wavelength-meters, 0.45
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 29)
+
+  firm pith-x, multiply(subtract(wander-noise-x, 0.5), 0.024)
+  firm pith-z, multiply(subtract(wander-noise-z, 0.5), 0.024)
+  firm radial-x, subtract(query.point-x, pith-x)
+  firm radial-z, subtract(query.point-z, pith-z)
+
+  firm radial-distance
+    square-root
+      add(multiply(radial-x, radial-x), multiply(radial-z, radial-z))
+
+  firm ring-warp
+    evaluate-fbm-3d-band-limited
+      bind point-x, query.point-x
+      bind point-y, multiply(query.point-y, 0.18)
+      bind point-z, query.point-z
+      bind base-wavelength-meters, 0.06
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 53)
+
+  flex ring-spacing, 0.0085
+  flex early-r, 0.56
+  flex early-g, 0.38
+  flex early-b, 0.21
+  flex late-r, 0.29
+  flex late-g, 0.17
+  flex late-b, 0.085
+
+  case is-white-oak
+    save ring-spacing, 0.0048
+    save early-r, 0.46
+    save early-g, 0.32
+    save early-b, 0.19
+    save late-r, 0.23
+    save late-g, 0.145
+    save late-b, 0.08
+
+  firm ring-band-limit
+    compute-pixel-band-limit
+      bind feature-wavelength-meters, ring-spacing
+      bind pixel-width-meters, query.pixel-width-meters
+
+  firm ring-coordinate
+    add divide(radial-distance, ring-spacing)
+      multiply(subtract(ring-warp, 0.5), 0.9)
+
+  firm ring-phase, fraction-part(ring-coordinate)
+
+  firm raw-latewood
+    smoothstep-solid
+      bind edge-start, 0.64
+      bind edge-end, 0.92
+      bind value, ring-phase
+
+  firm latewood-weight
+    mix-float
+      bind start-value, 0.28
+      bind end-value, raw-latewood
+      bind factor, ring-band-limit
+
+  flex wood-r
+    mix-float
+      bind start-value, early-r
+      bind end-value, late-r
+      bind factor, latewood-weight
+
+  flex wood-g
+    mix-float
+      bind start-value, early-g
+      bind end-value, late-g
+      bind factor, latewood-weight
+
+  flex wood-b
+    mix-float
+      bind start-value, early-b
+      bind end-value, late-b
+      bind factor, latewood-weight
+
+  case is-white-oak
+    firm ray-band-limit
+      compute-pixel-band-limit
+        bind feature-wavelength-meters, 0.0032
+        bind pixel-width-meters, query.pixel-width-meters
+
+    firm polar-angle, arc-tangent-of(radial-z, radial-x)
+
+    firm ray-wave
+      multiply(0.5, add(1.0, sine(multiply(polar-angle, 48.0))))
+
+    firm ray-mask
+      multiply
+        smoothstep-solid
+          bind edge-start, 0.78
+          bind edge-end, 0.96
+          bind value, ray-wave
+        ray-band-limit
+
+    save wood-r
+      mix-float
+        bind start-value, wood-r
+        bind end-value, 0.58
+        bind factor, multiply(0.28, ray-mask)
+
+    save wood-g
+      mix-float
+        bind start-value, wood-g
+        bind end-value, 0.44
+        bind factor, multiply(0.28, ray-mask)
+
+    save wood-b
+      mix-float
+        bind start-value, wood-b
+        bind end-value, 0.28
+        bind factor, multiply(0.28, ray-mask)
+
+  firm fiber-noise
+    evaluate-fbm-3d-band-limited
+      bind point-x, multiply(query.point-x, 4.0)
+      bind point-y, multiply(query.point-y, 0.35)
+      bind point-z, multiply(query.point-z, 4.0)
+      bind base-wavelength-meters, 0.012
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 97)
+
+  flex state-roughness, 0.44
+  flex relief-amplitude, 0.0008
+  flex slope-perturbation, 0.06
+
+  sift query.face-state
+    case 'sawn'
+      save state-roughness, 0.64
+      save relief-amplitude, 0.0014
+      save slope-perturbation, 0.1
+
+    case 'broken'
+      save state-roughness, 0.86
+      save relief-amplitude, 0.0065
+      save slope-perturbation, 0.28
+
+    miss
+      save state-roughness, 0.44
+      save relief-amplitude, 0.0008
+      save slope-perturbation, 0.06
+
+  firm weathered-r
+    mix-float
+      bind start-value, wood-r
+      bind end-value, 0.36
+      bind factor, wear
+
+  firm weathered-g
+    mix-float
+      bind start-value, wood-g
+      bind end-value, 0.35
+      bind factor, wear
+
+  firm weathered-b
+    mix-float
+      bind start-value, wood-b
+      bind end-value, 0.32
+      bind factor, wear
+
+  firm wet-darkening, subtract(1.0, multiply(0.45, wetness))
+  firm damp-r, multiply(weathered-r, wet-darkening)
+  firm damp-g, multiply(weathered-g, wet-darkening)
+  firm damp-b, multiply(weathered-b, wet-darkening)
+
+  firm damp-roughness
+    clamp-range
+      bind value
+        subtract add(state-roughness, multiply(0.14, wear))
+          multiply(0.32, wetness)
+      bind minimum-value, 0.14
+      bind maximum-value, 0.96
+
+  # Campfire pyrolysis alligatoring char and glowing ember
+  # frontier.
+  firm alligator-noise
+    evaluate-fbm-3d-band-limited
+      bind point-x, query.point-x
+      bind point-y, query.point-y
+      bind point-z, query.point-z
+      bind base-wavelength-meters, 0.018
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 149)
+
+  firm char-cracks
+    smoothstep-solid
+      bind edge-start, 0.42
+      bind edge-end, 0.62
+      bind value, absolute(subtract(alligator-noise, 0.5))
+
+  firm char-blend, clamp-unit(multiply(burn, 1.25))
+
+  firm final-r
+    mix-float
+      bind start-value, damp-r
+      bind end-value, 0.022
+      bind factor, char-blend
+
+  firm final-g
+    mix-float
+      bind start-value, damp-g
+      bind end-value, 0.02
+      bind factor, char-blend
+
+  firm final-b
+    mix-float
+      bind start-value, damp-b
+      bind end-value, 0.018
+      bind factor, char-blend
+
+  firm final-roughness
+    mix-float
+      bind start-value, damp-roughness
+      bind end-value, 0.93
+      bind factor, char-blend
+
+  # Active pyrolysis ember band peaks around burn-fraction
+  # 0.45..0.55.
+  firm frontier-rise
+    smoothstep-solid
+      bind edge-start, 0.12
+      bind edge-end, 0.42
+      bind value, burn
+
+  firm frontier-fall
+    subtract 1.0
+      smoothstep-solid
+        bind edge-start, 0.58
+        bind edge-end, 0.96
+        bind value, burn
+
+  firm ember-strength
+    multiply multiply(frontier-rise, frontier-fall)
+      add(0.45, multiply(0.55, char-cracks))
+
+  firm emission-r, multiply(3.4, ember-strength)
+  firm emission-g, multiply(0.92, ember-strength)
+  firm emission-b, multiply(0.14, ember-strength)
+
+  firm grain-relief
+    multiply(subtract(fiber-noise, 0.5), relief-amplitude)
+
+  firm char-relief
+    multiply(multiply(burn, subtract(0.3, char-cracks)), 0.004)
+
+  firm height-offset-meters, add(grain-relief, char-relief)
+
+  firm normal-result
+    normalize-perturbed-normal
+      bind base-x, query.normal-x
+      bind base-y, query.normal-y
+      bind base-z, query.normal-z
+      bind delta-x, multiply(subtract(fiber-noise, 0.5), slope-perturbation)
+      bind delta-y
+        multiply subtract(latewood-weight, 0.5)
+          multiply(0.5, slope-perturbation)
+      bind delta-z
+        multiply subtract(alligator-noise, 0.5)
+          add(slope-perturbation, multiply(0.2, burn))
+
+  back
+    make solid-material-sample
+      bind albedo-r, clamp-unit(final-r)
+      bind albedo-g, clamp-unit(final-g)
+      bind albedo-b, clamp-unit(final-b)
+      bind normal-x, normal-result.x
+      bind normal-y, normal-result.y
+      bind normal-z, normal-result.z
+      bind roughness, final-roughness
+      bind metallic, 0.0
+      bind height-offset-meters
+      bind emission-r
+      bind emission-g
+      bind emission-b
+
+task evaluate-stone-solid, mark private
+  take query, like solid-surface-query
+  take is-granite, like boolean
+  like solid-material-sample
+
+  firm burn, clamp-unit(query.burn-fraction)
+  firm wetness, clamp-unit(query.wetness)
+  firm wear, clamp-unit(query.wear)
+
+  firm coarse-mineral
+    evaluate-fbm-3d-band-limited
+      bind point-x, query.point-x
+      bind point-y, query.point-y
+      bind point-z, query.point-z
+      bind base-wavelength-meters, 0.022
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 211)
+
+  firm fine-speckle
+    evaluate-fbm-3d-band-limited
+      bind point-x, query.point-x
+      bind point-y, query.point-y
+      bind point-z, query.point-z
+      bind base-wavelength-meters, 0.0045
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 263)
+
+  firm fracture-noise
+    evaluate-fbm-3d-band-limited
+      bind point-x, query.point-x
+      bind point-y, query.point-y
+      bind point-z, query.point-z
+      bind base-wavelength-meters, 0.055
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 307)
+
+  flex base-r, 0.24
+  flex base-g, 0.225
+  flex base-b, 0.205
+
+  case is-granite
+    firm quartz-mask
+      smoothstep-solid
+        bind edge-start, 0.6
+        bind edge-end, 0.8
+        bind value, fine-speckle
+
+    firm biotite-mask
+      subtract 1.0
+        smoothstep-solid
+          bind edge-start, 0.18
+          bind edge-end, 0.34
+          bind value, coarse-mineral
+
+    firm feldspar-r
+      mix-float
+        bind start-value, 0.44
+        bind end-value, 0.58
+        bind factor, coarse-mineral
+
+    firm feldspar-g
+      mix-float
+        bind start-value, 0.39
+        bind end-value, 0.48
+        bind factor, coarse-mineral
+
+    firm feldspar-b
+      mix-float
+        bind start-value, 0.35
+        bind end-value, 0.41
+        bind factor, coarse-mineral
+
+    firm with-quartz-r
+      mix-float
+        bind start-value, feldspar-r
+        bind end-value, 0.64
+        bind factor, quartz-mask
+
+    firm with-quartz-g
+      mix-float
+        bind start-value, feldspar-g
+        bind end-value, 0.63
+        bind factor, quartz-mask
+
+    firm with-quartz-b
+      mix-float
+        bind start-value, feldspar-b
+        bind end-value, 0.61
+        bind factor, quartz-mask
+
+    save base-r
+      mix-float
+        bind start-value, with-quartz-r
+        bind end-value, 0.09
+        bind factor, biotite-mask
+
+    save base-g
+      mix-float
+        bind start-value, with-quartz-g
+        bind end-value, 0.09
+        bind factor, biotite-mask
+
+    save base-b
+      mix-float
+        bind start-value, with-quartz-b
+        bind end-value, 0.1
+        bind factor, biotite-mask
+
+  case not(is-granite)
+    firm phenocryst-light
+      smoothstep-solid
+        bind edge-start, 0.64
+        bind edge-end, 0.84
+        bind value, fine-speckle
+
+    firm hornblende-dark
+      subtract 1.0
+        smoothstep-solid
+          bind edge-start, 0.16
+          bind edge-end, 0.32
+          bind value, fine-speckle
+
+    firm light-r
+      mix-float
+        bind start-value, 0.24
+        bind end-value, 0.46
+        bind factor, multiply(0.55, phenocryst-light)
+
+    firm light-g
+      mix-float
+        bind start-value, 0.225
+        bind end-value, 0.44
+        bind factor, multiply(0.55, phenocryst-light)
+
+    firm light-b
+      mix-float
+        bind start-value, 0.205
+        bind end-value, 0.4
+        bind factor, multiply(0.55, phenocryst-light)
+
+    save base-r
+      mix-float
+        bind start-value, light-r
+        bind end-value, 0.08
+        bind factor, multiply(0.65, hornblende-dark)
+
+    save base-g
+      mix-float
+        bind start-value, light-g
+        bind end-value, 0.075
+        bind factor, multiply(0.65, hornblende-dark)
+
+    save base-b
+      mix-float
+        bind start-value, light-b
+        bind end-value, 0.07
+        bind factor, multiply(0.65, hornblende-dark)
+
+  flex state-roughness, 0.5
+  flex relief-scale, 0.0012
+  flex normal-scale, 0.08
+
+  case is-granite
+    save state-roughness, 0.24
+
+  sift query.face-state
+    case 'sawn'
+      save state-roughness, 0.68
+      save relief-scale, 0.0018
+      save normal-scale, 0.11
+
+    case 'broken'
+      save state-roughness, 0.84
+      save relief-scale, 0.0095
+      save normal-scale, 0.32
+
+    miss save relief-scale, 0.0012
+
+  firm wear-factor, subtract(1.0, multiply(0.18, wear))
+  firm wet-factor, subtract(1.0, multiply(0.52, wetness))
+
+  firm soot-r
+    mix-float
+      bind start-value, multiply(multiply(base-r, wear-factor), wet-factor)
+      bind end-value, 0.032
+      bind factor, multiply(0.85, burn)
+
+  firm soot-g
+    mix-float
+      bind start-value, multiply(multiply(base-g, wear-factor), wet-factor)
+      bind end-value, 0.03
+      bind factor, multiply(0.85, burn)
+
+  firm soot-b
+    mix-float
+      bind start-value, multiply(multiply(base-b, wear-factor), wet-factor)
+      bind end-value, 0.028
+      bind factor, multiply(0.85, burn)
+
+  firm final-roughness
+    clamp-range
+      bind value
+        subtract add(state-roughness, multiply(0.1, wear))
+          multiply(0.45, wetness)
+      bind minimum-value, 0.08
+      bind maximum-value, 0.96
+
+  firm height-offset-meters
+    multiply(subtract(fracture-noise, 0.5), relief-scale)
+
+  firm normal-result
+    normalize-perturbed-normal
+      bind base-x, query.normal-x
+      bind base-y, query.normal-y
+      bind base-z, query.normal-z
+      bind delta-x, multiply(subtract(fracture-noise, 0.5), normal-scale)
+      bind delta-y
+        multiply(subtract(coarse-mineral, 0.5), multiply(0.5, normal-scale))
+      bind delta-z, multiply(subtract(fine-speckle, 0.5), normal-scale)
+
+  back
+    make solid-material-sample
+      bind albedo-r, clamp-unit(soot-r)
+      bind albedo-g, clamp-unit(soot-g)
+      bind albedo-b, clamp-unit(soot-b)
+      bind normal-x, normal-result.x
+      bind normal-y, normal-result.y
+      bind normal-z, normal-result.z
+      bind roughness, final-roughness
+      bind metallic, 0.0
+      bind height-offset-meters
+      bind emission-r, 0.0
+      bind emission-g, 0.0
+      bind emission-b, 0.0
+
+task evaluate-masonry-solid, mark private
+  take query, like solid-surface-query
+  take is-brick, like boolean
+  like solid-material-sample
+
+  firm burn, clamp-unit(query.burn-fraction)
+  firm wetness, clamp-unit(query.wetness)
+  firm wear, clamp-unit(query.wear)
+
+  firm aggregate-noise
+    evaluate-fbm-3d-band-limited
+      bind point-x, query.point-x
+      bind point-y, query.point-y
+      bind point-z, query.point-z
+      bind base-wavelength-meters, 0.018
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 353)
+
+  firm pore-noise
+    evaluate-fbm-3d-band-limited
+      bind point-x, query.point-x
+      bind point-y, query.point-y
+      bind point-z, query.point-z
+      bind base-wavelength-meters, 0.004
+      bind pixel-width-meters, query.pixel-width-meters
+      bind octave-count, 3
+      bind seed, add(query.seed, 401)
+
+  flex exposure-weight, multiply(0.5, wear)
+  flex state-roughness, 0.72
+  flex relief-scale, 0.0018
+  flex normal-scale, 0.12
+
+  sift query.face-state
+    case 'broken'
+      save exposure-weight, 1.0
+      save state-roughness, 0.9
+      save relief-scale, 0.0075
+      save normal-scale, 0.28
+
+    case 'sawn'
+      save exposure-weight, 0.85
+      save state-roughness, 0.76
+      save relief-scale, 0.002
+      save normal-scale, 0.12
+
+    miss save exposure-weight, multiply(0.5, wear)
+
+  firm aggregate-mask
+    multiply
+      smoothstep-solid
+        bind edge-start, 0.56
+        bind edge-end, 0.76
+        bind value, aggregate-noise
+      exposure-weight
+
+  flex body-r, 0.47
+  flex body-g, 0.46
+  flex body-b, 0.44
+  flex inclusion-r, 0.31
+  flex inclusion-g, 0.3
+  flex inclusion-b, 0.28
+
+  case is-brick
+    save body-r, 0.46
+    save body-g, 0.2
+    save body-b, 0.13
+    save inclusion-r, 0.56
+    save inclusion-g, 0.36
+    save inclusion-b, 0.24
+
+  firm mixed-r
+    mix-float
+      bind start-value, body-r
+      bind end-value, inclusion-r
+      bind factor, aggregate-mask
+
+  firm mixed-g
+    mix-float
+      bind start-value, body-g
+      bind end-value, inclusion-g
+      bind factor, aggregate-mask
+
+  firm mixed-b
+    mix-float
+      bind start-value, body-b
+      bind end-value, inclusion-b
+      bind factor, aggregate-mask
+
+  firm wet-darkening, subtract(1.0, multiply(0.5, wetness))
+
+  firm final-r
+    mix-float
+      bind start-value, multiply(mixed-r, wet-darkening)
+      bind end-value, 0.035
+      bind factor, multiply(0.85, burn)
+
+  firm final-g
+    mix-float
+      bind start-value, multiply(mixed-g, wet-darkening)
+      bind end-value, 0.032
+      bind factor, multiply(0.85, burn)
+
+  firm final-b
+    mix-float
+      bind start-value, multiply(mixed-b, wet-darkening)
+      bind end-value, 0.03
+      bind factor, multiply(0.85, burn)
+
+  firm final-roughness
+    clamp-range
+      bind value
+        subtract add(state-roughness, multiply(0.08, wear))
+          multiply(0.4, wetness)
+      bind minimum-value, 0.14
+      bind maximum-value, 0.96
+
+  firm height-offset-meters
+    add multiply(subtract(aggregate-noise, 0.5), relief-scale)
+      multiply(subtract(pore-noise, 0.5), 0.0012)
+
+  firm normal-result
+    normalize-perturbed-normal
+      bind base-x, query.normal-x
+      bind base-y, query.normal-y
+      bind base-z, query.normal-z
+      bind delta-x, multiply(subtract(aggregate-noise, 0.5), normal-scale)
+      bind delta-y
+        multiply(subtract(pore-noise, 0.5), multiply(0.5, normal-scale))
+      bind delta-z
+        multiply(subtract(aggregate-noise, 0.5), multiply(0.7, normal-scale))
+
+  back
+    make solid-material-sample
+      bind albedo-r, clamp-unit(final-r)
+      bind albedo-g, clamp-unit(final-g)
+      bind albedo-b, clamp-unit(final-b)
+      bind normal-x, normal-result.x
+      bind normal-y, normal-result.y
+      bind normal-z, normal-result.z
+      bind roughness, final-roughness
+      bind metallic, 0.0
+      bind height-offset-meters
+      bind emission-r, 0.0
+      bind emission-g, 0.0
+      bind emission-b, 0.0
+
+# Evaluate a true 3D interior solid material across finished,
+# sawn, or broken surfaces with anti-aliased band-limiting,
+# moisture darkening, and burn char.
+task evaluate-3d-solid-material
+  take material-kind, like solid-material-kind
+  take query, like solid-surface-query
+  like solid-material-sample
+
+  sift material-kind
+    case ponderosa-pine
+      back
+        evaluate-wood-solid
+          bind query
+          bind is-white-oak, false
+
+    case white-oak
+      back
+        evaluate-wood-solid
+          bind query
+          bind is-white-oak, true
+
+    case volcanic-andesite
+      back
+        evaluate-stone-solid
+          bind query
+          bind is-granite, false
+
+    case granite
+      back
+        evaluate-stone-solid
+          bind query
+          bind is-granite, true
+
+    case weathered-concrete
+      back
+        evaluate-masonry-solid
+          bind query
+          bind is-brick, false
+
+    case fired-brick
+      back
+        evaluate-masonry-solid
+          bind query
+          bind is-brick, true
