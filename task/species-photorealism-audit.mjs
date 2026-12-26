@@ -8,11 +8,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
-const DEFAULT_RENDER_PATH =
-  '/Users/lancepollard/base/crew/cluesurf/deck/term/deck/tool/tmp/shasta-unified/day-stills/03-lupine-sage-buckwheat-macro.png'
-const DEFAULT_REFERENCE_ROOT = '/Volumes/Data/datasets/botany-research/reference-photos'
-const DEFAULT_AUDIT_ROOT =
-  '/Users/lancepollard/base/crew/cluesurf/deck/term/deck/tool/tmp/species-audit'
+const DEFAULT_RENDER_PATH = path.resolve(
+  process.cwd(),
+  'tmp/shasta-unified/day-stills/03-lupine-sage-buckwheat-macro.png',
+)
+const DEFAULT_REFERENCE_ROOT =
+  process.env.SHASTA_REFERENCE_ROOT || path.resolve(process.cwd(), 'asset/botany-reference-photos')
+const DEFAULT_AUDIT_ROOT = path.resolve(process.cwd(), 'tmp/species-audit')
 const USER_AGENT =
   'ClueSurfBotanicalAudit/1.0 (+https://clue.surf; botanical-reference-verification)'
 

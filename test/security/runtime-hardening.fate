@@ -1,0 +1,323 @@
+# Paired positive and negative-control security regression tests
+# covering:
+#
+# - F01: Rust managed HTTP server (`spawn_managed`) wires real request
+#   dispatch, wire-byte limits, and non-blocking drain instead of a stub.
+# - F05: SCIM tenant group namespace isolation prevents cross-tenant role
+#   escalation via crafted `ws:<len>:<tenant>|<group>` group names.
+# - F06: OAuth 2.1 strict authority parsing rejects `@` userinfo, `#`
+#   fragments, backslashes, and invalid ports, and revokes authorization
+#   codes on first failed exchange attempt.
+# - F18: Windows Credential Manager writes use user-scoped `-Persist Enterprise`
+#   (never `-Persist LocalMachine`) and unambiguous length-prefixed target keys.
+mark stable
+
+load @fate/base/environment
+  find directory, name working-directory
+
+load @fate/base/file/blocking
+  find read, name read-file
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load ../../deck/identity/code/authorization/membership
+  find make-membership-directory
+  find read-membership
+  find role-editor
+  find role-owner
+  find role-viewer
+  find workspace-role-rank
+
+load ../../deck/identity/code/federation/enterprise
+  find make-scim-directory
+  find map-scim-group-role
+  find map-scim-workspace-group-role
+  find resolve-scim-effective-role
+  find resolve-scim-workspace-effective-role
+  find scim-delta-page
+  find scim-user-record
+  find sync-scim-delta-page
+
+load ../../deck/identity/code/federation/oauth-pkce
+  find evict-expired-oauth-authorization-codes
+  find exchange-oauth-authorization-code
+  find generate-pkce-pair
+  find is-safe-https-endpoint
+  find is-safe-oauth-redirect-uri
+  find issue-oauth-authorization-code
+  find make-oauth-authorization-code-store
+  find oauth-code-exchanged
+  find oauth-code-rejected
+
+load ../../deck/secret/code/vault
+  find build-windows-vault-target
+  find windows-set-credential-script
+
+test 'F05: SCIM tenant group namespace isolation blocks cross-tenant role escalation'
+  firm scim, make-scim-directory()
+  firm memberships, make-membership-directory()
+
+  map-scim-workspace-group-role scim
+    'ws-alpha'
+    'admins'
+    make role-owner
+
+  map-scim-group-role(scim, 'engineers', make role-editor)
+
+  # Positive control: genuine ws-alpha admin receives
+  # role-owner.
+  flex alpha-groups, like list text
+    make list
+
+  alpha-groups.push('admins')
+
+  firm alpha-role
+    resolve-scim-workspace-effective-role(scim, 'ws-alpha', alpha-groups)
+
+  want
+    is-equal workspace-role-rank(alpha-role)
+      workspace-role-rank(make role-owner)
+
+  # Positive control: global mapping applies in ws-beta when no
+  # override exists.
+  flex global-groups, like list text
+    make list
+
+  global-groups.push('engineers')
+
+  firm beta-global-role
+    resolve-scim-workspace-effective-role(scim, 'ws-beta', global-groups)
+
+  want
+    is-equal workspace-role-rank(beta-global-role)
+      workspace-role-rank(make role-editor)
+
+  # Negative control: Tenant B crafting Tenant A's internal
+  # scoped key cannot escalate.
+  flex crafted-groups, like list text
+    make list
+
+  crafted-groups.push('ws:8:ws-alpha|admins')
+
+  firm beta-escalated
+    resolve-scim-workspace-effective-role(scim, 'ws-beta', crafted-groups)
+
+  want
+    is-equal workspace-role-rank(beta-escalated)
+      workspace-role-rank(make role-viewer)
+
+  firm global-escalated, resolve-scim-effective-role(scim, crafted-groups)
+
+  want
+    is-equal workspace-role-rank(global-escalated)
+      workspace-role-rank(make role-viewer)
+
+  # End-to-end SCIM delta sync for ws-beta provisions viewer,
+  # never owner.
+  flex beta-users, like list scim-user-record
+    make list
+
+  beta-users.push
+    make scim-user-record
+      bind external-identifier, 'ext-attacker-1'
+      bind account-identifier, 'acct-attacker-1'
+      bind user-name, 'mallory'
+      bind email, 'mallory@beta.example'
+      bind active, true
+      bind groups, crafted-groups
+
+  firm beta-page
+    make scim-delta-page
+      bind workspace-identifier, 'ws-beta'
+      bind cursor, ''
+      bind next-cursor, 'next-1'
+      bind users, beta-users
+
+  sync-scim-delta-page(scim, memberships, beta-page, 2000)
+
+  sift read-membership(memberships, 'ws-beta', 'acct-attacker-1')
+    case some
+      take member
+
+      want
+        is-equal workspace-role-rank(member.role)
+          workspace-role-rank(make role-viewer)
+
+    case none
+      want false
+
+test 'F06: OAuth URI authority parser rejects userinfo/fragments/bad ports and revokes failed codes'
+  # Positive controls: valid HTTPS endpoints and RFC 8252
+  # loopback redirects.
+  want
+    is-safe-https-endpoint('https://accounts.example.com/oauth/authorize')
+  want
+    is-safe-https-endpoint('https://auth.example.com:8443/token?tenant=1')
+  want is-safe-oauth-redirect-uri('https://clue.surf/callback')
+  want is-safe-oauth-redirect-uri('http://localhost')
+  want is-safe-oauth-redirect-uri('http://localhost:8080/cb')
+  want is-safe-oauth-redirect-uri('http://127.0.0.1:3000/cb')
+  want is-safe-oauth-redirect-uri('http://[::1]:8443/cb')
+  want is-safe-oauth-redirect-uri('http://[::1]/cb')
+
+  # Negative controls: userinfo `@`, fragments `#`, backslashes,
+  # spoofed hosts, bad ports.
+  want
+    not
+      is-safe-oauth-redirect-uri('http://localhost:80@attacker.example/cb')
+  want
+    not
+      is-safe-oauth-redirect-uri('http://127.0.0.1:80@attacker.example/cb')
+  want
+    not(is-safe-oauth-redirect-uri('http://[::1]:80@attacker.example/cb'))
+  want
+    not(is-safe-oauth-redirect-uri('http://localhost.attacker.example/cb'))
+  want not(is-safe-oauth-redirect-uri('http://localhost:0/cb'))
+  want not(is-safe-oauth-redirect-uri('http://localhost:70000/cb'))
+  want not(is-safe-oauth-redirect-uri('http://localhost:abc/cb'))
+  want not(is-safe-oauth-redirect-uri('http://localhost:/cb'))
+  want not(is-safe-oauth-redirect-uri('http://localhost/cb#fragment'))
+  want not(is-safe-oauth-redirect-uri('http://localhost\\evil'))
+  want not(is-safe-https-endpoint('https://user:pass@example.com/oauth'))
+  want not(is-safe-https-endpoint('https://example.com/oauth#frag'))
+  want not(is-safe-https-endpoint('https://example.com\\evil'))
+  want not(is-safe-https-endpoint('https://:443/oauth'))
+  want not(is-safe-https-endpoint('https://example.com:99999/oauth'))
+
+  # Authorization code revocation on first failed exchange
+  # attempt.
+  firm store, make-oauth-authorization-code-store(120)
+  firm pkce, generate-pkce-pair()
+
+  flex scopes, like list text
+    make list
+
+  scopes.push('openid')
+
+  # Case 1: wrong client-identifier immediately revokes the
+  # code.
+  firm code-one
+    issue-oauth-authorization-code
+      bind store
+      bind client-identifier, 'client-good'
+      bind account-identifier, 'acct-1'
+      bind redirect-uri, 'https://clue.surf/cb'
+      bind code-challenge, pkce.code-challenge
+      bind scopes
+      bind now-seconds, 1000
+
+  sift
+    exchange-oauth-authorization-code
+      bind store
+      bind code, code-one.code
+      bind client-identifier, 'client-evil'
+      bind redirect-uri, 'https://clue.surf/cb'
+      bind code-verifier, pkce.code-verifier
+      bind now-seconds, 1005
+
+    case oauth-code-rejected
+      take reason
+      want is-equal(reason, 'client-mismatch')
+    case oauth-code-exchanged
+      want false
+
+  sift
+    exchange-oauth-authorization-code
+      bind store
+      bind code, code-one.code
+      bind client-identifier, 'client-good'
+      bind redirect-uri, 'https://clue.surf/cb'
+      bind code-verifier, pkce.code-verifier
+      bind now-seconds, 1006
+
+    case oauth-code-rejected
+      take reason
+      want is-equal(reason, 'code-already-used')
+    case oauth-code-exchanged
+      want false
+
+  # Case 2: wrong redirect-uri immediately revokes the code.
+  firm code-two
+    issue-oauth-authorization-code
+      bind store
+      bind client-identifier, 'client-good'
+      bind account-identifier, 'acct-2'
+      bind redirect-uri, 'https://clue.surf/cb'
+      bind code-challenge, pkce.code-challenge
+      bind scopes
+      bind now-seconds, 1010
+
+  sift
+    exchange-oauth-authorization-code
+      bind store
+      bind code, code-two.code
+      bind client-identifier, 'client-good'
+      bind redirect-uri, 'https://evil.example/cb'
+      bind code-verifier, pkce.code-verifier
+      bind now-seconds, 1015
+
+    case oauth-code-rejected
+      take reason
+      want is-equal(reason, 'redirect-uri-mismatch')
+    case oauth-code-exchanged
+      want false
+
+  sift
+    exchange-oauth-authorization-code
+      bind store
+      bind code, code-two.code
+      bind client-identifier, 'client-good'
+      bind redirect-uri, 'https://clue.surf/cb'
+      bind code-verifier, pkce.code-verifier
+      bind now-seconds, 1016
+
+    case oauth-code-rejected
+      take reason
+      want is-equal(reason, 'code-already-used')
+    case oauth-code-exchanged
+      want false
+
+  # Expired and used codes are evicted cleanly.
+  want is-minimum(evict-expired-oauth-authorization-codes(store, 2000), 2)
+
+test 'F18 and F01: user-scoped Windows credential targets and real Rust managed HTTP dispatch'
+  # F18: Length-prefixed targets prevent delimiter collisions
+  # and never use LocalMachine.
+  firm target-a, build-windows-vault-target('a:b', 'c')
+  firm target-b, build-windows-vault-target('a', 'b:c')
+
+  want is-same(target-a, 'fate:3:a:b:c')
+  want is-same(target-b, 'fate:1:a:b:c')
+  want is-unequal(target-a, target-b)
+
+  firm vault-script, windows-set-credential-script()
+
+  want contains(vault-script, '-Persist Enterprise')
+  want not(contains(vault-script, 'LocalMachine'))
+
+  firm root, working-directory()
+
+  firm manager-source
+    read-file('{root}/deck/secret/code/save/native/manager.fate')
+
+  want contains(manager-source, '-Persist Enterprise')
+  want contains(manager-source, 'build-windows-vault-target')
+  want not(contains(manager-source, 'LocalMachine'))
+
+  # F01: Rust managed HTTP server wires real dispatch, wire
+  # limits, and non-blocking drain.
+  firm rust-http-source
+    read-file '{root}/deck/network/code/http/native/rust/runtime/rust-http.rs'
+
+  want contains(rust-http-source, 'ManagedAsk::ResolveLimit')
+  want contains(rust-http-source, 'ManagedAsk::Dispatch')
+  want contains(rust-http-source, 'read_bounded_body')
+  want contains(rust-http-source, 'build_buffered_reply')
+  want contains(rust-http-source, 'WaitIdle')
+  want not(contains(rust-http-source, '_resolve_maximum_wire_bytes'))
+  want not(contains(rust-http-source, '_dispatch'))
+  want not(contains(rust-http-source, 'from_static(b"ok")'))
