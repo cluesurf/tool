@@ -1,0 +1,351 @@
+# Pure-Fate unit tests for the twilight clearing cinema film
+# driver: continuous sequence synthesis, filename padding,
+# zero-drift primary/shadow wind synchronization, animated
+# 32x48x32 dynamic combustion volumes, and OpenEXR 2.0 HDR
+# encoding round-trips.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find contains
+
+load @tool/graphics/render/clearing-film-driver
+  find build-clearing-film-sequence
+  find build-dynamic-combustion-volume-frame
+  find clearing-film-frame
+  find evaluate-film-temporal-continuity
+
+load @tool/graphics/render/exr-writer
+  find encode-openexr-rgba16f
+  find float-to-half-bits
+
+test 'builds 240-frame and 18-frame sequences with padded filenames'
+  firm full-film
+    build-clearing-film-sequence
+      bind duration-seconds, 10.0
+      bind frames-per-second, 24
+      bind base-wind-speed, 4.2
+      bind base-campfire-intensity, 1.0
+
+  want is-same(full-film.length, 240)
+
+  firm first-frame, full-film.get(0)
+  firm middle-frame, full-film.get(120)
+  firm last-frame, full-film.get(239)
+
+  want is-same(first-frame.frame-index, 0)
+  want is-same(first-frame.exr-file-name, 'frame_0000.exr')
+  want is-same(first-frame.png-file-name, 'frame_0000.png')
+  want contains(first-frame.exr-file-name, '.exr')
+  want contains(first-frame.png-file-name, '.png')
+  want is-below(absolute(first-frame.time-seconds), 0.000001)
+  want is-below(absolute(first-frame.normalized-time), 0.000001)
+  want
+    is-below
+      absolute(subtract(first-frame.shutter-seconds, divide(0.5, 24.0)))
+      0.000001
+  want is-same(middle-frame.frame-index, 120)
+  want is-same(middle-frame.exr-file-name, 'frame_0120.exr')
+  want is-same(middle-frame.png-file-name, 'frame_0120.png')
+  want is-below absolute(subtract(middle-frame.time-seconds, 5.0)), 0.0001
+  want is-same(last-frame.frame-index, 239)
+  want is-same(last-frame.exr-file-name, 'frame_0239.exr')
+  want is-same(last-frame.png-file-name, 'frame_0239.png')
+  want
+    is-below absolute(subtract(last-frame.normalized-time, 1.0)), 0.000001
+
+  # Verify primary and shadow sway phases stay identical and
+  # wind-driven plume lean responds to non-zero mountain wind.
+  want
+    is-same first-frame.primary-sway-phase, first-frame.shadow-sway-phase
+  want is-same last-frame.primary-sway-phase, last-frame.shadow-sway-phase
+  want is-above(first-frame.wind-speed, 2.0)
+  want is-above(first-frame.plume-lean-x, 0.05)
+  want
+    is-above(last-frame.creek-ripple-phase, first-frame.creek-ripple-phase)
+
+  # Short 1.5s @ 12 fps preview produces exactly 18 frames.
+  firm short-film
+    build-clearing-film-sequence
+      bind duration-seconds, 1.5
+      bind frames-per-second, 12
+      bind base-wind-speed, 3.0
+      bind base-campfire-intensity, 1.1
+
+  want is-same(short-film.length, 18)
+
+  firm short-first, short-film.get(0)
+  firm short-last, short-film.get(17)
+
+  want is-same(short-first.exr-file-name, 'frame_0000.exr')
+  want is-same(short-last.exr-file-name, 'frame_0017.exr')
+  want is-same(short-last.png-file-name, 'frame_0017.png')
+  want
+    is-below
+      absolute(subtract(short-first.shutter-seconds, divide(0.5, 12.0)))
+      0.000001
+
+  # Non-positive duration cleanly returns an empty sequence.
+  firm empty-film
+    build-clearing-film-sequence
+      bind duration-seconds, 0.0
+      bind frames-per-second, 24
+      bind base-wind-speed, 4.2
+      bind base-campfire-intensity, 1.0
+
+  want is-absent(empty-film)
+
+test 'evaluates film temporal continuity and rejects sway desync'
+  firm film
+    build-clearing-film-sequence
+      bind duration-seconds, 10.0
+      bind frames-per-second, 24
+      bind base-wind-speed, 4.2
+      bind base-campfire-intensity, 1.0
+
+  firm report, evaluate-film-temporal-continuity(film)
+
+  want is-same(report.frame-count, 240)
+  want report.continuous-passed
+  want is-same(report.max-wind-shadow-drift, 0.0)
+  want is-above(report.max-camera-step-meters, 0.01)
+  want is-below(report.max-camera-step-meters, 0.25)
+  want is-above(report.max-emission-step-ratio, 0.0)
+  want is-below(report.max-emission-step-ratio, 0.2)
+
+  # Negative control: desynchronized shadow wind sway phase must
+  # fail continuity immediately.
+  firm first, film.get(0)
+  firm second, film.get(1)
+
+  firm drifted-second
+    make clearing-film-frame
+      bind frame-index, second.frame-index
+      bind time-seconds, second.time-seconds
+      bind normalized-time, second.normalized-time
+      bind camera-origin-x, second.camera-origin-x
+      bind camera-origin-y, second.camera-origin-y
+      bind camera-origin-z, second.camera-origin-z
+      bind camera-target-x, second.camera-target-x
+      bind camera-target-y, second.camera-target-y
+      bind camera-target-z, second.camera-target-z
+      bind fov-degrees, second.fov-degrees
+      bind aperture-radius, second.aperture-radius
+      bind focus-distance, second.focus-distance
+      bind shutter-seconds, second.shutter-seconds
+      bind wind-speed, second.wind-speed
+      bind wind-gust-factor, second.wind-gust-factor
+      bind primary-sway-phase, second.primary-sway-phase
+      bind shadow-sway-phase, add(second.shadow-sway-phase, 0.08)
+      bind campfire-emission-scale, second.campfire-emission-scale
+      bind campfire-flame-height, second.campfire-flame-height
+      bind plume-lean-x, second.plume-lean-x
+      bind plume-lean-z, second.plume-lean-z
+      bind creek-ripple-phase, second.creek-ripple-phase
+      bind exr-file-name, second.exr-file-name
+      bind png-file-name, second.png-file-name
+
+  firm drifted-frames, like list clearing-film-frame
+    make list, first, drifted-second
+
+  firm drifted-report, evaluate-film-temporal-continuity(drifted-frames)
+
+  want not(drifted-report.continuous-passed)
+  want is-above(drifted-report.max-wind-shadow-drift, 0.05)
+
+  # Negative control: an empty sequence fails continuity.
+  flex empty-frames, like list clearing-film-frame
+    make list
+
+  firm empty-report, evaluate-film-temporal-continuity(empty-frames)
+
+  want is-same(empty-report.frame-count, 0)
+  want not(empty-report.continuous-passed)
+
+test 'advects dynamic combustion volume with wind lean and majorant'
+  firm volume-t0
+    build-dynamic-combustion-volume-frame
+      bind time-seconds, 0.0
+      bind wind-speed, 4.2
+      bind flame-intensity, 1.0
+
+  firm volume-t15
+    build-dynamic-combustion-volume-frame
+      bind time-seconds, 1.5
+      bind wind-speed, 4.2
+      bind flame-intensity, 1.0
+
+  want is-same(volume-t0.dimension-x, 32)
+  want is-same(volume-t0.dimension-y, 48)
+  want is-same(volume-t0.dimension-z, 32)
+  want is-same(volume-t0.voxels.length, 196608)
+  want is-same(volume-t15.voxels.length, 196608)
+  want is-above(volume-t0.majorant, 0.5)
+  want is-above(volume-t15.majorant, 0.5)
+
+  flex maximum-sigma-t0, 0.0
+  flex maximum-sigma-t15, 0.0
+  flex maximum-emission-t0, 0.0
+  flex maximum-emission-t15, 0.0
+  flex total-sigma-diff, 0.0
+  flex total-emit-diff, 0.0
+  flex weighted-upper-x-t0, 0.0
+  flex upper-sigma-sum-t0, 0.0
+  flex all-clean, true
+  flex voxel-index, 0
+
+  walk case, is-below(voxel-index, 49152)
+    firm base, multiply(voxel-index, 4)
+    firm s0, volume-t0.voxels.get(base)
+    firm r0, volume-t0.voxels.get(add(base, 1))
+    firm g0, volume-t0.voxels.get(add(base, 2))
+    firm b0, volume-t0.voxels.get(add(base, 3))
+    firm s1, volume-t15.voxels.get(base)
+    firm r1, volume-t15.voxels.get(add(base, 1))
+    firm g1, volume-t15.voxels.get(add(base, 2))
+    firm b1, volume-t15.voxels.get(add(base, 3))
+
+    case
+      or
+        not(is-finite(s0))
+        not(is-finite(r0))
+        not(is-finite(g0))
+        not(is-finite(b0))
+        not(is-finite(s1))
+        not(is-finite(r1))
+        not(is-finite(g1))
+        not(is-finite(b1))
+        is-below(s0, 0.0)
+        is-below(r0, 0.0)
+        is-below(g0, 0.0)
+        is-below(b0, 0.0)
+        is-below(s1, 0.0)
+        is-below(r1, 0.0)
+        is-below(g1, 0.0)
+        is-below(b1, 0.0)
+
+      save all-clean, false
+
+    case is-above(s0, maximum-sigma-t0)
+      save maximum-sigma-t0, s0
+
+    case is-above(s1, maximum-sigma-t15)
+      save maximum-sigma-t15, s1
+
+    case is-above(r0, maximum-emission-t0)
+      save maximum-emission-t0, r0
+
+    case is-above(r1, maximum-emission-t15)
+      save maximum-emission-t15, r1
+
+    save total-sigma-diff, add(total-sigma-diff, absolute(subtract(s1, s0)))
+    save total-emit-diff, add(total-emit-diff, absolute(subtract(r1, r0)))
+
+    # Track horizontal smoke center-of-mass in upper plume
+    # (`y >= 28`) to confirm positive wind lean along `+X`.
+    firm index-x, modulo(voxel-index, 32)
+    firm index-y, modulo(divide(voxel-index, 32), 48)
+
+    case is-minimum(index-y, 28)
+      firm world-x
+        add(-0.55, divide(multiply(1.1, add(to-decimal(index-x), 0.5)), 32.0))
+
+      save weighted-upper-x-t0
+        add(weighted-upper-x-t0, multiply(world-x, s0))
+
+      save upper-sigma-sum-t0, add(upper-sigma-sum-t0, s0)
+
+    save voxel-index, add(voxel-index, 1)
+
+  want all-clean
+  want is-above(maximum-emission-t0, 10.0)
+  want is-above(maximum-emission-t15, 10.0)
+  want is-above(total-sigma-diff, 50.0)
+  want is-above(total-emit-diff, 100.0)
+
+  # Exact conservative majorant = max_sigma * 1.05.
+  want
+    is-below
+      absolute subtract(volume-t0.majorant, multiply(maximum-sigma-t0, 1.05))
+      0.0001
+  want
+    is-below
+      absolute
+        subtract(volume-t15.majorant, multiply(maximum-sigma-t15, 1.05))
+      0.0001
+  want is-above(volume-t0.majorant, maximum-sigma-t0)
+  want is-above(volume-t15.majorant, maximum-sigma-t15)
+
+  # Positive westerly mountain wind leans the upper smoke plume
+  # cleanly toward `+X`.
+  want is-above(upper-sigma-sum-t0, 1.0)
+  want is-above(divide(weighted-upper-x-t0, upper-sigma-sum-t0), 0.05)
+
+test 'pairs clearing-film-frame with OpenEXR 2.0 half-float writer'
+  firm film
+    build-clearing-film-sequence
+      bind duration-seconds, 1.0
+      bind frames-per-second, 24
+      bind base-wind-speed, 4.2
+      bind base-campfire-intensity, 1.0
+
+  firm frame, film.get(0)
+
+  want is-same(frame.exr-file-name, 'frame_0000.exr')
+  want is-above(frame.campfire-emission-scale, 0.5)
+
+  # Synthesize a 4x4 scene-linear HDR frame modulated by the
+  # frame's physical campfire emission scale.
+  flex linear-rgb, like list float
+    make list
+
+  firm ember-red, multiply(1.0, frame.campfire-emission-scale)
+  firm ember-green, multiply(0.45, frame.campfire-emission-scale)
+  firm ember-blue, multiply(0.12, frame.campfire-emission-scale)
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, 16)
+    linear-rgb.push(ember-red)
+    linear-rgb.push(ember-green)
+    linear-rgb.push(ember-blue)
+
+    save pixel-index, add(pixel-index, 1)
+
+  firm exr-bytes
+    encode-openexr-rgba16f
+      bind linear-rgb
+      bind width, 4
+      bind height, 4
+
+  # Verify OpenEXR 2.0 magic, version 2, exact 4x4 size (473
+  # bytes), and first pixel's B/G/R half-float encoding.
+  want is-same(exr-bytes.get(0), 118)
+  want is-same(exr-bytes.get(1), 47)
+  want is-same(exr-bytes.get(2), 49)
+  want is-same(exr-bytes.get(3), 1)
+  want is-same(exr-bytes.get(4), 2)
+  want is-same(exr-bytes.length, 473)
+
+  firm expected-blue-half, float-to-half-bits(ember-blue)
+  firm expected-green-half, float-to-half-bits(ember-green)
+  firm expected-red-half, float-to-half-bits(ember-red)
+
+  firm encoded-blue-half
+    add(exr-bytes.get(353), multiply(exr-bytes.get(354), 256))
+
+  firm encoded-green-half
+    add(exr-bytes.get(361), multiply(exr-bytes.get(362), 256))
+
+  firm encoded-red-half
+    add(exr-bytes.get(369), multiply(exr-bytes.get(370), 256))
+
+  want is-same(encoded-blue-half, expected-blue-half)
+  want is-same(encoded-green-half, expected-green-half)
+  want is-same(encoded-red-half, expected-red-half)

@@ -1168,6 +1168,82 @@ task make-scene-shader-unit
   push decls
     decl-fn(vmain-attrs, false, ty('SceneVsOut'), 'vsMain', vmain-params, make(none), vmain-body)
 
+  # sampleShadowSingleTap (fast single-tap hardware PCF
+  # comparison for distant opaque fragments > 26 m and distant
+  # foliage > 16 m, skipping cascade 0 when past split0)
+  flex st-params, make list
+
+  st-params.push(param-plain(ty('DepthTexture2DArray'), 'tShadowMap'))
+  st-params.push(param-plain(ty('SamplerComparisonState'), 'sShadow'))
+  st-params.push(param-plain(ty('FrameUniform'), 'frame'))
+  st-params.push(param-plain(ty('float3'), 'worldPos'))
+  st-params.push(param-plain(ty('float3'), 'worldNormal'))
+  st-params.push(param-plain(ty('float'), 'distToCam'))
+
+  flex st-body, make list
+
+  st-body.push
+    stmt-var('float', 'split0', mem(mem(id('frame'), 'renderParams'), 'y'))
+
+  st-body.push
+    stmt-var('bool', 'useFar', bin('>=', id('distToCam'), id('split0')))
+
+  st-body.push
+    stmt-var('int', 'cascadeIndex', tern(id('useFar'), lit-int(1), lit-int(0)))
+
+  st-body.push
+    stmt-var('float', 'ndotl', call-1('saturate', call-2('dot', id('worldNormal'), mem(mem(id('frame'), 'sunDirection'), 'xyz'))))
+
+  st-body.push
+    stmt-var('float', 'normalOffset', mul-e(grp(tern(id('useFar'), lit-raw-float('0.075'), lit-raw-float('0.018'))), grp(sub-e(lit-float(1.0), mul-e(id('ndotl'), lit-float(0.7))))))
+
+  st-body.push
+    stmt-var('float3', 'biasedPos', add-e(id('worldPos'), mul-e(id('worldNormal'), id('normalOffset'))))
+
+  st-body.push(stmt-var-uninit('float4', 'lightClip'))
+
+  flex st-far-clip, make list
+
+  st-far-clip.push
+    stmt-set(id('lightClip'), call-2('mul', mem(id('frame'), 'lightViewProjection1'), call-2('float4', id('biasedPos'), lit-float(1.0))))
+
+  flex st-near-clip, make list
+
+  st-near-clip.push
+    stmt-set(id('lightClip'), call-2('mul', mem(id('frame'), 'lightViewProjection0'), call-2('float4', id('biasedPos'), lit-float(1.0))))
+
+  st-body.push(stmt-if-else(id('useFar'), st-far-clip, st-near-clip))
+
+  st-body.push
+    stmt-var('float3', 'proj', div-e(mem(id('lightClip'), 'xyz'), call-2('max', mem(id('lightClip'), 'w'), lit-raw-float('1e-6'))))
+
+  st-body.push
+    stmt-var('float2', 'uv', call-2('float2', add-e(mul-e(mem(id('proj'), 'x'), lit-float(0.5)), lit-float(0.5)), sub-e(lit-float(0.5), mul-e(mem(id('proj'), 'y'), lit-float(0.5)))))
+
+  firm st-oob-cond
+    bin '||'
+      bin '||'
+        bin('||', bin('<=', mem(id('uv'), 'x'), lit-raw-float('0.002')), bin('>=', mem(id('uv'), 'x'), lit-raw-float('0.998')))
+        bin('||', bin('<=', mem(id('uv'), 'y'), lit-raw-float('0.002')), bin('>=', mem(id('uv'), 'y'), lit-raw-float('0.998')))
+      bin('||', bin('<=', mem(id('proj'), 'z'), lit-float(0.0)), bin('>=', mem(id('proj'), 'z'), lit-float(1.0)))
+
+  flex st-oob-ret, make list
+
+  st-oob-ret.push(stmt-ret(lit-float(1.0)))
+  st-body.push(stmt-if(st-oob-cond, st-oob-ret))
+
+  st-body.push
+    stmt-var('float', 'slopeBias', mul-e(mul-e(mem(mem(id('frame'), 'renderParams'), 'z'), grp(tern(id('useFar'), lit-float(2.6), lit-float(1.0)))), grp(add-e(lit-float(1.0), mul-e(lit-float(1.8), grp(sub-e(lit-float(1.0), id('ndotl'))))))))
+
+  st-body.push
+    stmt-var('float', 'compareDepth', sub-e(mem(id('proj'), 'z'), id('slopeBias')))
+
+  st-body.push
+    stmt-ret(mcall-3(id('tShadowMap'), 'SampleCmpLevelZero', id('sShadow'), call-2('float3', id('uv'), call-1('float', id('cascadeIndex'))), id('compareDepth')))
+
+  decls.push
+    decl-fn(make list, false, ty('float'), 'sampleShadowSingleTap', st-params, make(none), st-body)
+
   # fsMain
   flex fmain-attrs, make list
 
@@ -1204,10 +1280,13 @@ task make-scene-shader-unit
     stmt-var('float', 'mipBoost', call-3('smoothstep', lit-float(2.8), lit-float(20.0), id('folCamDist')))
 
   mask-then.push
-    stmt-var('float', 'farCanopyBoost', call-3('smoothstep', lit-float(14.0), lit-float(52.0), id('folCamDist')))
+    stmt-var('float', 'farCanopyBlend', call-3('smoothstep', lit-float(12.0), lit-float(28.0), id('folCamDist')))
 
   mask-then.push
-    stmt-var('float', 'coverageGain', add-e(add-e(lit-float(1.0), mul-e(id('mipBoost'), lit-float(1.15))), mul-e(id('farCanopyBoost'), lit-float(1.25))))
+    stmt-var('float', 'farCanopyBoost', call-3('lerp', lit-float(1.0), lit-float(1.85), id('farCanopyBlend')))
+
+  mask-then.push
+    stmt-var('float', 'coverageGain', mul-e(grp(add-e(lit-float(1.0), mul-e(id('mipBoost'), lit-float(1.15)))), id('farCanopyBoost')))
 
   mask-then.push
     stmt-var('float', 'alphaCov', call-1('saturate', mul-e(id('alpha'), id('coverageGain'))))
@@ -1216,7 +1295,7 @@ task make-scene-shader-unit
     stmt-var('float', 'midCutoff', call-3('lerp', call-2('max', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-float(0.36)), lit-float(0.14), id('mipBoost')))
 
   mask-then.push
-    stmt-var('float', 'cutoff', call-3('lerp', id('midCutoff'), lit-float(0.055), id('farCanopyBoost')))
+    stmt-var('float', 'cutoff', call-3('lerp', id('midCutoff'), lit-float(0.055), id('farCanopyBlend')))
 
   push mask-then
     stmt-var('float', 'sharpenedAlpha', add-e(div-e(grp(sub-e(id('alphaCov'), id('cutoff'))), call-2('max', call-1('fwidth', id('alphaCov')), lit-raw-float('0.0001'))), lit-float(0.5)))
@@ -2180,17 +2259,49 @@ task make-scene-shader-unit
   push fmain-body
     stmt-set(mem(id('surface'), 'translucency'), mem(mem(id('uMaterial'), 'foliageParams'), 'y'))
 
+  fmain-body.push
+    stmt-var('float', 'camDist', call-1('length', sub-e(mem(id('input'), 'worldPos'), mem(mem(id('uFrame'), 'cameraPosition'), 'xyz'))))
+
+  fmain-body.push
+    stmt-var('bool', 'isFoliage', bin('>', mem(mem(id('uMaterial'), 'foliageParams'), 'x'), lit-raw-float('0.001')))
+
+  fmain-body.push stmt-var('float', 'shadowVis', lit-float(1.0))
+
+  flex sh-fast-args, make list
+
+  sh-fast-args.push(id('tShadowMap'))
+  sh-fast-args.push(id('sShadow'))
+  sh-fast-args.push(id('uFrame'))
+  sh-fast-args.push(mem(id('input'), 'worldPos'))
+  sh-fast-args.push(id('geomN'))
+  sh-fast-args.push(id('camDist'))
+
+  flex sh-fast-branch, make list
+
+  sh-fast-branch.push
+    stmt-set(id('shadowVis'), call-n('sampleShadowSingleTap', sh-fast-args))
+
   flex sh-args, make list
 
-  push(sh-args, id('tShadowMap'))
-  push(sh-args, id('sShadow'))
-  push(sh-args, id('uFrame'))
-  push(sh-args, mem(id('input'), 'worldPos'))
-  push(sh-args, id('geomN'))
-  push(sh-args, mem(mem(id('input'), 'clipPos'), 'xy'))
+  sh-args.push(id('tShadowMap'))
+  sh-args.push(id('sShadow'))
+  sh-args.push(id('uFrame'))
+  sh-args.push(mem(id('input'), 'worldPos'))
+  sh-args.push(id('geomN'))
+  sh-args.push(mem(mem(id('input'), 'clipPos'), 'xy'))
 
-  push fmain-body
-    stmt-var('float', 'shadowVis', call-n('evaluateCascadedShadow', sh-args))
+  flex sh-full-branch, make list
+
+  sh-full-branch.push
+    stmt-set(id('shadowVis'), call-n('evaluateCascadedShadow', sh-args))
+
+  fmain-body.push
+    stmt-if-else
+      bin '||'
+        bin('>', id('camDist'), lit-float(26.0))
+        grp(bin('&&', id('isFoliage'), bin('>', id('camDist'), lit-float(16.0))))
+      sh-fast-branch
+      sh-full-branch
 
   flex dir-args, make list
 
@@ -2352,14 +2463,19 @@ task make-scene-shader-unit
   push fire-light-branch
     stmt-add-assign(id('color'), mul-e(call-1('blackbodyFireColor', call-1('saturate', mul-e(id('charHeat'), lit-float(0.64)))), mul-e(id('charHeat'), lit-float(4.25))))
 
-  push fmain-body
-    stmt-if(bin('>', mem(mem(id('uFrame'), 'campfireColor'), 'w'), lit-raw-float('0.01')), fire-light-branch)
+  fmain-body.push
+    stmt-var('float', 'cfIntensity', mem(mem(id('uFrame'), 'campfireColor'), 'w'))
 
-  push fmain-body
+  fmain-body.push
+    stmt-var('float', 'cfDist', call-1('length', sub-e(mem(mem(id('uFrame'), 'campfirePosition'), 'xyz'), mem(id('input'), 'worldPos'))))
+
+  fmain-body.push
+    stmt-if
+      bin('&&', bin('<', id('cfDist'), lit-float(24.0)), bin('>', id('cfIntensity'), lit-raw-float('0.001')))
+      fire-light-branch
+
+  fmain-body.push
     stmt-add-assign(id('color'), mem(mem(id('uMaterial'), 'emissiveFactor'), 'rgb'))
-
-  push fmain-body
-    stmt-var('float', 'camDist', call-1('length', sub-e(mem(id('input'), 'worldPos'), mem(mem(id('uFrame'), 'cameraPosition'), 'xyz'))))
 
   push fmain-body
     stmt-var('float', 'heightAtten', call-1('exp', mul-e(un('-', call-2('max', mem(mem(id('input'), 'worldPos'), 'y'), lit-float(0.0))), lit-raw-float('0.0042'))))

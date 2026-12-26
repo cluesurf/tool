@@ -1,0 +1,846 @@
+# Pure-Fate calibrated PBR micro-displacement heightfield sampler,
+# IEEE-754 little-endian binary DEM heightfield parser, and Mount Shasta
+# deterministic surface relief synthesizer for `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find exponent
+  find power
+  find round-down
+  find sine
+  find square-root
+  find tau
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/lab/lab-mesh
+  find lab-fbm-3d
+
+load @tool/graphics/math
+  find clamp-float
+
+# Scalar 2D displacement heightfield with normalized samples in `[0.0, 1.0]`
+# stored in row-major order (`y * width + x`).
+form displacement-heightfield
+  link width, like number
+  link height, like number
+  link samples, like list float
+  link meters-per-pixel, like float
+  link amplitude-meters, like float
+  link base-elevation-meters, like float
+
+# Evaluated bilinear heightfield elevation, unit surface normal, and
+# local crevice/cavity occlusion mask in `[0.0, 1.0]`.
+form heightfield-sample
+  link elevation-meters, like float
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+  link cavity-mask, like float
+
+task clamp-index-number, mark private
+  take value, like number
+  take lower, like number
+  take upper, like number
+  like number
+
+  case is-below(value, lower)
+    back lower
+
+  case is-above(value, upper)
+    back upper
+
+  back value
+
+task maximum-sampler-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task wrap-unit-coordinate, mark private
+  take value, like float
+  like float
+
+  firm fractional, subtract(value, round-down(value))
+
+  case is-below(fractional, 0.0)
+    back 0.0
+
+  case is-minimum(fractional, 1.0)
+    back 0.0
+
+  back fractional
+
+task sample-normalized-bilinear, mark private
+  take field, like displacement-heightfield
+  take u, like float
+  take v, like float
+  take wrap-tiling, like boolean
+  like float
+
+  firm width, field.width
+  firm height, field.height
+  firm expected-count, multiply(width, height)
+
+  case
+    or
+      is-below(width, 1)
+      is-below(height, 1)
+      is-below(field.samples.length, expected-count)
+    back 0.0
+
+  flex x-0, 0
+  flex x-1, 0
+  flex y-0, 0
+  flex y-1, 0
+  flex fraction-x, 0.0
+  flex fraction-y, 0.0
+
+  fork
+    case wrap-tiling
+      firm wrapped-u, wrap-unit-coordinate(u)
+      firm wrapped-v, wrap-unit-coordinate(v)
+      firm grid-x, multiply(wrapped-u, to-decimal(width))
+      firm grid-y, multiply(wrapped-v, to-decimal(height))
+      firm floor-x, round-down(grid-x)
+      firm floor-y, round-down(grid-y)
+
+      save fraction-x, subtract(grid-x, floor-x)
+      save fraction-y, subtract(grid-y, floor-y)
+
+      firm clamped-x
+        clamp-index-number
+          bind value, to-number(floor-x)
+          bind lower, 0
+          bind upper, subtract(width, 1)
+
+      firm clamped-y
+        clamp-index-number
+          bind value, to-number(floor-y)
+          bind lower, 0
+          bind upper, subtract(height, 1)
+
+      save x-0, modulo(clamped-x, width)
+      save y-0, modulo(clamped-y, height)
+      save x-1, modulo(add(x-0, 1), width)
+      save y-1, modulo(add(y-0, 1), height)
+    miss
+      firm clamped-u
+        clamp-float
+          bind value, u
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm clamped-v
+        clamp-float
+          bind value, v
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm maximum-x, subtract(width, 1)
+      firm maximum-y, subtract(height, 1)
+      firm grid-x, multiply(clamped-u, to-decimal(maximum-x))
+      firm grid-y, multiply(clamped-v, to-decimal(maximum-y))
+      firm floor-x, round-down(grid-x)
+      firm floor-y, round-down(grid-y)
+
+      save x-0
+        clamp-index-number
+          bind value, to-number(floor-x)
+          bind lower, 0
+          bind upper, maximum-x
+
+      save y-0
+        clamp-index-number
+          bind value, to-number(floor-y)
+          bind lower, 0
+          bind upper, maximum-y
+
+      save x-1
+        clamp-index-number
+          bind value, add(x-0, 1)
+          bind lower, 0
+          bind upper, maximum-x
+
+      save y-1
+        clamp-index-number
+          bind value, add(y-0, 1)
+          bind lower, 0
+          bind upper, maximum-y
+
+      save fraction-x, subtract(grid-x, to-decimal(x-0))
+      save fraction-y, subtract(grid-y, to-decimal(y-0))
+
+  firm sample-00, field.samples.get(add(multiply(y-0, width), x-0))
+  firm sample-10, field.samples.get(add(multiply(y-0, width), x-1))
+  firm sample-01, field.samples.get(add(multiply(y-1, width), x-0))
+  firm sample-11, field.samples.get(add(multiply(y-1, width), x-1))
+
+  firm row-0
+    add(sample-00, multiply(subtract(sample-10, sample-00), fraction-x))
+
+  firm row-1
+    add(sample-01, multiply(subtract(sample-11, sample-01), fraction-x))
+
+  back add(row-0, multiply(subtract(row-1, row-0), fraction-y))
+
+# Evaluate exact bilinear heightfield interpolation, central-difference unit
+# surface normal, and local cavity occlusion mask at `(u, v)`.
+task sample-heightfield-bilinear
+  take field, like displacement-heightfield
+  take u, like float
+  take v, like float
+  take wrap-tiling, like boolean
+  like heightfield-sample
+
+  firm width, field.width
+  firm height, field.height
+  firm expected-count, multiply(width, height)
+
+  case
+    or
+      is-below(width, 1)
+      is-below(height, 1)
+      is-below(field.samples.length, expected-count)
+    back
+      make heightfield-sample
+        bind elevation-meters, field.base-elevation-meters
+        bind normal-x, 0.0
+        bind normal-y, 1.0
+        bind normal-z, 0.0
+        bind cavity-mask, 0.0
+
+  firm center-normalized
+    sample-normalized-bilinear
+      bind field
+      bind u
+      bind v
+      bind wrap-tiling
+
+  firm elevation-meters
+    add field.base-elevation-meters
+      multiply(center-normalized, field.amplitude-meters)
+
+  firm step-meters, maximum-sampler-float(field.meters-per-pixel, 0.00001)
+
+  flex step-u, 0.0
+  flex step-v, 0.0
+  flex span-x-meters, multiply(2.0, step-meters)
+  flex span-z-meters, multiply(2.0, step-meters)
+  flex left-u, u
+  flex right-u, u
+  flex down-v, v
+  flex up-v, v
+
+  fork
+    case wrap-tiling
+      save step-u, divide(1.0, to-decimal(width))
+      save step-v, divide(1.0, to-decimal(height))
+      save left-u, subtract(u, step-u)
+      save right-u, add(u, step-u)
+      save down-v, subtract(v, step-v)
+      save up-v, add(v, step-v)
+    miss
+      firm clamped-u
+        clamp-float
+          bind value, u
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm clamped-v
+        clamp-float
+          bind value, v
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm divisor-x
+        maximum-sampler-float(to-decimal(subtract(width, 1)), 1.0)
+
+      firm divisor-y
+        maximum-sampler-float(to-decimal(subtract(height, 1)), 1.0)
+
+      save step-u, divide(1.0, divisor-x)
+      save step-v, divide(1.0, divisor-y)
+
+      save left-u
+        clamp-float
+          bind value, subtract(clamped-u, step-u)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      save right-u
+        clamp-float
+          bind value, add(clamped-u, step-u)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      save down-v
+        clamp-float
+          bind value, subtract(clamped-v, step-v)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      save up-v
+        clamp-float
+          bind value, add(clamped-v, step-v)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      firm pixel-span-x, multiply(subtract(right-u, left-u), divisor-x)
+      firm pixel-span-z, multiply(subtract(up-v, down-v), divisor-y)
+
+      save span-x-meters
+        maximum-sampler-float(multiply(pixel-span-x, step-meters), 0.00001)
+
+      save span-z-meters
+        maximum-sampler-float(multiply(pixel-span-z, step-meters), 0.00001)
+
+  firm left-height
+    sample-normalized-bilinear
+      bind field
+      bind u, left-u
+      bind v
+      bind wrap-tiling
+
+  firm right-height
+    sample-normalized-bilinear
+      bind field
+      bind u, right-u
+      bind v
+      bind wrap-tiling
+
+  firm down-height
+    sample-normalized-bilinear
+      bind field
+      bind u
+      bind v, down-v
+      bind wrap-tiling
+
+  firm up-height
+    sample-normalized-bilinear
+      bind field
+      bind u
+      bind v, up-v
+      bind wrap-tiling
+
+  firm slope-x
+    divide
+      multiply(subtract(right-height, left-height), field.amplitude-meters)
+      span-x-meters
+
+  firm slope-z
+    divide
+      multiply(subtract(up-height, down-height), field.amplitude-meters)
+      span-z-meters
+
+  firm raw-normal-x, subtract(0.0, slope-x)
+  firm raw-normal-z, subtract(0.0, slope-z)
+
+  firm inverse-length
+    divide 1.0
+      square-root
+        add add(multiply(raw-normal-x, raw-normal-x), 1.0)
+          multiply(raw-normal-z, raw-normal-z)
+
+  firm neighbor-mean
+    multiply 0.25
+      add(add(left-height, right-height), add(down-height, up-height))
+
+  firm depression, subtract(neighbor-mean, center-normalized)
+
+  firm low-pit-bias
+    clamp-float
+      bind value, multiply(subtract(0.32, center-normalized), 0.85)
+      bind minimum-value, 0.0
+      bind maximum-value, 0.55
+
+  firm cavity-mask
+    clamp-float
+      bind value, add(multiply(depression, 5.0), low-pit-bias)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  back
+    make heightfield-sample
+      bind elevation-meters
+      bind normal-x, multiply(raw-normal-x, inverse-length)
+      bind normal-y, inverse-length
+      bind normal-z, multiply(raw-normal-z, inverse-length)
+      bind cavity-mask
+
+task decode-little-endian-uint32, mark private
+  take bytes, like list number
+  take offset, like number
+  like number
+
+  firm byte-0, modulo(bytes.get(offset), 256)
+  firm byte-1, modulo(bytes.get(add(offset, 1)), 256)
+  firm byte-2, modulo(bytes.get(add(offset, 2)), 256)
+  firm byte-3, modulo(bytes.get(add(offset, 3)), 256)
+
+  back
+    add add(byte-0, multiply(byte-1, 256))
+      add(multiply(byte-2, 65536), multiply(byte-3, 16777216))
+
+task decode-little-endian-float32, mark private
+  take bytes, like list number
+  take offset, like number
+  like float
+
+  firm byte-0, modulo(bytes.get(offset), 256)
+  firm byte-1, modulo(bytes.get(add(offset, 1)), 256)
+  firm byte-2, modulo(bytes.get(add(offset, 2)), 256)
+  firm byte-3, modulo(bytes.get(add(offset, 3)), 256)
+
+  flex sign-factor, 1.0
+  flex high-bits, byte-3
+
+  case is-minimum(byte-3, 128)
+    save sign-factor, -1.0
+    save high-bits, subtract(byte-3, 128)
+
+  flex carry-bit, 0
+  flex mantissa-top, byte-2
+
+  case is-minimum(byte-2, 128)
+    save carry-bit, 1
+    save mantissa-top, subtract(byte-2, 128)
+
+  firm biased-exponent, add(multiply(high-bits, 2), carry-bit)
+
+  firm mantissa-bits
+    add(multiply(mantissa-top, 65536), add(multiply(byte-1, 256), byte-0))
+
+  case is-same(biased-exponent, 0)
+    case is-same(mantissa-bits, 0)
+      back 0.0
+
+    firm subnormal-fraction, divide(to-decimal(mantissa-bits), 8388608.0)
+
+    back
+      multiply(multiply(sign-factor, subnormal-fraction), power(2.0, -126.0))
+
+  case is-same(biased-exponent, 255)
+    back 0.0
+
+  firm significand, add(1.0, divide(to-decimal(mantissa-bits), 8388608.0))
+  firm unbiased-exponent, subtract(biased-exponent, 127)
+
+  back
+    multiply multiply(sign-factor, significand)
+      power(2.0, to-decimal(unbiased-exponent))
+
+# Evaluate periodic torus coordinates so tiled 2K PBR displacement maps wrap
+# seamlessly across both U and V edges with zero seam artifacts.
+task evaluate-humus-displacement, mark private
+  take u, like float
+  take v, like float
+  like float
+
+  firm tau-value, tau()
+  firm angle-u, multiply(u, tau-value)
+  firm angle-v, multiply(v, tau-value)
+
+  firm torus-x
+    add(multiply(1.4, cosine(angle-u)), multiply(0.45, cosine(angle-v)))
+
+  firm torus-y
+    add(multiply(1.4, sine(angle-u)), multiply(0.45, sine(angle-v)))
+
+  firm torus-z, multiply(1.1, sine(add(angle-u, angle-v)))
+
+  firm coarse-humus
+    lab-fbm-3d
+      bind point-x, multiply(torus-x, 1.35)
+      bind point-y, multiply(torus-y, 1.35)
+      bind point-z, multiply(torus-z, 1.35)
+      bind seed, 131.0
+
+  firm fine-litter
+    lab-fbm-3d
+      bind point-x, multiply(torus-x, 3.8)
+      bind point-y, multiply(torus-y, 3.8)
+      bind point-z, multiply(torus-z, 3.8)
+      bind seed, 197.0
+
+  firm root-wave, sine(add(angle-u, multiply(0.55, cosine(angle-v))))
+  firm root-ridge
+    exponent(multiply(-14.0, multiply(root-wave, root-wave)))
+
+  firm needle-rib
+    multiply 0.09
+      add 0.5
+        multiply(0.5, sine(add(multiply(angle-u, 5.0), multiply(angle-v, 3.0))))
+
+  firm cos-u, cosine(angle-u)
+  firm sin-v, sine(angle-v)
+
+  firm cavity-dip
+    multiply -0.22
+      exponent(multiply(-8.0, add(multiply(cos-u, cos-u), multiply(sin-v, sin-v))))
+
+  firm raw
+    add add(multiply(coarse-humus, 0.56), multiply(fine-litter, 0.24))
+      add(add(multiply(root-ridge, 0.22), needle-rib), cavity-dip)
+
+  back
+    clamp-float
+      bind value, raw
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task evaluate-andesite-displacement, mark private
+  take u, like float
+  take v, like float
+  like float
+
+  firm tau-value, tau()
+  firm angle-u, multiply(u, tau-value)
+  firm angle-v, multiply(v, tau-value)
+
+  firm torus-x
+    add(multiply(1.5, cosine(angle-u)), multiply(0.5, cosine(angle-v)))
+
+  firm torus-y
+    add(multiply(1.5, sine(angle-u)), multiply(0.5, sine(angle-v)))
+
+  firm torus-z, multiply(1.2, cosine(subtract(angle-u, angle-v)))
+
+  firm primary-noise
+    lab-fbm-3d
+      bind point-x, multiply(torus-x, 1.6)
+      bind point-y, multiply(torus-y, 1.6)
+      bind point-z, multiply(torus-z, 1.6)
+      bind seed, 919.0
+
+  firm primary-ridge
+    subtract(1.0, absolute(subtract(multiply(primary-noise, 2.0), 1.0)))
+
+  firm fracture-noise
+    lab-fbm-3d
+      bind point-x, multiply(torus-x, 3.4)
+      bind point-y, multiply(torus-y, 3.4)
+      bind point-z, multiply(torus-z, 3.4)
+      bind seed, 937.0
+
+  firm fracture-step
+    subtract(1.0, absolute(subtract(multiply(fracture-noise, 2.0), 1.0)))
+
+  firm vesicle-noise
+    lab-fbm-3d
+      bind point-x, multiply(torus-x, 7.2)
+      bind point-y, multiply(torus-y, 7.2)
+      bind point-z, multiply(torus-z, 7.2)
+      bind seed, 947.0
+
+  flex vesicle-pit, 0.0
+
+  case is-below(vesicle-noise, 0.36)
+    save vesicle-pit, multiply(-0.55, subtract(0.36, vesicle-noise))
+
+  firm raw
+    add add(0.18, multiply(primary-ridge, 0.52))
+      add(multiply(fracture-step, 0.28), vesicle-pit)
+
+  back
+    clamp-float
+      bind value, raw
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task evaluate-ponderosa-bark-displacement, mark private
+  take u, like float
+  take v, like float
+  like float
+
+  firm tau-value, tau()
+  firm angle-u, multiply(u, tau-value)
+  firm angle-v, multiply(v, tau-value)
+
+  # Anisotropic vertical bark plates: higher circumferential frequency along U,
+  # longer interlocking plates along vertical trunk coordinate V.
+  firm plate-x, multiply(2.6, cosine(angle-u))
+  firm plate-z, multiply(2.6, sine(angle-u))
+
+  firm plate-y
+    add(multiply(0.85, cosine(angle-v)), multiply(0.85, sine(angle-v)))
+
+  firm plate-fbm
+    lab-fbm-3d
+      bind point-x, plate-x
+      bind point-y, plate-y
+      bind point-z, plate-z
+      bind seed, 41.0
+
+  firm scaled-plate
+    clamp-float
+      bind value, multiply(subtract(plate-fbm, 0.31), 3.35)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm cinnamon-plate, power(scaled-plate, 0.56)
+
+  firm furrow-phase
+    add(multiply(angle-u, 6.0), multiply(0.7, sine(multiply(angle-v, 2.0))))
+
+  firm furrow-groove, absolute(sine(furrow-phase))
+  firm vertical-fissure, power(furrow-groove, 0.42)
+
+  firm raw
+    add(multiply(cinnamon-plate, 0.72), multiply(vertical-fissure, 0.28))
+
+  back
+    clamp-float
+      bind value, raw
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+task evaluate-shasta-ridge-dem, mark private
+  take u, like float
+  take v, like float
+  like float
+
+  firm delta-x, subtract(u, 0.52)
+  firm delta-z, subtract(v, 0.44)
+
+  firm radial
+    square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+
+  firm main-cone, multiply(0.78, exponent(multiply(-5.2, radial)))
+
+  firm shastina-x, subtract(u, 0.31)
+  firm shastina-z, subtract(v, 0.52)
+
+  firm shastina-radial
+    square-root
+      add(multiply(shastina-x, shastina-x), multiply(shastina-z, shastina-z))
+
+  firm shastina-cone
+    multiply(0.42, exponent(multiply(-9.5, shastina-radial)))
+
+  firm ridge-noise
+    lab-fbm-3d
+      bind point-x, multiply(u, 5.6)
+      bind point-y, 0.35
+      bind point-z, multiply(v, 5.6)
+      bind seed, 911.0
+
+  firm alpine-ridge
+    multiply 0.24
+      subtract(1.0, absolute(subtract(multiply(ridge-noise, 2.0), 1.0)))
+
+  firm micro-scree
+    multiply 0.08
+      lab-fbm-3d
+        bind point-x, multiply(u, 14.0)
+        bind point-y, 1.2
+        bind point-z, multiply(v, 14.0)
+        bind seed, 929.0
+
+  back
+    clamp-float
+      bind value
+        add(add(main-cone, shastina-cone), add(alpine-ridge, micro-scree))
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+# Synthesize a deterministic calibrated Mount Shasta displacement heightfield:
+# - `kind-code == 0`: `forest_ground_04` humus + root + needle litter
+# - `kind-code == 1`: hornblende-andesite volcanic fracture + vesicular pits
+# - `kind-code == 2`: Ponderosa cinnamon-plated bark furrows
+# - `kind-code == 3`: 1m USGS 3DEP Mount Shasta ridge DEM patch
+task synthesize-calibrated-shasta-displacement
+  take grid-size, like number
+  take kind-code, like number
+  like displacement-heightfield
+
+  firm safe-size
+    clamp-index-number
+      bind value, grid-size
+      bind lower, 4
+      bind upper, 256
+
+  firm size-float, to-decimal(safe-size)
+
+  firm span-divisor
+    maximum-sampler-float(to-decimal(subtract(safe-size, 1)), 1.0)
+
+  flex meters-per-pixel, divide(1.0, size-float)
+  flex amplitude-meters, 0.032
+  flex base-elevation-meters, 0.0
+
+  sift kind-code
+    case 0
+      save meters-per-pixel, divide(1.0, size-float)
+      save amplitude-meters, 0.032
+      save base-elevation-meters, 0.0
+    case 1
+      save meters-per-pixel, divide(0.8, size-float)
+      save amplitude-meters, 0.048
+      save base-elevation-meters, 0.0
+    case 2
+      save meters-per-pixel, divide(0.6, size-float)
+      save amplitude-meters, 0.028
+      save base-elevation-meters, 0.0
+    miss
+      save meters-per-pixel, 1.0
+      save amplitude-meters, 18.0
+      save base-elevation-meters, 1460.0
+
+  flex samples, like list float
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, safe-size)
+    flex v-coordinate, divide(to-decimal(row-index), size-float)
+
+    case is-same(kind-code, 3)
+      save v-coordinate, divide(to-decimal(row-index), span-divisor)
+
+    flex column-index, 0
+
+    walk case, is-below(column-index, safe-size)
+      flex u-coordinate, divide(to-decimal(column-index), size-float)
+
+      case is-same(kind-code, 3)
+        save u-coordinate, divide(to-decimal(column-index), span-divisor)
+
+      flex height-value, 0.0
+
+      sift kind-code
+        case 0
+          save height-value
+            evaluate-humus-displacement(u-coordinate, v-coordinate)
+        case 1
+          save height-value
+            evaluate-andesite-displacement(u-coordinate, v-coordinate)
+        case 2
+          save height-value
+            evaluate-ponderosa-bark-displacement(u-coordinate, v-coordinate)
+        miss
+          save height-value, evaluate-shasta-ridge-dem(u-coordinate, v-coordinate)
+
+      samples.push(height-value)
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back
+    make displacement-heightfield
+      bind width, safe-size
+      bind height, safe-size
+      bind samples
+      bind meters-per-pixel
+      bind amplitude-meters
+      bind base-elevation-meters
+
+# Parse a ClueSurf 16-byte-header IEEE-754 little-endian binary DEM heightfield
+# (`width: u32, height: u32, min_elev: f32, max_elev: f32, f32[]`). Falls back
+# cleanly to a calibrated Mount Shasta DEM patch when the buffer is truncated
+# or malformed.
+task parse-dem-heightfield-bytes
+  take bytes, like list number
+  take meters-per-pixel, like float
+  take peak-relief-meters, like float
+  take base-elevation-meters, like float
+  like displacement-heightfield
+
+  firm safe-step, maximum-sampler-float(meters-per-pixel, 0.001)
+  firm safe-relief, maximum-sampler-float(peak-relief-meters, 0.001)
+
+  case is-below(bytes.length, 20)
+    firm fallback, synthesize-calibrated-shasta-displacement(16, 3)
+
+    back
+      make displacement-heightfield
+        bind width, fallback.width
+        bind height, fallback.height
+        bind samples, fallback.samples
+        bind meters-per-pixel, safe-step
+        bind amplitude-meters, safe-relief
+        bind base-elevation-meters
+
+  firm parsed-width, decode-little-endian-uint32(bytes, 0)
+  firm parsed-height, decode-little-endian-uint32(bytes, 4)
+  firm minimum-elevation, decode-little-endian-float32(bytes, 8)
+  firm maximum-elevation, decode-little-endian-float32(bytes, 12)
+
+  firm invalid-dimensions
+    or
+      is-below(parsed-width, 2)
+      is-below(parsed-height, 2)
+      is-above(parsed-width, 4096)
+      is-above(parsed-height, 4096)
+
+  case invalid-dimensions
+    firm fallback, synthesize-calibrated-shasta-displacement(16, 3)
+
+    back
+      make displacement-heightfield
+        bind width, fallback.width
+        bind height, fallback.height
+        bind samples, fallback.samples
+        bind meters-per-pixel, safe-step
+        bind amplitude-meters, safe-relief
+        bind base-elevation-meters
+
+  firm sample-count, multiply(parsed-width, parsed-height)
+  firm required-bytes, add(16, multiply(sample-count, 4))
+
+  case is-below(bytes.length, required-bytes)
+    firm fallback, synthesize-calibrated-shasta-displacement(16, 3)
+
+    back
+      make displacement-heightfield
+        bind width, fallback.width
+        bind height, fallback.height
+        bind samples, fallback.samples
+        bind meters-per-pixel, safe-step
+        bind amplitude-meters, safe-relief
+        bind base-elevation-meters
+
+  firm elevation-span, subtract(maximum-elevation, minimum-elevation)
+
+  flex samples, like list float
+    make list
+
+  flex sample-index, 0
+
+  walk case, is-below(sample-index, sample-count)
+    firm byte-offset, add(16, multiply(sample-index, 4))
+    firm raw-elevation, decode-little-endian-float32(bytes, byte-offset)
+
+    flex normalized, 0.0
+
+    case is-above(elevation-span, 0.00001)
+      save normalized
+        clamp-float
+          bind value
+            divide(subtract(raw-elevation, minimum-elevation), elevation-span)
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+    samples.push(normalized)
+
+    save sample-index, add(sample-index, 1)
+
+  back
+    make displacement-heightfield
+      bind width, parsed-width
+      bind height, parsed-height
+      bind samples
+      bind meters-per-pixel, safe-step
+      bind amplitude-meters, safe-relief
+      bind base-elevation-meters

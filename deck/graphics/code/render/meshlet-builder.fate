@@ -1,0 +1,584 @@
+# Pure-Fate GPU-ready meshlet cluster builder and CPU reference
+# frustum, backface normal-cone, and screen-footprint culler
+# matching `GpuMeshletDescriptor` in
+# `shader/engine/meshlet-cull.fate` bit-for-bit for
+# `@tool/graphics`.
+mark stable
+
+load @fate/base/float
+  find arc-cosine
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+# Packed meshlet descriptors matching `GpuMeshletDescriptor`:
+#
+# - `sphere-data`: 4 floats/meshlet `[cx, cy, cz, radius]`
+# - `cone-apex-data`: 4 floats/meshlet `[ax, ay, az, cutoff]`
+# - `cone-axis-data`: 4 floats/meshlet `[nx, ny, nz, lod-error]`
+# - `mesh-counts`: 4 integers/meshlet `[first-index, index-count, base-vertex, flags]`
+form packed-meshlet-set
+  link meshlet-count, like number
+  link sphere-data, like list float
+  link cone-apex-data, like list float
+  link cone-axis-data, like list float
+  link mesh-counts, like list number
+
+task minimum-meshlet-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-meshlet-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-meshlet-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-meshlet-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task clamp-meshlet-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task append-meshlet-plane, mark private
+  take planes, like list float
+  take plane-a, like float
+  take plane-b, like float
+  take plane-c, like float
+  take plane-d, like float
+
+  firm length-squared
+    add
+      add(multiply(plane-a, plane-a), multiply(plane-b, plane-b))
+      multiply(plane-c, plane-c)
+
+  firm plane-length, square-root(length-squared)
+
+  fork
+    case is-above(plane-length, 0.00000001)
+      firm inverse-length, divide(1.0, plane-length)
+
+      planes.push(multiply(plane-a, inverse-length))
+      planes.push(multiply(plane-b, inverse-length))
+      planes.push(multiply(plane-c, inverse-length))
+      planes.push(multiply(plane-d, inverse-length))
+    miss
+      planes.push(0.0)
+      planes.push(0.0)
+      planes.push(0.0)
+      planes.push(0.0)
+
+task extract-meshlet-frustum-planes, mark private
+  take view-projection-columns, like list float
+  like list float
+
+  flex planes, like list float
+    make list
+
+  case is-below(view-projection-columns.length, 16)
+    back planes
+
+  firm r0x, view-projection-columns.get(0)
+  firm r0y, view-projection-columns.get(4)
+  firm r0z, view-projection-columns.get(8)
+  firm r0w, view-projection-columns.get(12)
+  firm r1x, view-projection-columns.get(1)
+  firm r1y, view-projection-columns.get(5)
+  firm r1z, view-projection-columns.get(9)
+  firm r1w, view-projection-columns.get(13)
+  firm r2x, view-projection-columns.get(2)
+  firm r2y, view-projection-columns.get(6)
+  firm r2z, view-projection-columns.get(10)
+  firm r2w, view-projection-columns.get(14)
+  firm r3x, view-projection-columns.get(3)
+  firm r3y, view-projection-columns.get(7)
+  firm r3z, view-projection-columns.get(11)
+  firm r3w, view-projection-columns.get(15)
+
+  append-meshlet-plane
+    bind planes
+    bind plane-a, add(r3x, r0x)
+    bind plane-b, add(r3y, r0y)
+    bind plane-c, add(r3z, r0z)
+    bind plane-d, add(r3w, r0w)
+
+  append-meshlet-plane
+    bind planes
+    bind plane-a, subtract(r3x, r0x)
+    bind plane-b, subtract(r3y, r0y)
+    bind plane-c, subtract(r3z, r0z)
+    bind plane-d, subtract(r3w, r0w)
+
+  append-meshlet-plane
+    bind planes
+    bind plane-a, add(r3x, r1x)
+    bind plane-b, add(r3y, r1y)
+    bind plane-c, add(r3z, r1z)
+    bind plane-d, add(r3w, r1w)
+
+  append-meshlet-plane
+    bind planes
+    bind plane-a, subtract(r3x, r1x)
+    bind plane-b, subtract(r3y, r1y)
+    bind plane-c, subtract(r3z, r1z)
+    bind plane-d, subtract(r3w, r1w)
+
+  append-meshlet-plane
+    bind planes
+    bind plane-a, r2x
+    bind plane-b, r2y
+    bind plane-c, r2z
+    bind plane-d, r2w
+
+  append-meshlet-plane
+    bind planes
+    bind plane-a, subtract(r3x, r2x)
+    bind plane-b, subtract(r3y, r2y)
+    bind plane-c, subtract(r3z, r2z)
+    bind plane-d, subtract(r3w, r2w)
+
+  back planes
+
+task is-meshlet-sphere-inside-planes, mark private
+  take planes, like list float
+  take center-x, like float
+  take center-y, like float
+  take center-z, like float
+  take radius, like float
+  like boolean
+
+  firm negative-radius, subtract(0.0, radius)
+  flex plane-index, 0
+
+  walk case, is-below(plane-index, 6)
+    firm plane-offset, multiply(plane-index, 4)
+    firm plane-a, planes.get(plane-offset)
+    firm plane-b, planes.get(add(plane-offset, 1))
+    firm plane-c, planes.get(add(plane-offset, 2))
+    firm plane-d, planes.get(add(plane-offset, 3))
+
+    firm signed-distance
+      add add(multiply(plane-a, center-x), multiply(plane-b, center-y))
+        add(multiply(plane-c, center-z), plane-d)
+
+    case is-below(signed-distance, negative-radius)
+      back false
+
+    save plane-index, add(plane-index, 1)
+
+  back true
+
+# Partition triangle `indices` over flat 3-float `positions` in
+# a single O(N) linear pass into packed meshlet clusters of up
+# to `max-triangles-per-meshlet` triangles (clamped to
+# `4..=128`), computing exact centroid, bounding sphere radius,
+# average unit triangle normal (`cone-axis`), and conservative
+# backface cone cutoff (`sin(acos(min_dot))`, or `1.0` when
+# spanning >= 90 deg).
+task build-meshlet-clusters
+  take positions, like list float
+  take indices, like list number
+  take max-triangles-per-meshlet, like number
+  take lod-error, like float
+  take mesh-flags, like number
+  like packed-meshlet-set
+
+  flex sphere-data, like list float
+    make list
+
+  flex cone-apex-data, like list float
+    make list
+
+  flex cone-axis-data, like list float
+    make list
+
+  flex mesh-counts, like list number
+    make list
+
+  firm vertex-count, divide(positions.length, 3)
+  firm total-triangles, divide(indices.length, 3)
+
+  case
+    or
+      is-maximum(vertex-count, 0)
+      is-maximum(total-triangles, 0)
+
+    back
+      make packed-meshlet-set
+        bind meshlet-count, 0
+        bind sphere-data
+        bind cone-apex-data
+        bind cone-axis-data
+        bind mesh-counts
+
+  firm chunk-limit
+    minimum-meshlet-number
+      maximum-meshlet-number(max-triangles-per-meshlet, 4)
+      128
+
+  flex meshlet-count, 0
+  flex start-triangle, 0
+
+  walk case, is-below(start-triangle, total-triangles)
+    firm remaining-triangles, subtract(total-triangles, start-triangle)
+
+    firm chunk-triangles
+      minimum-meshlet-number(chunk-limit, remaining-triangles)
+
+    firm end-triangle, add(start-triangle, chunk-triangles)
+    flex position-sum-x, 0.0
+    flex position-sum-y, 0.0
+    flex position-sum-z, 0.0
+    flex sampled-vertices, 0
+    flex normal-sum-x, 0.0
+    flex normal-sum-y, 0.0
+    flex normal-sum-z, 0.0
+
+    flex face-nx, like list float
+      make list
+
+    flex face-ny, like list float
+      make list
+
+    flex face-nz, like list float
+      make list
+
+    flex triangle-index, start-triangle
+
+    walk case, is-below(triangle-index, end-triangle)
+      firm base-offset, multiply(triangle-index, 3)
+      firm index-0, indices.get(base-offset)
+      firm index-1, indices.get(add(base-offset, 1))
+      firm index-2, indices.get(add(base-offset, 2))
+
+      firm valid-triangle
+        and
+          is-minimum(index-0, 0)
+          is-below(index-0, vertex-count)
+          is-minimum(index-1, 0)
+          is-below(index-1, vertex-count)
+          is-minimum(index-2, 0)
+          is-below(index-2, vertex-count)
+
+      case valid-triangle
+        firm offset-0, multiply(index-0, 3)
+        firm offset-1, multiply(index-1, 3)
+        firm offset-2, multiply(index-2, 3)
+        firm x0, positions.get(offset-0)
+        firm y0, positions.get(add(offset-0, 1))
+        firm z0, positions.get(add(offset-0, 2))
+        firm x1, positions.get(offset-1)
+        firm y1, positions.get(add(offset-1, 1))
+        firm z1, positions.get(add(offset-1, 2))
+        firm x2, positions.get(offset-2)
+        firm y2, positions.get(add(offset-2, 1))
+        firm z2, positions.get(add(offset-2, 2))
+        save position-sum-x, add(position-sum-x, add(x0, add(x1, x2)))
+        save position-sum-y, add(position-sum-y, add(y0, add(y1, y2)))
+        save position-sum-z, add(position-sum-z, add(z0, add(z1, z2)))
+        save sampled-vertices, add(sampled-vertices, 3)
+        firm edge-1-x, subtract(x1, x0)
+        firm edge-1-y, subtract(y1, y0)
+        firm edge-1-z, subtract(z1, z0)
+        firm edge-2-x, subtract(x2, x0)
+        firm edge-2-y, subtract(y2, y0)
+        firm edge-2-z, subtract(z2, z0)
+
+        firm cross-x
+          subtract(multiply(edge-1-y, edge-2-z), multiply(edge-1-z, edge-2-y))
+
+        firm cross-y
+          subtract(multiply(edge-1-z, edge-2-x), multiply(edge-1-x, edge-2-z))
+
+        firm cross-z
+          subtract(multiply(edge-1-x, edge-2-y), multiply(edge-1-y, edge-2-x))
+
+        firm cross-length
+          square-root
+            add add(multiply(cross-x, cross-x), multiply(cross-y, cross-y))
+              multiply(cross-z, cross-z)
+
+        case is-above(cross-length, 0.000001)
+          firm inverse-cross, divide(1.0, cross-length)
+          firm unit-nx, multiply(cross-x, inverse-cross)
+          firm unit-ny, multiply(cross-y, inverse-cross)
+          firm unit-nz, multiply(cross-z, inverse-cross)
+
+          face-nx.push(unit-nx)
+          face-ny.push(unit-ny)
+          face-nz.push(unit-nz)
+
+          save normal-sum-x, add(normal-sum-x, unit-nx)
+          save normal-sum-y, add(normal-sum-y, unit-ny)
+          save normal-sum-z, add(normal-sum-z, unit-nz)
+
+      save triangle-index, add(triangle-index, 1)
+
+    flex centroid-x, 0.0
+    flex centroid-y, 0.0
+    flex centroid-z, 0.0
+
+    case is-above(sampled-vertices, 0)
+      firm inverse-count, divide(1.0, to-decimal(sampled-vertices))
+      save centroid-x, multiply(position-sum-x, inverse-count)
+      save centroid-y, multiply(position-sum-y, inverse-count)
+      save centroid-z, multiply(position-sum-z, inverse-count)
+
+    flex radius-squared, 0.0
+    flex radius-triangle, start-triangle
+
+    walk case, is-below(radius-triangle, end-triangle)
+      firm base-offset, multiply(radius-triangle, 3)
+      flex corner-index, 0
+
+      walk case, is-below(corner-index, 3)
+        firm vertex-index, indices.get(add(base-offset, corner-index))
+
+        case
+          and
+            is-minimum(vertex-index, 0)
+            is-below(vertex-index, vertex-count)
+
+          firm vertex-offset, multiply(vertex-index, 3)
+          firm delta-x, subtract(positions.get(vertex-offset), centroid-x)
+          firm delta-y, subtract(positions.get(add(vertex-offset, 1)), centroid-y)
+          firm delta-z, subtract(positions.get(add(vertex-offset, 2)), centroid-z)
+
+          firm distance-squared
+            add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+              multiply(delta-z, delta-z)
+
+          save radius-squared
+            maximum-meshlet-float(radius-squared, distance-squared)
+
+        save corner-index, add(corner-index, 1)
+
+      save radius-triangle, add(radius-triangle, 1)
+
+    firm bounding-radius, square-root(radius-squared)
+
+    firm axis-xy-squared
+      add multiply(normal-sum-x, normal-sum-x)
+        multiply(normal-sum-y, normal-sum-y)
+
+    firm axis-length
+      square-root(add(axis-xy-squared, multiply(normal-sum-z, normal-sum-z)))
+
+    flex cone-axis-x, 0.0
+    flex cone-axis-y, 1.0
+    flex cone-axis-z, 0.0
+    flex cone-cutoff, 1.0
+
+    case is-above(axis-length, 0.000001)
+      firm inverse-axis, divide(1.0, axis-length)
+      save cone-axis-x, multiply(normal-sum-x, inverse-axis)
+      save cone-axis-y, multiply(normal-sum-y, inverse-axis)
+      save cone-axis-z, multiply(normal-sum-z, inverse-axis)
+      flex minimum-dot, 1.0
+      flex face-index, 0
+
+      walk case, is-below(face-index, face-nx.length)
+        firm normal-dot
+          add
+            add multiply(face-nx.get(face-index), cone-axis-x)
+              multiply(face-ny.get(face-index), cone-axis-y)
+            multiply(face-nz.get(face-index), cone-axis-z)
+
+        save minimum-dot, minimum-meshlet-float(minimum-dot, normal-dot)
+        save face-index, add(face-index, 1)
+
+      case is-above(minimum-dot, 0.0)
+        firm clamped-dot
+          clamp-meshlet-float
+            bind value, minimum-dot
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+
+        save cone-cutoff, sine(arc-cosine(clamped-dot))
+
+    sphere-data.push(centroid-x)
+    sphere-data.push(centroid-y)
+    sphere-data.push(centroid-z)
+    sphere-data.push(bounding-radius)
+    cone-apex-data.push(centroid-x)
+    cone-apex-data.push(centroid-y)
+    cone-apex-data.push(centroid-z)
+    cone-apex-data.push(cone-cutoff)
+    cone-axis-data.push(cone-axis-x)
+    cone-axis-data.push(cone-axis-y)
+    cone-axis-data.push(cone-axis-z)
+    cone-axis-data.push(lod-error)
+    mesh-counts.push(multiply(start-triangle, 3))
+    mesh-counts.push(multiply(chunk-triangles, 3))
+    mesh-counts.push(0)
+    mesh-counts.push(mesh-flags)
+
+    save meshlet-count, add(meshlet-count, 1)
+    save start-triangle, end-triangle
+
+  back
+    make packed-meshlet-set
+      bind meshlet-count
+      bind sphere-data
+      bind cone-apex-data
+      bind cone-axis-data
+      bind mesh-counts
+
+# CPU reference meshlet culler returning `1` (visible) or `0`
+# (culled) per meshlet using 6-plane WebGPU frustum culling,
+# single-sided backface normal-cone culling
+# (`dot(normalize(center - camera), cone-axis) >= cone-cutoff`
+# when `cone-cutoff < 0.999` and `flags == 0`), and projected
+# screen pixel diameter culling.
+task cull-meshlets-cpu-reference
+  take view-projection-columns, like list float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take tan-half-fov, like float
+  take viewport-height, like float
+  take minimum-pixels, like float
+  take meshlets, like packed-meshlet-set
+  like list number
+
+  flex visibility, like list number
+    make list
+
+  firm total-meshlets, meshlets.meshlet-count
+
+  case is-maximum(total-meshlets, 0)
+    back visibility
+
+  firm planes, extract-meshlet-frustum-planes(view-projection-columns)
+
+  case is-below(planes.length, 24)
+    flex invalid-index, 0
+
+    walk case, is-below(invalid-index, total-meshlets)
+      visibility.push(0)
+
+      save invalid-index, add(invalid-index, 1)
+
+    back visibility
+
+  firm fov-denominator
+    maximum-meshlet-float(multiply(2.0, tan-half-fov), 0.0001)
+
+  firm pixel-scale, divide(viewport-height, fov-denominator)
+  flex meshlet-index, 0
+
+  walk case, is-below(meshlet-index, total-meshlets)
+    firm base-offset, multiply(meshlet-index, 4)
+    firm center-x, meshlets.sphere-data.get(base-offset)
+    firm center-y, meshlets.sphere-data.get(add(base-offset, 1))
+    firm center-z, meshlets.sphere-data.get(add(base-offset, 2))
+
+    firm radius
+      maximum-meshlet-float meshlets.sphere-data.get(add(base-offset, 3)), 0.0
+
+    firm cone-cutoff, meshlets.cone-apex-data.get(add(base-offset, 3))
+    firm cone-axis-x, meshlets.cone-axis-data.get(base-offset)
+    firm cone-axis-y, meshlets.cone-axis-data.get(add(base-offset, 1))
+    firm cone-axis-z, meshlets.cone-axis-data.get(add(base-offset, 2))
+    firm flags, meshlets.mesh-counts.get(add(base-offset, 3))
+
+    firm in-frustum
+      is-meshlet-sphere-inside-planes
+        bind planes
+        bind center-x
+        bind center-y
+        bind center-z
+        bind radius
+
+    fork
+      case in-frustum
+        firm view-x, subtract(center-x, camera-x)
+        firm view-y, subtract(center-y, camera-y)
+        firm view-z, subtract(center-z, camera-z)
+
+        firm distance
+          square-root
+            add add(multiply(view-x, view-x), multiply(view-y, view-y))
+              multiply(view-z, view-z)
+
+        flex backfacing, false
+
+        case
+          and
+            is-same(flags, 0)
+            is-below(cone-cutoff, 0.999)
+            is-above(distance, radius)
+            is-above(distance, 0.0001)
+
+          firm inverse-distance, divide(1.0, distance)
+
+          firm view-dot
+            add
+              add multiply(multiply(view-x, inverse-distance), cone-axis-x)
+                multiply(multiply(view-y, inverse-distance), cone-axis-y)
+              multiply(multiply(view-z, inverse-distance), cone-axis-z)
+
+          case is-minimum(view-dot, cone-cutoff)
+            save backfacing, true
+
+        fork
+          case backfacing
+            visibility.push(0)
+          miss
+            firm effective-distance
+              maximum-meshlet-float(subtract(distance, radius), 0.25)
+
+            firm projected-pixels
+              multiply(divide(multiply(2.0, radius), effective-distance), pixel-scale)
+
+            fork
+              case is-below(projected-pixels, minimum-pixels)
+                visibility.push(0)
+              miss
+                visibility.push(1)
+      miss
+        visibility.push(0)
+
+    save meshlet-index, add(meshlet-index, 1)
+
+  back visibility

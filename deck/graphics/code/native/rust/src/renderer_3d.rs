@@ -484,19 +484,20 @@ impl Renderer3d {
             ],
         });
 
-        // Pure-Fate 4-tier frustum + pixel-footprint + horizon culling and static far-cascade caching
+        // Pure-Fate 5-tier 60 FPS frustum/Tree64 culling + front-to-back TBDR sorting
         let tan_hf = (camera.field_of_view_degrees.to_radians() * 0.5).tan();
         let vh = targets.render_height.max(1) as f64;
         let (cx, cy, cz) = (camera.position_x, camera.position_y, camera.position_z);
-        let mut main_lod_ranges: Vec<[(u32, u32); 4]> = Vec::with_capacity(scene.batches.len());
-        let mut c0_counts: Vec<u32> = Vec::with_capacity(scene.batches.len());
-        let mut c1_counts: Vec<u32> = Vec::with_capacity(scene.batches.len());
+        let mut main_lod_ranges: Vec<[(u32, u32); 5]> = Vec::with_capacity(scene.batches.len());
+        let (mut c0_counts, mut c1_counts) = (Vec::with_capacity(scene.batches.len()), Vec::with_capacity(scene.batches.len()));
+        let (mut bx, mut by, mut bz) = (Vec::with_capacity(scene.batches.len()), Vec::with_capacity(scene.batches.len()), Vec::with_capacity(scene.batches.len()));
         let mut tmp_inst: Vec<InstanceRaw> = Vec::new();
         for batch in &scene.batches {
-            let codes = crate::cull_world_scene_4tier(&plan.view_projection, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, 8.0, 18.0, 34.0, 125.0, 4.5);
+            bx.push(batch.batch_center.x as f64); by.push(batch.batch_center.y as f64); bz.push(batch.batch_center.z as f64);
+            let codes = crate::host_cull_world_60fps(&plan.view_projection, cx, cy, cz, tan_hf, vh, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r, 5.0, 11.0, 20.0, 95.0, 7.0, 0.0);
             tmp_inst.clear();
-            let mut ranges = [(0u32, 0u32); 4];
-            for lod in 0..4usize {
+            let mut ranges = [(0u32, 0u32); 5];
+            for lod in 0..5usize {
                 let start = tmp_inst.len() as u32;
                 for (idx, &code) in codes.borrow().iter().enumerate() { if code == lod as i64 { tmp_inst.push(batch.instances[idx]); } }
                 ranges[lod] = (start, tmp_inst.len() as u32);
@@ -504,7 +505,7 @@ impl Renderer3d {
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.instance_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
             main_lod_ranges.push(ranges);
 
-            let vis0 = crate::cull_shadow_cascade_instances(&*c0_cols, cx, cy, cz, 9.0, 0.55, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
+            let vis0 = crate::cull_shadow_cascade_instances(&*c0_cols, cx, cy, cz, 8.0, 0.60, &batch.sphere_cx, &batch.sphere_cy, &batch.sphere_cz, &batch.sphere_r);
             tmp_inst.clear();
             for (idx, &v) in vis0.iter().enumerate() { if v != 0 { tmp_inst.push(batch.instances[idx]); } }
             if !tmp_inst.is_empty() { queue.write_buffer(&batch.shadow_c0_buffer, 0, bytemuck::cast_slice(&tmp_inst)); }
@@ -518,6 +519,7 @@ impl Renderer3d {
                 c1_counts.push(tmp_inst.len() as u32);
             } else { c1_counts.push(0); }
         }
+        let sorted_order: Vec<usize> = crate::host_sort_batches_front_to_back(cx, cy, cz, &bx, &by, &bz).borrow().iter().map(|&i| i as usize).collect();
 
         // Pass 1 & 2: Near dynamic shadow cascade + cached static far shadow cascade (LOD3)
         for cascade_index in 0..2 {
@@ -583,42 +585,26 @@ impl Renderer3d {
                 main_pass.draw_indexed(0..massif_prim.index_count, 0, 0..1);
             }
 
-            // Opaque scanned assets first (pure-Fate 4-tier LOD0/1/2/3)
-            for (bi, batch) in scene.batches.iter().enumerate() {
-                let asset = &scene.assets[batch.asset_index];
-                let primitive = &asset.primitives[batch.primitive_index];
-                let material = &asset.materials[primitive.material_index];
-                if material.is_alpha_masked { continue; }
-                let lods = main_lod_ranges[bi];
-                if lods.iter().all(|&(s, e)| s == e) { continue; }
-                main_pass.set_bind_group(1, &material.bind_group, &[]);
-                main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
-                main_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
-                main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                for lod in 0..4usize {
-                    let (s, e) = lods[lod];
-                    let (io, ic) = primitive.lod_ranges[lod];
-                    if s < e && ic > 0 { main_pass.draw_indexed(io..io + ic, 0, s..e); }
-                }
-            }
-
-            // Distance-boosted foliage pass (pure-Fate 4-tier LOD0/1/2/3)
-            main_pass.set_pipeline(&self.scene_foliage_pipeline);
-            for (bi, batch) in scene.batches.iter().enumerate() {
-                let asset = &scene.assets[batch.asset_index];
-                let primitive = &asset.primitives[batch.primitive_index];
-                let material = &asset.materials[primitive.material_index];
-                if !material.is_alpha_masked { continue; }
-                let lods = main_lod_ranges[bi];
-                if lods.iter().all(|&(s, e)| s == e) { continue; }
-                main_pass.set_bind_group(1, &material.bind_group, &[]);
-                main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
-                main_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
-                main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                for lod in 0..4usize {
-                    let (s, e) = lods[lod];
-                    let (io, ic) = primitive.lod_ranges[lod];
-                    if s < e && ic > 0 { main_pass.draw_indexed(io..io + ic, 0, s..e); }
+            // Opaque scanned assets first, then foliage, sorted front-to-back (pure-Fate 5-tier LOD0..3 + Tree64)
+            for pass_masked in [false, true] {
+                if pass_masked { main_pass.set_pipeline(&self.scene_foliage_pipeline); }
+                for &bi in &sorted_order {
+                    let batch = &scene.batches[bi];
+                    let asset = &scene.assets[batch.asset_index];
+                    let primitive = &asset.primitives[batch.primitive_index];
+                    let material = &asset.materials[primitive.material_index];
+                    if material.is_alpha_masked != pass_masked { continue; }
+                    let lods = main_lod_ranges[bi];
+                    if lods.iter().all(|&(s, e)| s == e) { continue; }
+                    main_pass.set_bind_group(1, &material.bind_group, &[]);
+                    main_pass.set_vertex_buffer(0, primitive.vertex_buffer.slice(..));
+                    main_pass.set_vertex_buffer(1, batch.instance_buffer.slice(..));
+                    main_pass.set_index_buffer(primitive.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    for lod in 0..5usize {
+                        let (s, e) = lods[lod];
+                        let (io, ic) = primitive.lod_ranges[lod];
+                        if s < e && ic > 0 { main_pass.draw_indexed(io..io + ic, 0, s..e); }
+                    }
                 }
             }
 

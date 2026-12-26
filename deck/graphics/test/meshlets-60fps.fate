@@ -1,0 +1,604 @@
+# Pure-Fate unit tests for meshlet clustering, CPU reference
+# frustum/normal-cone/pixel culling, Tree64 canopy proxy baking,
+# iterative O(N log N) front-to-back batch sorting, 60 FPS fast
+# foliage LOD ratios, 5-tier Tree64 instance culling, and scene
+# shader fragment speedups.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/camera-math
+  find build-perspective-matrix-webgpu
+
+load @tool/graphics/render/meshlet-builder
+  find build-meshlet-clusters
+  find cull-meshlets-cpu-reference
+  find packed-meshlet-set
+
+load @tool/graphics/render/tree64-baker
+  find bake-tree64-canopy-proxy
+  find sort-batches-front-to-back
+
+load @tool/graphics/render/world-culling
+  find compute-fast-foliage-lod-ratios
+  find cull-world-instances-60fps
+  find lod-ratio-set
+
+test 'builds packed meshlet clusters with bounding spheres and normal cones'
+  # Build 10 planar triangles along X facing +Z with 1x1 size
+  # each.
+  flex positions, like list float
+    make list
+
+  flex indices, like list number
+    make list
+
+  flex triangle-cursor, 0
+
+  walk case, is-below(triangle-cursor, 10)
+    firm base-x, multiply(to-decimal(triangle-cursor), 2.0)
+    firm vertex-base, multiply(triangle-cursor, 3)
+
+    positions.push(base-x)
+    positions.push(0.0)
+    positions.push(-10.0)
+    positions.push(add(base-x, 1.0))
+    positions.push(0.0)
+    positions.push(-10.0)
+    positions.push(base-x)
+    positions.push(1.0)
+    positions.push(-10.0)
+    indices.push(vertex-base)
+    indices.push(add(vertex-base, 1))
+    indices.push(add(vertex-base, 2))
+
+    save triangle-cursor, add(triangle-cursor, 1)
+
+  # Request 2 triangles/meshlet -> clamped up to minimum 4 -> 3
+  # meshlets (4, 4, 2 tris).
+  firm packed
+    build-meshlet-clusters
+      bind positions
+      bind indices
+      bind max-triangles-per-meshlet, 2
+      bind lod-error, 0.025
+      bind mesh-flags, 0
+
+  want is-same(packed.meshlet-count, 3)
+  want is-same(packed.sphere-data.length, 12)
+  want is-same(packed.cone-apex-data.length, 12)
+  want is-same(packed.cone-axis-data.length, 12)
+  want is-same(packed.mesh-counts.length, 12)
+
+  # Meshlet 0: first-index=0, index-count=12 (4 tris),
+  # base-vertex=0, flags=0.
+  want is-same(packed.mesh-counts.get(0), 0)
+  want is-same(packed.mesh-counts.get(1), 12)
+  want is-same(packed.mesh-counts.get(2), 0)
+  want is-same(packed.mesh-counts.get(3), 0)
+
+  # Meshlet 1: first-index=12, index-count=12.
+  want is-same(packed.mesh-counts.get(4), 12)
+  want is-same(packed.mesh-counts.get(5), 12)
+
+  # Meshlet 2: first-index=24, index-count=6 (remaining 2 tris).
+  want is-same(packed.mesh-counts.get(8), 24)
+  want is-same(packed.mesh-counts.get(9), 6)
+
+  # All triangles face +Z -> cone-axis=(0, 0, 1),
+  # cone-cutoff=0.0, lod-error=0.025.
+  want is-below(absolute(packed.cone-axis-data.get(0)), 0.0001)
+  want is-below(absolute(packed.cone-axis-data.get(1)), 0.0001)
+  want
+    is-below(absolute(subtract(packed.cone-axis-data.get(2), 1.0)), 0.0001)
+  want
+    is-below absolute(subtract(packed.cone-axis-data.get(3), 0.025)), 0.0001
+  want is-below(packed.cone-apex-data.get(3), 0.001)
+  want is-above(packed.sphere-data.get(3), 2.5)
+
+  # Opposing-normal cluster (> 90 deg cone span) conservatively
+  # sets cone-cutoff = 1.0.
+  flex opposing-positions, like list float
+    make list
+
+  flex opposing-indices, like list number
+    make list
+
+  # Triangle 0 facing +Z.
+  opposing-positions.push(0.0)
+  opposing-positions.push(0.0)
+  opposing-positions.push(-8.0)
+  opposing-positions.push(1.0)
+  opposing-positions.push(0.0)
+  opposing-positions.push(-8.0)
+  opposing-positions.push(0.0)
+  opposing-positions.push(1.0)
+  opposing-positions.push(-8.0)
+  opposing-indices.push(0)
+  opposing-indices.push(1)
+  opposing-indices.push(2)
+
+  # Triangle 1 facing -Z (opposite hemisphere).
+  opposing-positions.push(0.0)
+  opposing-positions.push(0.0)
+  opposing-positions.push(-8.0)
+  opposing-positions.push(0.0)
+  opposing-positions.push(1.0)
+  opposing-positions.push(-8.0)
+  opposing-positions.push(1.0)
+  opposing-positions.push(0.0)
+  opposing-positions.push(-8.0)
+  opposing-indices.push(3)
+  opposing-indices.push(4)
+  opposing-indices.push(5)
+
+  firm opposing-packed
+    build-meshlet-clusters
+      bind positions, opposing-positions
+      bind indices, opposing-indices
+      bind max-triangles-per-meshlet, 64
+      bind lod-error, 0.0
+      bind mesh-flags, 0
+
+  want is-same(opposing-packed.meshlet-count, 1)
+  want
+    is-below absolute(subtract(opposing-packed.cone-apex-data.get(3), 1.0))
+      0.0001
+
+test 'culls meshlets by frustum, backface cone, flags, and projected pixels'
+  firm view-projection
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, 90.0
+      bind aspect-ratio, 1.0
+      bind near-plane, 1.0
+      bind far-plane, 200.0
+
+  flex sphere-data, like list float
+    make list
+
+  flex cone-apex-data, like list float
+    make list
+
+  flex cone-axis-data, like list float
+    make list
+
+  flex mesh-counts, like list number
+    make list
+
+  # 0: Front-facing inside frustum at (0, 0, -10), radius 1.0,
+  # normal +Z -> VISIBLE (1).
+  sphere-data.push(0.0)
+  sphere-data.push(0.0)
+  sphere-data.push(-10.0)
+  sphere-data.push(1.0)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(-10.0)
+  cone-apex-data.push(0.05)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(1.0)
+  cone-axis-data.push(0.0)
+  mesh-counts.push(0)
+  mesh-counts.push(192)
+  mesh-counts.push(0)
+  mesh-counts.push(0)
+
+  # 1: Back-facing single-sided (flags=0) inside frustum at (0,
+  # 0, -10), normal -Z -> CULLED (0).
+  sphere-data.push(0.0)
+  sphere-data.push(0.0)
+  sphere-data.push(-10.0)
+  sphere-data.push(1.0)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(-10.0)
+  cone-apex-data.push(0.05)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(-1.0)
+  cone-axis-data.push(0.0)
+  mesh-counts.push(192)
+  mesh-counts.push(192)
+  mesh-counts.push(0)
+  mesh-counts.push(0)
+
+  # 2: Back-facing double-sided foliage (flags=1) inside frustum
+  # -> VISIBLE (1).
+  sphere-data.push(0.0)
+  sphere-data.push(0.0)
+  sphere-data.push(-10.0)
+  sphere-data.push(1.0)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(-10.0)
+  cone-apex-data.push(0.05)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(-1.0)
+  cone-axis-data.push(0.0)
+  mesh-counts.push(384)
+  mesh-counts.push(192)
+  mesh-counts.push(0)
+  mesh-counts.push(1)
+
+  # 3: Outside right frustum plane at (50, 0, -10) -> CULLED
+  # (0).
+  sphere-data.push(50.0)
+  sphere-data.push(0.0)
+  sphere-data.push(-10.0)
+  sphere-data.push(1.0)
+  cone-apex-data.push(50.0)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(-10.0)
+  cone-apex-data.push(0.05)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(1.0)
+  cone-axis-data.push(0.0)
+  mesh-counts.push(576)
+  mesh-counts.push(192)
+  mesh-counts.push(0)
+  mesh-counts.push(0)
+
+  # 4: Front-facing but sub-pixel tiny at (0, 0, -120), radius
+  # 0.1 (~0.83 px < 4.0 px) -> CULLED (0).
+  sphere-data.push(0.0)
+  sphere-data.push(0.0)
+  sphere-data.push(-120.0)
+  sphere-data.push(0.1)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(0.0)
+  cone-apex-data.push(-120.0)
+  cone-apex-data.push(0.05)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(0.0)
+  cone-axis-data.push(1.0)
+  cone-axis-data.push(0.0)
+  mesh-counts.push(768)
+  mesh-counts.push(192)
+  mesh-counts.push(0)
+  mesh-counts.push(0)
+
+  firm meshlet-set
+    make packed-meshlet-set
+      bind meshlet-count, 5
+      bind sphere-data
+      bind cone-apex-data
+      bind cone-axis-data
+      bind mesh-counts
+
+  firm visibility
+    cull-meshlets-cpu-reference
+      bind view-projection-columns, view-projection
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind tan-half-fov, 1.0
+      bind viewport-height, 1000.0
+      bind minimum-pixels, 4.0
+      bind meshlets, meshlet-set
+
+  want is-same(visibility.length, 5)
+  want is-same(visibility.get(0), 1)
+  want is-same(visibility.get(1), 0)
+  want is-same(visibility.get(2), 1)
+  want is-same(visibility.get(3), 0)
+  want is-same(visibility.get(4), 0)
+
+test 'bakes bounded Tree64 canopy proxy with outward normals and SGGX metrics'
+  firm proxy
+    bake-tree64-canopy-proxy
+      bind min-x, -2.5
+      bind min-y, 1.0
+      bind min-z, -2.0
+      bind max-x, 2.5
+      bind max-y, 14.0
+      bind max-z, 2.0
+      bind foliage-density, 0.72
+
+  firm vertex-count, divide(proxy.positions.length, 3)
+  firm triangle-count, divide(proxy.indices.length, 3)
+
+  want is-above(vertex-count, 0)
+  want is-maximum(triangle-count, 24)
+  want is-minimum(triangle-count, 6)
+  want is-same(modulo(proxy.indices.length, 3), 0)
+  want is-same(proxy.normals.length, proxy.positions.length)
+  want is-same(proxy.tangents.length, multiply(vertex-count, 4))
+  want is-same(proxy.uvs.length, multiply(vertex-count, 2))
+
+  # Every vertex stays inside [min..max] with unit outward
+  # hemispherical normal and orthogonal tangent.
+  flex vertex-index, 0
+
+  walk case, is-below(vertex-index, vertex-count)
+    firm p-offset, multiply(vertex-index, 3)
+    firm t-offset, multiply(vertex-index, 4)
+    firm px, proxy.positions.get(p-offset)
+    firm py, proxy.positions.get(add(p-offset, 1))
+    firm pz, proxy.positions.get(add(p-offset, 2))
+
+    want is-minimum(px, -2.501)
+    want is-maximum(px, 2.501)
+    want is-minimum(py, 0.999)
+    want is-maximum(py, 14.001)
+    want is-minimum(pz, -2.001)
+    want is-maximum(pz, 2.001)
+
+    firm nx, proxy.normals.get(p-offset)
+    firm ny, proxy.normals.get(add(p-offset, 1))
+    firm nz, proxy.normals.get(add(p-offset, 2))
+
+    firm normal-length
+      square-root
+        add(add(multiply(nx, nx), multiply(ny, ny)), multiply(nz, nz))
+
+    want is-below(absolute(subtract(normal-length, 1.0)), 0.001)
+    want is-above(ny, 0.0)
+
+    firm tangent-x, proxy.tangents.get(t-offset)
+    firm tangent-y, proxy.tangents.get(add(t-offset, 1))
+    firm tangent-z, proxy.tangents.get(add(t-offset, 2))
+
+    firm tangent-xy
+      add(multiply(tangent-x, tangent-x), multiply(tangent-y, tangent-y))
+
+    firm tangent-length
+      square-root(add(tangent-xy, multiply(tangent-z, tangent-z)))
+
+    firm normal-dot-tangent
+      add add(multiply(nx, tangent-x), multiply(ny, tangent-y))
+        multiply(nz, tangent-z)
+
+    want is-below(absolute(subtract(tangent-length, 1.0)), 0.001)
+    want is-below(absolute(normal-dot-tangent), 0.001)
+
+    save vertex-index, add(vertex-index, 1)
+
+  # All indices reference valid vertices.
+  flex index-cursor, 0
+
+  walk case, is-below(index-cursor, proxy.indices.length)
+    firm referenced, proxy.indices.get(index-cursor)
+
+    want is-minimum(referenced, 0)
+    want is-below(referenced, vertex-count)
+
+    save index-cursor, add(index-cursor, 1)
+
+  # Denser foliage yields strictly higher directional opacity
+  # and projected area ratio.
+  firm sparse-proxy
+    bake-tree64-canopy-proxy
+      bind min-x, -2.5
+      bind min-y, 1.0
+      bind min-z, -2.0
+      bind max-x, 2.5
+      bind max-y, 14.0
+      bind max-z, 2.0
+      bind foliage-density, 0.20
+
+  want
+    is-above(proxy.directional-opacity, sparse-proxy.directional-opacity)
+  want
+    is-above(proxy.projected-area-ratio, sparse-proxy.projected-area-ratio)
+  want is-above(proxy.sggx-roughness, 0.30)
+  want is-below(proxy.sggx-roughness, 0.90)
+
+test 'sorts batches front-to-back stably in O(N log N) merge sort'
+  flex center-x, like list float
+    make list
+
+  flex center-y, like list float
+    make list
+
+  flex center-z, like list float
+    make list
+
+  # Distances from camera (1.0, 2.0, 3.0): 0: z=23 -> d=20 1:
+  # z=8 -> d=5 (tie A) 2: z=53 -> d=50 3: z=5 -> d=2 (nearest)
+  # 4: z=-2 -> d=5 (tie B - must stay after index 1 for
+  # stability) 5: z=15 -> d=12 6: z=33 -> d=30
+  center-x.push(1.0)
+  center-y.push(2.0)
+  center-z.push(23.0)
+  center-x.push(1.0)
+  center-y.push(2.0)
+  center-z.push(8.0)
+  center-x.push(1.0)
+  center-y.push(2.0)
+  center-z.push(53.0)
+  center-x.push(1.0)
+  center-y.push(2.0)
+  center-z.push(5.0)
+  center-x.push(1.0)
+  center-y.push(2.0)
+  center-z.push(-2.0)
+  center-x.push(1.0)
+  center-y.push(2.0)
+  center-z.push(15.0)
+  center-x.push(1.0)
+  center-y.push(2.0)
+  center-z.push(33.0)
+
+  firm sorted
+    sort-batches-front-to-back
+      bind camera-x, 1.0
+      bind camera-y, 2.0
+      bind camera-z, 3.0
+      bind batch-center-x, center-x
+      bind batch-center-y, center-y
+      bind batch-center-z, center-z
+
+  want is-same(sorted.length, 7)
+  want is-same(sorted.get(0), 3)
+  want is-same(sorted.get(1), 1)
+  want is-same(sorted.get(2), 4)
+  want is-same(sorted.get(3), 5)
+  want is-same(sorted.get(4), 0)
+  want is-same(sorted.get(5), 6)
+  want is-same(sorted.get(6), 2)
+
+test 'computes 60 FPS foliage LOD ratios and culls 5-tier Tree64 instances'
+  firm foliage-80k, compute-fast-foliage-lod-ratios(true, 95000)
+  firm foliage-12k, compute-fast-foliage-lod-ratios(true, 20000)
+  firm foliage-2k, compute-fast-foliage-lod-ratios(true, 4000)
+  firm foliage-small, compute-fast-foliage-lod-ratios(true, 800)
+
+  want is-same(foliage-80k.lod1-denominator, 4)
+  want is-same(foliage-80k.lod2-denominator, 14)
+  want is-same(foliage-80k.lod3-denominator, 36)
+  want
+    is-below absolute(subtract(foliage-80k.alpha-coverage-boost, 1.85))
+      0.0001
+  want is-same(foliage-12k.lod1-denominator, 3)
+  want is-same(foliage-12k.lod2-denominator, 10)
+  want is-same(foliage-12k.lod3-denominator, 24)
+  want
+    is-below absolute(subtract(foliage-12k.alpha-coverage-boost, 1.75))
+      0.0001
+  want is-same(foliage-2k.lod1-denominator, 2)
+  want is-same(foliage-2k.lod2-denominator, 6)
+  want is-same(foliage-2k.lod3-denominator, 14)
+  want
+    is-below absolute(subtract(foliage-2k.alpha-coverage-boost, 1.60))
+      0.0001
+  want is-same(foliage-small.lod1-denominator, 1)
+  want is-same(foliage-small.lod2-denominator, 2)
+  want is-same(foliage-small.lod3-denominator, 4)
+  want
+    is-below absolute(subtract(foliage-small.alpha-coverage-boost, 1.35))
+      0.0001
+
+  firm opaque-80k, compute-fast-foliage-lod-ratios(false, 95000)
+  firm opaque-12k, compute-fast-foliage-lod-ratios(false, 20000)
+  firm opaque-2k, compute-fast-foliage-lod-ratios(false, 4000)
+  firm opaque-small, compute-fast-foliage-lod-ratios(false, 800)
+
+  want is-same(opaque-80k.lod1-denominator, 10)
+  want is-same(opaque-80k.lod2-denominator, 32)
+  want is-same(opaque-80k.lod3-denominator, 80)
+  want
+    is-below absolute(subtract(opaque-80k.alpha-coverage-boost, 1.0))
+      0.0001
+  want is-same(opaque-12k.lod1-denominator, 6)
+  want is-same(opaque-12k.lod2-denominator, 18)
+  want is-same(opaque-12k.lod3-denominator, 44)
+  want is-same(opaque-2k.lod1-denominator, 4)
+  want is-same(opaque-2k.lod2-denominator, 10)
+  want is-same(opaque-2k.lod3-denominator, 24)
+  want is-same(opaque-small.lod3-denominator, 4)
+
+  # 5-tier culling including Tree64 proxy tier 4 and disabled
+  # fallback to tier 3.
+  firm view-projection
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, 90.0
+      bind aspect-ratio, 1.0
+      bind near-plane, 1.0
+      bind far-plane, 250.0
+
+  flex center-x, like list float
+    make list
+
+  flex center-y, like list float
+    make list
+
+  flex center-z, like list float
+    make list
+
+  flex radius, like list float
+    make list
+
+  # 0: LOD0 (d=7)
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-8.0)
+  radius.push(1.0)
+
+  # 1: LOD1 (d=17)
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-18.0)
+  radius.push(1.0)
+
+  # 2: LOD2 (d=31)
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-32.0)
+  radius.push(1.0)
+
+  # 3: LOD3 (d=52 in [45, 70))
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-55.0)
+  radius.push(3.0)
+
+  # 4: Tree64 proxy tier 4 (d=87 >= 70, <= 140)
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-90.0)
+  radius.push(3.0)
+
+  # 5: Beyond max distance (d=157 > 140 -> culled -1)
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-160.0)
+  radius.push(3.0)
+
+  firm results-with-tree64
+    cull-world-instances-60fps
+      bind view-projection-columns, view-projection
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind tan-half-fov, 1.0
+      bind viewport-height, 1000.0
+      bind center-x
+      bind center-y
+      bind center-z
+      bind radius
+      bind lod1-distance, 12.0
+      bind lod2-distance, 26.0
+      bind lod3-distance, 45.0
+      bind maximum-distance, 140.0
+      bind minimum-pixels, 4.0
+      bind tree64-distance, 70.0
+
+  want is-same(results-with-tree64.length, 6)
+  want is-same(results-with-tree64.get(0), 0)
+  want is-same(results-with-tree64.get(1), 1)
+  want is-same(results-with-tree64.get(2), 2)
+  want is-same(results-with-tree64.get(3), 3)
+  want is-same(results-with-tree64.get(4), 4)
+  want is-same(results-with-tree64.get(5), -1)
+
+  # When tree64-distance <= 0.0, distant visible instances stay
+  # at LOD3.
+  firm results-no-tree64
+    cull-world-instances-60fps
+      bind view-projection-columns, view-projection
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind tan-half-fov, 1.0
+      bind viewport-height, 1000.0
+      bind center-x
+      bind center-y
+      bind center-z
+      bind radius
+      bind lod1-distance, 12.0
+      bind lod2-distance, 26.0
+      bind lod3-distance, 45.0
+      bind maximum-distance, 140.0
+      bind minimum-pixels, 4.0
+      bind tree64-distance, 0.0
+
+  want is-same(results-no-tree64.get(4), 3)

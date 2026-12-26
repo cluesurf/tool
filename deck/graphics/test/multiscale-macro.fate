@@ -1,0 +1,484 @@
+# Pure-Fate verification suite for calibrated PBR displacement sampling,
+# IEEE-754 DEM parsing, the persistent 10 km -> 1 mm multiscale Mount Shasta
+# transect, and displacement-upgraded hero macro scenes.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/lab/hero-forest-floor-1m
+  find build-hero-forest-floor-scene
+
+load @tool/graphics/lab/hero-ponderosa-tree
+  find build-hero-ponderosa-tree-scene
+
+load @tool/graphics/lab/hero-volcanic-boulder
+  find build-hero-volcanic-boulder-scene
+
+load @tool/graphics/lab/lab-registry
+  find build-lab-scene-by-name
+  find list-lab-scene-names
+
+load @tool/graphics/lab/lab-types
+  find lab-scene
+
+load @tool/graphics/lab/lab-volume
+  find is-known-lab-scene
+  find recommended-lab-max-bounces
+
+load @tool/graphics/lab/multiscale-zoom-lab
+  find build-multiscale-100m-scene
+  find build-multiscale-10cm-scene
+  find build-multiscale-10km-scene
+  find build-multiscale-1mm-scene
+  find build-multiscale-3m-scene
+  find build-multiscale-50cm-scene
+  find build-multiscale-zoom-scene
+
+load @tool/graphics/render/pbr-displacement-sampler
+  find displacement-heightfield
+  find parse-dem-heightfield-bytes
+  find sample-heightfield-bilinear
+  find synthesize-calibrated-shasta-displacement
+
+task is-finite-value, mark private
+  take value, like float
+  like boolean
+
+  back
+    and
+      is-above(value, -100000000.0)
+      is-below(value, 100000000.0)
+
+task verify-lab-scene-valid, mark private
+  take scene, like lab-scene
+  take expected-name, like text
+  like boolean
+
+  case is-different(scene.name, expected-name)
+    back false
+
+  case
+    or
+      is-maximum(scene.camera.fov-degrees, 10.0)
+      is-minimum(scene.camera.fov-degrees, 120.0)
+      is-maximum(scene.camera.focus-distance, 0.0)
+      is-maximum(scene.environment.exposure, 0.0)
+      not(is-finite-value(scene.camera.origin-x))
+      not(is-finite-value(scene.camera.origin-y))
+      not(is-finite-value(scene.camera.origin-z))
+      not(is-finite-value(scene.camera.target-x))
+      not(is-finite-value(scene.camera.target-y))
+      not(is-finite-value(scene.camera.target-z))
+    back false
+
+  firm material-count, scene.materials.length
+
+  case is-below(material-count, 1)
+    back false
+
+  firm total-geometry, add(scene.triangles.length, scene.primitives.length)
+
+  case is-below(total-geometry, 10)
+    back false
+
+  walk scene.triangles
+    take triangle
+
+    case
+      or
+        is-below(triangle.material-index, 0)
+        is-minimum(triangle.material-index, material-count)
+        not(is-finite-value(triangle.v0-x))
+        not(is-finite-value(triangle.v0-y))
+        not(is-finite-value(triangle.v0-z))
+        not(is-finite-value(triangle.v1-x))
+        not(is-finite-value(triangle.v1-y))
+        not(is-finite-value(triangle.v1-z))
+        not(is-finite-value(triangle.v2-x))
+        not(is-finite-value(triangle.v2-y))
+        not(is-finite-value(triangle.v2-z))
+      back false
+
+  walk scene.primitives
+    take primitive
+
+    case
+      or
+        is-below(primitive.material-index, 0)
+        is-minimum(primitive.material-index, material-count)
+        is-maximum(primitive.r0, 0.0)
+        is-maximum(primitive.r1, 0.0)
+        not(is-finite-value(primitive.p0-x))
+        not(is-finite-value(primitive.p0-y))
+        not(is-finite-value(primitive.p0-z))
+        not(is-finite-value(primitive.p1-x))
+        not(is-finite-value(primitive.p1-y))
+        not(is-finite-value(primitive.p1-z))
+      back false
+
+  back true
+
+test 'bilinear sampler interpolates corners, wrap vs clamp, and unit normals'
+  # 2x2 ramp: row 0 = [0.0, 0.5], row 1 = [0.5, 1.0].
+  firm samples, like list float
+    make list
+      0.0, 0.5, 0.5, 1.0
+
+  firm field
+    make displacement-heightfield
+      bind width, 2
+      bind height, 2
+      bind samples
+      bind meters-per-pixel, 1.0
+      bind amplitude-meters, 2.0
+      bind base-elevation-meters, 10.0
+
+  # Exact clamped corners and midpoint.
+  firm corner-00
+    sample-heightfield-bilinear
+      bind field
+      bind u, 0.0
+      bind v, 0.0
+      bind wrap-tiling, false
+
+  firm corner-10
+    sample-heightfield-bilinear
+      bind field
+      bind u, 1.0
+      bind v, 0.0
+      bind wrap-tiling, false
+
+  firm corner-01
+    sample-heightfield-bilinear
+      bind field
+      bind u, 0.0
+      bind v, 1.0
+      bind wrap-tiling, false
+
+  firm corner-11
+    sample-heightfield-bilinear
+      bind field
+      bind u, 1.0
+      bind v, 1.0
+      bind wrap-tiling, false
+
+  firm midpoint
+    sample-heightfield-bilinear
+      bind field
+      bind u, 0.5
+      bind v, 0.5
+      bind wrap-tiling, false
+
+  want is-below(absolute(subtract(corner-00.elevation-meters, 10.0)), 0.0001)
+  want is-below(absolute(subtract(corner-10.elevation-meters, 11.0)), 0.0001)
+  want is-below(absolute(subtract(corner-01.elevation-meters, 11.0)), 0.0001)
+  want is-below(absolute(subtract(corner-11.elevation-meters, 12.0)), 0.0001)
+  want is-below(absolute(subtract(midpoint.elevation-meters, 11.0)), 0.0001)
+
+  # Clamping outside [0, 1] stays at boundary elevations.
+  firm under-clamped
+    sample-heightfield-bilinear
+      bind field
+      bind u, -0.5
+      bind v, -0.5
+      bind wrap-tiling, false
+
+  firm over-clamped
+    sample-heightfield-bilinear
+      bind field
+      bind u, 1.75
+      bind v, 1.75
+      bind wrap-tiling, false
+
+  want is-below(absolute(subtract(under-clamped.elevation-meters, 10.0)), 0.0001)
+  want is-below(absolute(subtract(over-clamped.elevation-meters, 12.0)), 0.0001)
+
+  # Wrap tiling is periodic modulo 1.0 in both U and V.
+  firm wrap-base
+    sample-heightfield-bilinear
+      bind field
+      bind u, 0.25
+      bind v, 0.25
+      bind wrap-tiling, true
+
+  firm wrap-shifted
+    sample-heightfield-bilinear
+      bind field
+      bind u, 1.25
+      bind v, -0.75
+      bind wrap-tiling, true
+
+  firm wrap-delta
+    absolute(subtract(wrap-base.elevation-meters, wrap-shifted.elevation-meters))
+
+  want is-below(wrap-delta, 0.0001)
+
+  # Central-difference normal is strictly unit length and tilts against ramp.
+  firm normal-length
+    square-root
+      add
+        add
+          multiply(midpoint.normal-x, midpoint.normal-x)
+          multiply(midpoint.normal-y, midpoint.normal-y)
+        multiply(midpoint.normal-z, midpoint.normal-z)
+
+  want is-below(absolute(subtract(normal-length, 1.0)), 0.0001)
+  want is-below(midpoint.normal-x, -0.4)
+  want is-below(midpoint.normal-z, -0.4)
+  want is-above(midpoint.normal-y, 0.4)
+
+  # Pit in center of 3x3 field produces a strong positive cavity mask.
+  firm pit-samples, like list float
+    make list
+      0.8, 0.8, 0.8, 0.8
+      0.05, 0.8, 0.8, 0.8
+      0.8
+
+  firm pit-field
+    make displacement-heightfield
+      bind width, 3
+      bind height, 3
+      bind samples, pit-samples
+      bind meters-per-pixel, 0.5
+      bind amplitude-meters, 0.2
+      bind base-elevation-meters, 0.0
+
+  firm pit-center
+    sample-heightfield-bilinear
+      bind field, pit-field
+      bind u, 0.5
+      bind v, 0.5
+      bind wrap-tiling, false
+
+  firm pit-rim
+    sample-heightfield-bilinear
+      bind field, pit-field
+      bind u, 0.0
+      bind v, 0.0
+      bind wrap-tiling, false
+
+  want is-above(pit-center.cavity-mask, 0.7)
+  want is-below(pit-rim.cavity-mask, 0.2)
+
+test 'DEM heightfield parser decodes IEEE-754 headers and handles truncation'
+  # Valid 2x2 little-endian binary DEM buffer:
+  # width=2, height=2, min_elev=100.0 (0x42c80000), max_elev=200.0 (0x43480000)
+  # samples: 100.0, 150.0 (0x43160000), 150.0, 200.0.
+  firm valid-bytes, like list number
+    make list
+      2, 0, 0, 0, 2, 0, 0, 0
+      0, 0, 200, 66, 0, 0, 72, 67
+      0, 0, 200, 66, 0, 0, 22, 67
+      0, 0, 22, 67, 0, 0, 72, 67
+
+  firm parsed
+    parse-dem-heightfield-bytes
+      bind bytes, valid-bytes
+      bind meters-per-pixel, 1.0
+      bind peak-relief-meters, 100.0
+      bind base-elevation-meters, 1460.0
+
+  want is-same(parsed.width, 2)
+  want is-same(parsed.height, 2)
+  want is-same(parsed.samples.length, 4)
+  want is-below(absolute(parsed.samples.get(0)), 0.0001)
+  want is-below(absolute(subtract(parsed.samples.get(1), 0.5)), 0.0001)
+  want is-below(absolute(subtract(parsed.samples.get(3), 1.0)), 0.0001)
+
+  # Truncated buffer returns calibrated non-empty fallback field without failing.
+  firm short-bytes, like list number
+    make list
+      4
+      0
+
+  firm fallback
+    parse-dem-heightfield-bytes
+      bind bytes, short-bytes
+      bind meters-per-pixel, 1.0
+      bind peak-relief-meters, 24.0
+      bind base-elevation-meters, 1460.0
+
+  want is-minimum(fallback.width, 4)
+  want is-same(fallback.samples.length, multiply(fallback.width, fallback.height))
+
+test 'calibrated Shasta synthesizer builds all 4 distinct heightfield kinds'
+  flex kind-code, 0
+
+  walk case, is-below(kind-code, 4)
+    firm field, synthesize-calibrated-shasta-displacement(16, kind-code)
+
+    want is-same(field.width, 16)
+    want is-same(field.height, 16)
+    want is-same(field.samples.length, 256)
+    want is-above(field.amplitude-meters, 0.0)
+    want is-above(field.meters-per-pixel, 0.0)
+
+    flex minimum-value, 2.0
+    flex maximum-value, -1.0
+
+    walk field.samples
+      take sample-value
+
+      want is-minimum(sample-value, 0.0)
+      want is-maximum(sample-value, 1.0)
+
+      case is-below(sample-value, minimum-value)
+        save minimum-value, sample-value
+
+      case is-above(sample-value, maximum-value)
+        save maximum-value, sample-value
+
+    want is-above(subtract(maximum-value, minimum-value), 0.15)
+
+    firm sample
+      sample-heightfield-bilinear
+        bind field
+        bind u, 0.37
+        bind v, 0.61
+        bind wrap-tiling, is-below(kind-code, 3)
+
+    firm normal-length
+      square-root
+        add
+          add
+            multiply(sample.normal-x, sample.normal-x)
+            multiply(sample.normal-y, sample.normal-y)
+          multiply(sample.normal-z, sample.normal-z)
+
+    want is-below(absolute(subtract(normal-length, 1.0)), 0.001)
+    want is-above(sample.normal-y, 0.0)
+    want is-minimum(sample.cavity-mask, 0.0)
+    want is-maximum(sample.cavity-mask, 1.0)
+
+    save kind-code, add(kind-code, 1)
+
+  # Confirm distinct calibrated surfaces across kinds.
+  firm humus, synthesize-calibrated-shasta-displacement(16, 0)
+  firm andesite, synthesize-calibrated-shasta-displacement(16, 1)
+  firm bark, synthesize-calibrated-shasta-displacement(16, 2)
+  firm ridge, synthesize-calibrated-shasta-displacement(16, 3)
+
+  want is-above(ridge.base-elevation-meters, 1000.0)
+
+  firm humus-andesite-delta
+    absolute(subtract(humus.samples.get(40), andesite.samples.get(40)))
+
+  firm bark-ridge-delta
+    absolute(subtract(bark.samples.get(40), ridge.samples.get(40)))
+
+  want is-above(humus-andesite-delta, 0.001)
+  want is-above(bark-ridge-delta, 0.001)
+
+test 'multiscale Mount Shasta transect builds all 6 stops and registers cleanly'
+  # Canonical 20-scene list count must remain untouched.
+  want is-same(list-lab-scene-names().length, 20)
+
+  firm stop-10km, build-multiscale-zoom-scene(10000.0)
+  firm stop-100m, build-multiscale-zoom-scene(100.0)
+  firm stop-3m, build-multiscale-zoom-scene(3.0)
+  firm stop-50cm, build-multiscale-zoom-scene(0.5)
+  firm stop-10cm, build-multiscale-zoom-scene(0.1)
+  firm stop-1mm, build-multiscale-zoom-scene(0.001)
+
+  want verify-lab-scene-valid(stop-10km, 'multiscale-10km')
+  want verify-lab-scene-valid(stop-100m, 'multiscale-100m')
+  want verify-lab-scene-valid(stop-3m, 'multiscale-3m')
+  want verify-lab-scene-valid(stop-50cm, 'multiscale-50cm')
+  want verify-lab-scene-valid(stop-10cm, 'multiscale-10cm')
+  want verify-lab-scene-valid(stop-1mm, 'multiscale-1mm')
+
+  # Focus distances decrease monotonically from 10 km down to 1 mm.
+  want is-above(stop-10km.camera.focus-distance, stop-100m.camera.focus-distance)
+  want is-above(stop-100m.camera.focus-distance, stop-3m.camera.focus-distance)
+  want is-above(stop-3m.camera.focus-distance, stop-50cm.camera.focus-distance)
+  want is-above(stop-50cm.camera.focus-distance, stop-10cm.camera.focus-distance)
+  want is-above(stop-10cm.camera.focus-distance, stop-1mm.camera.focus-distance)
+
+  # Convenience zero-arg builders and registry dispatch match every stop.
+  want is-same(build-multiscale-10km-scene().name, 'multiscale-10km')
+  want is-same(build-multiscale-100m-scene().name, 'multiscale-100m')
+  want is-same(build-multiscale-3m-scene().name, 'multiscale-3m')
+  want is-same(build-multiscale-50cm-scene().name, 'multiscale-50cm')
+  want is-same(build-multiscale-10cm-scene().name, 'multiscale-10cm')
+  want is-same(build-multiscale-1mm-scene().name, 'multiscale-1mm')
+
+  want is-known-lab-scene('multiscale-10km')
+  want is-known-lab-scene('multiscale-100m')
+  want is-known-lab-scene('multiscale-3m')
+  want is-known-lab-scene('multiscale-50cm')
+  want is-known-lab-scene('multiscale-10cm')
+  want is-known-lab-scene('multiscale-1mm')
+
+  want is-same(build-lab-scene-by-name('multiscale-10km').name, 'multiscale-10km')
+  want is-same(build-lab-scene-by-name('multiscale-100m').name, 'multiscale-100m')
+  want is-same(build-lab-scene-by-name('multiscale-3m').name, 'multiscale-3m')
+  want is-same(build-lab-scene-by-name('multiscale-50cm').name, 'multiscale-50cm')
+  want is-same(build-lab-scene-by-name('multiscale-10cm').name, 'multiscale-10cm')
+  want is-same(build-lab-scene-by-name('multiscale-1mm').name, 'multiscale-1mm')
+
+  want is-minimum(recommended-lab-max-bounces('multiscale-10km'), 10)
+  want is-minimum(recommended-lab-max-bounces('multiscale-1mm'), 12)
+
+test 'upgraded hero scenes keep persistence, root anchor, and displacement'
+  firm floor-near, build-hero-forest-floor-scene(0.25)
+  firm floor-far, build-hero-forest-floor-scene(4.0)
+  firm boulder-dry, build-hero-volcanic-boulder-scene(0.0)
+  firm boulder-wet, build-hero-volcanic-boulder-scene(0.85)
+  firm tree-start, build-hero-ponderosa-tree-scene(0.0)
+  firm tree-later, build-hero-ponderosa-tree-scene(2.0)
+
+  # Forest floor: bit-identical geometry across distances and rich cavities.
+  want is-same(floor-near.triangles.length, floor-far.triangles.length)
+  want is-same(floor-near.primitives.length, floor-far.primitives.length)
+  want is-minimum(floor-near.triangles.length, 3000)
+  want is-same(floor-near.triangles.get(120).v0-y, floor-far.triangles.get(120).v0-y)
+
+  flex damp-cavity-count, 0
+
+  walk floor-near.triangles
+    take floor-triangle
+
+    case is-same(floor-triangle.material-index, 1)
+      save damp-cavity-count, add(damp-cavity-count, 1)
+
+  want is-above(damp-cavity-count, 20)
+
+  # Volcanic boulder: calibrated micro-vesicle crevices + wet darkening intact.
+  firm dry-rock, boulder-dry.materials.get(0)
+  firm wet-rock, boulder-wet.materials.get(0)
+
+  want is-same(boulder-dry.triangles.length, boulder-wet.triangles.length)
+  want is-below(wet-rock.base-r, dry-rock.base-r)
+  want is-below(wet-rock.roughness, dry-rock.roughness)
+
+  flex crevice-triangle-count, 0
+
+  walk boulder-wet.triangles
+    take boulder-triangle
+
+    case is-same(boulder-triangle.material-index, 1)
+      save crevice-triangle-count, add(crevice-triangle-count, 1)
+
+  want is-above(crevice-triangle-count, 80)
+
+  # Ponderosa tree: trunk root ring stays at y = 0.0 and exhibits bark fissures.
+  want is-same(tree-start.triangles.length, tree-later.triangles.length)
+  want is-below(absolute(tree-start.triangles.get(0).v0-y), 0.0001)
+  want is-below(absolute(tree-later.triangles.get(0).v0-y), 0.0001)
+  want is-above(tree-start.triangles.get(530).v2-y, 9.0)
+
+  flex fissure-triangle-count, 0
+  flex trunk-index, 0
+
+  walk case, is-below(trunk-index, 560)
+    case is-same(tree-start.triangles.get(trunk-index).material-index, 1)
+      save fissure-triangle-count, add(fissure-triangle-count, 1)
+
+    save trunk-index, add(trunk-index, 1)
+
+  want is-above(fissure-triangle-count, 20)

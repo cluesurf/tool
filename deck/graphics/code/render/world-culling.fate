@@ -594,3 +594,185 @@ task compute-lod-decimation-ratios
       bind lod2-denominator
       bind lod3-denominator
       bind alpha-coverage-boost
+
+# Compute aggressive 60 FPS LOD1/LOD2/LOD3 decimation
+# denominators paired with higher far-canopy alpha-coverage
+# boosts for foliage so 1/36 LOD3 needles remain lush and solid
+# without stippling.
+task compute-fast-foliage-lod-ratios
+  take is-alpha-masked, like boolean
+  take triangle-count, like number
+  like lod-ratio-set
+
+  flex lod1-denominator, 1
+  flex lod2-denominator, 2
+  flex lod3-denominator, 4
+  flex alpha-coverage-boost, 1.0
+
+  fork
+    case is-alpha-masked
+      fork
+        case is-minimum(triangle-count, 80000)
+          save lod1-denominator, 4
+          save lod2-denominator, 14
+          save lod3-denominator, 36
+          save alpha-coverage-boost, 1.85
+        case is-minimum(triangle-count, 12000)
+          save lod1-denominator, 3
+          save lod2-denominator, 10
+          save lod3-denominator, 24
+          save alpha-coverage-boost, 1.75
+        case is-above(triangle-count, 2000)
+          save lod1-denominator, 2
+          save lod2-denominator, 6
+          save lod3-denominator, 14
+          save alpha-coverage-boost, 1.60
+        miss
+          save lod1-denominator, 1
+          save lod2-denominator, 2
+          save lod3-denominator, 4
+          save alpha-coverage-boost, 1.35
+    miss
+      save alpha-coverage-boost, 1.0
+
+      fork
+        case is-minimum(triangle-count, 80000)
+          save lod1-denominator, 10
+          save lod2-denominator, 32
+          save lod3-denominator, 80
+        case is-minimum(triangle-count, 12000)
+          save lod1-denominator, 6
+          save lod2-denominator, 18
+          save lod3-denominator, 44
+        case is-above(triangle-count, 2000)
+          save lod1-denominator, 4
+          save lod2-denominator, 10
+          save lod3-denominator, 24
+        miss
+          save lod1-denominator, 1
+          save lod2-denominator, 2
+          save lod3-denominator, 4
+
+  back
+    make lod-ratio-set
+      bind lod1-denominator
+      bind lod2-denominator
+      bind lod3-denominator
+      bind alpha-coverage-boost
+
+# Frustum-cull world instances for 60 FPS multi-tier dispatch,
+# returning `-1` (culled), `0` (LOD0), `1` (LOD1), `2` (LOD2),
+# `3` (LOD3), or `4` (Tree64 distant canopy proxy beyond
+# `tree64-distance`, or `3` when `tree64-distance <= 0.0`).
+task cull-world-instances-60fps
+  take view-projection-columns, like list float
+  take camera-x, like float
+  take camera-y, like float
+  take camera-z, like float
+  take tan-half-fov, like float
+  take viewport-height, like float
+  take center-x, like list float
+  take center-y, like list float
+  take center-z, like list float
+  take radius, like list float
+  take lod1-distance, like float
+  take lod2-distance, like float
+  take lod3-distance, like float
+  take maximum-distance, like float
+  take minimum-pixels, like float
+  take tree64-distance, like float
+  like list number
+
+  flex results, like list number
+    make list
+
+  firm count-xy, minimum-culling-number(center-x.length, center-y.length)
+  firm count-zr, minimum-culling-number(center-z.length, radius.length)
+  firm instance-count, minimum-culling-number(count-xy, count-zr)
+
+  case is-maximum(instance-count, 0)
+    back results
+
+  firm planes, extract-frustum-planes(view-projection-columns)
+
+  case is-below(planes.length, 24)
+    flex invalid-index, 0
+
+    walk case, is-below(invalid-index, instance-count)
+      results.push(-1)
+
+      save invalid-index, add(invalid-index, 1)
+
+    back results
+
+  firm fov-denominator
+    maximum-culling-float(multiply(2.0, tan-half-fov), 0.0001)
+
+  firm pixel-scale, divide(viewport-height, fov-denominator)
+  flex instance-index, 0
+
+  walk case, is-below(instance-index, instance-count)
+    firm sphere-x, center-x.get(instance-index)
+    firm sphere-y, center-y.get(instance-index)
+    firm sphere-z, center-z.get(instance-index)
+
+    firm sphere-radius
+      maximum-culling-float(radius.get(instance-index), 0.0)
+
+    firm visible
+      is-sphere-inside-planes
+        bind planes
+        bind sphere-x
+        bind sphere-y
+        bind sphere-z
+        bind sphere-radius
+
+    fork
+      case not(visible)
+        results.push(-1)
+      miss
+        firm delta-x, subtract(sphere-x, camera-x)
+        firm delta-y, subtract(sphere-y, camera-y)
+        firm delta-z, subtract(sphere-z, camera-z)
+
+        firm distance-squared
+          add add(multiply(delta-x, delta-x), multiply(delta-y, delta-y))
+            multiply(delta-z, delta-z)
+
+        firm distance, square-root(distance-squared)
+        firm surface-distance, subtract(distance, sphere-radius)
+        firm effective-distance, maximum-culling-float(surface-distance, 0.25)
+
+        firm projected-pixels
+          multiply divide(multiply(2.0, sphere-radius), effective-distance)
+            pixel-scale
+
+        firm beyond-maximum
+          and
+            is-above(maximum-distance, 0.0)
+            is-above(surface-distance, maximum-distance)
+
+        firm use-tree64
+          and
+            is-above(tree64-distance, 0.0)
+            is-minimum(effective-distance, tree64-distance)
+
+        fork
+          case beyond-maximum
+            results.push(-1)
+          case is-below(projected-pixels, minimum-pixels)
+            results.push(-1)
+          case is-below(effective-distance, lod1-distance)
+            results.push(0)
+          case is-below(effective-distance, lod2-distance)
+            results.push(1)
+          case is-below(effective-distance, lod3-distance)
+            results.push(2)
+          case use-tree64
+            results.push(4)
+          miss
+            results.push(3)
+
+    save instance-index, add(instance-index, 1)
+
+  back results
