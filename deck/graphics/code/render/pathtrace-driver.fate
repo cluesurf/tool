@@ -1,0 +1,566 @@
+# Pure-Fate physical path-tracer driver helpers for
+# `@tool/graphics`: physical camera basis calculation, ACEScg +
+# sRGB tone-mapping with HDR luminance and energy-conservation
+# metrics, blackbody Kelvin tinting, and emissive area-light
+# extraction matching `path_tracer.rs` bit-for-bit.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find pi
+  find square-root
+  find tangent
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/math
+  find clamp-float
+
+load @tool/graphics/render/visual-metrics
+  find tonemap-aces-filmic-rgb
+
+# Orthonormal right-handed physical camera basis with
+# perspective framing scalars.
+form camera-basis-vectors
+  link origin-x, like float
+  link origin-y, like float
+  link origin-z, like float
+  link forward-x, like float
+  link forward-y, like float
+  link forward-z, like float
+  link right-x, like float
+  link right-y, like float
+  link right-z, like float
+  link up-x, like float
+  link up-y, like float
+  link up-z, like float
+  link tan-half-fov, like float
+  link aspect, like float
+
+# Tone-mapped RGBA8 frame buffer paired with HDR luminance and
+# energy metrics.
+form hdr-frame-metrics
+  link rgba8-bytes, like list number
+  link mean-luminance, like float
+  link max-luminance, like float
+  link min-luminance, like float
+  link max-abs-error-from-one, like float
+  link nan-or-inf-pixels, like number
+  link energy-conservation-passed, like boolean
+
+# Flat GPU-uploadable emissive area lights extracted from
+# triangles and spheres. `floats` stores 14 floats per light:
+# `[p0x, p0y, p0z, p1x, p1y, p1z, area, p2x, p2y, p2z, emit-r, emit-g, emit-b, radius]`.
+form packed-emissive-lights
+  link floats, like list float
+  link types, like list number
+  link material-indices, like list number
+  link count, like number
+
+task minimum-driver-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-driver-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task maximum-driver-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task vector-length-squared, mark private
+  take component-x, like float
+  take component-y, like float
+  take component-z, like float
+  like float
+
+  back
+    add
+      add(multiply(component-x, component-x), multiply(component-y, component-y))
+      multiply(component-z, component-z)
+
+# Compute the orthonormal physical camera basis (`origin`,
+# `forward`, `right`, `up`, `tan-half-fov`, `aspect`) matching
+# `PhysicalCamera::basis` in `path_tracer.rs`.
+task compute-physical-camera-basis
+  take origin-x, like float
+  take origin-y, like float
+  take origin-z, like float
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  take up-x, like float
+  take up-y, like float
+  take up-z, like float
+  take fov-degrees, like float
+  take width, like number
+  take height, like number
+  like camera-basis-vectors
+
+  firm up-hint-length-sq
+    vector-length-squared
+      bind component-x, up-x
+      bind component-y, up-y
+      bind component-z, up-z
+
+  flex reference-up-x, 0.0
+  flex reference-up-y, 1.0
+  flex reference-up-z, 0.0
+
+  case is-above(up-hint-length-sq, 0.000000000001)
+    firm inverse-up-hint, divide(1.0, square-root(up-hint-length-sq))
+    firm norm-up-x, multiply(up-x, inverse-up-hint)
+    firm norm-up-y, multiply(up-y, inverse-up-hint)
+    firm norm-up-z, multiply(up-z, inverse-up-hint)
+
+    firm norm-up-sq
+      vector-length-squared
+        bind component-x, norm-up-x
+        bind component-y, norm-up-y
+        bind component-z, norm-up-z
+
+    case is-above(norm-up-sq, 0.5)
+      save reference-up-x, norm-up-x
+      save reference-up-y, norm-up-y
+      save reference-up-z, norm-up-z
+
+  firm delta-x, subtract(target-x, origin-x)
+  firm delta-y, subtract(target-y, origin-y)
+  firm delta-z, subtract(target-z, origin-z)
+
+  firm forward-length-sq
+    vector-length-squared
+      bind component-x, delta-x
+      bind component-y, delta-y
+      bind component-z, delta-z
+
+  flex forward-x, 0.0
+  flex forward-y, 0.0
+  flex forward-z, -1.0
+
+  case is-above(forward-length-sq, 0.000000000001)
+    firm inverse-forward, divide(1.0, square-root(forward-length-sq))
+    firm norm-forward-x, multiply(delta-x, inverse-forward)
+    firm norm-forward-y, multiply(delta-y, inverse-forward)
+    firm norm-forward-z, multiply(delta-z, inverse-forward)
+
+    firm norm-forward-sq
+      vector-length-squared
+        bind component-x, norm-forward-x
+        bind component-y, norm-forward-y
+        bind component-z, norm-forward-z
+
+    case is-above(norm-forward-sq, 0.5)
+      save forward-x, norm-forward-x
+      save forward-y, norm-forward-y
+      save forward-z, norm-forward-z
+
+  firm raw-right-x
+    subtract multiply(forward-y, reference-up-z)
+      multiply(forward-z, reference-up-y)
+
+  firm raw-right-y
+    subtract multiply(forward-z, reference-up-x)
+      multiply(forward-x, reference-up-z)
+
+  firm raw-right-z
+    subtract multiply(forward-x, reference-up-y)
+      multiply(forward-y, reference-up-x)
+
+  firm right-length-sq
+    vector-length-squared
+      bind component-x, raw-right-x
+      bind component-y, raw-right-y
+      bind component-z, raw-right-z
+
+  flex right-x, 1.0
+  flex right-y, 0.0
+  flex right-z, 0.0
+
+  case is-above(right-length-sq, 0.000000000001)
+    firm inverse-right, divide(1.0, square-root(right-length-sq))
+    firm norm-right-x, multiply(raw-right-x, inverse-right)
+    firm norm-right-y, multiply(raw-right-y, inverse-right)
+    firm norm-right-z, multiply(raw-right-z, inverse-right)
+
+    firm norm-right-sq
+      vector-length-squared
+        bind component-x, norm-right-x
+        bind component-y, norm-right-y
+        bind component-z, norm-right-z
+
+    case is-above(norm-right-sq, 0.5)
+      save right-x, norm-right-x
+      save right-y, norm-right-y
+      save right-z, norm-right-z
+
+  firm raw-up-x
+    subtract(multiply(right-y, forward-z), multiply(right-z, forward-y))
+
+  firm raw-up-y
+    subtract(multiply(right-z, forward-x), multiply(right-x, forward-z))
+
+  firm raw-up-z
+    subtract(multiply(right-x, forward-y), multiply(right-y, forward-x))
+
+  firm final-up-length
+    square-root
+      vector-length-squared
+        bind component-x, raw-up-x
+        bind component-y, raw-up-y
+        bind component-z, raw-up-z
+
+  firm inverse-final-up
+    divide(1.0, maximum-driver-float(final-up-length, 0.000001))
+
+  firm final-up-x, multiply(raw-up-x, inverse-final-up)
+  firm final-up-y, multiply(raw-up-y, inverse-final-up)
+  firm final-up-z, multiply(raw-up-z, inverse-final-up)
+
+  firm half-fov-radians
+    multiply(multiply(fov-degrees, divide(pi(), 180.0)), 0.5)
+
+  firm tan-half-fov, tangent(half-fov-radians)
+  firm safe-width, maximum-driver-number(width, 1)
+  firm safe-height, maximum-driver-number(height, 1)
+  firm aspect, divide(to-decimal(safe-width), to-decimal(safe-height))
+
+  back
+    make camera-basis-vectors
+      bind origin-x
+      bind origin-y
+      bind origin-z
+      bind forward-x
+      bind forward-y
+      bind forward-z
+      bind right-x
+      bind right-y
+      bind right-z
+      bind up-x, final-up-x
+      bind up-y, final-up-y
+      bind up-z, final-up-z
+      bind tan-half-fov
+      bind aspect
+
+# Tone-map a flat linear RGBA HDR buffer with Narkowicz ACEScg +
+# IEC 61966-2-1 sRGB OETF and compute luminance statistics,
+# NaN/Inf pixel counts, and the `|mean-luminance - 1.0| < 0.02`
+# energy-conservation verdict.
+task tonemap-and-measure-hdr-buffer
+  take linear-rgba, like list float
+  take width, like number
+  take height, like number
+  take exposure, like float
+  like hdr-frame-metrics
+
+  firm requested-pixels
+    multiply maximum-driver-number(width, 0)
+      maximum-driver-number(height, 0)
+
+  firm available-pixels, divide(linear-rgba.length, 4)
+
+  firm pixel-count
+    minimum-driver-number(requested-pixels, available-pixels)
+
+  flex rgba8-bytes, like list number
+    make list
+
+  flex sum-luminance, 0.0
+  flex minimum-luminance-seen, 1000000000000000000000000000000.0
+  flex has-valid-pixel, false
+  flex maximum-luminance-seen, 0.0
+  flex maximum-error-from-one, 0.0
+  flex nan-or-inf-pixels, 0
+  flex pixel-index, 0
+
+  walk case, is-below(pixel-index, pixel-count)
+    firm offset, multiply(pixel-index, 4)
+    firm raw-red, linear-rgba.get(offset)
+    firm raw-green, linear-rgba.get(add(offset, 1))
+    firm raw-blue, linear-rgba.get(add(offset, 2))
+
+    fork
+      case
+        and
+          is-finite(raw-red)
+          is-finite(raw-green)
+          is-finite(raw-blue)
+
+        firm clamped-red, maximum-driver-float(raw-red, 0.0)
+        firm clamped-green, maximum-driver-float(raw-green, 0.0)
+        firm clamped-blue, maximum-driver-float(raw-blue, 0.0)
+
+        firm luminance
+          add add(multiply(0.2126, clamped-red), multiply(0.7152, clamped-green))
+            multiply(0.0722, clamped-blue)
+
+        save sum-luminance, add(sum-luminance, luminance)
+
+        case
+          or
+            not(has-valid-pixel)
+            is-below(luminance, minimum-luminance-seen)
+
+          save minimum-luminance-seen, luminance
+          save has-valid-pixel, true
+
+        save maximum-luminance-seen
+          maximum-driver-float(maximum-luminance-seen, luminance)
+
+        save maximum-error-from-one
+          maximum-driver-float maximum-error-from-one
+            absolute(subtract(luminance, 1.0))
+
+        firm srgb
+          tonemap-aces-filmic-rgb
+            bind red, clamped-red
+            bind green, clamped-green
+            bind blue, clamped-blue
+            bind exposure
+
+        rgba8-bytes.push(srgb.red)
+        rgba8-bytes.push(srgb.green)
+        rgba8-bytes.push(srgb.blue)
+        rgba8-bytes.push(255)
+      miss
+        save nan-or-inf-pixels, add(nan-or-inf-pixels, 1)
+
+        rgba8-bytes.push(0)
+        rgba8-bytes.push(0)
+        rgba8-bytes.push(0)
+        rgba8-bytes.push(255)
+
+    save pixel-index, add(pixel-index, 1)
+
+  firm valid-pixels
+    maximum-driver-number(subtract(pixel-count, nan-or-inf-pixels), 1)
+
+  firm mean-luminance, divide(sum-luminance, to-decimal(valid-pixels))
+  flex reported-minimum-luminance, 0.0
+
+  case has-valid-pixel
+    save reported-minimum-luminance, minimum-luminance-seen
+
+  firm energy-conservation-passed
+    and
+      is-below(absolute(subtract(mean-luminance, 1.0)), 0.02)
+      is-same(nan-or-inf-pixels, 0)
+
+  back
+    make hdr-frame-metrics
+      bind rgba8-bytes
+      bind mean-luminance
+      bind max-luminance, maximum-luminance-seen
+      bind min-luminance, reported-minimum-luminance
+      bind max-abs-error-from-one, maximum-error-from-one
+      bind nan-or-inf-pixels
+      bind energy-conservation-passed
+
+# Approximate blackbody RGB tint from color temperature in
+# Kelvin.
+task blackbody-tint-from-kelvin
+  take kelvin, like float
+  like list float
+
+  flex tint, like list float
+    make list
+
+  case is-maximum(kelvin, 100.0)
+    tint.push(1.0)
+    tint.push(1.0)
+    tint.push(1.0)
+
+    back tint
+
+  firm scaled
+    clamp-float
+      bind value, divide(kelvin, 3200.0)
+      bind minimum-value, 0.25
+      bind maximum-value, 2.5
+
+  firm green
+    clamp-float
+      bind value, multiply(0.35, scaled)
+      bind minimum-value, 0.12
+      bind maximum-value, 1.0
+
+  firm blue
+    clamp-float
+      bind value, multiply(multiply(0.08, scaled), scaled)
+      bind minimum-value, 0.02
+      bind maximum-value, 1.0
+
+  tint.push(1.0)
+  tint.push(green)
+  tint.push(blue)
+
+  back tint
+
+# Extract all emissive triangle and analytic-sphere area lights
+# matching `PhysicalSceneData::rebuild_emissive_lights` in
+# `path_tracer.rs`.
+task extract-emissive-lights
+  take triangle-vertex-0-x, like list float
+  take triangle-vertex-0-y, like list float
+  take triangle-vertex-0-z, like list float
+  take triangle-vertex-1-x, like list float
+  take triangle-vertex-1-y, like list float
+  take triangle-vertex-1-z, like list float
+  take triangle-vertex-2-x, like list float
+  take triangle-vertex-2-y, like list float
+  take triangle-vertex-2-z, like list float
+  take triangle-area, like list float
+  take triangle-material-index, like list number
+  take sphere-center-x, like list float
+  take sphere-center-y, like list float
+  take sphere-center-z, like list float
+  take sphere-radius, like list float
+  take sphere-material-index, like list number
+  take material-emission-red, like list float
+  take material-emission-green, like list float
+  take material-emission-blue, like list float
+  take material-emission-strength, like list float
+  like packed-emissive-lights
+
+  firm material-count, material-emission-red.length
+  firm triangle-count, triangle-vertex-0-x.length
+  firm sphere-count, sphere-center-x.length
+
+  flex floats, like list float
+    make list
+
+  flex types, like list number
+    make list
+
+  flex material-indices, like list number
+    make list
+
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm material-index, triangle-material-index.get(triangle-index)
+
+    case
+      and
+        is-minimum(material-index, 0)
+        is-below(material-index, material-count)
+
+      firm strength
+        maximum-driver-float material-emission-strength.get(material-index), 0.0
+
+      firm emit-red
+        multiply(material-emission-red.get(material-index), strength)
+
+      firm emit-green
+        multiply(material-emission-green.get(material-index), strength)
+
+      firm emit-blue
+        multiply(material-emission-blue.get(material-index), strength)
+
+      firm emit-sum, add(add(emit-red, emit-green), emit-blue)
+      firm area, triangle-area.get(triangle-index)
+
+      case
+        and
+          is-above(emit-sum, 0.0001)
+          is-above(area, 0.0000001)
+
+        floats.push(triangle-vertex-0-x.get(triangle-index))
+        floats.push(triangle-vertex-0-y.get(triangle-index))
+        floats.push(triangle-vertex-0-z.get(triangle-index))
+        floats.push(triangle-vertex-1-x.get(triangle-index))
+        floats.push(triangle-vertex-1-y.get(triangle-index))
+        floats.push(triangle-vertex-1-z.get(triangle-index))
+        floats.push(area)
+        floats.push(triangle-vertex-2-x.get(triangle-index))
+        floats.push(triangle-vertex-2-y.get(triangle-index))
+        floats.push(triangle-vertex-2-z.get(triangle-index))
+        floats.push(emit-red)
+        floats.push(emit-green)
+        floats.push(emit-blue)
+        floats.push(0.0)
+        types.push(0)
+        material-indices.push(material-index)
+
+    save triangle-index, add(triangle-index, 1)
+
+  flex sphere-index, 0
+
+  walk case, is-below(sphere-index, sphere-count)
+    firm material-index, sphere-material-index.get(sphere-index)
+
+    case
+      and
+        is-minimum(material-index, 0)
+        is-below(material-index, material-count)
+
+      firm strength
+        maximum-driver-float material-emission-strength.get(material-index), 0.0
+
+      firm emit-red
+        multiply(material-emission-red.get(material-index), strength)
+
+      firm emit-green
+        multiply(material-emission-green.get(material-index), strength)
+
+      firm emit-blue
+        multiply(material-emission-blue.get(material-index), strength)
+
+      firm emit-sum, add(add(emit-red, emit-green), emit-blue)
+      firm radius, sphere-radius.get(sphere-index)
+
+      case
+        and
+          is-above(emit-sum, 0.0001)
+          is-above(radius, 0.00001)
+
+        firm sphere-area
+          multiply(multiply(multiply(4.0, pi()), radius), radius)
+
+        floats.push(sphere-center-x.get(sphere-index))
+        floats.push(sphere-center-y.get(sphere-index))
+        floats.push(sphere-center-z.get(sphere-index))
+        floats.push(0.0)
+        floats.push(0.0)
+        floats.push(0.0)
+        floats.push(sphere-area)
+        floats.push(0.0)
+        floats.push(0.0)
+        floats.push(0.0)
+        floats.push(emit-red)
+        floats.push(emit-green)
+        floats.push(emit-blue)
+        floats.push(radius)
+        types.push(1)
+        material-indices.push(material-index)
+
+    save sphere-index, add(sphere-index, 1)
+
+  back
+    make packed-emissive-lights
+      bind floats
+      bind types
+      bind material-indices
+      bind count, types.length

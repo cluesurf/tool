@@ -1,0 +1,473 @@
+# Pure-Fate unit tests for 60 FPS real-time rendering
+# primitives: 4-tier LOD frustum/distance/pixel culling,
+# foliage-aware LOD decimation ratios, 16-phase Halton TSR
+# projection jitter, internal render dimension scaling, and
+# static far shadow cascade refresh gating.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/camera-math
+  find build-perspective-matrix-webgpu
+
+load @tool/graphics/render/temporal-upscale-plan
+  find apply-projection-jitter
+  find halton-jitter-2d
+  find jitter-offset-2d
+  find render-dimensions
+  find select-internal-render-dimensions
+  find should-refresh-static-cascade
+
+load @tool/graphics/render/world-culling
+  find build-lod-triangle-indices
+  find compute-lod-decimation-ratios
+  find cull-world-instances-4tier
+  find lod-ratio-set
+
+test 'culls world instances across 4 LOD tiers with frustum, maximum distance, and minimum pixel guards'
+  # WebGPU perspective matrix: 90 deg vertical FOV, aspect 1.0,
+  # near 1.0, far 200.0.
+  firm view-projection
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, 90.0
+      bind aspect-ratio, 1.0
+      bind near-plane, 1.0
+      bind far-plane, 200.0
+
+  flex center-x, like list float
+    make list
+
+  flex center-y, like list float
+    make list
+
+  flex center-z, like list float
+    make list
+
+  flex radius, like list float
+    make list
+
+  # 0: LOD0 close (surface distance 7.0 < 12.0).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-8.0)
+  radius.push(1.0)
+
+  # 1: LOD1 mid-near (surface distance 17.0 in [12.0, 28.0)).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-18.0)
+  radius.push(1.0)
+
+  # 2: LOD2 mid-far (surface distance 41.0 in [28.0, 60.0)).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-42.0)
+  radius.push(1.0)
+
+  # 3: LOD3 distant canopy (surface distance 77.0 in [60.0,
+  # 120.0], projected ~39 px).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-80.0)
+  radius.push(3.0)
+
+  # 4: Culled beyond maximum-distance (surface distance 132.0 >
+  # 120.0).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-135.0)
+  radius.push(3.0)
+
+  # 5: Culled below minimum-pixels (surface distance 89.9,
+  # radius 0.1 -> ~1.1 px < 4.0 px).
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(-90.0)
+  radius.push(0.1)
+
+  # 6: Culled outside right frustum plane.
+  center-x.push(40.0)
+  center-y.push(0.0)
+  center-z.push(-15.0)
+  radius.push(1.0)
+
+  # 7: Culled behind camera.
+  center-x.push(0.0)
+  center-y.push(0.0)
+  center-z.push(6.0)
+  radius.push(1.0)
+
+  firm lod-results
+    cull-world-instances-4tier
+      bind view-projection-columns, view-projection
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind tan-half-fov, 1.0
+      bind viewport-height, 1000.0
+      bind center-x
+      bind center-y
+      bind center-z
+      bind radius
+      bind lod1-distance, 12.0
+      bind lod2-distance, 28.0
+      bind lod3-distance, 60.0
+      bind maximum-distance, 120.0
+      bind minimum-pixels, 4.0
+
+  want is-same(lod-results.length, 8)
+  want is-same(lod-results.get(0), 0)
+  want is-same(lod-results.get(1), 1)
+  want is-same(lod-results.get(2), 2)
+  want is-same(lod-results.get(3), 3)
+  want is-same(lod-results.get(4), -1)
+  want is-same(lod-results.get(5), -1)
+  want is-same(lod-results.get(6), -1)
+  want is-same(lod-results.get(7), -1)
+
+  # Invalid matrix fallback culls all instances cleanly.
+  flex short-matrix, like list float
+    make list
+
+  short-matrix.push(1.0)
+
+  firm invalid-results
+    cull-world-instances-4tier
+      bind view-projection-columns, short-matrix
+      bind camera-x, 0.0
+      bind camera-y, 0.0
+      bind camera-z, 0.0
+      bind tan-half-fov, 1.0
+      bind viewport-height, 1000.0
+      bind center-x
+      bind center-y
+      bind center-z
+      bind radius
+      bind lod1-distance, 12.0
+      bind lod2-distance, 28.0
+      bind lod3-distance, 60.0
+      bind maximum-distance, 120.0
+      bind minimum-pixels, 4.0
+
+  want is-same(invalid-results.length, 8)
+  want is-same(invalid-results.get(0), -1)
+  want is-same(invalid-results.get(3), -1)
+
+test 'computes foliage-preserving vs opaque 4-tier LOD decimation ratios and integrates with index decimation'
+  firm foliage-large, compute-lod-decimation-ratios(true, 24000)
+  firm opaque-large, compute-lod-decimation-ratios(false, 24000)
+  firm foliage-medium, compute-lod-decimation-ratios(true, 5000)
+  firm opaque-medium, compute-lod-decimation-ratios(false, 5000)
+  firm foliage-small, compute-lod-decimation-ratios(true, 800)
+  firm opaque-small, compute-lod-decimation-ratios(false, 800)
+
+  # Strictly monotonic denominators and gentler foliage
+  # decimation with coverage boost.
+  want is-minimum(foliage-large.lod1-denominator, 1)
+  want
+    is-above(foliage-large.lod2-denominator, foliage-large.lod1-denominator)
+  want
+    is-above(foliage-large.lod3-denominator, foliage-large.lod2-denominator)
+  want is-above(foliage-large.alpha-coverage-boost, 1.0)
+  want
+    is-above(opaque-large.lod1-denominator, foliage-large.lod1-denominator)
+  want
+    is-above(opaque-large.lod2-denominator, foliage-large.lod2-denominator)
+  want
+    is-above(opaque-large.lod3-denominator, foliage-large.lod3-denominator)
+  want
+    is-below absolute(subtract(opaque-large.alpha-coverage-boost, 1.0))
+      0.0001
+  want
+    is-below foliage-medium.lod3-denominator, opaque-medium.lod3-denominator
+  want is-above(foliage-medium.alpha-coverage-boost, 1.0)
+  want is-same(foliage-small.lod1-denominator, 1)
+  want is-same(opaque-small.lod1-denominator, 1)
+
+  # Decimate a 336-triangle mesh across all 4 tiers and verify
+  # monotonic reduction.
+  flex source-indices, like list number
+    make list
+
+  flex vertex-cursor, 0
+
+  walk case, is-below(vertex-cursor, 1008)
+    source-indices.push(vertex-cursor)
+
+    save vertex-cursor, add(vertex-cursor, 1)
+
+  firm lod1-indices
+    build-lod-triangle-indices
+      bind source-indices
+      bind keep-numerator, 1
+      bind keep-denominator, foliage-large.lod1-denominator
+
+  firm lod2-indices
+    build-lod-triangle-indices
+      bind source-indices
+      bind keep-numerator, 1
+      bind keep-denominator, foliage-large.lod2-denominator
+
+  firm lod3-indices
+    build-lod-triangle-indices
+      bind source-indices
+      bind keep-numerator, 1
+      bind keep-denominator, foliage-large.lod3-denominator
+
+  want is-below(lod1-indices.length, source-indices.length)
+  want is-below(lod2-indices.length, lod1-indices.length)
+  want is-below(lod3-indices.length, lod2-indices.length)
+  want is-minimum(lod3-indices.length, 3)
+  want is-same(modulo(lod3-indices.length, 3), 0)
+
+test 'generates 16-phase Halton base-2/base-3 jitter with bounded zero-mean quadrant coverage'
+  flex sum-x, 0.0
+  flex sum-y, 0.0
+  flex positive-x-count, 0
+  flex negative-x-count, 0
+  flex positive-y-count, 0
+  flex negative-y-count, 0
+
+  flex samples-x, like list float
+    make list
+
+  flex samples-y, like list float
+    make list
+
+  flex frame-index, 0
+
+  walk case, is-below(frame-index, 16)
+    firm sample, halton-jitter-2d(frame-index, 1.0)
+
+    want is-minimum(sample.offset-x, -0.5)
+    want is-maximum(sample.offset-x, 0.5)
+    want is-minimum(sample.offset-y, -0.5)
+    want is-maximum(sample.offset-y, 0.5)
+
+    save sum-x, add(sum-x, sample.offset-x)
+    save sum-y, add(sum-y, sample.offset-y)
+
+    case is-above(sample.offset-x, 0.0)
+      save positive-x-count, add(positive-x-count, 1)
+
+    case is-below(sample.offset-x, 0.0)
+      save negative-x-count, add(negative-x-count, 1)
+
+    case is-above(sample.offset-y, 0.0)
+      save positive-y-count, add(positive-y-count, 1)
+
+    case is-below(sample.offset-y, 0.0)
+      save negative-y-count, add(negative-y-count, 1)
+
+    # Verify strict 16-frame periodicity.
+    firm repeated, halton-jitter-2d(add(frame-index, 16), 1.0)
+
+    want
+      is-below absolute(subtract(sample.offset-x, repeated.offset-x))
+        0.000001
+    want
+      is-below absolute(subtract(sample.offset-y, repeated.offset-y))
+        0.000001
+
+    # Verify pairwise distinctness across all 16 phases.
+    flex previous-index, 0
+
+    walk case, is-below(previous-index, frame-index)
+      firm diff-x
+        absolute(subtract(sample.offset-x, samples-x.get(previous-index)))
+
+      firm diff-y
+        absolute(subtract(sample.offset-y, samples-y.get(previous-index)))
+
+      want is-above(add(diff-x, diff-y), 0.0001)
+
+      save previous-index, add(previous-index, 1)
+
+    samples-x.push(sample.offset-x)
+    samples-y.push(sample.offset-y)
+
+    save frame-index, add(frame-index, 1)
+
+  firm mean-x, divide(sum-x, 16.0)
+  firm mean-y, divide(sum-y, 16.0)
+
+  want is-below(absolute(mean-x), 0.04)
+  want is-below(absolute(mean-y), 0.04)
+  want is-minimum(positive-x-count, 7)
+  want is-minimum(negative-x-count, 7)
+  want is-minimum(positive-y-count, 7)
+  want is-minimum(negative-y-count, 7)
+
+  # Zero scale collapses to exact zero, half scale halves
+  # offsets, negative frames wrap.
+  firm zero-jitter, halton-jitter-2d(3, 0.0)
+  firm full-jitter, halton-jitter-2d(3, 1.0)
+  firm half-jitter, halton-jitter-2d(3, 0.5)
+  firm wrapped-negative, halton-jitter-2d(-1, 1.0)
+  firm phase-fifteen, halton-jitter-2d(15, 1.0)
+
+  want is-below(absolute(zero-jitter.offset-x), 0.000001)
+  want is-below(absolute(zero-jitter.offset-y), 0.000001)
+  want
+    is-below
+      absolute(subtract(half-jitter.offset-x, multiply(full-jitter.offset-x, 0.5)))
+      0.000001
+  want
+    is-below
+      absolute(subtract(half-jitter.offset-y, multiply(full-jitter.offset-y, 0.5)))
+      0.000001
+  want
+    is-below
+      absolute(subtract(wrapped-negative.offset-x, phase-fifteen.offset-x))
+      0.000001
+  want
+    is-below
+      absolute(subtract(wrapped-negative.offset-y, phase-fifteen.offset-y))
+      0.000001
+
+test 'applies sub-pixel projection jitter strictly to column-2 entries 8 and 9 without mutating source'
+  firm projection
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees, 50.0
+      bind aspect-ratio, divide(16.0, 9.0)
+      bind near-plane, 0.1
+      bind far-plane, 500.0
+
+  firm jittered
+    apply-projection-jitter
+      bind projection-columns, projection
+      bind jitter-x, 0.25
+      bind jitter-y, -0.375
+      bind render-width, 1280
+      bind render-height, 720
+
+  want is-same(jittered.length, 16)
+
+  firm expected-shift-x, divide(0.5, 1280.0)
+  firm expected-shift-y, divide(0.75, 720.0)
+
+  want
+    is-below
+      absolute(subtract(jittered.get(8), add(projection.get(8), expected-shift-x)))
+      0.0000001
+  want
+    is-below
+      absolute(subtract(jittered.get(9), add(projection.get(9), expected-shift-y)))
+      0.0000001
+
+  # Original projection remains unmutated and all other 14
+  # entries match identically.
+  want is-below(absolute(projection.get(8)), 0.0000001)
+  want is-below(absolute(projection.get(9)), 0.0000001)
+
+  flex column-entry, 0
+
+  walk case, is-below(column-entry, 16)
+    case
+      and
+        not(is-same(column-entry, 8))
+        not(is-same(column-entry, 9))
+
+      want
+        is-below
+          absolute(subtract(jittered.get(column-entry), projection.get(column-entry)))
+          0.0000001
+
+    save column-entry, add(column-entry, 1)
+
+test 'selects internal render dimensions rounded to multiples of 8 and clamped to 320x180..display'
+  firm native-1080p, select-internal-render-dimensions(1920, 1080, 1.0)
+
+  want is-same(native-1080p.internal-width, 1920)
+  want is-same(native-1080p.internal-height, 1080)
+
+  firm quality-tsr, select-internal-render-dimensions(1920, 1080, 0.67)
+
+  want is-same(modulo(quality-tsr.internal-width, 8), 0)
+  want is-same(modulo(quality-tsr.internal-height, 8), 0)
+  want is-same(quality-tsr.internal-width, 1288)
+  want is-same(quality-tsr.internal-height, 720)
+
+  firm performance-720p
+    select-internal-render-dimensions(1280, 720, 0.75)
+
+  want is-same(modulo(performance-720p.internal-width, 8), 0)
+  want is-same(modulo(performance-720p.internal-height, 8), 0)
+  want is-same(performance-720p.internal-width, 960)
+  want is-same(performance-720p.internal-height, 544)
+
+  # Clamps low scale to minimum [320x180] rounded to multiple of
+  # 8, high scale to display.
+  firm clamped-low, select-internal-render-dimensions(1920, 1080, 0.05)
+
+  want is-minimum(clamped-low.internal-width, 320)
+  want is-minimum(clamped-low.internal-height, 180)
+  want is-same(modulo(clamped-low.internal-width, 8), 0)
+  want is-same(modulo(clamped-low.internal-height, 8), 0)
+
+  firm clamped-high, select-internal-render-dimensions(1920, 1080, 1.5)
+
+  want is-same(clamped-high.internal-width, 1920)
+  want is-same(clamped-high.internal-height, 1080)
+
+  # Non-multiple-of-8 display never exceeds display bounds.
+  firm odd-display, select-internal-render-dimensions(1000, 500, 1.0)
+
+  want is-maximum(odd-display.internal-width, 1000)
+  want is-maximum(odd-display.internal-height, 500)
+  want is-same(modulo(odd-display.internal-width, 8), 0)
+  want is-same(modulo(odd-display.internal-height, 8), 0)
+
+test 'gates static far shadow cascade refresh on initialization and 0.0005 sun drift threshold'
+  firm first-frame
+    should-refresh-static-cascade
+      bind previous-sun-x, 0.4
+      bind previous-sun-y, 0.8
+      bind previous-sun-z, 0.4472136
+      bind current-sun-x, 0.4
+      bind current-sun-y, 0.8
+      bind current-sun-z, 0.4472136
+      bind initialized, false
+
+  want is-same(first-frame, true)
+
+  firm unchanged-baked
+    should-refresh-static-cascade
+      bind previous-sun-x, 0.4
+      bind previous-sun-y, 0.8
+      bind previous-sun-z, 0.4472136
+      bind current-sun-x, 0.4
+      bind current-sun-y, 0.8
+      bind current-sun-z, 0.4472136
+      bind initialized, true
+
+  want is-same(unchanged-baked, false)
+
+  firm sub-threshold-drift
+    should-refresh-static-cascade
+      bind previous-sun-x, 0.4
+      bind previous-sun-y, 0.8
+      bind previous-sun-z, 0.4472136
+      bind current-sun-x, 0.4002
+      bind current-sun-y, 0.8001
+      bind current-sun-z, 0.4472136
+      bind initialized, true
+
+  want is-same(sub-threshold-drift, false)
+
+  firm super-threshold-drift
+    should-refresh-static-cascade
+      bind previous-sun-x, 0.4
+      bind previous-sun-y, 0.8
+      bind previous-sun-z, 0.4472136
+      bind current-sun-x, 0.4004
+      bind current-sun-y, 0.8004
+      bind current-sun-z, 0.4472136
+      bind initialized, true
+
+  want is-same(super-threshold-drift, true)

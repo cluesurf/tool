@@ -1,0 +1,403 @@
+# Pure-Fate O(N) crease-aware smooth vertex normal welder for
+# Visual Laboratory triangle meshes (`@tool/graphics/lab`).
+#
+# Uses quantized spatial hashing over flat integer arrays
+# (`bucket-head`, `entry-next`, `entry-triangle`,
+# `entry-key-{x,y,z}`, `entry-bucket`) so vertex welding scales
+# linearly in triangle count with zero generic map overhead
+# across every Fate backend.
+mark stable
+
+load @fate/base/float
+  find round-down
+  find square-root
+  find to-number
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/lab/lab-types
+  find lab-triangle
+
+firm quantization-scale, 2000.0
+
+firm maximum-bucket-matches, 40
+
+firm maximum-probe-steps, 80
+
+firm maximum-power-steps, 14
+
+form normal-weld-table
+  mark private
+  mark shared
+  link bucket-count, like number
+  link bucket-head, like list number
+  link entry-next, like list number
+  link entry-triangle, like list number
+  link entry-key-x, like list number
+  link entry-key-y, like list number
+  link entry-key-z, like list number
+  link entry-bucket, like list number
+  link face-area-x, like list float
+  link face-area-y, like list float
+  link face-area-z, like list float
+  link face-unit-x, like list float
+  link face-unit-y, like list float
+  link face-unit-z, like list float
+  link normals, like list float
+
+task non-negative-modulo, mark private
+  take value, like number
+  take modulus, like number
+  like number
+
+  firm raw, modulo(value, modulus)
+
+  case is-below(raw, 0)
+    back add(raw, modulus)
+
+  back raw
+
+task quantize-coordinate, mark private
+  take coordinate, like float
+  like number
+
+  back
+    to-number round-down(add(multiply(coordinate, quantization-scale), 0.5))
+
+task hash-quantized-vertex, mark private
+  take key-x, like number
+  take key-y, like number
+  take key-z, like number
+  take bucket-count, like number
+  like number
+
+  firm reduced-x, non-negative-modulo(key-x, bucket-count)
+  firm reduced-y, non-negative-modulo(key-y, bucket-count)
+  firm reduced-z, non-negative-modulo(key-z, bucket-count)
+
+  firm mixed-x
+    non-negative-modulo(multiply(reduced-x, 1000003), bucket-count)
+
+  firm mixed-y
+    non-negative-modulo(multiply(reduced-y, 2000003), bucket-count)
+
+  firm mixed-z
+    non-negative-modulo(multiply(reduced-z, 3000017), bucket-count)
+
+  back
+    non-negative-modulo(add(add(mixed-x, mixed-y), mixed-z), bucket-count)
+
+task insert-corner-entry, mark private
+  take table, like normal-weld-table
+  take triangle-index, like number
+  take point-x, like float
+  take point-y, like float
+  take point-z, like float
+
+  firm key-x, quantize-coordinate(point-x)
+  firm key-y, quantize-coordinate(point-y)
+  firm key-z, quantize-coordinate(point-z)
+
+  firm bucket-slot
+    hash-quantized-vertex
+      bind key-x
+      bind key-y
+      bind key-z
+      bind bucket-count, table.bucket-count
+
+  firm entry-index, table.entry-triangle.length
+  firm previous-head, table.bucket-head.get(bucket-slot)
+
+  table.entry-next.push(previous-head)
+  table.entry-triangle.push(triangle-index)
+  table.entry-key-x.push(key-x)
+  table.entry-key-y.push(key-y)
+  table.entry-key-z.push(key-z)
+  table.entry-bucket.push(bucket-slot)
+  table.bucket-head.set(bucket-slot, entry-index)
+
+task push-normalized-normal, mark private
+  take table, like normal-weld-table
+  take sum-x, like float
+  take sum-y, like float
+  take sum-z, like float
+  take face-nx, like float
+  take face-ny, like float
+  take face-nz, like float
+
+  firm length-squared
+    add add(multiply(sum-x, sum-x), multiply(sum-y, sum-y))
+      multiply(sum-z, sum-z)
+
+  fork
+    case is-above(length-squared, 0.000000000000000001)
+      firm inverse-length, divide(1.0, square-root(length-squared))
+
+      table.normals.push(multiply(sum-x, inverse-length))
+      table.normals.push(multiply(sum-y, inverse-length))
+      table.normals.push(multiply(sum-z, inverse-length))
+    miss
+      table.normals.push(face-nx)
+      table.normals.push(face-ny)
+      table.normals.push(face-nz)
+
+task append-smoothed-corner-normal, mark private
+  take table, like normal-weld-table
+  take corner-entry, like number
+  take face-nx, like float
+  take face-ny, like float
+  take face-nz, like float
+  take crease-cosine, like float
+
+  firm key-x, table.entry-key-x.get(corner-entry)
+  firm key-y, table.entry-key-y.get(corner-entry)
+  firm key-z, table.entry-key-z.get(corner-entry)
+  firm bucket-slot, table.entry-bucket.get(corner-entry)
+
+  flex sum-x, 0.0
+  flex sum-y, 0.0
+  flex sum-z, 0.0
+  flex matched-count, 0
+  flex cursor, table.bucket-head.get(bucket-slot)
+  flex probe-step, 0
+
+  walk case, is-below(probe-step, maximum-probe-steps)
+    case
+      and
+        is-minimum(cursor, 0)
+        is-below(matched-count, maximum-bucket-matches)
+
+      firm same-key
+        and
+          is-same(table.entry-key-x.get(cursor), key-x)
+          is-same(table.entry-key-y.get(cursor), key-y)
+          is-same(table.entry-key-z.get(cursor), key-z)
+
+      case same-key
+        firm neighbor-index, table.entry-triangle.get(cursor)
+        firm neighbor-ux, table.face-unit-x.get(neighbor-index)
+        firm neighbor-uy, table.face-unit-y.get(neighbor-index)
+        firm neighbor-uz, table.face-unit-z.get(neighbor-index)
+
+        firm alignment
+          add
+            add multiply(face-nx, neighbor-ux), multiply(face-ny, neighbor-uy)
+            multiply(face-nz, neighbor-uz)
+
+        case is-minimum(alignment, crease-cosine)
+          save sum-x, add(sum-x, table.face-area-x.get(neighbor-index))
+          save sum-y, add(sum-y, table.face-area-y.get(neighbor-index))
+          save sum-z, add(sum-z, table.face-area-z.get(neighbor-index))
+
+        save matched-count, add(matched-count, 1)
+
+      save cursor, table.entry-next.get(cursor)
+
+    save probe-step, add(probe-step, 1)
+
+  push-normalized-normal
+    bind table
+    bind sum-x
+    bind sum-y
+    bind sum-z
+    bind face-nx
+    bind face-ny
+    bind face-nz
+
+# Compute crease-aware area-weighted smooth vertex normals for a
+# flat list of `lab-triangle` entries, returning
+# `9 * triangles.length` floats
+# (`[n0x, n0y, n0z, n1x, n1y, n1z, n2x, n2y, n2z, ...]`).
+task compute-smooth-lab-normals
+  take triangles, like list lab-triangle
+  take crease-cosine, like float
+  like list float
+
+  flex normals, like list float
+    make list
+
+  firm triangle-count, triangles.length
+
+  case is-maximum(triangle-count, 0)
+    back normals
+
+  firm target-size, multiply(triangle-count, 4)
+
+  flex bucket-count, 64
+  flex power-step, 0
+
+  walk case, is-below(power-step, maximum-power-steps)
+    case is-below(bucket-count, target-size)
+      save bucket-count, multiply(bucket-count, 2)
+
+    save power-step, add(power-step, 1)
+
+  flex bucket-head, like list number
+    make list
+
+  flex initial-slot, 0
+
+  walk case, is-below(initial-slot, bucket-count)
+    bucket-head.push(-1)
+
+    save initial-slot, add(initial-slot, 1)
+
+  flex entry-next, like list number
+    make list
+
+  flex entry-triangle, like list number
+    make list
+
+  flex entry-key-x, like list number
+    make list
+
+  flex entry-key-y, like list number
+    make list
+
+  flex entry-key-z, like list number
+    make list
+
+  flex entry-bucket, like list number
+    make list
+
+  flex face-area-x, like list float
+    make list
+
+  flex face-area-y, like list float
+    make list
+
+  flex face-area-z, like list float
+    make list
+
+  flex face-unit-x, like list float
+    make list
+
+  flex face-unit-y, like list float
+    make list
+
+  flex face-unit-z, like list float
+    make list
+
+  firm table
+    make normal-weld-table
+      bind bucket-count
+      bind bucket-head
+      bind entry-next
+      bind entry-triangle
+      bind entry-key-x
+      bind entry-key-y
+      bind entry-key-z
+      bind entry-bucket
+      bind face-area-x
+      bind face-area-y
+      bind face-area-z
+      bind face-unit-x
+      bind face-unit-y
+      bind face-unit-z
+      bind normals
+
+  # Pass 1: compute area-weighted and unit face normals and hash
+  # all 3 corners of every triangle into spatial buckets.
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm tri, triangles.get(triangle-index)
+    firm edge-1-x, subtract(tri.v1-x, tri.v0-x)
+    firm edge-1-y, subtract(tri.v1-y, tri.v0-y)
+    firm edge-1-z, subtract(tri.v1-z, tri.v0-z)
+    firm edge-2-x, subtract(tri.v2-x, tri.v0-x)
+    firm edge-2-y, subtract(tri.v2-y, tri.v0-y)
+    firm edge-2-z, subtract(tri.v2-z, tri.v0-z)
+
+    firm area-x
+      subtract(multiply(edge-1-y, edge-2-z), multiply(edge-1-z, edge-2-y))
+
+    firm area-y
+      subtract(multiply(edge-1-z, edge-2-x), multiply(edge-1-x, edge-2-z))
+
+    firm area-z
+      subtract(multiply(edge-1-x, edge-2-y), multiply(edge-1-y, edge-2-x))
+
+    firm area-length-squared
+      add add(multiply(area-x, area-x), multiply(area-y, area-y))
+        multiply(area-z, area-z)
+
+    fork
+      case is-above(area-length-squared, 0.000000000000000001)
+        firm inverse-area, divide(1.0, square-root(area-length-squared))
+
+        table.face-area-x.push(area-x)
+        table.face-area-y.push(area-y)
+        table.face-area-z.push(area-z)
+        table.face-unit-x.push(multiply(area-x, inverse-area))
+        table.face-unit-y.push(multiply(area-y, inverse-area))
+        table.face-unit-z.push(multiply(area-z, inverse-area))
+      miss
+        table.face-area-x.push(0.0)
+        table.face-area-y.push(0.0)
+        table.face-area-z.push(0.0)
+        table.face-unit-x.push(0.0)
+        table.face-unit-y.push(1.0)
+        table.face-unit-z.push(0.0)
+
+    insert-corner-entry
+      bind table
+      bind triangle-index
+      bind point-x, tri.v0-x
+      bind point-y, tri.v0-y
+      bind point-z, tri.v0-z
+
+    insert-corner-entry
+      bind table
+      bind triangle-index
+      bind point-x, tri.v1-x
+      bind point-y, tri.v1-y
+      bind point-z, tri.v1-z
+
+    insert-corner-entry
+      bind table
+      bind triangle-index
+      bind point-x, tri.v2-x
+      bind point-y, tri.v2-y
+      bind point-z, tri.v2-z
+
+    save triangle-index, add(triangle-index, 1)
+
+  # Pass 2: accumulate area-weighted smooth normals for each
+  # corner respecting the crease-angle cosine threshold.
+  flex emit-index, 0
+
+  walk case, is-below(emit-index, triangle-count)
+    firm face-nx, table.face-unit-x.get(emit-index)
+    firm face-ny, table.face-unit-y.get(emit-index)
+    firm face-nz, table.face-unit-z.get(emit-index)
+    firm base-corner, multiply(emit-index, 3)
+
+    append-smoothed-corner-normal
+      bind table
+      bind corner-entry, base-corner
+      bind face-nx
+      bind face-ny
+      bind face-nz
+      bind crease-cosine
+
+    append-smoothed-corner-normal
+      bind table
+      bind corner-entry, add(base-corner, 1)
+      bind face-nx
+      bind face-ny
+      bind face-nz
+      bind crease-cosine
+
+    append-smoothed-corner-normal
+      bind table
+      bind corner-entry, add(base-corner, 2)
+      bind face-nx
+      bind face-ny
+      bind face-nz
+      bind crease-cosine
+
+    save emit-index, add(emit-index, 1)
+
+  back table.normals

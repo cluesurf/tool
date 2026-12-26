@@ -1,6 +1,9 @@
-# Pure-Fate portable world asset path candidate resolver for `@tool/graphics`.
-# Maps workstation-specific manifest paths onto a local asset root directory
-# without hardcoding user directories or hostnames.
+# Pure-Fate portable world asset path candidate resolver and
+# 4-tier `land://` URI resolution planner for `@tool/graphics`.
+# Maps workstation-specific manifest paths onto a local asset
+# root and resolves `land://<namespace>/<pack>/<version>/<file>`
+# URIs across local cache, NAS override, Cloudflare R2, and
+# Hugging Face mirrors.
 mark stable
 
 load @fate/base/list
@@ -11,8 +14,22 @@ load @fate/base/text
   find index-of
   find last-index-of
   find rune-count
+  find split
+  find starts-with
+  find strip-prefix
   find strip-suffix
   find substring
+
+# Ordered 4-tier resolution plan for a `land://` URI or direct
+# path.
+form land-uri-plan
+  link is-land-uri, like boolean
+  link local-cache-path, like text
+  link nas-override-path, like text
+  link r2-url, like text
+  link huggingface-url, like text
+  link direct-path, like text
+  link error-message, like text
 
 task trim-trailing-slashes, mark private
   take path-text, like text
@@ -29,20 +46,34 @@ task trim-trailing-slashes, mark private
 
   back cleaned
 
+task join-directory-path, mark private
+  take base-directory, like text
+  take child-path, like text
+  like text
+
+  case is-absent(base-directory)
+    back child-path
+
+  firm clean-base, trim-trailing-slashes(base-directory)
+
+  case is-same(clean-base, '/')
+    back '/{child-path}'
+
+  back '{clean-base}/{child-path}'
+
 task push-unique-candidate, mark private
-  take candidates, like list, like text
+  take candidates, like list text
   take candidate-path, like text
 
   case is-absent(candidate-path)
     back
-
   case candidates.contains(candidate-path)
     back
 
   candidates.push(candidate-path)
 
 task append-marker-candidate, mark private
-  take candidates, like list, like text
+  take candidates, like list text
   take raw-path, like text
   take clean-root, like text
   take marker, like text
@@ -64,13 +95,14 @@ task append-marker-candidate, mark private
 
   push-unique-candidate(candidates, '{clean-root}/{relative-path}')
 
-# Emit ordered candidate paths under `asset-root` for a manifest `raw-path`.
+# Emit ordered candidate paths under `asset-root` for a manifest
+# `raw-path`.
 task build-asset-path-candidates
   take raw-path, like text
   take asset-root, like text
-  like list, like text
+  like list text
 
-  flex candidates, like list, like text
+  flex candidates, like list text
     make list
 
   case or(is-absent(raw-path), is-absent(asset-root))
@@ -79,21 +111,21 @@ task build-asset-path-candidates
   firm clean-root, trim-trailing-slashes(asset-root)
 
   append-marker-candidate
-    bind candidates, candidates
-    bind raw-path, raw-path
-    bind clean-root, clean-root
+    bind candidates
+    bind raw-path
+    bind clean-root
     bind marker, '/base/land/asset/'
 
   append-marker-candidate
-    bind candidates, candidates
-    bind raw-path, raw-path
-    bind clean-root, clean-root
+    bind candidates
+    bind raw-path
+    bind clean-root
     bind marker, '/Volumes/Data/datasets/'
 
   append-marker-candidate
-    bind candidates, candidates
-    bind raw-path, raw-path
-    bind clean-root, clean-root
+    bind candidates
+    bind raw-path
+    bind clean-root
     bind marker, '/mesh/base/site/public/'
 
   firm last-slash, last-index-of(raw-path, '/')
@@ -106,3 +138,87 @@ task build-asset-path-candidates
     push-unique-candidate(candidates, '{clean-root}/{file-name}')
 
   back candidates
+
+# Resolve a `land://<namespace>/<pack>/<version>/<file>` URI or
+# plain filesystem path into its deterministic 4-tier resolution
+# plan matching `land_resolver.rs` bit-for-bit.
+task resolve-land-uri-plan
+  take raw-uri, like text
+  take digest-hex, like text
+  take local-cache-directory, like text
+  take nas-override-directory, like text
+  take r2-origin, like text
+  take huggingface-origin, like text
+  like land-uri-plan
+
+  case not(starts-with(raw-uri, 'land://'))
+    back
+      make land-uri-plan
+        bind is-land-uri, false
+        bind local-cache-path, ''
+        bind nas-override-path, ''
+        bind r2-url, ''
+        bind huggingface-url, ''
+        bind direct-path, raw-uri
+        bind error-message, ''
+
+  firm remainder, strip-prefix(raw-uri, 'land://')
+  firm segments, split(remainder, '/')
+
+  case is-below(segments.length, 4)
+    firm expected-shape, 'land://<namespace>/<pack>/<version>/<file>'
+
+    firm invalid-message
+      'Invalid land:// URI ({raw-uri}): expected {expected-shape}'
+
+    back
+      make land-uri-plan
+        bind is-land-uri, true
+        bind local-cache-path, ''
+        bind nas-override-path, ''
+        bind r2-url, ''
+        bind huggingface-url, ''
+        bind direct-path, ''
+        bind error-message, invalid-message
+
+  firm namespace, segments.get(0)
+  firm pack, segments.get(1)
+  firm version, segments.get(2)
+  firm header-prefix, '{namespace}/{pack}/{version}/'
+  firm file-name, strip-prefix(remainder, header-prefix)
+  firm clean-r2-origin, trim-trailing-slashes(r2-origin)
+  firm clean-huggingface-origin, trim-trailing-slashes(huggingface-origin)
+
+  firm r2-url
+    '{clean-r2-origin}/land/{namespace}/{pack}/{version}/{file-name}'
+
+  firm huggingface-url
+    '{clean-huggingface-origin}/{pack}/resolve/main/{version}/{file-name}'
+
+  firm cache-name
+    fork
+      case is-present(digest-hex)
+        '{digest-hex}-{file-name}'
+      miss
+        '{pack}-{version}-{file-name}'
+
+  firm local-cache-path
+    join-directory-path(local-cache-directory, cache-name)
+
+  firm nas-override-path
+    fork
+      case is-present(nas-override-directory)
+        join-directory-path nas-override-directory
+          '{pack}/{version}/{file-name}'
+      miss
+        ''
+
+  back
+    make land-uri-plan
+      bind is-land-uri, true
+      bind local-cache-path
+      bind nas-override-path
+      bind r2-url
+      bind huggingface-url
+      bind direct-path, ''
+      bind error-message, ''

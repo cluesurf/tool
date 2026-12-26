@@ -1,5 +1,7 @@
-# Pure-Term Render Dependency Graph final composite shader module:
-# optical vignette + AgX filmic tonemapping + zero-copy Vello 2D overlay.
+# Pure-Fate Render Dependency Graph final composite shader
+# module: 5-tap edge-aware RCAS contrast-adaptive sharpening +
+# optical vignette + AgX filmic tonemapping + zero-copy Vello 2D
+# overlay.
 mark stable
 
 load @fate/base/list
@@ -29,6 +31,7 @@ load ./ast
   find decl-import
   find decl-resource
   find decl-struct
+  find div-e
   find field-loc-semantic
   find field-plain
   find field-semantic
@@ -36,6 +39,7 @@ load ./ast
   find id
   find idx
   find lit-float
+  find lit-raw-float
   find make-unit
   find mcall-2
   find mem
@@ -52,12 +56,12 @@ load ./ast
   find sub-e
   find ty
   find ty-gen
+  find un
 
 task make-composite-shader-unit
   like slang-unit
 
   flex decls, make list
-
   push(decls, decl-import('common'))
 
   flex comp-fields, make list
@@ -68,9 +72,15 @@ task make-composite-shader-unit
   push(comp-fields, field-plain('float', 'padding'))
   push(decls, decl-struct(false, 'CompositeUniform', comp-fields))
 
-  push(decls, decl-resource(0, 0, ty-gen('ConstantBuffer', 'CompositeUniform'), 'uComposite'))
-  push(decls, decl-resource(1, 0, ty-gen('Texture2D', 'float4'), 'tSceneHdr'))
-  push(decls, decl-resource(2, 0, ty-gen('Texture2D', 'float4'), 'tOverlay2d'))
+  push decls
+    decl-resource(0, 0, ty-gen('ConstantBuffer', 'CompositeUniform'), 'uComposite')
+
+  push decls
+    decl-resource(1, 0, ty-gen('Texture2D', 'float4'), 'tSceneHdr')
+
+  push decls
+    decl-resource(2, 0, ty-gen('Texture2D', 'float4'), 'tOverlay2d')
+
   push(decls, decl-resource(3, 0, ty('SamplerState'), 'sLinear'))
 
   flex out-fields, make list
@@ -81,12 +91,11 @@ task make-composite-shader-unit
 
   # vsComposite
   flex vs-attrs, make list
-
   push(vs-attrs, attr-shader('vertex'))
 
   flex vs-params, make list
 
-  push(vs-params, param-semantic(ty('uint'), 'vertexIndex', 'SV_VertexID'))
+  push vs-params, param-semantic(ty('uint'), 'vertexIndex', 'SV_VertexID')
 
   flex tri-items, make list
 
@@ -98,22 +107,47 @@ task make-composite-shader-unit
 
   push(vs-body, stmt-array-var('float2', 'positions', 3, tri-items))
   push(vs-body, stmt-var-uninit('FullscreenOut', 'o'))
-  push(vs-body, stmt-var('float2', 'ndc', idx(id('positions'), id('vertexIndex'))))
-  push(vs-body, stmt-set(mem(id('o'), 'clipPos'), call-3('float4', id('ndc'), lit-float(0.0), lit-float(1.0))))
-  push
-    vs-body
-    stmt-set
-      mem(id('o'), 'uv')
-      call-2
-        'float2'
+
+  push vs-body
+    stmt-var('float2', 'ndc', idx(id('positions'), id('vertexIndex')))
+
+  push vs-body
+    stmt-set(mem(id('o'), 'clipPos'), call-3('float4', id('ndc'), lit-float(0.0), lit-float(1.0)))
+
+  push vs-body
+    stmt-set mem(id('o'), 'uv')
+      call-2 'float2'
         add-e(mul-e(mem(id('ndc'), 'x'), lit-float(0.5)), lit-float(0.5))
         sub-e(lit-float(0.5), mul-e(mem(id('ndc'), 'y'), lit-float(0.5)))
+
   push(vs-body, stmt-ret(id('o')))
-  push(decls, decl-fn(vs-attrs, false, ty('FullscreenOut'), 'vsComposite', vs-params, make none, vs-body))
+
+  push decls
+    decl-fn(vs-attrs, false, ty('FullscreenOut'), 'vsComposite', vs-params, make(none), vs-body)
+
+  # rcasToneLuma (perceptual Reinhard-compressed luminance for
+  # halo-free HDR RCAS weights)
+  flex luma-params, make list
+
+  luma-params.push(param-plain(ty('float3'), 'color'))
+
+  flex luma-body, make list
+
+  luma-body.push
+    stmt-var 'float'
+      'luminance'
+      call-2 'dot'
+        call-2('max', id('color'), call-3('float3', lit-float(0.0), lit-float(0.0), lit-float(0.0)))
+        call-3('float3', lit-raw-float('0.2126'), lit-raw-float('0.7152'), lit-raw-float('0.0722'))
+
+  luma-body.push
+    stmt-ret(div-e(id('luminance'), grp(add-e(lit-float(1.0), id('luminance')))))
+
+  decls.push
+    decl-fn(make list, false, ty('float'), 'rcasToneLuma', luma-params, make(none), luma-body)
 
   # fsComposite
   flex fs-attrs, make list
-
   push(fs-attrs, attr-shader('fragment'))
 
   flex fs-params, make list
@@ -122,41 +156,182 @@ task make-composite-shader-unit
 
   flex fs-body, make list
 
-  push
-    fs-body
-    stmt-var
-      'float3'
-      'hdr'
-      mul-e
-        mem(mcall-2(id('tSceneHdr'), 'Sample', id('sLinear'), mem(id('input'), 'uv')), 'rgb')
-        mem(id('uComposite'), 'exposure')
-  push(fs-body, stmt-var('float2', 'centered', sub-e(mul-e(mem(id('input'), 'uv'), lit-float(2.0)), lit-float(1.0))))
-  push
-    fs-body
-    stmt-var
-      'float'
+  fs-body.push(stmt-var('float2', 'uv', mem(id('input'), 'uv')))
+
+  fs-body.push
+    stmt-var 'float2'
+      'texelStep'
+      call-3 'clamp'
+        call-1('fwidth', id('uv'))
+        call-2('float2', lit-raw-float('0.0002'), lit-raw-float('0.0002'))
+        call-2('float2', lit-raw-float('0.004'), lit-raw-float('0.004'))
+
+  fs-body.push
+    stmt-var('float2', 'uvMin', call-2('float2', lit-raw-float('0.0001'), lit-raw-float('0.0001')))
+
+  fs-body.push
+    stmt-var('float2', 'uvMax', call-2('float2', lit-raw-float('0.9999'), lit-raw-float('0.9999')))
+
+  fs-body.push
+    stmt-var('float3', 'zero3', call-3('float3', lit-float(0.0), lit-float(0.0), lit-float(0.0)))
+
+  fs-body.push
+    stmt-var('float', 'exposureScale', mem(id('uComposite'), 'exposure'))
+
+  fs-body.push
+    stmt-var 'float3'
+      'hdrCenter'
+      call-2('max', mul-e(mem(mcall-2(id('tSceneHdr'), 'Sample', id('sLinear'), id('uv')), 'rgb'), id('exposureScale')), id('zero3'))
+
+  fs-body.push
+    stmt-var 'float3'
+      'hdrNorth'
+      call-2 'max'
+        mul-e
+          mem
+            mcall-2 id('tSceneHdr')
+              'Sample'
+              id('sLinear')
+              call-3('clamp', add-e(id('uv'), call-2('float2', lit-float(0.0), un('-', mem(id('texelStep'), 'y')))), id('uvMin'), id('uvMax'))
+            'rgb'
+          id('exposureScale')
+        id('zero3')
+
+  fs-body.push
+    stmt-var 'float3'
+      'hdrSouth'
+      call-2 'max'
+        mul-e
+          mem
+            mcall-2 id('tSceneHdr')
+              'Sample'
+              id('sLinear')
+              call-3('clamp', add-e(id('uv'), call-2('float2', lit-float(0.0), mem(id('texelStep'), 'y'))), id('uvMin'), id('uvMax'))
+            'rgb'
+          id('exposureScale')
+        id('zero3')
+
+  fs-body.push
+    stmt-var 'float3'
+      'hdrEast'
+      call-2 'max'
+        mul-e
+          mem
+            mcall-2 id('tSceneHdr')
+              'Sample'
+              id('sLinear')
+              call-3('clamp', add-e(id('uv'), call-2('float2', mem(id('texelStep'), 'x'), lit-float(0.0))), id('uvMin'), id('uvMax'))
+            'rgb'
+          id('exposureScale')
+        id('zero3')
+
+  fs-body.push
+    stmt-var 'float3'
+      'hdrWest'
+      call-2 'max'
+        mul-e
+          mem
+            mcall-2 id('tSceneHdr')
+              'Sample'
+              id('sLinear')
+              call-3('clamp', add-e(id('uv'), call-2('float2', un('-', mem(id('texelStep'), 'x')), lit-float(0.0))), id('uvMin'), id('uvMax'))
+            'rgb'
+          id('exposureScale')
+        id('zero3')
+
+  # 5-tap RCAS-style edge-aware contrast-adaptive sharpening
+  # before AgX tonemapping
+  fs-body.push
+    stmt-var('float', 'lumaCenter', call-1('rcasToneLuma', id('hdrCenter')))
+
+  fs-body.push
+    stmt-var('float', 'lumaNorth', call-1('rcasToneLuma', id('hdrNorth')))
+
+  fs-body.push
+    stmt-var('float', 'lumaSouth', call-1('rcasToneLuma', id('hdrSouth')))
+
+  fs-body.push
+    stmt-var('float', 'lumaEast', call-1('rcasToneLuma', id('hdrEast')))
+
+  fs-body.push
+    stmt-var('float', 'lumaWest', call-1('rcasToneLuma', id('hdrWest')))
+
+  fs-body.push
+    stmt-var('float', 'minRing', call-2('min', call-2('min', id('lumaNorth'), id('lumaSouth')), call-2('min', id('lumaEast'), id('lumaWest'))))
+
+  fs-body.push
+    stmt-var('float', 'maxRing', call-2('max', call-2('max', id('lumaNorth'), id('lumaSouth')), call-2('max', id('lumaEast'), id('lumaWest'))))
+
+  fs-body.push
+    stmt-var('float', 'minCross', call-2('min', id('minRing'), id('lumaCenter')))
+
+  fs-body.push
+    stmt-var('float', 'maxCross', call-2('max', id('maxRing'), id('lumaCenter')))
+
+  fs-body.push
+    stmt-var('float', 'lobeMin', div-e(id('minCross'), call-2('max', mul-e(lit-float(4.0), id('maxRing')), lit-raw-float('0.0001'))))
+
+  fs-body.push
+    stmt-var('float', 'lobeMax', div-e(grp(sub-e(lit-float(1.0), id('maxCross'))), call-2('max', mul-e(lit-float(4.0), grp(sub-e(lit-float(1.0), id('minRing')))), lit-raw-float('0.0001'))))
+
+  fs-body.push
+    stmt-var('float', 'rcasWeight', mul-e(call-3('clamp', un('-', call-2('min', id('lobeMin'), id('lobeMax'))), lit-raw-float('-0.1875'), lit-float(0.0)), lit-float(0.72)))
+
+  fs-body.push
+    stmt-var('float3', 'minHdr', call-2('min', id('hdrCenter'), call-2('min', call-2('min', id('hdrNorth'), id('hdrSouth')), call-2('min', id('hdrEast'), id('hdrWest')))))
+
+  fs-body.push
+    stmt-var('float3', 'maxHdr', call-2('max', id('hdrCenter'), call-2('max', call-2('max', id('hdrNorth'), id('hdrSouth')), call-2('max', id('hdrEast'), id('hdrWest')))))
+
+  fs-body.push
+    stmt-var('float3', 'neighborSum', add-e(add-e(id('hdrNorth'), id('hdrSouth')), add-e(id('hdrEast'), id('hdrWest'))))
+
+  fs-body.push
+    stmt-var('float3', 'sharpened', div-e(grp(add-e(id('hdrCenter'), mul-e(id('neighborSum'), id('rcasWeight')))), grp(add-e(lit-float(1.0), mul-e(lit-float(4.0), id('rcasWeight'))))))
+
+  fs-body.push
+    stmt-var('float3', 'haloGuard', call-2('min', mul-e(grp(sub-e(id('maxHdr'), id('minHdr'))), lit-float(0.15)), call-2('max', mul-e(id('hdrCenter'), lit-float(0.25)), call-3('float3', lit-float(0.02), lit-float(0.02), lit-float(0.02)))))
+
+  fs-body.push
+    stmt-var('float3', 'hdr', call-3('clamp', id('sharpened'), call-2('max', sub-e(id('minHdr'), id('haloGuard')), id('zero3')), add-e(id('maxHdr'), id('haloGuard'))))
+
+  push fs-body
+    stmt-var('float2', 'centered', sub-e(mul-e(id('uv'), lit-float(2.0)), lit-float(1.0)))
+
+  push fs-body
+    stmt-var 'float'
       'vig'
       sub-e(lit-float(1.0), mul-e(call-2('dot', id('centered'), id('centered')), mem(id('uComposite'), 'vignetteStrength')))
-  push(fs-body, stmt-mul-assign(id('hdr'), call-3('clamp', id('vig'), lit-float(0.72), lit-float(1.0))))
-  push(fs-body, stmt-var('float3', 'srgb3d', call-1('agxTonemap', id('hdr'))))
+
+  push fs-body
+    stmt-mul-assign(id('hdr'), call-3('clamp', id('vig'), lit-float(0.72), lit-float(1.0)))
+
+  push fs-body
+    stmt-var('float3', 'srgb3d', call-1('agxTonemap', id('hdr')))
 
   flex hud-branch, make list
 
-  push(hud-branch, stmt-var('float4', 'overlay', mcall-2(id('tOverlay2d'), 'Sample', id('sLinear'), mem(id('input'), 'uv'))))
-  push
-    hud-branch
-    stmt-var
-      'float3'
+  push hud-branch
+    stmt-var('float4', 'overlay', mcall-2(id('tOverlay2d'), 'Sample', id('sLinear'), id('uv')))
+
+  push hud-branch
+    stmt-var 'float3'
       'combined'
       add-e(mem(id('overlay'), 'rgb'), mul-e(id('srgb3d'), grp(sub-e(lit-float(1.0), mem(id('overlay'), 'a')))))
-  push(hud-branch, stmt-ret(call-2('float4', id('combined'), lit-float(1.0))))
 
-  push(fs-body, stmt-if(bin('>', mem(id('uComposite'), 'hudEnabled'), lit-float(0.5)), hud-branch))
+  push hud-branch
+    stmt-ret(call-2('float4', id('combined'), lit-float(1.0)))
+
+  push fs-body
+    stmt-if(bin('>', mem(id('uComposite'), 'hudEnabled'), lit-float(0.5)), hud-branch)
+
   push(fs-body, stmt-ret(call-2('float4', id('srgb3d'), lit-float(1.0))))
+
   firm target-sem
     make some
       bind value, 'SV_Target0'
 
-  push(decls, decl-fn(fs-attrs, false, ty('float4'), 'fsComposite', fs-params, target-sem, fs-body))
+  push decls
+    decl-fn(fs-attrs, false, ty('float4'), 'fsComposite', fs-params, target-sem, fs-body)
 
   back make-unit(decls)

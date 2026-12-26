@@ -1,0 +1,573 @@
+# Pure-Fate interactive camera controller and C2 Catmull-Rom
+# keyframe spline evaluator for `@tool/graphics`. Mirrors
+# `camera.rs` bit-for-bit across presets, look-at, forward/right
+# basis vectors, rotation, zoom, ground-clamped movement, and
+# splines.
+mark stable
+
+load @fate/base/float
+  find arc-sine
+  find arc-tangent-of
+  find cosine
+  find sine
+  find square-root
+
+load @fate/base/list
+  find list
+
+# Static camera view preset with position, target, and vertical
+# FOV.
+form camera-preset
+  link name, like text
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link target-x, like float
+  link target-y, like float
+  link target-z, like float
+  link field-of-view-degrees, like float
+
+# Timed cinema trajectory keyframe along `[0.0, 1.0]`.
+form camera-keyframe
+  link time-normalized, like float
+  link stage-name, like text
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link target-x, like float
+  link target-y, like float
+  link target-z, like float
+  link field-of-view-degrees, like float
+
+# 3D direction vector returned by camera basis queries.
+form camera-basis-3d
+  link x, like float
+  link y, like float
+  link z, like float
+
+# Interactive first-person and orbital camera state.
+form interactive-camera
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link yaw, like float
+  link pitch, like float
+  link field-of-view-degrees, like float
+  link near, like float
+  link far, like float
+  link active-preset-name, like text
+  link move-forward, like boolean
+  link move-backward, like boolean
+  link move-left, like boolean
+  link move-right, like boolean
+  link move-up, like boolean
+  link move-down, like boolean
+  link sprint, like boolean
+
+task clamp-controller-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+task normalize-direction-3d, mark private
+  take component-x, like float
+  take component-y, like float
+  take component-z, like float
+  like camera-basis-3d
+
+  firm length-squared
+    add
+      add multiply(component-x, component-x)
+        multiply(component-y, component-y)
+      multiply(component-z, component-z)
+
+  case is-maximum(length-squared, 0.000000000001)
+    back
+      make camera-basis-3d
+        bind x, 0.0
+        bind y, 0.0
+        bind z, 0.0
+
+  firm inverse-length, divide(1.0, square-root(length-squared))
+
+  back
+    make camera-basis-3d
+      bind x, multiply(component-x, inverse-length)
+      bind y, multiply(component-y, inverse-length)
+      bind z, multiply(component-z, inverse-length)
+
+task catmull-rom-component, mark private
+  take point-0, like float
+  take point-1, like float
+  take point-2, like float
+  take point-3, like float
+  take fraction, like float
+  like float
+
+  firm squared, multiply(fraction, fraction)
+  firm cubed, multiply(squared, fraction)
+  firm term-0, multiply(2.0, point-1)
+  firm term-1, multiply(subtract(point-2, point-0), fraction)
+
+  firm term-2
+    multiply
+      subtract
+        add subtract(multiply(2.0, point-0), multiply(5.0, point-1))
+          multiply(4.0, point-2)
+        point-3
+      squared
+
+  firm term-3
+    multiply
+      add
+        subtract add(subtract(0.0, point-0), multiply(3.0, point-1))
+          multiply(3.0, point-2)
+        point-3
+      cubed
+
+  back multiply(0.5, add(add(add(term-0, term-1), term-2), term-3))
+
+# Orient `camera` to face `(target-x, target-y, target-z)`.
+task camera-look-at
+  take camera, like interactive-camera
+  take target-x, like float
+  take target-y, like float
+  take target-z, like float
+  like interactive-camera
+
+  firm direction
+    normalize-direction-3d
+      bind component-x, subtract(target-x, camera.position-x)
+      bind component-y, subtract(target-y, camera.position-y)
+      bind component-z, subtract(target-z, camera.position-z)
+
+  firm direction-squared
+    add
+      add multiply(direction.x, direction.x)
+        multiply(direction.y, direction.y)
+      multiply(direction.z, direction.z)
+
+  flex next-yaw, camera.yaw
+  flex next-pitch, camera.pitch
+
+  case is-above(direction-squared, 0.000001)
+    save next-yaw, arc-tangent-of(direction.z, direction.x)
+
+    firm clamped-y
+      clamp-controller-float
+        bind value, direction.y
+        bind minimum-value, -0.99
+        bind maximum-value, 0.99
+
+    save next-pitch, arc-sine(clamped-y)
+
+  back
+    make interactive-camera
+      bind position-x, camera.position-x
+      bind position-y, camera.position-y
+      bind position-z, camera.position-z
+      bind yaw, next-yaw
+      bind pitch, next-pitch
+      bind field-of-view-degrees, camera.field-of-view-degrees
+      bind near, camera.near
+      bind far, camera.far
+      bind active-preset-name, camera.active-preset-name
+      bind move-forward, camera.move-forward
+      bind move-backward, camera.move-backward
+      bind move-left, camera.move-left
+      bind move-right, camera.move-right
+      bind move-up, camera.move-up
+      bind move-down, camera.move-down
+      bind sprint, camera.sprint
+
+# Construct an `interactive-camera` aimed from `preset.position`
+# to `preset.target`.
+task make-camera-from-preset
+  take preset, like camera-preset
+  like interactive-camera
+
+  firm base-camera
+    make interactive-camera
+      bind position-x, preset.position-x
+      bind position-y, preset.position-y
+      bind position-z, preset.position-z
+      bind yaw, 0.0
+      bind pitch, 0.0
+      bind field-of-view-degrees, preset.field-of-view-degrees
+      bind near, 0.03
+      bind far, 12000.0
+      bind active-preset-name, preset.name
+      bind move-forward, false
+      bind move-backward, false
+      bind move-left, false
+      bind move-right, false
+      bind move-up, false
+      bind move-down, false
+      bind sprint, false
+
+  back
+    camera-look-at
+      bind camera, base-camera
+      bind target-x, preset.target-x
+      bind target-y, preset.target-y
+      bind target-z, preset.target-z
+
+# Compute the unit forward view direction of `camera`.
+task camera-forward
+  take camera, like interactive-camera
+  like camera-basis-3d
+
+  firm cosine-pitch, cosine(camera.pitch)
+
+  back
+    normalize-direction-3d
+      bind component-x, multiply(cosine(camera.yaw), cosine-pitch)
+      bind component-y, sine(camera.pitch)
+      bind component-z, multiply(sine(camera.yaw), cosine-pitch)
+
+# Compute the unit horizontal right direction (`forward x +Y`)
+# of `camera`.
+task camera-right
+  take camera, like interactive-camera
+  like camera-basis-3d
+
+  firm forward, camera-forward(camera)
+
+  back
+    normalize-direction-3d
+      bind component-x, subtract(0.0, forward.z)
+      bind component-y, 0.0
+      bind component-z, forward.x
+
+# Apply pointer drag `(delta-x, delta-y)` to yaw and clamped
+# pitch (`[-1.42, 1.42]`).
+task camera-rotate
+  take camera, like interactive-camera
+  take delta-x, like float
+  take delta-y, like float
+  like interactive-camera
+
+  firm sensitivity, 0.0038
+  firm next-yaw, add(camera.yaw, multiply(delta-x, sensitivity))
+  firm raw-pitch, subtract(camera.pitch, multiply(delta-y, sensitivity))
+
+  firm next-pitch
+    clamp-controller-float
+      bind value, raw-pitch
+      bind minimum-value, -1.42
+      bind maximum-value, 1.42
+
+  back
+    make interactive-camera
+      bind position-x, camera.position-x
+      bind position-y, camera.position-y
+      bind position-z, camera.position-z
+      bind yaw, next-yaw
+      bind pitch, next-pitch
+      bind field-of-view-degrees, camera.field-of-view-degrees
+      bind near, camera.near
+      bind far, camera.far
+      bind active-preset-name, camera.active-preset-name
+      bind move-forward, camera.move-forward
+      bind move-backward, camera.move-backward
+      bind move-left, camera.move-left
+      bind move-right, camera.move-right
+      bind move-up, camera.move-up
+      bind move-down, camera.move-down
+      bind sprint, camera.sprint
+
+# Dolly `camera` along its forward vector by
+# `scroll-delta * 0.45`.
+task camera-zoom
+  take camera, like interactive-camera
+  take scroll-delta, like float
+  like interactive-camera
+
+  firm step, multiply(scroll-delta, 0.45)
+  firm forward, camera-forward(camera)
+
+  back
+    make interactive-camera
+      bind position-x, add(camera.position-x, multiply(forward.x, step))
+      bind position-y, add(camera.position-y, multiply(forward.y, step))
+      bind position-z, add(camera.position-z, multiply(forward.z, step))
+      bind yaw, camera.yaw
+      bind pitch, camera.pitch
+      bind field-of-view-degrees, camera.field-of-view-degrees
+      bind near, camera.near
+      bind far, camera.far
+      bind active-preset-name, camera.active-preset-name
+      bind move-forward, camera.move-forward
+      bind move-backward, camera.move-backward
+      bind move-left, camera.move-left
+      bind move-right, camera.move-right
+      bind move-up, camera.move-up
+      bind move-down, camera.move-down
+      bind sprint, camera.sprint
+
+# Advance `camera` according to active movement flags, clamping
+# above `minimum-ground-height + 0.14` when moving.
+task camera-step-movement
+  take camera, like interactive-camera
+  take delta-seconds, like float
+  take minimum-ground-height, like float
+  like interactive-camera
+
+  firm forward, camera-forward(camera)
+  firm right, camera-right(camera)
+
+  flex direction-x, 0.0
+  flex direction-y, 0.0
+  flex direction-z, 0.0
+
+  case camera.move-forward
+    save direction-x, add(direction-x, forward.x)
+    save direction-y, add(direction-y, forward.y)
+    save direction-z, add(direction-z, forward.z)
+
+  case camera.move-backward
+    save direction-x, subtract(direction-x, forward.x)
+    save direction-y, subtract(direction-y, forward.y)
+    save direction-z, subtract(direction-z, forward.z)
+
+  case camera.move-right
+    save direction-x, add(direction-x, right.x)
+    save direction-y, add(direction-y, right.y)
+    save direction-z, add(direction-z, right.z)
+
+  case camera.move-left
+    save direction-x, subtract(direction-x, right.x)
+    save direction-y, subtract(direction-y, right.y)
+    save direction-z, subtract(direction-z, right.z)
+
+  case camera.move-up
+    save direction-y, add(direction-y, 1.0)
+
+  case camera.move-down
+    save direction-y, subtract(direction-y, 1.0)
+
+  firm direction-squared
+    add
+      add multiply(direction-x, direction-x)
+        multiply(direction-y, direction-y)
+      multiply(direction-z, direction-z)
+
+  flex next-x, camera.position-x
+  flex next-y, camera.position-y
+  flex next-z, camera.position-z
+
+  case is-above(direction-squared, 0.000001)
+    firm speed
+      fork
+        case camera.sprint
+          6.5
+        miss
+          2.6
+
+    firm step-scale
+      divide(multiply(speed, delta-seconds), square-root(direction-squared))
+
+    save next-x, add(next-x, multiply(direction-x, step-scale))
+    save next-y, add(next-y, multiply(direction-y, step-scale))
+    save next-z, add(next-z, multiply(direction-z, step-scale))
+    firm minimum-camera-y, add(minimum-ground-height, 0.14)
+
+    case is-below(next-y, minimum-camera-y)
+      save next-y, minimum-camera-y
+
+  back
+    make interactive-camera
+      bind position-x, next-x
+      bind position-y, next-y
+      bind position-z, next-z
+      bind yaw, camera.yaw
+      bind pitch, camera.pitch
+      bind field-of-view-degrees, camera.field-of-view-degrees
+      bind near, camera.near
+      bind far, camera.far
+      bind active-preset-name, camera.active-preset-name
+      bind move-forward, camera.move-forward
+      bind move-backward, camera.move-backward
+      bind move-left, camera.move-left
+      bind move-right, camera.move-right
+      bind move-up, camera.move-up
+      bind move-down, camera.move-down
+      bind sprint, camera.sprint
+
+# Evaluate a C2 Catmull-Rom spline over `keyframes` at
+# `normalized-time` in `[0.0, 1.0]` with vertical FOV clamped to
+# `[28.0, 56.0]`.
+task evaluate-camera-keyframes
+  take keyframes, like list camera-keyframe
+  take normalized-time, like float
+  like interactive-camera
+
+  firm clamped-time
+    clamp-controller-float
+      bind value, normalized-time
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm count, keyframes.length
+
+  case is-same(count, 0)
+    firm default-preset
+      make camera-preset
+        bind name, 'Default'
+        bind position-x, 0.0
+        bind position-y, 2.0
+        bind position-z, 8.0
+        bind target-x, 0.0
+        bind target-y, 0.0
+        bind target-z, 0.0
+        bind field-of-view-degrees, 45.0
+
+    back make-camera-from-preset(default-preset)
+
+  case is-same(count, 1)
+    firm only-key, keyframes.get(0)
+
+    firm single-preset
+      make camera-preset
+        bind name, only-key.stage-name
+        bind position-x, only-key.position-x
+        bind position-y, only-key.position-y
+        bind position-z, only-key.position-z
+        bind target-x, only-key.target-x
+        bind target-y, only-key.target-y
+        bind target-z, only-key.target-z
+        bind field-of-view-degrees, only-key.field-of-view-degrees
+
+    back make-camera-from-preset(single-preset)
+
+  firm last-index, subtract(count, 1)
+
+  flex segment, 0
+  flex searching, true
+
+  walk case
+    and
+      searching
+      is-below(add(segment, 1), last-index)
+
+    firm next-key, keyframes.get(add(segment, 1))
+
+    fork
+      case is-above(clamped-time, next-key.time-normalized)
+        save segment, add(segment, 1)
+      miss
+        save searching, false
+
+  flex index-0, subtract(segment, 1)
+
+  case is-below(index-0, 0)
+    save index-0, 0
+
+  firm index-1, segment
+  flex index-2, add(segment, 1)
+
+  case is-above(index-2, last-index)
+    save index-2, last-index
+
+  flex index-3, add(segment, 2)
+
+  case is-above(index-3, last-index)
+    save index-3, last-index
+
+  firm key-0, keyframes.get(index-0)
+  firm key-1, keyframes.get(index-1)
+  firm key-2, keyframes.get(index-2)
+  firm key-3, keyframes.get(index-3)
+  flex span, subtract(key-2.time-normalized, key-1.time-normalized)
+
+  case is-below(span, 0.0001)
+    save span, 0.0001
+
+  firm fraction
+    clamp-controller-float
+      bind value, divide(subtract(clamped-time, key-1.time-normalized), span)
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm interpolated-position-x
+    catmull-rom-component
+      bind point-0, key-0.position-x
+      bind point-1, key-1.position-x
+      bind point-2, key-2.position-x
+      bind point-3, key-3.position-x
+      bind fraction
+
+  firm interpolated-position-y
+    catmull-rom-component
+      bind point-0, key-0.position-y
+      bind point-1, key-1.position-y
+      bind point-2, key-2.position-y
+      bind point-3, key-3.position-y
+      bind fraction
+
+  firm interpolated-position-z
+    catmull-rom-component
+      bind point-0, key-0.position-z
+      bind point-1, key-1.position-z
+      bind point-2, key-2.position-z
+      bind point-3, key-3.position-z
+      bind fraction
+
+  firm interpolated-target-x
+    catmull-rom-component
+      bind point-0, key-0.target-x
+      bind point-1, key-1.target-x
+      bind point-2, key-2.target-x
+      bind point-3, key-3.target-x
+      bind fraction
+
+  firm interpolated-target-y
+    catmull-rom-component
+      bind point-0, key-0.target-y
+      bind point-1, key-1.target-y
+      bind point-2, key-2.target-y
+      bind point-3, key-3.target-y
+      bind fraction
+
+  firm interpolated-target-z
+    catmull-rom-component
+      bind point-0, key-0.target-z
+      bind point-1, key-1.target-z
+      bind point-2, key-2.target-z
+      bind point-3, key-3.target-z
+      bind fraction
+
+  firm raw-field-of-view
+    catmull-rom-component
+      bind point-0, key-0.field-of-view-degrees
+      bind point-1, key-1.field-of-view-degrees
+      bind point-2, key-2.field-of-view-degrees
+      bind point-3, key-3.field-of-view-degrees
+      bind fraction
+
+  firm clamped-field-of-view
+    clamp-controller-float
+      bind value, raw-field-of-view
+      bind minimum-value, 28.0
+      bind maximum-value, 56.0
+
+  firm spline-preset
+    make camera-preset
+      bind name, key-1.stage-name
+      bind position-x, interpolated-position-x
+      bind position-y, interpolated-position-y
+      bind position-z, interpolated-position-z
+      bind target-x, interpolated-target-x
+      bind target-y, interpolated-target-y
+      bind target-z, interpolated-target-z
+      bind field-of-view-degrees, clamped-field-of-view
+
+  back make-camera-from-preset(spline-preset)

@@ -1,0 +1,423 @@
+# Pure-Fate 3D renderer frame planner and visual-audit preset filename slugifier
+# for `@tool/graphics`. Replaces the per-frame view/projection/inverse matrix
+# construction, texel-snapped dual shadow cascade matrices (`13.0m` near dynamic
+# + `56.0m` static far), `0.18` alpine fog blend, unified wind/campfire physics
+# stepping, static cascade refresh gating, and audit PNG slug formatting from
+# `renderer_3d.rs` and `audit.rs`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @fate/base/text
+  find pad-left
+  find to-lower-case
+
+load @fate/base/text/unicode
+  find from-runes
+  find to-runes
+
+load @tool/graphics/math
+  find interpolate-float
+
+load @tool/graphics/render/camera-math
+  find build-look-at-matrix-rh
+  find build-perspective-matrix-webgpu
+  find build-texel-snapped-shadow-matrix
+  find multiply-matrix-4
+
+load @tool/graphics/render/temporal-upscale-plan
+  find should-refresh-static-cascade
+
+load @tool/graphics/render/unified-physics-step
+  find step-unified-world-physics
+
+# Complete per-frame 3D uniform and shadow-cascade plan emitted for one render
+# frame.
+form renderer-frame-plan
+  link view-projection, like list float
+  link inverse-view-projection, like list float
+  link light-view-projection-0, like list float
+  link light-view-projection-1, like list float
+  link alpine-fog-red, like float
+  link alpine-fog-green, like float
+  link alpine-fog-blue, like float
+  link campfire-emission-scale, like float
+  link campfire-flame-height, like float
+  link refresh-static-cascade, like boolean
+
+task make-zero-matrix-4, mark private
+  like list float
+
+  flex entries, like list float
+    make list
+
+  flex entry-index, 0
+
+  walk case, is-below(entry-index, 16)
+    entries.push(0.0)
+    save entry-index, add(entry-index, 1)
+
+  back entries
+
+task is-ascii-alphanumeric-code, mark private
+  take code, like number
+  like boolean
+
+  firm is-digit, and(is-minimum(code, 48), is-maximum(code, 57))
+  firm is-upper, and(is-minimum(code, 65), is-maximum(code, 90))
+  firm is-lower, and(is-minimum(code, 97), is-maximum(code, 122))
+
+  back or(is-digit, is-upper, is-lower)
+
+# Compute the exact inverse of a 16-float column-major 4x4 matrix via 2x2
+# Laplace sub-determinants, matching `glam::Mat4::inverse`. Returns 16 zeros
+# when the matrix is missing entries or numerically singular.
+task invert-matrix-4
+  take matrix-columns, like list float
+  like list float
+
+  case is-below(matrix-columns.length, 16)
+    back make-zero-matrix-4()
+
+  firm a00, matrix-columns.get(0)
+  firm a10, matrix-columns.get(1)
+  firm a20, matrix-columns.get(2)
+  firm a30, matrix-columns.get(3)
+
+  firm a01, matrix-columns.get(4)
+  firm a11, matrix-columns.get(5)
+  firm a21, matrix-columns.get(6)
+  firm a31, matrix-columns.get(7)
+
+  firm a02, matrix-columns.get(8)
+  firm a12, matrix-columns.get(9)
+  firm a22, matrix-columns.get(10)
+  firm a32, matrix-columns.get(11)
+
+  firm a03, matrix-columns.get(12)
+  firm a13, matrix-columns.get(13)
+  firm a23, matrix-columns.get(14)
+  firm a33, matrix-columns.get(15)
+
+  firm s0, subtract(multiply(a00, a11), multiply(a10, a01))
+  firm s1, subtract(multiply(a00, a12), multiply(a10, a02))
+  firm s2, subtract(multiply(a00, a13), multiply(a10, a03))
+  firm s3, subtract(multiply(a01, a12), multiply(a11, a02))
+  firm s4, subtract(multiply(a01, a13), multiply(a11, a03))
+  firm s5, subtract(multiply(a02, a13), multiply(a12, a03))
+
+  firm c5, subtract(multiply(a22, a33), multiply(a32, a23))
+  firm c4, subtract(multiply(a21, a33), multiply(a31, a23))
+  firm c3, subtract(multiply(a21, a32), multiply(a31, a22))
+  firm c2, subtract(multiply(a20, a33), multiply(a30, a23))
+  firm c1, subtract(multiply(a20, a32), multiply(a30, a22))
+  firm c0, subtract(multiply(a20, a31), multiply(a30, a21))
+
+  firm determinant
+    add subtract(multiply(s0, c5), multiply(s1, c4))
+      add add(multiply(s2, c3), multiply(s3, c2))
+        subtract(multiply(s5, c0), multiply(s4, c1))
+
+  case is-maximum(absolute(determinant), 0.000000000000000001)
+    back make-zero-matrix-4()
+
+  firm inverse-determinant, divide(1.0, determinant)
+
+  firm b00
+    multiply
+      add(subtract(multiply(a11, c5), multiply(a12, c4)), multiply(a13, c3))
+      inverse-determinant
+  firm b01
+    multiply
+      subtract add(subtract(0.0, multiply(a01, c5)), multiply(a02, c4))
+        multiply(a03, c3)
+      inverse-determinant
+  firm b02
+    multiply
+      add(subtract(multiply(a31, s5), multiply(a32, s4)), multiply(a33, s3))
+      inverse-determinant
+  firm b03
+    multiply
+      subtract add(subtract(0.0, multiply(a21, s5)), multiply(a22, s4))
+        multiply(a23, s3)
+      inverse-determinant
+
+  firm b10
+    multiply
+      subtract add(subtract(0.0, multiply(a10, c5)), multiply(a12, c2))
+        multiply(a13, c1)
+      inverse-determinant
+  firm b11
+    multiply
+      add(subtract(multiply(a00, c5), multiply(a02, c2)), multiply(a03, c1))
+      inverse-determinant
+  firm b12
+    multiply
+      subtract add(subtract(0.0, multiply(a30, s5)), multiply(a32, s2))
+        multiply(a33, s1)
+      inverse-determinant
+  firm b13
+    multiply
+      add(subtract(multiply(a20, s5), multiply(a22, s2)), multiply(a23, s1))
+      inverse-determinant
+
+  firm b20
+    multiply
+      add(subtract(multiply(a10, c4), multiply(a11, c2)), multiply(a13, c0))
+      inverse-determinant
+  firm b21
+    multiply
+      subtract add(subtract(0.0, multiply(a00, c4)), multiply(a01, c2))
+        multiply(a03, c0)
+      inverse-determinant
+  firm b22
+    multiply
+      add(subtract(multiply(a30, s4), multiply(a31, s2)), multiply(a33, s0))
+      inverse-determinant
+  firm b23
+    multiply
+      subtract add(subtract(0.0, multiply(a20, s4)), multiply(a21, s2))
+        multiply(a23, s0)
+      inverse-determinant
+
+  firm b30
+    multiply
+      subtract add(subtract(0.0, multiply(a10, c3)), multiply(a11, c1))
+        multiply(a12, c0)
+      inverse-determinant
+  firm b31
+    multiply
+      add(subtract(multiply(a00, c3), multiply(a01, c1)), multiply(a02, c0))
+      inverse-determinant
+  firm b32
+    multiply
+      subtract add(subtract(0.0, multiply(a30, s3)), multiply(a31, s1))
+        multiply(a32, s0)
+      inverse-determinant
+  firm b33
+    multiply
+      add(subtract(multiply(a20, s3), multiply(a21, s1)), multiply(a22, s0))
+      inverse-determinant
+
+  back
+    make list
+      b00
+      b10
+      b20
+      b30
+      b01
+      b11
+      b21
+      b31
+      b02
+      b12
+      b22
+      b32
+      b03
+      b13
+      b23
+      b33
+
+# Build the complete per-frame 3D rendering plan: WebGPU view-projection and
+# exact inverse, texel-snapped near (`13.0m`, `focus = camera + forward * 5.5`)
+# and static far (`56.0m`, centered at `(0.0, 2.0, -8.0)`) 1024x1024 directional
+# shadow cascade matrices, `0.18` alpine fog blend, unified physics campfire
+# emission and flame height, and static far-cascade refresh gating.
+task build-renderer-3d-frame-plan
+  take camera-position-x, like float
+  take camera-position-y, like float
+  take camera-position-z, like float
+  take camera-forward-x, like float
+  take camera-forward-y, like float
+  take camera-forward-z, like float
+  take field-of-view-degrees, like float
+  take aspect-ratio, like float
+  take near-plane, like float
+  take far-plane, like float
+  take sun-direction-x, like float
+  take sun-direction-y, like float
+  take sun-direction-z, like float
+  take previous-sun-x, like float
+  take previous-sun-y, like float
+  take previous-sun-z, like float
+  take previous-sun-valid, like boolean
+  take fog-red, like float
+  take fog-green, like float
+  take fog-blue, like float
+  take ibl-fog-red, like float
+  take ibl-fog-green, like float
+  take ibl-fog-blue, like float
+  take time-seconds, like float
+  take campfire-intensity, like float
+  take campfire-enabled, like boolean
+  like renderer-frame-plan
+
+  firm forward-length
+    square-root
+      add
+        add multiply(camera-forward-x, camera-forward-x)
+          multiply(camera-forward-y, camera-forward-y)
+        multiply(camera-forward-z, camera-forward-z)
+
+  flex unit-forward-x, 0.0
+  flex unit-forward-y, 0.0
+  flex unit-forward-z, -1.0
+
+  case is-above(forward-length, 0.000001)
+    firm inverse-forward, divide(1.0, forward-length)
+
+    save unit-forward-x, multiply(camera-forward-x, inverse-forward)
+    save unit-forward-y, multiply(camera-forward-y, inverse-forward)
+    save unit-forward-z, multiply(camera-forward-z, inverse-forward)
+
+  flex up-x, 0.0
+  flex up-y, 1.0
+  flex up-z, 0.0
+
+  case is-above(absolute(unit-forward-y), 0.999)
+    save up-x, 1.0
+    save up-y, 0.0
+    save up-z, 0.0
+
+  firm view-matrix
+    build-look-at-matrix-rh
+      bind eye-x, camera-position-x
+      bind eye-y, camera-position-y
+      bind eye-z, camera-position-z
+      bind target-x, add(camera-position-x, unit-forward-x)
+      bind target-y, add(camera-position-y, unit-forward-y)
+      bind target-z, add(camera-position-z, unit-forward-z)
+      bind up-x
+      bind up-y
+      bind up-z
+
+  firm projection-matrix
+    build-perspective-matrix-webgpu
+      bind field-of-view-degrees
+      bind aspect-ratio
+      bind near-plane
+      bind far-plane
+
+  firm view-projection, multiply-matrix-4(projection-matrix, view-matrix)
+  firm inverse-view-projection, invert-matrix-4(view-projection)
+
+  firm focus-near-x, add(camera-position-x, multiply(unit-forward-x, 5.5))
+  firm focus-near-y, add(camera-position-y, multiply(unit-forward-y, 5.5))
+  firm focus-near-z, add(camera-position-z, multiply(unit-forward-z, 5.5))
+
+  firm light-view-projection-0
+    build-texel-snapped-shadow-matrix
+      bind center-x, focus-near-x
+      bind center-y, focus-near-y
+      bind center-z, focus-near-z
+      bind sun-x, sun-direction-x
+      bind sun-y, sun-direction-y
+      bind sun-z, sun-direction-z
+      bind half-extent, 13.0
+      bind shadow-map-size, 1024
+
+  firm light-view-projection-1
+    build-texel-snapped-shadow-matrix
+      bind center-x, 0.0
+      bind center-y, 2.0
+      bind center-z, -8.0
+      bind sun-x, sun-direction-x
+      bind sun-y, sun-direction-y
+      bind sun-z, sun-direction-z
+      bind half-extent, 56.0
+      bind shadow-map-size, 1024
+
+  firm alpine-fog-red
+    interpolate-float
+      bind start, fog-red
+      bind finish, ibl-fog-red
+      bind progress, 0.18
+
+  firm alpine-fog-green
+    interpolate-float
+      bind start, fog-green
+      bind finish, ibl-fog-green
+      bind progress, 0.18
+
+  firm alpine-fog-blue
+    interpolate-float
+      bind start, fog-blue
+      bind finish, ibl-fog-blue
+      bind progress, 0.18
+
+  flex effective-intensity, 0.0
+
+  case campfire-enabled
+    save effective-intensity, campfire-intensity
+
+  firm physics-frame
+    step-unified-world-physics
+      bind time-seconds
+      bind base-wind-speed, 1.4
+      bind base-campfire-intensity, effective-intensity
+
+  firm refresh-static-cascade
+    should-refresh-static-cascade
+      bind previous-sun-x
+      bind previous-sun-y
+      bind previous-sun-z
+      bind current-sun-x, sun-direction-x
+      bind current-sun-y, sun-direction-y
+      bind current-sun-z, sun-direction-z
+      bind initialized, previous-sun-valid
+
+  back
+    make renderer-frame-plan
+      bind view-projection
+      bind inverse-view-projection
+      bind light-view-projection-0
+      bind light-view-projection-1
+      bind alpine-fog-red
+      bind alpine-fog-green
+      bind alpine-fog-blue
+      bind campfire-emission-scale, physics-frame.campfire-emission-scale
+      bind campfire-flame-height, physics-frame.campfire-flame-height
+      bind refresh-static-cascade
+
+# Format a visual-audit camera preset filename as `"{:02}-{slug}.png"`,
+# lowercasing `preset-name` and replacing every non-ASCII-alphanumeric rune
+# with `'-'` to match `audit.rs` lines 49-56 bit-for-bit.
+task slugify-audit-preset-name
+  take preset-name, like text
+  take one-based-index, like number
+  like text
+
+  firm lowered, to-lower-case(preset-name)
+  firm code-points, to-runes(lowered)
+
+  flex slug-runes, like list number
+    make list
+
+  walk code-points
+    take code
+
+    fork
+      case is-ascii-alphanumeric-code(code)
+        slug-runes.push(code)
+      miss
+        slug-runes.push(45)
+
+  firm slug, from-runes(slug-runes)
+
+  flex safe-index, one-based-index
+
+  case is-below(safe-index, 0)
+    save safe-index, 0
+
+  firm prefix
+    pad-left
+      bind value, '{safe-index}'
+      bind length, 2
+      bind fill, '0'
+
+  back '{prefix}-{slug}.png'

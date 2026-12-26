@@ -1,0 +1,499 @@
+# Pure-Fate unit tests for world mesh builders, placement
+# transforms, world bounding spheres, sRGB transfer, 2x2 RGBA
+# mip downsampling, glTF material classification, and half-float
+# HDRI packing.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find pi
+  find square-root
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/asset-processor
+  find classify-gltf-material
+  find downsample-rgba-mip-level
+  find linear-to-srgb-byte
+  find srgb-byte-to-linear
+
+load @tool/graphics/render/ibl-prefilter
+  find pack-hdri-float-pixels
+
+load @tool/graphics/render/world-manifest-math
+  find evaluate-manifest-creek-center
+  find evaluate-manifest-creek-wetness
+  find evaluate-manifest-terrain-height
+  find manifest-hydrology
+  find manifest-terrain
+
+load @tool/graphics/render/world-mesh-builders
+  find build-manifest-terrain-mesh
+  find build-manifest-water-mesh
+  find compute-placement-transform-columns
+  find compute-world-bounding-sphere
+
+task make-sample-terrain, mark private
+  like manifest-terrain
+
+  back
+    make manifest-terrain
+      bind undulation-primary, 0.24
+      bind undulation-secondary, 0.08
+      bind flank-start, 24.0
+      bind flank-slope, 0.0014
+      bind flank-maximum, 4.2
+
+task make-sample-hydrology, mark private
+  like manifest-hydrology
+
+  back
+    make manifest-hydrology
+      bind active, true
+      bind base-x, 4.5
+      bind meander-amplitude-primary, 1.85
+      bind meander-frequency-primary, 0.07
+      bind meander-phase-primary, 0.35
+      bind meander-amplitude-secondary, 0.72
+      bind meander-frequency-secondary, 0.15
+      bind meander-phase-secondary, -0.5
+      bind bend-start-z, -18.0
+      bind bend-curvature, 0.018
+      bind half-width, 1.48
+      bind carve-depth, 0.58
+      bind water-surface-drop, 0.28
+      bind minimum-z, -40.0
+      bind maximum-z, 40.0
+
+test 'build-manifest-terrain-mesh matches vertex counts, normals, and CCW indices'
+  firm terrain, make-sample-terrain()
+  firm hydrology, make-sample-hydrology()
+
+  firm mesh
+    build-manifest-terrain-mesh
+      bind half-extent, 20.0
+      bind subdivisions, 4
+      bind uv-tiling, 8.0
+      bind terrain
+      bind hydrology
+
+  # 5x5 = 25 vertices, 4x4x2 = 32 triangles = 96 indices.
+  want is-same(mesh.positions.length, 75)
+  want is-same(mesh.normals.length, 75)
+  want is-same(mesh.tangents.length, 100)
+  want is-same(mesh.uvs.length, 50)
+  want is-same(mesh.indices.length, 96)
+
+  # First vertex is (-20, y, -20), UV (0, 0).
+  want is-below(absolute(subtract(mesh.positions.get(0), -20.0)), 0.0001)
+  want is-below(absolute(subtract(mesh.positions.get(2), -20.0)), 0.0001)
+
+  firm expected-y-0
+    evaluate-manifest-terrain-height
+      bind coordinate-x, -20.0
+      bind coordinate-z, -20.0
+      bind terrain
+      bind hydrology
+
+  want
+    is-below absolute(subtract(mesh.positions.get(1), expected-y-0))
+      0.00001
+  want is-below(absolute(mesh.uvs.get(0)), 0.00001)
+  want is-below(absolute(mesh.uvs.get(1)), 0.00001)
+
+  # Last vertex (index 24) is (+20, y, +20), UV (8, 8).
+  want is-below(absolute(subtract(mesh.positions.get(72), 20.0)), 0.0001)
+  want is-below(absolute(subtract(mesh.positions.get(74), 20.0)), 0.0001)
+  want is-below(absolute(subtract(mesh.uvs.get(48), 8.0)), 0.0001)
+  want is-below(absolute(subtract(mesh.uvs.get(49), 8.0)), 0.0001)
+
+  # Unit normal and positive upward normal Y + positive
+  # tangent.w >= 1.0.
+  firm nx, mesh.normals.get(0)
+  firm ny, mesh.normals.get(1)
+  firm nz, mesh.normals.get(2)
+
+  firm n-length
+    square-root
+      add(add(multiply(nx, nx), multiply(ny, ny)), multiply(nz, nz))
+
+  want is-below(absolute(subtract(n-length, 1.0)), 0.0001)
+  want is-above(ny, 0.5)
+
+  firm expected-wetness
+    evaluate-manifest-creek-wetness
+      bind coordinate-x, -20.0
+      bind coordinate-z, -20.0
+      bind hydrology
+
+  firm expected-tw, add(1.0, multiply(expected-wetness, 10.0))
+
+  want
+    is-below(absolute(subtract(mesh.tangents.get(3), expected-tw)), 0.0001)
+
+  # First quad indices: [0, 5, 1, 1, 5, 6].
+  want is-same(mesh.indices.get(0), 0)
+  want is-same(mesh.indices.get(1), 5)
+  want is-same(mesh.indices.get(2), 1)
+  want is-same(mesh.indices.get(3), 1)
+  want is-same(mesh.indices.get(4), 5)
+  want is-same(mesh.indices.get(5), 6)
+
+  # Tight bounds span [-20, 20] in X and Z.
+  want is-below(absolute(subtract(mesh.minimum-bound-x, -20.0)), 0.0001)
+  want is-below(absolute(subtract(mesh.maximum-bound-x, 20.0)), 0.0001)
+  want is-below(absolute(subtract(mesh.minimum-bound-z, -20.0)), 0.0001)
+  want is-below(absolute(subtract(mesh.maximum-bound-z, 20.0)), 0.0001)
+  want is-maximum(mesh.minimum-bound-y, mesh.maximum-bound-y)
+
+test 'build-manifest-water-mesh follows creek centerline, bank drop, and feathering UVs'
+  firm terrain, make-sample-terrain()
+  firm hydrology, make-sample-hydrology()
+
+  firm water
+    build-manifest-water-mesh
+      bind segments-z, 8
+      bind segments-x, 4
+      bind terrain
+      bind hydrology
+
+  # 9 * 5 = 45 vertices, 8 * 4 * 6 = 192 indices.
+  want is-same(water.positions.length, 135)
+  want is-same(water.normals.length, 135)
+  want is-same(water.tangents.length, 180)
+  want is-same(water.uvs.length, 90)
+  want is-same(water.indices.length, 192)
+
+  # Middle vertex of row 0 (iz = 0, ix = 2 => ux = 0.5) sits on
+  # creek center.
+  firm z-0, hydrology.minimum-z
+
+  firm expected-cx
+    evaluate-manifest-creek-center
+      bind coordinate-z, z-0
+      bind base-x, hydrology.base-x
+      bind amplitude-primary, hydrology.meander-amplitude-primary
+      bind frequency-primary, hydrology.meander-frequency-primary
+      bind phase-primary, hydrology.meander-phase-primary
+      bind amplitude-secondary, hydrology.meander-amplitude-secondary
+      bind frequency-secondary, hydrology.meander-frequency-secondary
+      bind phase-secondary, hydrology.meander-phase-secondary
+      bind bend-start-z, hydrology.bend-start-z
+      bind bend-curvature, hydrology.bend-curvature
+
+  firm center-vertex-offset, multiply(2, 3)
+
+  want
+    is-below
+      absolute(subtract(water.positions.get(center-vertex-offset), expected-cx))
+      0.0001
+  want
+    is-below
+      absolute(subtract(water.positions.get(add(center-vertex-offset, 2)), z-0))
+      0.0001
+
+  # Upward flat water normal and +X tangent.
+  want is-below(absolute(water.normals.get(0)), 0.0001)
+  want is-below(absolute(subtract(water.normals.get(1), 1.0)), 0.0001)
+  want is-below(absolute(water.normals.get(2)), 0.0001)
+  want is-below(absolute(subtract(water.tangents.get(0), 1.0)), 0.0001)
+  want is-below(absolute(subtract(water.tangents.get(3), 1.0)), 0.0001)
+
+  # UVs span [0, 1] across width and along length.
+  want is-below(absolute(water.uvs.get(0)), 0.0001)
+  want is-below(absolute(subtract(water.uvs.get(8), 1.0)), 0.0001)
+  want is-below(absolute(subtract(water.uvs.get(89), 1.0)), 0.0001)
+
+test 'placement transform columns and world bounding sphere match glam TRS math'
+  firm terrain, make-sample-terrain()
+  firm hydrology, make-sample-hydrology()
+  firm half-pi, multiply(pi(), 0.5)
+
+  firm columns
+    compute-placement-transform-columns
+      bind x, 3.0
+      bind z, -5.0
+      bind mesh-minimum-y, -0.5
+      bind sink-offset, 0.1
+      bind scale-x, 2.0
+      bind scale-y, 3.0
+      bind scale-z, 4.0
+      bind yaw, half-pi
+      bind tilt-x, 0.0
+      bind tilt-z, 0.0
+      bind terrain
+      bind hydrology
+
+  want is-same(columns.length, 16)
+
+  firm ground-y
+    evaluate-manifest-terrain-height
+      bind coordinate-x, 3.0
+      bind coordinate-z, -5.0
+      bind terrain
+      bind hydrology
+
+  # y = ground-y - (-0.5) * 3.0 - 0.1 = ground-y + 1.4.
+  firm expected-y, subtract(subtract(ground-y, multiply(-0.5, 3.0)), 0.1)
+
+  # For yaw = +pi/2: col0 = (0, 0, -2, 0), col1 = (0, 3, 0, 0),
+  # col2 = (4, 0, 0, 0).
+  want is-below(absolute(columns.get(0)), 0.0001)
+  want is-below(absolute(columns.get(1)), 0.0001)
+  want is-below(absolute(subtract(columns.get(2), -2.0)), 0.0001)
+  want is-below(absolute(columns.get(3)), 0.0001)
+  want is-below(absolute(columns.get(4)), 0.0001)
+  want is-below(absolute(subtract(columns.get(5), 3.0)), 0.0001)
+  want is-below(absolute(columns.get(6)), 0.0001)
+  want is-below(absolute(columns.get(7)), 0.0001)
+  want is-below(absolute(subtract(columns.get(8), 4.0)), 0.0001)
+  want is-below(absolute(columns.get(9)), 0.0001)
+  want is-below(absolute(columns.get(10)), 0.0001)
+  want is-below(absolute(columns.get(11)), 0.0001)
+  want is-below(absolute(subtract(columns.get(12), 3.0)), 0.0001)
+  want is-below(absolute(subtract(columns.get(13), expected-y)), 0.0001)
+  want is-below(absolute(subtract(columns.get(14), -5.0)), 0.0001)
+  want is-below(absolute(subtract(columns.get(15), 1.0)), 0.0001)
+
+  # Bounding sphere for local AABB [-1, 0, -0.5]..[1, 2, 0.5]:
+  # local center = (0, 1, 0), local extent = (1, 1, 0.5). world
+  # center = (3, expected-y + 3, -5), scaled extent = (2, 3, 2),
+  # radius = sqrt(17).
+  firm sphere
+    compute-world-bounding-sphere
+      bind local-minimum-x, -1.0
+      bind local-minimum-y, 0.0
+      bind local-minimum-z, -0.5
+      bind local-maximum-x, 1.0
+      bind local-maximum-y, 2.0
+      bind local-maximum-z, 0.5
+      bind matrix-columns, columns
+
+  want is-same(sphere.length, 4)
+  want is-below(absolute(subtract(sphere.get(0), 3.0)), 0.0001)
+  want
+    is-below absolute(subtract(sphere.get(1), add(expected-y, 3.0))), 0.0001
+  want is-below(absolute(subtract(sphere.get(2), -5.0)), 0.0001)
+  want
+    is-below(absolute(subtract(sphere.get(3), square-root(17.0))), 0.0001)
+
+  # Tiny AABB enforces 0.08 minimum radius floor.
+  firm tiny-sphere
+    compute-world-bounding-sphere
+      bind local-minimum-x, 0.0
+      bind local-minimum-y, 0.0
+      bind local-minimum-z, 0.0
+      bind local-maximum-x, 0.001
+      bind local-maximum-y, 0.001
+      bind local-maximum-z, 0.001
+      bind matrix-columns, columns
+
+  want is-below(absolute(subtract(tiny-sphere.get(3), 0.08)), 0.0001)
+
+test 'srgb-byte-to-linear and linear-to-srgb-byte round-trip across 0..255'
+  want is-below(absolute(srgb-byte-to-linear(0)), 0.000001)
+  want
+    is-below(absolute(subtract(srgb-byte-to-linear(255), 1.0)), 0.00001)
+  want is-same(linear-to-srgb-byte(0.0), 0)
+  want is-same(linear-to-srgb-byte(1.0), 255)
+  want is-same(linear-to-srgb-byte(0.5), 188)
+
+  flex byte-index, 0
+
+  walk case, is-below(byte-index, 256)
+    firm linear-value, srgb-byte-to-linear(byte-index)
+    firm round-trip, linear-to-srgb-byte(linear-value)
+
+    want is-same(round-trip, byte-index)
+
+    save byte-index, add(byte-index, 1)
+
+test 'downsample-rgba-mip-level handles linear, sRGB alpha-coverage, and normal modes'
+  # 2x2 linear RGBA tile: [0, 100, 200, 255], [4, 104, 204,
+  # 255], [8, 108, 208, 255], [12, 112, 212, 255].
+  firm linear-tile
+    make list
+      0, 100, 200, 255
+      4, 104, 204, 255
+      8, 108, 208, 255
+      12, 112, 212, 255
+
+  firm linear-mip
+    downsample-rgba-mip-level
+      bind source-rgba, linear-tile
+      bind source-width, 2
+      bind source-height, 2
+      bind is-srgb, false
+      bind is-normal, false
+
+  want is-same(linear-mip.length, 4)
+  want is-same(linear-mip.get(0), 6)
+  want is-same(linear-mip.get(1), 106)
+  want is-same(linear-mip.get(2), 206)
+  want is-same(linear-mip.get(3), 255)
+
+  # 2x2 sRGB foliage tile: 2 opaque white pixels + 2 transparent
+  # black pixels. Average alpha = 0.5 -> boosted by 1.12 -> 0.56
+  # -> byte 143. Alpha-weighted linear average stays bright (>
+  # 240) instead of darkening to 128.
+  firm srgb-foliage-tile
+    make list
+      255, 255, 255, 255
+      255, 255, 255, 255
+      0, 0, 0, 0
+      0, 0, 0, 0
+
+  firm srgb-mip
+    downsample-rgba-mip-level
+      bind source-rgba, srgb-foliage-tile
+      bind source-width, 2
+      bind source-height, 2
+      bind is-srgb, true
+      bind is-normal, false
+
+  want is-same(srgb-mip.length, 4)
+  want is-above(srgb-mip.get(0), 240)
+  want is-same(srgb-mip.get(3), 143)
+
+  # 2x2 normal tile: two tilted opposite normals average to flat
+  # +Z (127, 127, 255, 255).
+  firm normal-tile
+    make list
+      255, 128, 255, 255
+      0, 128, 255, 255
+      128, 255, 255, 255
+      128, 0, 255, 255
+
+  firm normal-mip
+    downsample-rgba-mip-level
+      bind source-rgba, normal-tile
+      bind source-width, 2
+      bind source-height, 2
+      bind is-srgb, false
+      bind is-normal, true
+
+  want is-same(normal-mip.length, 4)
+  want is-minimum(normal-mip.get(0), 126)
+  want is-maximum(normal-mip.get(0), 128)
+  want is-minimum(normal-mip.get(1), 126)
+  want is-maximum(normal-mip.get(1), 128)
+  want is-minimum(normal-mip.get(2), 254)
+  want is-same(normal-mip.get(3), 255)
+
+test 'classify-gltf-material matches foliage, bark, and opaque heuristics'
+  firm fern-material
+    classify-gltf-material
+      bind material-name, 'Sword_Fern_Leaf_01'
+      bind alpha-mode-mask, true
+      bind raw-alpha-cutoff, 0.8
+      bind double-sided, true
+
+  want fern-material.is-foliage
+  want fern-material.is-alpha-masked
+  want not(fern-material.is-bark)
+  want
+    is-below(absolute(subtract(fern-material.alpha-cutoff, 0.55)), 0.0001)
+  want
+    is-below(absolute(subtract(fern-material.wind-weight, 0.018)), 0.0001)
+  want
+    is-below absolute(subtract(fern-material.subsurface-weight, 0.52))
+      0.0001
+  want
+    is-below(absolute(subtract(fern-material.surface-mode, 3.0)), 0.0001)
+
+  firm bark-material
+    classify-gltf-material
+      bind material-name, 'Ponderosa_Pine_Bark'
+      bind alpha-mode-mask, false
+      bind raw-alpha-cutoff, 0.0
+      bind double-sided, false
+
+  want bark-material.is-bark
+  want not(bark-material.is-foliage)
+  want not(bark-material.is-alpha-masked)
+  want is-below(absolute(bark-material.alpha-cutoff), 0.0001)
+  want is-below(absolute(bark-material.wind-weight), 0.0001)
+  want is-below(absolute(bark-material.subsurface-weight), 0.0001)
+  want is-below(absolute(bark-material.surface-mode), 0.0001)
+
+  firm default-cutoff-mask
+    classify-gltf-material
+      bind material-name, 'Fence_Grate'
+      bind alpha-mode-mask, true
+      bind raw-alpha-cutoff, 0.0
+      bind double-sided, false
+
+  want default-cutoff-mask.is-alpha-masked
+  want not(default-cutoff-mask.is-foliage)
+  want not(default-cutoff-mask.is-bark)
+  want
+    is-below absolute(subtract(default-cutoff-mask.alpha-cutoff, 0.42))
+      0.0001
+  want
+    is-below absolute(subtract(default-cutoff-mask.surface-mode, 1.0))
+      0.0001
+
+test 'pack-hdri-float-pixels clamps, converts to binary16, and downsamples'
+  # Small 2x2 HDRI: stride = 1, clamps negative to 0 and >65000
+  # to 65000.
+  firm small-rgb
+    make list
+      0.0, 0.5, 1.0, -3.0
+      99999.0, 0.5, 1.0, 0.0
+      0.5, 0.5, 1.0, 0.0
+
+  firm small-packed
+    pack-hdri-float-pixels
+      bind rgb-floats, small-rgb
+      bind width, 2
+      bind height, 2
+
+  want is-same(small-packed.sample-width, 2)
+  want is-same(small-packed.sample-height, 2)
+  want is-same(small-packed.half-rgba-u16.length, 16)
+  want is-same(small-packed.downsampled-rgb.length, 12)
+
+  # Pixel 0: (0.0 -> 0, 0.5 -> 14336, 1.0 -> 15360, alpha 1.0 ->
+  # 15360).
+  want is-same(small-packed.half-rgba-u16.get(0), 0)
+  want is-same(small-packed.half-rgba-u16.get(1), 14336)
+  want is-same(small-packed.half-rgba-u16.get(2), 15360)
+  want is-same(small-packed.half-rgba-u16.get(3), 15360)
+
+  # Pixel 1 clamped: (-3.0 -> 0.0, 99999.0 -> 65000.0).
+  want is-same(small-packed.half-rgba-u16.get(4), 0)
+  want is-below(absolute(small-packed.downsampled-rgb.get(3)), 0.0001)
+  want
+    is-below
+      absolute(subtract(small-packed.downsampled-rgb.get(4), 65000.0))
+      0.0001
+
+  # Wide 1026x2 HDRI triggers stride-2 downsampling -> 513x1
+  # summary.
+  flex wide-rgb, like list float
+    make list
+
+  flex wide-pixel, 0
+
+  walk case, is-below(wide-pixel, 2052)
+    wide-rgb.push(0.5)
+    wide-rgb.push(1.0)
+    wide-rgb.push(0.0)
+
+    save wide-pixel, add(wide-pixel, 1)
+
+  firm wide-packed
+    pack-hdri-float-pixels
+      bind rgb-floats, wide-rgb
+      bind width, 1026
+      bind height, 2
+
+  want is-same(wide-packed.sample-width, 513)
+  want is-same(wide-packed.sample-height, 1)
+  want is-same(wide-packed.half-rgba-u16.length, 8208)
+  want is-same(wide-packed.downsampled-rgb.length, 1539)
+  want is-same(wide-packed.half-rgba-u16.get(0), 14336)
+  want is-same(wide-packed.half-rgba-u16.get(1), 15360)
+  want is-same(wide-packed.half-rgba-u16.get(2), 0)
+  want is-same(wide-packed.half-rgba-u16.get(3), 15360)

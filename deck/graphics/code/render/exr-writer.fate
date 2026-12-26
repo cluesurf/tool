@@ -1,0 +1,431 @@
+# Pure-Fate standalone OpenEXR 2.0 IEEE 754 binary16 (`HALF`)
+# scanline encoder for `@tool/graphics`. Uses plain `list.push`
+# byte appends (zero `lace, mark
+# bytes` runtime dependency) and pure D1 value semantics so it compiles
+# identically on Node and native Rust.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-infinite
+  find is-not-a-number
+  find logarithm-2
+  find power
+  find round-down
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+# Convert a linear float into its exact unsigned 16-bit IEEE 754
+# binary16 bit pattern (`0..65535`): `0.0 -> 0x0000`,
+# `0.5 -> 0x3800`, `1.0 -> 0x3c00`, `-2.0 -> 0xc000`,
+# `+Inf -> 0x7c00`, `NaN -> 0x7e00`.
+task float-to-half-bits
+  take value, like float
+  like number
+
+  case is-not-a-number(value)
+    back 32256
+
+  case is-infinite(value)
+    case is-below(value, 0.0)
+      back 64512
+
+    back 31744
+
+  case is-same(value, 0.0)
+    back 0
+
+  flex sign-bit, 0
+
+  case is-below(value, 0.0)
+    save sign-bit, 32768
+
+  firm magnitude, absolute(value)
+
+  # Flush magnitudes below half the smallest subnormal (`2^-25`)
+  # to signed zero.
+  case is-below(magnitude, 0.000000029802322387695312)
+    back sign-bit
+
+  firm exponent-unbiased, to-number(round-down(logarithm-2(magnitude)))
+
+  case is-above(exponent-unbiased, 15)
+    back add(sign-bit, 31744)
+
+  # Subnormal IEEE 754 binary16 range (`exponent < -14`).
+  case is-below(exponent-unbiased, -14)
+    firm scaled, multiply(magnitude, power(2.0, 24.0))
+    flex subnormal-mantissa, to-number(round-down(add(scaled, 0.5)))
+
+    case is-below(subnormal-mantissa, 0)
+      save subnormal-mantissa, 0
+
+    case is-minimum(subnormal-mantissa, 1024)
+      back add(sign-bit, 1024)
+
+    back add(sign-bit, subnormal-mantissa)
+
+  # Normal IEEE 754 binary16 range (`-14 <= exponent <= 15`).
+  flex biased-exponent, add(exponent-unbiased, 15)
+
+  firm normalized
+    divide(magnitude, power(2.0, to-decimal(exponent-unbiased)))
+
+  firm fraction, subtract(normalized, 1.0)
+
+  flex mantissa
+    to-number(round-down(add(multiply(fraction, 1024.0), 0.5)))
+
+  case is-below(mantissa, 0)
+    save mantissa, 0
+
+  case is-minimum(mantissa, 1024)
+    save mantissa, 0
+    save biased-exponent, add(biased-exponent, 1)
+
+    case is-minimum(biased-exponent, 31)
+      back add(sign-bit, 31744)
+
+  back add(sign-bit, add(multiply(biased-exponent, 1024), mantissa))
+
+task append-byte-sequence, mark private
+  take buffer, like list number
+  take items, like list number
+  like list number
+
+  walk items
+    take octet
+
+    buffer.push(octet)
+
+  back buffer
+
+task append-u32-little-endian, mark private
+  take buffer, like list number
+  take value, like number
+  like list number
+
+  firm byte-0, modulo(value, 256)
+  firm shifted-1, divide(subtract(value, byte-0), 256)
+  firm byte-1, modulo(shifted-1, 256)
+  firm shifted-2, divide(subtract(shifted-1, byte-1), 256)
+  firm byte-2, modulo(shifted-2, 256)
+  firm shifted-3, divide(subtract(shifted-2, byte-2), 256)
+  firm byte-3, modulo(shifted-3, 256)
+
+  buffer.push(byte-0)
+  buffer.push(byte-1)
+  buffer.push(byte-2)
+  buffer.push(byte-3)
+
+  back buffer
+
+task append-u64-little-endian, mark private
+  take buffer, like list number
+  take value, like number
+  like list number
+
+  flex remaining, value
+  flex lane, 0
+
+  walk case, is-below(lane, 8)
+    firm octet, modulo(remaining, 256)
+
+    buffer.push(octet)
+
+    save remaining, divide(subtract(remaining, octet), 256)
+    save lane, add(lane, 1)
+
+  back buffer
+
+task append-half-channel-entry, mark private
+  take buffer, like list number
+  take ascii-code, like number
+  like list number
+
+  # Channel name (1 ASCII byte + null), pixel_type = 1 (HALF),
+  # pLinear = 0, 3 reserved zero bytes, xSampling = 1, ySampling
+  # = 1.
+  flex updated, buffer
+
+  updated.push(ascii-code)
+  updated.push(0)
+
+  save updated, append-u32-little-endian(updated, 1)
+
+  updated.push(0)
+  updated.push(0)
+  updated.push(0)
+  updated.push(0)
+
+  save updated, append-u32-little-endian(updated, 1)
+  save updated, append-u32-little-endian(updated, 1)
+
+  back updated
+
+# Encode a flat `[r0, g0, b0, ...]` scene-linear HDR float image
+# into a spec-compliant uncompressed OpenEXR 2.0 binary16
+# (`HALF`) scanline file byte list (`0..255`) with channels `B`,
+# `G`, `R` in alphabetical order.
+task encode-openexr-rgba16f
+  take linear-rgb, like list float
+  take width, like number
+  take height, like number
+  like list number
+
+  flex safe-width, width
+
+  case is-maximum(safe-width, 0)
+    save safe-width, 1
+
+  flex safe-height, height
+
+  case is-maximum(safe-height, 0)
+    save safe-height, 1
+
+  flex output, like list number
+    make list
+
+  # 1. OpenEXR magic (`0x76, 0x2f, 0x31, 0x01`) + version 2 (single-part scanline).
+  output.push(118)
+  output.push(47)
+  output.push(49)
+  output.push(1)
+
+  save output, append-u32-little-endian(output, 2)
+
+  # 2. `channels` (`chlist`): `B` (66), `G` (71), `R` (82) sorted alphabetically.
+  # 3 entries * 18 bytes + 1 null terminator = 55 bytes.
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          99, 104, 97, 110
+          110, 101, 108, 115
+          0
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items, make list, 99, 104, 108, 105, 115, 116, 0
+
+  save output, append-u32-little-endian(output, 55)
+  save output, append-half-channel-entry(output, 66)
+  save output, append-half-channel-entry(output, 71)
+  save output, append-half-channel-entry(output, 82)
+
+  output.push(0)
+
+  # 3. `compression` = NO_COMPRESSION (`0`).
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          99, 111, 109, 112
+          114, 101, 115, 115
+          105, 111, 110, 0
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          99, 111, 109, 112
+          114, 101, 115, 115
+          105, 111, 110, 0
+
+  save output, append-u32-little-endian(output, 1)
+
+  output.push(0)
+
+  # 4. `dataWindow` (`box2i`): `[0, 0, width - 1, height - 1]`.
+  firm maximum-x, subtract(safe-width, 1)
+  firm maximum-y, subtract(safe-height, 1)
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          100, 97, 116, 97
+          87, 105, 110, 100
+          111, 119, 0
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items, make list, 98, 111, 120, 50, 105, 0
+
+  save output, append-u32-little-endian(output, 16)
+  save output, append-u32-little-endian(output, 0)
+  save output, append-u32-little-endian(output, 0)
+  save output, append-u32-little-endian(output, maximum-x)
+  save output, append-u32-little-endian(output, maximum-y)
+
+  # 5. `displayWindow` (`box2i`): `[0, 0, width - 1, height - 1]`.
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          100, 105, 115, 112
+          108, 97, 121, 87
+          105, 110, 100, 111
+          119, 0
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items, make list, 98, 111, 120, 50, 105, 0
+
+  save output, append-u32-little-endian(output, 16)
+  save output, append-u32-little-endian(output, 0)
+  save output, append-u32-little-endian(output, 0)
+  save output, append-u32-little-endian(output, maximum-x)
+  save output, append-u32-little-endian(output, maximum-y)
+
+  # 6. `lineOrder` = INCREASING_Y (`0`).
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          108, 105, 110, 101
+          79, 114, 100, 101
+          114, 0
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          108, 105, 110, 101
+          79, 114, 100, 101
+          114, 0
+
+  save output, append-u32-little-endian(output, 1)
+
+  output.push(0)
+
+  # 7. `pixelAspectRatio` = `1.0f` (`0x3f800000` = `1065353216`).
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          112, 105, 120, 101, 108, 65, 115, 112
+          101, 99, 116, 82, 97, 116, 105, 111
+          0
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items, make list, 102, 108, 111, 97, 116, 0
+
+  save output, append-u32-little-endian(output, 4)
+  save output, append-u32-little-endian(output, 1065353216)
+
+  # 8. `screenWindowCenter` = `(0.0f, 0.0f)` (`v2f`).
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          115, 99, 114, 101, 101, 110, 87, 105
+          110, 100, 111, 119, 67, 101, 110, 116
+          101, 114, 0
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items, make list, 118, 50, 102, 0
+
+  save output, append-u32-little-endian(output, 8)
+  save output, append-u32-little-endian(output, 0)
+  save output, append-u32-little-endian(output, 0)
+
+  # 9. `screenWindowWidth` = `1.0f` (`0x3f800000`).
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items
+        make list
+          115, 99, 114, 101, 101, 110, 87, 105
+          110, 100, 111, 119, 87, 105, 100, 116
+          104, 0
+
+  save output
+    append-byte-sequence
+      bind buffer, output
+      bind items, make list, 102, 108, 111, 97, 116, 0
+
+  save output, append-u32-little-endian(output, 4)
+  save output, append-u32-little-endian(output, 1065353216)
+
+  # End-of-header null byte.
+  output.push(0)
+
+  # 10. Scanline offset table (`height` 64-bit little-endian file offsets).
+  firm row-limit, safe-height
+  firm column-limit, safe-width
+  firm header-end-offset, output.length
+
+  firm first-scanline-offset
+    add(header-end-offset, multiply(row-limit, 8))
+
+  firm scanline-pixel-bytes, multiply(multiply(column-limit, 3), 2)
+  firm scanline-block-bytes, add(8, scanline-pixel-bytes)
+  flex offset-row, 0
+
+  walk case, is-below(offset-row, row-limit)
+    save output
+      append-u64-little-endian output
+        add(first-scanline-offset, multiply(offset-row, scanline-block-bytes))
+
+    save offset-row, add(offset-row, 1)
+
+  # 11. Uncompressed scanlines: planar `B`, then `G`, then `R` (`u16-le` HALF).
+  firm source-count, linear-rgb.length
+  flex row-y, 0
+
+  walk case, is-below(row-y, row-limit)
+    save output, append-u32-little-endian(output, row-y)
+    save output, append-u32-little-endian(output, scanline-pixel-bytes)
+    firm row-start, multiply(row-y, column-limit)
+
+    # Channel order: `B` (offset 2), `G` (offset 1), `R` (offset
+    # 0).
+    flex channel-pass, 0
+
+    walk case, is-below(channel-pass, 3)
+      firm rgb-offset, subtract(2, channel-pass)
+      flex column-x, 0
+
+      walk case, is-below(column-x, column-limit)
+        firm sample-index
+          add(multiply(add(row-start, column-x), 3), rgb-offset)
+
+        flex sample-value, 0.0
+
+        case is-below(sample-index, source-count)
+          save sample-value, linear-rgb.get(sample-index)
+
+        firm half-bits, float-to-half-bits(sample-value)
+        firm low-byte, modulo(half-bits, 256)
+        firm high-byte, divide(subtract(half-bits, low-byte), 256)
+
+        output.push(low-byte)
+        output.push(high-byte)
+
+        save column-x, add(column-x, 1)
+
+      save channel-pass, add(channel-pass, 1)
+
+    save row-y, add(row-y, 1)
+
+  back output

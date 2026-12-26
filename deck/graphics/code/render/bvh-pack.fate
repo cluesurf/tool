@@ -1,0 +1,940 @@
+# Pure-Fate GPU-uploadable reference BVH packer and oracle
+# verification bridge for `@tool/graphics`. Delegates SAH
+# construction directly to `@tool/graphics/render/world-bvh` and
+# intersection checks to
+# `@tool/graphics/render/world-bvh-oracle`.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find cosine
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/world-bvh
+  find build-sah-world-bvh
+
+load @tool/graphics/render/world-bvh-oracle
+  find intersect-ray-aabb-distance
+  find intersect-ray-sphere-analytic
+  find intersect-ray-tapered-curve
+  find intersect-ray-triangle-mt
+
+firm primitive-type-triangle, 0
+
+firm primitive-type-sphere, 1
+
+firm primitive-type-curve, 2
+
+firm aabb-epsilon-padding, 0.0001
+
+firm minimum-analytic-radius, 0.00001
+
+firm oracle-miss-distance, 1000000000000000000000000000000.0
+
+# Flat GPU-uploadable SAH BVH buffers matching `GpuBvhNode` and
+# `GpuPrimitiveRef`:
+#
+# - `nodes-f32`: 6 floats per node `[min-x, min-y, min-z, max-x, max-y, max-z]`
+# - `nodes-u32`: 2 integers per node `[left-first, primitive-count]`
+# - `prim-refs-u32`: 4 integers per ref
+#   `[prim-type, prim-index, object-id, material-index]`
+form packed-reference-bvh
+  link nodes-f32, like list float
+  link nodes-u32, like list number
+  link prim-refs-u32, like list number
+  link node-count, like number
+
+task minimum-pack-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-pack-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task safe-inverse-ray-component, mark private
+  take component, like float
+  like float
+
+  case is-above(absolute(component), 0.000000000001)
+    back divide(1.0, component)
+  case is-below(component, 0.0)
+    back -1000000000000.0
+
+  back 1000000000000.0
+
+# Build a packed GPU-ready SAH BVH over triangle and analytic
+# (sphere/curve) primitives by delegating directly to
+# `build-sah-world-bvh`.
+task build-reference-bvh-from-primitives
+  take triangle-vertex-0-x, like list float
+  take triangle-vertex-0-y, like list float
+  take triangle-vertex-0-z, like list float
+  take triangle-vertex-1-x, like list float
+  take triangle-vertex-1-y, like list float
+  take triangle-vertex-1-z, like list float
+  take triangle-vertex-2-x, like list float
+  take triangle-vertex-2-y, like list float
+  take triangle-vertex-2-z, like list float
+  take triangle-material-index, like list number
+  take triangle-object-identity, like list number
+  take primitive-point-0-x, like list float
+  take primitive-point-0-y, like list float
+  take primitive-point-0-z, like list float
+  take primitive-radius-0, like list float
+  take primitive-point-1-x, like list float
+  take primitive-point-1-y, like list float
+  take primitive-point-1-z, like list float
+  take primitive-radius-1, like list float
+  take primitive-kind, like list number
+  take primitive-material-index, like list number
+  take primitive-object-identity, like list number
+  like packed-reference-bvh
+
+  firm triangle-count, triangle-vertex-0-x.length
+  firm analytic-count, primitive-point-0-x.length
+  firm total-count, add(triangle-count, analytic-count)
+
+  flex nodes-f32, like list float
+    make list
+
+  flex nodes-u32, like list number
+    make list
+
+  flex prim-refs-u32, like list number
+    make list
+
+  case is-maximum(total-count, 0)
+    nodes-f32.push(0.0)
+    nodes-f32.push(0.0)
+    nodes-f32.push(0.0)
+    nodes-f32.push(0.0)
+    nodes-f32.push(0.0)
+    nodes-f32.push(0.0)
+    nodes-u32.push(0)
+    nodes-u32.push(0)
+    prim-refs-u32.push(0)
+    prim-refs-u32.push(0)
+    prim-refs-u32.push(0)
+    prim-refs-u32.push(0)
+
+    back
+      make packed-reference-bvh
+        bind nodes-f32
+        bind nodes-u32
+        bind prim-refs-u32
+        bind node-count, 1
+
+  flex item-indices, like list number
+    make list
+
+  flex minimum-x, like list float
+    make list
+
+  flex minimum-y, like list float
+    make list
+
+  flex minimum-z, like list float
+    make list
+
+  flex maximum-x, like list float
+    make list
+
+  flex maximum-y, like list float
+    make list
+
+  flex maximum-z, like list float
+    make list
+
+  flex raw-type, like list number
+    make list
+
+  flex raw-index, like list number
+    make list
+
+  flex raw-object-identity, like list number
+    make list
+
+  flex raw-material-index, like list number
+    make list
+
+  flex triangle-index, 0
+
+  walk case, is-below(triangle-index, triangle-count)
+    firm v0x, triangle-vertex-0-x.get(triangle-index)
+    firm v0y, triangle-vertex-0-y.get(triangle-index)
+    firm v0z, triangle-vertex-0-z.get(triangle-index)
+    firm v1x, triangle-vertex-1-x.get(triangle-index)
+    firm v1y, triangle-vertex-1-y.get(triangle-index)
+    firm v1z, triangle-vertex-1-z.get(triangle-index)
+    firm v2x, triangle-vertex-2-x.get(triangle-index)
+    firm v2y, triangle-vertex-2-y.get(triangle-index)
+    firm v2z, triangle-vertex-2-z.get(triangle-index)
+
+    firm box-minimum-x
+      subtract minimum-pack-float(minimum-pack-float(v0x, v1x), v2x)
+        aabb-epsilon-padding
+
+    firm box-minimum-y
+      subtract minimum-pack-float(minimum-pack-float(v0y, v1y), v2y)
+        aabb-epsilon-padding
+
+    firm box-minimum-z
+      subtract minimum-pack-float(minimum-pack-float(v0z, v1z), v2z)
+        aabb-epsilon-padding
+
+    firm box-maximum-x
+      add maximum-pack-float(maximum-pack-float(v0x, v1x), v2x)
+        aabb-epsilon-padding
+
+    firm box-maximum-y
+      add maximum-pack-float(maximum-pack-float(v0y, v1y), v2y)
+        aabb-epsilon-padding
+
+    firm box-maximum-z
+      add maximum-pack-float(maximum-pack-float(v0z, v1z), v2z)
+        aabb-epsilon-padding
+
+    item-indices.push(raw-type.length)
+    raw-type.push(primitive-type-triangle)
+    raw-index.push(triangle-index)
+    raw-object-identity.push(triangle-object-identity.get(triangle-index))
+    raw-material-index.push(triangle-material-index.get(triangle-index))
+    minimum-x.push(box-minimum-x)
+    minimum-y.push(box-minimum-y)
+    minimum-z.push(box-minimum-z)
+    maximum-x.push(box-maximum-x)
+    maximum-y.push(box-maximum-y)
+    maximum-z.push(box-maximum-z)
+
+    save triangle-index, add(triangle-index, 1)
+
+  flex analytic-index, 0
+
+  walk case, is-below(analytic-index, analytic-count)
+    firm kind, primitive-kind.get(analytic-index)
+    firm p0x, primitive-point-0-x.get(analytic-index)
+    firm p0y, primitive-point-0-y.get(analytic-index)
+    firm p0z, primitive-point-0-z.get(analytic-index)
+
+    firm safe-r0
+      maximum-pack-float primitive-radius-0.get(analytic-index)
+        minimum-analytic-radius
+
+    firm p1x, primitive-point-1-x.get(analytic-index)
+    firm p1y, primitive-point-1-y.get(analytic-index)
+    firm p1z, primitive-point-1-z.get(analytic-index)
+
+    firm safe-r1
+      maximum-pack-float primitive-radius-1.get(analytic-index)
+        minimum-analytic-radius
+
+    flex box-minimum-x, 0.0
+    flex box-minimum-y, 0.0
+    flex box-minimum-z, 0.0
+    flex box-maximum-x, 0.0
+    flex box-maximum-y, 0.0
+    flex box-maximum-z, 0.0
+
+    fork
+      case is-same(kind, primitive-type-sphere)
+        firm pad, add(safe-r0, aabb-epsilon-padding)
+        save box-minimum-x, subtract(p0x, pad)
+        save box-minimum-y, subtract(p0y, pad)
+        save box-minimum-z, subtract(p0z, pad)
+        save box-maximum-x, add(p0x, pad)
+        save box-maximum-y, add(p0y, pad)
+        save box-maximum-z, add(p0z, pad)
+      miss
+        firm pad
+          add(maximum-pack-float(safe-r0, safe-r1), aabb-epsilon-padding)
+
+        save box-minimum-x, subtract(minimum-pack-float(p0x, p1x), pad)
+        save box-minimum-y, subtract(minimum-pack-float(p0y, p1y), pad)
+        save box-minimum-z, subtract(minimum-pack-float(p0z, p1z), pad)
+        save box-maximum-x, add(maximum-pack-float(p0x, p1x), pad)
+        save box-maximum-y, add(maximum-pack-float(p0y, p1y), pad)
+        save box-maximum-z, add(maximum-pack-float(p0z, p1z), pad)
+
+    item-indices.push(raw-type.length)
+    raw-type.push(kind)
+    raw-index.push(analytic-index)
+    raw-object-identity.push(primitive-object-identity.get(analytic-index))
+    raw-material-index.push(primitive-material-index.get(analytic-index))
+    minimum-x.push(box-minimum-x)
+    minimum-y.push(box-minimum-y)
+    minimum-z.push(box-minimum-z)
+    maximum-x.push(box-maximum-x)
+    maximum-y.push(box-maximum-y)
+    maximum-z.push(box-maximum-z)
+
+    save analytic-index, add(analytic-index, 1)
+
+  firm built
+    build-sah-world-bvh
+      bind item-indices
+      bind min-x, minimum-x
+      bind min-y, minimum-y
+      bind min-z, minimum-z
+      bind max-x, maximum-x
+      bind max-y, maximum-y
+      bind max-z, maximum-z
+
+  firm node-count, built.nodes.length
+  flex node-index, 0
+
+  walk case, is-below(node-index, node-count)
+    firm node, built.nodes.get(node-index)
+
+    nodes-f32.push(node.min-x)
+    nodes-f32.push(node.min-y)
+    nodes-f32.push(node.min-z)
+    nodes-f32.push(node.max-x)
+    nodes-f32.push(node.max-y)
+    nodes-f32.push(node.max-z)
+    nodes-u32.push(node.left-first)
+    nodes-u32.push(node.primitive-count)
+
+    save node-index, add(node-index, 1)
+
+  firm reordered-count, built.primitive-indices.length
+  flex reference-index, 0
+
+  walk case, is-below(reference-index, reordered-count)
+    firm slot, built.primitive-indices.get(reference-index)
+
+    prim-refs-u32.push(raw-type.get(slot))
+    prim-refs-u32.push(raw-index.get(slot))
+    prim-refs-u32.push(raw-object-identity.get(slot))
+    prim-refs-u32.push(raw-material-index.get(slot))
+
+    save reference-index, add(reference-index, 1)
+
+  back
+    make packed-reference-bvh
+      bind nodes-f32
+      bind nodes-u32
+      bind prim-refs-u32
+      bind node-count
+
+task trace-packed-bvh-mixed, mark private
+  take packed, like packed-reference-bvh
+  take triangle-vertex-0-x, like list float
+  take triangle-vertex-0-y, like list float
+  take triangle-vertex-0-z, like list float
+  take triangle-vertex-1-x, like list float
+  take triangle-vertex-1-y, like list float
+  take triangle-vertex-1-z, like list float
+  take triangle-vertex-2-x, like list float
+  take triangle-vertex-2-y, like list float
+  take triangle-vertex-2-z, like list float
+  take primitive-point-0-x, like list float
+  take primitive-point-0-y, like list float
+  take primitive-point-0-z, like list float
+  take primitive-radius-0, like list float
+  take primitive-point-1-x, like list float
+  take primitive-point-1-y, like list float
+  take primitive-point-1-z, like list float
+  take primitive-radius-1, like list float
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  take minimum-distance, like float
+  take maximum-distance, like float
+  like float
+
+  case is-maximum(packed.node-count, 0)
+    back oracle-miss-distance
+
+  firm inverse-x, safe-inverse-ray-component(ray-direction-x)
+  firm inverse-y, safe-inverse-ray-component(ray-direction-y)
+  firm inverse-z, safe-inverse-ray-component(ray-direction-z)
+
+  flex stack, like list number
+    make list
+
+  stack.push(0)
+
+  flex closest-distance, maximum-distance
+  flex found-hit, false
+
+  walk case, is-present(stack)
+    firm node-index, stack.pop()
+    firm float-base, multiply(node-index, 6)
+    firm uint-base, multiply(node-index, 2)
+
+    firm box-distance
+      intersect-ray-aabb-distance
+        bind ray-origin-x
+        bind ray-origin-y
+        bind ray-origin-z
+        bind inverse-direction-x, inverse-x
+        bind inverse-direction-y, inverse-y
+        bind inverse-direction-z, inverse-z
+        bind minimum-x, packed.nodes-f32.get(float-base)
+        bind minimum-y, packed.nodes-f32.get(add(float-base, 1))
+        bind minimum-z, packed.nodes-f32.get(add(float-base, 2))
+        bind maximum-x, packed.nodes-f32.get(add(float-base, 3))
+        bind maximum-y, packed.nodes-f32.get(add(float-base, 4))
+        bind maximum-z, packed.nodes-f32.get(add(float-base, 5))
+        bind minimum-distance
+        bind maximum-distance, closest-distance
+
+    case is-below(box-distance, oracle-miss-distance)
+      firm left-first, packed.nodes-u32.get(uint-base)
+      firm primitive-count, packed.nodes-u32.get(add(uint-base, 1))
+
+      fork
+        case is-above(primitive-count, 0)
+          firm end-index, add(left-first, primitive-count)
+          flex cursor, left-first
+
+          walk case, is-below(cursor, end-index)
+            firm reference-base, multiply(cursor, 4)
+            firm reference-type, packed.prim-refs-u32.get(reference-base)
+            firm reference-index, packed.prim-refs-u32.get(add(reference-base, 1))
+
+            fork
+              case is-same(reference-type, primitive-type-triangle)
+                firm hit
+                  intersect-ray-triangle-mt
+                    bind ray-origin-x
+                    bind ray-origin-y
+                    bind ray-origin-z
+                    bind ray-direction-x
+                    bind ray-direction-y
+                    bind ray-direction-z
+                    bind vertex-0-x, triangle-vertex-0-x.get(reference-index)
+                    bind vertex-0-y, triangle-vertex-0-y.get(reference-index)
+                    bind vertex-0-z, triangle-vertex-0-z.get(reference-index)
+                    bind vertex-1-x, triangle-vertex-1-x.get(reference-index)
+                    bind vertex-1-y, triangle-vertex-1-y.get(reference-index)
+                    bind vertex-1-z, triangle-vertex-1-z.get(reference-index)
+                    bind vertex-2-x, triangle-vertex-2-x.get(reference-index)
+                    bind vertex-2-y, triangle-vertex-2-y.get(reference-index)
+                    bind vertex-2-z, triangle-vertex-2-z.get(reference-index)
+                    bind minimum-distance
+                    bind maximum-distance, closest-distance
+
+                case hit.hit
+                  save found-hit, true
+                  save closest-distance, hit.distance
+              case is-same(reference-type, primitive-type-sphere)
+                firm sphere-distance
+                  intersect-ray-sphere-analytic
+                    bind ray-origin-x
+                    bind ray-origin-y
+                    bind ray-origin-z
+                    bind ray-direction-x
+                    bind ray-direction-y
+                    bind ray-direction-z
+                    bind center-x, primitive-point-0-x.get(reference-index)
+                    bind center-y, primitive-point-0-y.get(reference-index)
+                    bind center-z, primitive-point-0-z.get(reference-index)
+                    bind radius, primitive-radius-0.get(reference-index)
+                    bind minimum-distance
+                    bind maximum-distance, closest-distance
+
+                case is-below(sphere-distance, oracle-miss-distance)
+                  save found-hit, true
+                  save closest-distance, sphere-distance
+              miss
+                firm curve-distance
+                  intersect-ray-tapered-curve
+                    bind ray-origin-x
+                    bind ray-origin-y
+                    bind ray-origin-z
+                    bind ray-direction-x
+                    bind ray-direction-y
+                    bind ray-direction-z
+                    bind point-0-x, primitive-point-0-x.get(reference-index)
+                    bind point-0-y, primitive-point-0-y.get(reference-index)
+                    bind point-0-z, primitive-point-0-z.get(reference-index)
+                    bind radius-0, primitive-radius-0.get(reference-index)
+                    bind point-1-x, primitive-point-1-x.get(reference-index)
+                    bind point-1-y, primitive-point-1-y.get(reference-index)
+                    bind point-1-z, primitive-point-1-z.get(reference-index)
+                    bind radius-1, primitive-radius-1.get(reference-index)
+                    bind minimum-distance
+                    bind maximum-distance, closest-distance
+
+                case is-below(curve-distance, oracle-miss-distance)
+                  save found-hit, true
+                  save closest-distance, curve-distance
+
+            save cursor, add(cursor, 1)
+        miss
+          firm right-child, add(left-first, 1)
+
+          case is-below(right-child, packed.node-count)
+            firm left-base, multiply(left-first, 6)
+            firm right-base, multiply(right-child, 6)
+
+            firm left-distance
+              intersect-ray-aabb-distance
+                bind ray-origin-x
+                bind ray-origin-y
+                bind ray-origin-z
+                bind inverse-direction-x, inverse-x
+                bind inverse-direction-y, inverse-y
+                bind inverse-direction-z, inverse-z
+                bind minimum-x, packed.nodes-f32.get(left-base)
+                bind minimum-y, packed.nodes-f32.get(add(left-base, 1))
+                bind minimum-z, packed.nodes-f32.get(add(left-base, 2))
+                bind maximum-x, packed.nodes-f32.get(add(left-base, 3))
+                bind maximum-y, packed.nodes-f32.get(add(left-base, 4))
+                bind maximum-z, packed.nodes-f32.get(add(left-base, 5))
+                bind minimum-distance
+                bind maximum-distance, closest-distance
+
+            firm right-distance
+              intersect-ray-aabb-distance
+                bind ray-origin-x
+                bind ray-origin-y
+                bind ray-origin-z
+                bind inverse-direction-x, inverse-x
+                bind inverse-direction-y, inverse-y
+                bind inverse-direction-z, inverse-z
+                bind minimum-x, packed.nodes-f32.get(right-base)
+                bind minimum-y, packed.nodes-f32.get(add(right-base, 1))
+                bind minimum-z, packed.nodes-f32.get(add(right-base, 2))
+                bind maximum-x, packed.nodes-f32.get(add(right-base, 3))
+                bind maximum-y, packed.nodes-f32.get(add(right-base, 4))
+                bind maximum-z, packed.nodes-f32.get(add(right-base, 5))
+                bind minimum-distance
+                bind maximum-distance, closest-distance
+
+            firm hit-left, is-below(left-distance, oracle-miss-distance)
+            firm hit-right, is-below(right-distance, oracle-miss-distance)
+
+            case or(hit-left, hit-right)
+              fork
+                case and(hit-left, hit-right)
+                  fork
+                    case is-below(left-distance, right-distance)
+                      stack.push(right-child)
+                      stack.push(left-first)
+                    miss
+                      stack.push(left-first)
+                      stack.push(right-child)
+                case hit-left
+                  stack.push(left-first)
+                miss
+                  stack.push(right-child)
+
+  case found-hit
+    back closest-distance
+
+  back oracle-miss-distance
+
+task trace-bruteforce-mixed, mark private
+  take triangle-vertex-0-x, like list float
+  take triangle-vertex-0-y, like list float
+  take triangle-vertex-0-z, like list float
+  take triangle-vertex-1-x, like list float
+  take triangle-vertex-1-y, like list float
+  take triangle-vertex-1-z, like list float
+  take triangle-vertex-2-x, like list float
+  take triangle-vertex-2-y, like list float
+  take triangle-vertex-2-z, like list float
+  take primitive-point-0-x, like list float
+  take primitive-point-0-y, like list float
+  take primitive-point-0-z, like list float
+  take primitive-radius-0, like list float
+  take primitive-point-1-x, like list float
+  take primitive-point-1-y, like list float
+  take primitive-point-1-z, like list float
+  take primitive-radius-1, like list float
+  take primitive-kind, like list number
+  take ray-origin-x, like float
+  take ray-origin-y, like float
+  take ray-origin-z, like float
+  take ray-direction-x, like float
+  take ray-direction-y, like float
+  take ray-direction-z, like float
+  like float
+
+  flex closest-distance, 1000000.0
+  flex found-hit, false
+  flex scan-triangle, 0
+
+  walk case, is-below(scan-triangle, triangle-vertex-0-x.length)
+    firm tri-hit
+      intersect-ray-triangle-mt
+        bind ray-origin-x
+        bind ray-origin-y
+        bind ray-origin-z
+        bind ray-direction-x
+        bind ray-direction-y
+        bind ray-direction-z
+        bind vertex-0-x, triangle-vertex-0-x.get(scan-triangle)
+        bind vertex-0-y, triangle-vertex-0-y.get(scan-triangle)
+        bind vertex-0-z, triangle-vertex-0-z.get(scan-triangle)
+        bind vertex-1-x, triangle-vertex-1-x.get(scan-triangle)
+        bind vertex-1-y, triangle-vertex-1-y.get(scan-triangle)
+        bind vertex-1-z, triangle-vertex-1-z.get(scan-triangle)
+        bind vertex-2-x, triangle-vertex-2-x.get(scan-triangle)
+        bind vertex-2-y, triangle-vertex-2-y.get(scan-triangle)
+        bind vertex-2-z, triangle-vertex-2-z.get(scan-triangle)
+        bind minimum-distance, 0.0001
+        bind maximum-distance, closest-distance
+
+    case tri-hit.hit
+      save closest-distance, tri-hit.distance
+      save found-hit, true
+
+    save scan-triangle, add(scan-triangle, 1)
+
+  flex scan-analytic, 0
+
+  walk case, is-below(scan-analytic, primitive-point-0-x.length)
+    firm scan-kind, primitive-kind.get(scan-analytic)
+    flex analytic-distance, oracle-miss-distance
+
+    case is-same(scan-kind, primitive-type-sphere)
+      firm sphere-hit-distance
+        intersect-ray-sphere-analytic
+          bind ray-origin-x
+          bind ray-origin-y
+          bind ray-origin-z
+          bind ray-direction-x
+          bind ray-direction-y
+          bind ray-direction-z
+          bind center-x, primitive-point-0-x.get(scan-analytic)
+          bind center-y, primitive-point-0-y.get(scan-analytic)
+          bind center-z, primitive-point-0-z.get(scan-analytic)
+          bind radius, primitive-radius-0.get(scan-analytic)
+          bind minimum-distance, 0.0001
+          bind maximum-distance, closest-distance
+
+      save analytic-distance, sphere-hit-distance
+
+    case is-different(scan-kind, primitive-type-sphere)
+      firm curve-hit-distance
+        intersect-ray-tapered-curve
+          bind ray-origin-x
+          bind ray-origin-y
+          bind ray-origin-z
+          bind ray-direction-x
+          bind ray-direction-y
+          bind ray-direction-z
+          bind point-0-x, primitive-point-0-x.get(scan-analytic)
+          bind point-0-y, primitive-point-0-y.get(scan-analytic)
+          bind point-0-z, primitive-point-0-z.get(scan-analytic)
+          bind radius-0, primitive-radius-0.get(scan-analytic)
+          bind point-1-x, primitive-point-1-x.get(scan-analytic)
+          bind point-1-y, primitive-point-1-y.get(scan-analytic)
+          bind point-1-z, primitive-point-1-z.get(scan-analytic)
+          bind radius-1, primitive-radius-1.get(scan-analytic)
+          bind minimum-distance, 0.0001
+          bind maximum-distance, closest-distance
+
+      save analytic-distance, curve-hit-distance
+
+    case is-below(analytic-distance, oracle-miss-distance)
+      save closest-distance, analytic-distance
+      save found-hit, true
+
+    save scan-analytic, add(scan-analytic, 1)
+
+  case found-hit
+    back closest-distance
+
+  back oracle-miss-distance
+
+# Verify packed SAH BVH traversal against brute-force ray
+# intersection across `ray-count` deterministic rays on a mixed
+# triangle, sphere, and curve scene. Returns the exact number of
+# matching rays out of `ray-count`.
+task verify-reference-bvh-oracle
+  take ray-count, like number
+  like number
+
+  case is-maximum(ray-count, 0)
+    back 0
+
+  flex triangle-vertex-0-x, like list float
+    make list
+
+  flex triangle-vertex-0-y, like list float
+    make list
+
+  flex triangle-vertex-0-z, like list float
+    make list
+
+  flex triangle-vertex-1-x, like list float
+    make list
+
+  flex triangle-vertex-1-y, like list float
+    make list
+
+  flex triangle-vertex-1-z, like list float
+    make list
+
+  flex triangle-vertex-2-x, like list float
+    make list
+
+  flex triangle-vertex-2-y, like list float
+    make list
+
+  flex triangle-vertex-2-z, like list float
+    make list
+
+  flex triangle-material-index, like list number
+    make list
+
+  flex triangle-object-identity, like list number
+    make list
+
+  # Build 12 spatially distributed triangles so SAH creates
+  # internal splits.
+  flex triangle-slot, 0
+
+  walk case, is-below(triangle-slot, 12)
+    firm slot-float, to-decimal(triangle-slot)
+
+    firm center-x
+      subtract(multiply(to-decimal(modulo(triangle-slot, 4)), 1.1), 1.65)
+
+    firm center-y
+      subtract(multiply(to-decimal(divide(triangle-slot, 4)), 1.0), 1.0)
+
+    firm center-z, add(-0.6, multiply(sine(multiply(slot-float, 0.9)), 0.7))
+
+    triangle-vertex-0-x.push(subtract(center-x, 0.38))
+    triangle-vertex-0-y.push(subtract(center-y, 0.32))
+    triangle-vertex-0-z.push(center-z)
+    triangle-vertex-1-x.push(add(center-x, 0.41))
+    triangle-vertex-1-y.push(subtract(center-y, 0.28))
+    triangle-vertex-1-z.push(add(center-z, 0.22))
+    triangle-vertex-2-x.push(add(center-x, 0.05))
+    triangle-vertex-2-y.push(add(center-y, 0.44))
+    triangle-vertex-2-z.push(subtract(center-z, 0.18))
+    triangle-material-index.push(modulo(triangle-slot, 3))
+    triangle-object-identity.push(add(triangle-slot, 1))
+
+    save triangle-slot, add(triangle-slot, 1)
+
+  flex primitive-point-0-x, like list float
+    make list
+
+  flex primitive-point-0-y, like list float
+    make list
+
+  flex primitive-point-0-z, like list float
+    make list
+
+  flex primitive-radius-0, like list float
+    make list
+
+  flex primitive-point-1-x, like list float
+    make list
+
+  flex primitive-point-1-y, like list float
+    make list
+
+  flex primitive-point-1-z, like list float
+    make list
+
+  flex primitive-radius-1, like list float
+    make list
+
+  flex primitive-kind, like list number
+    make list
+
+  flex primitive-material-index, like list number
+    make list
+
+  flex primitive-object-identity, like list number
+    make list
+
+  # Add 4 analytic spheres (`kind = 1`).
+  flex sphere-slot, 0
+
+  walk case, is-below(sphere-slot, 4)
+    firm sphere-x, subtract(multiply(to-decimal(sphere-slot), 1.2), 1.8)
+
+    firm sphere-y
+      add(-0.4, multiply(to-decimal(modulo(sphere-slot, 2)), 0.9))
+
+    firm sphere-z, 0.35
+
+    primitive-point-0-x.push(sphere-x)
+    primitive-point-0-y.push(sphere-y)
+    primitive-point-0-z.push(sphere-z)
+    primitive-radius-0.push(0.28)
+    primitive-point-1-x.push(sphere-x)
+    primitive-point-1-y.push(sphere-y)
+    primitive-point-1-z.push(sphere-z)
+    primitive-radius-1.push(0.28)
+    primitive-kind.push(primitive-type-sphere)
+    primitive-material-index.push(1)
+    primitive-object-identity.push(add(100, sphere-slot))
+
+    save sphere-slot, add(sphere-slot, 1)
+
+  # Add 4 tapered botanical curve strands (`kind = 2`).
+  flex curve-slot, 0
+
+  walk case, is-below(curve-slot, 4)
+    firm curve-x, subtract(multiply(to-decimal(curve-slot), 0.95), 1.4)
+
+    primitive-point-0-x.push(curve-x)
+    primitive-point-0-y.push(-1.2)
+    primitive-point-0-z.push(0.85)
+    primitive-radius-0.push(0.08)
+    primitive-point-1-x.push(add(curve-x, 0.25))
+    primitive-point-1-y.push(1.1)
+    primitive-point-1-z.push(0.75)
+    primitive-radius-1.push(0.04)
+    primitive-kind.push(primitive-type-curve)
+    primitive-material-index.push(2)
+    primitive-object-identity.push(add(200, curve-slot))
+
+    save curve-slot, add(curve-slot, 1)
+
+  firm packed
+    build-reference-bvh-from-primitives
+      bind triangle-vertex-0-x
+      bind triangle-vertex-0-y
+      bind triangle-vertex-0-z
+      bind triangle-vertex-1-x
+      bind triangle-vertex-1-y
+      bind triangle-vertex-1-z
+      bind triangle-vertex-2-x
+      bind triangle-vertex-2-y
+      bind triangle-vertex-2-z
+      bind triangle-material-index
+      bind triangle-object-identity
+      bind primitive-point-0-x
+      bind primitive-point-0-y
+      bind primitive-point-0-z
+      bind primitive-radius-0
+      bind primitive-point-1-x
+      bind primitive-point-1-y
+      bind primitive-point-1-z
+      bind primitive-radius-1
+      bind primitive-kind
+      bind primitive-material-index
+      bind primitive-object-identity
+
+  flex matched-count, 0
+  flex ray-index, 0
+
+  walk case, is-below(ray-index, ray-count)
+    firm angle, multiply(to-decimal(ray-index), 0.6180339887)
+    firm origin-x, multiply(sine(multiply(angle, 2.3)), 1.9)
+    firm origin-y, multiply(cosine(multiply(angle, 1.7)), 1.3)
+    firm origin-z, 3.2
+    firm target-x, multiply(cosine(multiply(angle, 3.1)), 1.7)
+    firm target-y, multiply(sine(multiply(angle, 2.9)), 1.2)
+    firm raw-direction-x, subtract(target-x, origin-x)
+    firm raw-direction-y, subtract(target-y, origin-y)
+    firm raw-direction-z, -3.5
+
+    firm direction-length
+      square-root
+        add
+          add multiply(raw-direction-x, raw-direction-x)
+            multiply(raw-direction-y, raw-direction-y)
+          multiply(raw-direction-z, raw-direction-z)
+
+    firm inverse-direction-length
+      divide(1.0, maximum-pack-float(direction-length, 0.000001))
+
+    firm direction-x, multiply(raw-direction-x, inverse-direction-length)
+    firm direction-y, multiply(raw-direction-y, inverse-direction-length)
+    firm direction-z, multiply(raw-direction-z, inverse-direction-length)
+
+    firm bvh-distance
+      trace-packed-bvh-mixed
+        bind packed
+        bind triangle-vertex-0-x
+        bind triangle-vertex-0-y
+        bind triangle-vertex-0-z
+        bind triangle-vertex-1-x
+        bind triangle-vertex-1-y
+        bind triangle-vertex-1-z
+        bind triangle-vertex-2-x
+        bind triangle-vertex-2-y
+        bind triangle-vertex-2-z
+        bind primitive-point-0-x
+        bind primitive-point-0-y
+        bind primitive-point-0-z
+        bind primitive-radius-0
+        bind primitive-point-1-x
+        bind primitive-point-1-y
+        bind primitive-point-1-z
+        bind primitive-radius-1
+        bind ray-origin-x, origin-x
+        bind ray-origin-y, origin-y
+        bind ray-origin-z, origin-z
+        bind ray-direction-x, direction-x
+        bind ray-direction-y, direction-y
+        bind ray-direction-z, direction-z
+        bind minimum-distance, 0.0001
+        bind maximum-distance, 1000000.0
+
+    firm brute-distance
+      trace-bruteforce-mixed
+        bind triangle-vertex-0-x
+        bind triangle-vertex-0-y
+        bind triangle-vertex-0-z
+        bind triangle-vertex-1-x
+        bind triangle-vertex-1-y
+        bind triangle-vertex-1-z
+        bind triangle-vertex-2-x
+        bind triangle-vertex-2-y
+        bind triangle-vertex-2-z
+        bind primitive-point-0-x
+        bind primitive-point-0-y
+        bind primitive-point-0-z
+        bind primitive-radius-0
+        bind primitive-point-1-x
+        bind primitive-point-1-y
+        bind primitive-point-1-z
+        bind primitive-radius-1
+        bind primitive-kind
+        bind ray-origin-x, origin-x
+        bind ray-origin-y, origin-y
+        bind ray-origin-z, origin-z
+        bind ray-direction-x, direction-x
+        bind ray-direction-y, direction-y
+        bind ray-direction-z, direction-z
+
+    firm bvh-hit, is-below(bvh-distance, oracle-miss-distance)
+    firm brute-hit, is-below(brute-distance, oracle-miss-distance)
+
+    case
+      or
+        and not(bvh-hit), not(brute-hit)
+        and
+          bvh-hit
+          brute-hit
+          is-below(absolute(subtract(bvh-distance, brute-distance)), 0.001)
+
+      save matched-count, add(matched-count, 1)
+
+    save ray-index, add(ray-index, 1)
+
+  back matched-count

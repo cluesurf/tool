@@ -1,0 +1,424 @@
+# Pure-Fate unit tests for `renderer-3d-plan` and `hybrid-driver`:
+# 4x4 matrix inversion, full 3D frame planning (view-projection, inverse,
+# dual texel-snapped shadow cascades, 0.18 alpine fog blend, unified campfire
+# physics, static cascade refresh gating), audit preset filename slugifying,
+# hybrid benchmark camera panning, and O(N log N) timing + RMS/PSNR/flicker
+# summarization.
+mark stable
+
+load @fate/base/float
+  find absolute
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/camera-math
+  find build-texel-snapped-shadow-matrix
+  find multiply-matrix-4
+
+load @tool/graphics/render/hybrid-driver
+  find compute-hybrid-benchmark-camera
+  find summarize-hybrid-benchmark
+
+load @tool/graphics/render/renderer-3d-plan
+  find build-renderer-3d-frame-plan
+  find invert-matrix-4
+  find slugify-audit-preset-name
+
+load @tool/graphics/render/unified-physics-step
+  find step-unified-world-physics
+
+test 'invert-matrix-4 recovers exact identity and guards singular matrices'
+  firm plan
+    build-renderer-3d-frame-plan
+      bind camera-position-x, 2.5
+      bind camera-position-y, 3.2
+      bind camera-position-z, 9.0
+      bind camera-forward-x, -0.25
+      bind camera-forward-y, -0.15
+      bind camera-forward-z, -0.956
+      bind field-of-view-degrees, 48.0
+      bind aspect-ratio, divide(16.0, 9.0)
+      bind near-plane, 0.05
+      bind far-plane, 2000.0
+      bind sun-direction-x, 0.4
+      bind sun-direction-y, 0.8
+      bind sun-direction-z, 0.4472136
+      bind previous-sun-x, 0.4
+      bind previous-sun-y, 0.8
+      bind previous-sun-z, 0.4472136
+      bind previous-sun-valid, true
+      bind fog-red, 0.5
+      bind fog-green, 0.6
+      bind fog-blue, 0.7
+      bind ibl-fog-red, 0.9
+      bind ibl-fog-green, 0.8
+      bind ibl-fog-blue, 0.6
+      bind time-seconds, 4.2
+      bind campfire-intensity, 1.25
+      bind campfire-enabled, true
+
+  want is-same(plan.view-projection.length, 16)
+  want is-same(plan.inverse-view-projection.length, 16)
+
+  firm product, multiply-matrix-4(plan.view-projection, plan.inverse-view-projection)
+
+  want is-same(product.length, 16)
+
+  flex column, 0
+
+  walk case, is-below(column, 4)
+    flex row, 0
+
+    walk case, is-below(row, 4)
+      firm entry, product.get(add(multiply(column, 4), row))
+      flex expected, 0.0
+
+      case is-same(column, row)
+        save expected, 1.0
+
+      want is-below(absolute(subtract(entry, expected)), 0.000001)
+
+      save row, add(row, 1)
+
+    save column, add(column, 1)
+
+  # Singular zero matrix and short list fall back cleanly to 16 zeros.
+  flex singular, like list, like float
+    make list
+
+  flex zero-index, 0
+
+  walk case, is-below(zero-index, 16)
+    singular.push(0.0)
+    save zero-index, add(zero-index, 1)
+
+  firm singular-inverse, invert-matrix-4(singular)
+
+  want is-same(singular-inverse.length, 16)
+  want is-below(absolute(singular-inverse.get(0)), 0.000001)
+  want is-below(absolute(singular-inverse.get(15)), 0.000001)
+
+  flex short-input, like list, like float
+    make list
+
+  short-input.push(1.0)
+
+  firm short-inverse, invert-matrix-4(short-input)
+
+  want is-same(short-inverse.length, 16)
+  want is-below(absolute(short-inverse.get(0)), 0.000001)
+
+test 'build-renderer-3d-frame-plan matches cascades, fog lerp, physics, and refresh'
+  firm enabled-plan
+    build-renderer-3d-frame-plan
+      bind camera-position-x, 1.0
+      bind camera-position-y, 2.0
+      bind camera-position-z, 6.0
+      bind camera-forward-x, 0.0
+      bind camera-forward-y, 0.0
+      bind camera-forward-z, -1.0
+      bind field-of-view-degrees, 45.0
+      bind aspect-ratio, divide(16.0, 9.0)
+      bind near-plane, 0.03
+      bind far-plane, 12000.0
+      bind sun-direction-x, 0.3
+      bind sun-direction-y, 0.85
+      bind sun-direction-z, 0.433
+      bind previous-sun-x, 0.3
+      bind previous-sun-y, 0.85
+      bind previous-sun-z, 0.433
+      bind previous-sun-valid, true
+      bind fog-red, 0.2
+      bind fog-green, 0.4
+      bind fog-blue, 0.6
+      bind ibl-fog-red, 0.7
+      bind ibl-fog-green, 0.9
+      bind ibl-fog-blue, 1.0
+      bind time-seconds, 7.5
+      bind campfire-intensity, 1.3
+      bind campfire-enabled, true
+
+  # Verify alpine fog lerp at factor 0.18: fog + (ibl - fog) * 0.18.
+  want is-below(absolute(subtract(enabled-plan.alpine-fog-red, 0.29)), 0.000001)
+  want is-below(absolute(subtract(enabled-plan.alpine-fog-green, 0.49)), 0.000001)
+  want is-below(absolute(subtract(enabled-plan.alpine-fog-blue, 0.672)), 0.000001)
+
+  # Verify exact match against unified physics step at wind speed 1.4.
+  firm expected-physics
+    step-unified-world-physics
+      bind time-seconds, 7.5
+      bind base-wind-speed, 1.4
+      bind base-campfire-intensity, 1.3
+
+  firm emission-delta
+    subtract
+      enabled-plan.campfire-emission-scale
+      expected-physics.campfire-emission-scale
+  firm height-delta
+    subtract
+      enabled-plan.campfire-flame-height
+      expected-physics.campfire-flame-height
+
+  want is-below(absolute(emission-delta), 0.000001)
+  want is-below(absolute(height-delta), 0.000001)
+  want is-above(enabled-plan.campfire-emission-scale, 0.5)
+  want is-above(enabled-plan.campfire-flame-height, 0.45)
+
+  # Verify near shadow cascade (13.0m around camera + forward * 5.5 = (1, 2, 0.5))
+  # and static far cascade (56.0m around (0, 2, -8)).
+  firm expected-near-shadow
+    build-texel-snapped-shadow-matrix
+      bind center-x, 1.0
+      bind center-y, 2.0
+      bind center-z, 0.5
+      bind sun-x, 0.3
+      bind sun-y, 0.85
+      bind sun-z, 0.433
+      bind half-extent, 13.0
+      bind shadow-map-size, 1024
+
+  firm expected-far-shadow
+    build-texel-snapped-shadow-matrix
+      bind center-x, 0.0
+      bind center-y, 2.0
+      bind center-z, -8.0
+      bind sun-x, 0.3
+      bind sun-y, 0.85
+      bind sun-z, 0.433
+      bind half-extent, 56.0
+      bind shadow-map-size, 1024
+
+  want is-same(enabled-plan.light-view-projection-0.length, 16)
+  want is-same(enabled-plan.light-view-projection-1.length, 16)
+
+  flex matrix-index, 0
+
+  walk case, is-below(matrix-index, 16)
+    firm near-actual, enabled-plan.light-view-projection-0.get(matrix-index)
+    firm near-target, expected-near-shadow.get(matrix-index)
+    firm far-actual, enabled-plan.light-view-projection-1.get(matrix-index)
+    firm far-target, expected-far-shadow.get(matrix-index)
+
+    want is-below(absolute(subtract(near-actual, near-target)), 0.000001)
+    want is-below(absolute(subtract(far-actual, far-target)), 0.000001)
+
+    save matrix-index, add(matrix-index, 1)
+
+  # Unchanged sun with initialized cache does not refresh static cascade.
+  want not(enabled-plan.refresh-static-cascade)
+
+  # Disabled campfire zeros emission and flame height; uninitialized or drifted
+  # sun triggers static cascade refresh.
+  firm disabled-uninit-plan
+    build-renderer-3d-frame-plan
+      bind camera-position-x, 1.0
+      bind camera-position-y, 2.0
+      bind camera-position-z, 6.0
+      bind camera-forward-x, 0.0
+      bind camera-forward-y, 0.0
+      bind camera-forward-z, -1.0
+      bind field-of-view-degrees, 45.0
+      bind aspect-ratio, divide(16.0, 9.0)
+      bind near-plane, 0.03
+      bind far-plane, 12000.0
+      bind sun-direction-x, 0.3
+      bind sun-direction-y, 0.85
+      bind sun-direction-z, 0.433
+      bind previous-sun-x, 0.0
+      bind previous-sun-y, 0.0
+      bind previous-sun-z, 0.0
+      bind previous-sun-valid, false
+      bind fog-red, 0.2
+      bind fog-green, 0.4
+      bind fog-blue, 0.6
+      bind ibl-fog-red, 0.7
+      bind ibl-fog-green, 0.9
+      bind ibl-fog-blue, 1.0
+      bind time-seconds, 7.5
+      bind campfire-intensity, 1.3
+      bind campfire-enabled, false
+
+  want is-below(absolute(disabled-uninit-plan.campfire-emission-scale), 0.000001)
+  want is-below(absolute(disabled-uninit-plan.campfire-flame-height), 0.000001)
+  want disabled-uninit-plan.refresh-static-cascade
+
+test 'slugify-audit-preset-name matches audit.rs filename format'
+  firm slug-campfire, slugify-audit-preset-name('Campfire Creek', 1)
+  firm slug-lupine, slugify-audit-preset-name('Lupine & Fern (Macro 2026)', 3)
+  firm slug-shasta, slugify-audit-preset-name('MilkyWay_Shasta/Peak', 12)
+  firm slug-alpha, slugify-audit-preset-name('ABC123', 9)
+  firm slug-empty, slugify-audit-preset-name('', 10)
+
+  want is-same(slug-campfire, '01-campfire-creek.png')
+  want is-same(slug-lupine, '03-lupine---fern--macro-2026-.png')
+  want is-same(slug-shasta, '12-milkyway-shasta-peak.png')
+  want is-same(slug-alpha, '09-abc123.png')
+  want is-same(slug-empty, '10-.png')
+
+test 'compute-hybrid-benchmark-camera pans 0.015m per frame and resets frame 0'
+  firm step-0
+    compute-hybrid-benchmark-camera
+      bind base-origin-x, 0.0
+      bind base-origin-y, 1.0
+      bind base-origin-z, 3.2
+      bind base-target-x, 0.0
+      bind base-target-y, 1.0
+      bind base-target-z, 0.0
+      bind frame-index, 0
+      bind total-frames, 5
+
+  want is-below(absolute(subtract(step-0.camera-origin-x, 0.0)), 0.000001)
+  want is-below(absolute(subtract(step-0.camera-origin-y, 1.0)), 0.000001)
+  want is-below(absolute(subtract(step-0.camera-origin-z, 3.2)), 0.000001)
+  want is-below(absolute(subtract(step-0.camera-target-x, 0.0)), 0.000001)
+  want is-below(absolute(subtract(step-0.camera-target-y, 1.0)), 0.000001)
+  want is-below(absolute(subtract(step-0.camera-target-z, 0.0)), 0.000001)
+  want is-same(step-0.frame-index, 20)
+  want step-0.reset-history
+
+  firm step-3
+    compute-hybrid-benchmark-camera
+      bind base-origin-x, 0.0
+      bind base-origin-y, 1.0
+      bind base-origin-z, 3.2
+      bind base-target-x, 0.0
+      bind base-target-y, 1.0
+      bind base-target-z, 0.0
+      bind frame-index, 3
+      bind total-frames, 5
+
+  want is-below(absolute(subtract(step-3.camera-origin-x, 0.045)), 0.000001)
+  want is-same(step-3.frame-index, 23)
+  want not(step-3.reset-history)
+
+  # Out-of-bounds indices clamp cleanly into [0, total-frames - 1].
+  firm clamped-high
+    compute-hybrid-benchmark-camera
+      bind base-origin-x, 1.0
+      bind base-origin-y, 2.0
+      bind base-origin-z, 3.0
+      bind base-target-x, 0.0
+      bind base-target-y, 1.0
+      bind base-target-z, 0.0
+      bind frame-index, 99
+      bind total-frames, 5
+
+  want is-below(absolute(subtract(clamped-high.camera-origin-x, 1.06)), 0.000001)
+  want is-same(clamped-high.frame-index, 24)
+  want not(clamped-high.reset-history)
+
+test 'summarize-hybrid-benchmark computes median, mean, FPS, RMS, PSNR, flicker'
+  # Unsorted frame times: sorted = [9, 10, 11, 12, 14, 16, 20]
+  # len = 7 -> median = sorted[3] = 12.0 <= 16.67 (pass), mean = 92 / 7.
+  firm fast-times
+    make list
+      16.0
+      10.0
+      20.0
+      12.0
+      9.0
+      14.0
+      11.0
+
+  # 2x1 identical reference & realtime linear RGBA buffers + steady triple.
+  firm reference-rgba
+    make list
+      0.5
+      0.25
+      0.1
+      1.0
+      0.8
+      0.6
+      0.4
+      1.0
+
+  firm identical-summary
+    summarize-hybrid-benchmark
+      bind frame-times-milliseconds, fast-times
+      bind reference-rgba
+      bind realtime-rgba, reference-rgba
+      bind previous-rgba, reference-rgba
+      bind current-rgba, reference-rgba
+      bind next-rgba, reference-rgba
+      bind width, 2
+      bind height, 1
+
+  firm expected-mean, divide(92.0, 7.0)
+  firm expected-fps, divide(7000.0, 92.0)
+  firm median-error, absolute(subtract(identical-summary.median-milliseconds, 12.0))
+
+  firm mean-error
+    absolute(subtract(identical-summary.mean-milliseconds, expected-mean))
+
+  firm fps-error, absolute(subtract(identical-summary.frames-per-second, expected-fps))
+
+  want is-below(median-error, 0.000001)
+  want is-below(mean-error, 0.00001)
+  want is-below(fps-error, 0.001)
+  want identical-summary.passed-60fps
+  want is-below(identical-summary.rms-error, 0.000001)
+  want is-below(absolute(subtract(identical-summary.psnr-decibels, 99.0)), 0.000001)
+  want is-below(identical-summary.temporal-flicker, 0.000001)
+
+  # Ensure caller's frame-times list was not mutated by sorting.
+  want is-below(absolute(subtract(fast-times.get(0), 16.0)), 0.000001)
+  want is-below(absolute(subtract(fast-times.get(1), 10.0)), 0.000001)
+
+  # Perturbed realtime buffer, flickering middle frame, and slow median (> 16.67 ms).
+  firm slow-times
+    make list
+      22.0
+      15.0
+      19.0
+      18.0
+
+  firm perturbed-rgba
+    make list
+      0.1
+      0.8
+      0.9
+      1.0
+      0.2
+      0.1
+      0.9
+      1.0
+
+  firm slow-summary
+    summarize-hybrid-benchmark
+      bind frame-times-milliseconds, slow-times
+      bind reference-rgba
+      bind realtime-rgba, perturbed-rgba
+      bind previous-rgba, reference-rgba
+      bind current-rgba, perturbed-rgba
+      bind next-rgba, reference-rgba
+      bind width, 2
+      bind height, 1
+
+  # Sorted slow-times = [15.0, 18.0, 19.0, 22.0], len/2 = 2 -> median = 19.0 > 16.67.
+  want is-below(absolute(subtract(slow-summary.median-milliseconds, 19.0)), 0.000001)
+  want is-below(absolute(subtract(slow-summary.mean-milliseconds, 18.5)), 0.000001)
+  want not(slow-summary.passed-60fps)
+  want is-above(slow-summary.rms-error, 0.1)
+  want is-below(slow-summary.psnr-decibels, 30.0)
+  want is-above(slow-summary.temporal-flicker, 0.05)
+
+  # Empty frame-times list fails 60fps gate safely without divide-by-zero.
+  flex empty-times, like list float
+    make list
+
+  firm empty-summary
+    summarize-hybrid-benchmark
+      bind frame-times-milliseconds, empty-times
+      bind reference-rgba
+      bind realtime-rgba, reference-rgba
+      bind previous-rgba, reference-rgba
+      bind current-rgba, reference-rgba
+      bind next-rgba, reference-rgba
+      bind width, 2
+      bind height, 1
+
+  want is-below(absolute(empty-summary.median-milliseconds), 0.000001)
+  want is-below(absolute(empty-summary.mean-milliseconds), 0.000001)
+  want is-below(absolute(empty-summary.frames-per-second), 0.000001)
+  want not(empty-summary.passed-60fps)
