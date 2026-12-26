@@ -35,7 +35,7 @@ fn convert_fate_lab_scene(src: crate::LabScene) -> PhysicalSceneData {
         emission_metallic: [m.emission_r as f32, m.emission_g as f32, m.emission_b as f32, m.metallic as f32],
         optics: [m.ior as f32, m.transmission as f32, m.clearcoat as f32, m.subsurface_weight as f32],
         environment_state: [m.moisture as f32, m.porosity as f32, m.thin_translucency as f32, m.sheen as f32],
-        flags_and_extra: [if m.thin_translucency > 0.01 { 1.0 } else { 0.0 }, m.emission_strength as f32, 0.0, m.dispersion as f32],
+        flags_and_extra: [if m.thin_translucency > 0.01 { 1.0 } else { 0.0 }, m.emission_strength as f32, crate::host_classify_lab_surface_kind(m.name.clone()) as f32, m.dispersion as f32],
     }).collect();
     let sn_rc = crate::smooth_lab_scene_normals(src.clone(), 0.58);
     let sn = sn_rc.borrow();
