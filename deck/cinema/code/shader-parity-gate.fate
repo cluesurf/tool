@@ -1,0 +1,299 @@
+# Automated CPU-vs-GPU shader parity verification harness
+# (`@tool/cinema/shader-parity-gate`).
+#
+# Provides exact 8-bit quantization parity checks with NaN/Inf
+# and length-mismatch detection, plus deterministic
+# low-discrepancy multi-scale 3D probe generation spanning
+# sub-millimeter (`0.0005 m`) to landscape (`5.0 m`) filter
+# footprints.
+mark stable
+
+load @fate/base/float
+  find cosine
+  find is-finite
+  find power
+  find round-down
+  find sine
+  find square-root
+  find tau
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+task clamp-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Quantitative CPU-vs-GPU byte-quantized parity verdict.
+form parity-check-result
+  link sample-count, like number
+  link maximum-byte-delta, like number
+  link mean-byte-delta, like float
+  link worst-sample-index, like number
+  link worst-channel-index, like number
+  link nan-count, like number
+  link tolerance-bytes, like number
+  link passed, like boolean
+
+# One deterministic multi-scale 3D probe for CPU-vs-GPU shader
+# kernel testing.
+form parity-probe-sample
+  link index, like number
+  link scale-meters, like float
+  link pixel-width-meters, like float
+  link position-x, like float
+  link position-y, like float
+  link position-z, like float
+  link normal-x, like float
+  link normal-y, like float
+  link normal-z, like float
+  link sun-direction-x, like float
+  link sun-direction-y, like float
+  link sun-direction-z, like float
+
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task absolute-number, mark private
+  take value, like number
+  like number
+
+  case is-below(value, 0)
+    back subtract(0, value)
+
+  back value
+
+task fractional-part, mark private
+  take value, like float
+  like float
+
+  back subtract(value, round-down(value))
+
+# Clamp a unit float to `[0.0, 1.0]` and quantize to an integer
+# byte in `0..255` via `floor(clamped * 255.0 + 0.5)`.
+# Non-finite inputs quantize safely to `0`.
+task quantize-unit-float-to-byte
+  take value, like float
+  like number
+
+  case not(is-finite(value))
+    back 0
+
+  firm clamped
+    clamp-float
+      bind value
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm rounded, to-number(round-down(add(multiply(clamped, 255.0), 0.5)))
+  back minimum-number(maximum-number(rounded, 0), 255)
+
+# Verify byte-quantized parity between CPU reference float
+# outputs and GPU shader float outputs. Fails on any length
+# mismatch, NaN/Inf sample, or quantized channel delta exceeding
+# `tolerance-bytes`.
+task verify-cpu-gpu-float-parity
+  take cpu-values, like list float
+  take gpu-values, like list float
+  take channels-per-sample, like number
+  take tolerance-bytes, like number
+  like parity-check-result
+
+  firm safe-channels, maximum-number(channels-per-sample, 1)
+  firm safe-tolerance, maximum-number(tolerance-bytes, 0)
+  firm shared-length, minimum-number(cpu-values.length, gpu-values.length)
+  firm lengths-match, is-same(cpu-values.length, gpu-values.length)
+  firm sample-count, divide(shared-length, safe-channels)
+
+  case and(lengths-match, is-same(shared-length, 0))
+    back
+      make parity-check-result
+        bind sample-count, 0
+        bind maximum-byte-delta, 0
+        bind mean-byte-delta, 0.0
+        bind worst-sample-index, 0
+        bind worst-channel-index, 0
+        bind nan-count, 0
+        bind tolerance-bytes, safe-tolerance
+        bind passed, true
+
+  flex maximum-delta, 0
+  flex delta-sum, 0
+  flex worst-sample-index, 0
+  flex worst-channel-index, 0
+  flex nan-count, 0
+  flex index, 0
+
+  walk case, is-below(index, shared-length)
+    firm cpu-value, cpu-values.get(index)
+    firm gpu-value, gpu-values.get(index)
+    firm sample-index, divide(index, safe-channels)
+    firm channel-index, modulo(index, safe-channels)
+
+    fork
+      case and(is-finite(cpu-value), is-finite(gpu-value))
+        firm cpu-byte, quantize-unit-float-to-byte(cpu-value)
+        firm gpu-byte, quantize-unit-float-to-byte(gpu-value)
+        firm byte-delta, absolute-number(subtract(gpu-byte, cpu-byte))
+        save delta-sum, add(delta-sum, byte-delta)
+
+        case is-above(byte-delta, maximum-delta)
+          save maximum-delta, byte-delta
+          save worst-sample-index, sample-index
+          save worst-channel-index, channel-index
+      miss
+        save nan-count, add(nan-count, 1)
+        save delta-sum, add(delta-sum, 255)
+
+        case is-below(maximum-delta, 255)
+          save maximum-delta, 255
+          save worst-sample-index, sample-index
+          save worst-channel-index, channel-index
+
+    save index, add(index, 1)
+
+  flex mean-delta, 0.0
+
+  case is-above(shared-length, 0)
+    save mean-delta
+      divide(to-decimal(delta-sum), to-decimal(shared-length))
+
+  case not(lengths-match)
+    save maximum-delta, 255
+
+  firm passed
+    and
+      lengths-match
+      is-same(nan-count, 0)
+      is-maximum(maximum-delta, safe-tolerance)
+
+  back
+    make parity-check-result
+      bind sample-count
+      bind maximum-byte-delta, maximum-delta
+      bind mean-byte-delta, mean-delta
+      bind worst-sample-index
+      bind worst-channel-index
+      bind nan-count
+      bind tolerance-bytes, safe-tolerance
+      bind passed
+
+# Generate deterministic golden-sequence 3D coordinates,
+# upper-hemisphere surface normals, upper-hemisphere sun
+# directions, and logarithmically spaced pixel filter widths
+# spanning `0.0005 m` (`0.5 mm`) to `5.0 m`.
+task generate-deterministic-parity-probes
+  take probe-count, like number
+  like list parity-probe-sample
+
+  flex probes, like list parity-probe-sample
+    make list
+
+  firm safe-count, maximum-number(probe-count, 0)
+  firm denominator, maximum-number(subtract(safe-count, 1), 1)
+  flex probe-index, 0
+
+  walk case, is-below(probe-index, safe-count)
+    firm ordinal, add(to-decimal(probe-index), 1.0)
+    firm progress, divide(to-decimal(probe-index), to-decimal(denominator))
+    firm pixel-width-meters, multiply(0.0005, power(10000.0, progress))
+    firm scale-meters, multiply(pixel-width-meters, 24.0)
+
+    # Low-discrepancy Kronecker Weyl coordinates using
+    # irrational golden ratios.
+    firm u-x, fractional-part(multiply(ordinal, 0.7548776662466927))
+    firm u-y, fractional-part(multiply(ordinal, 0.5698402909980532))
+    firm u-z, fractional-part(multiply(ordinal, 0.4301597090019468))
+
+    firm position-x
+      multiply(subtract(multiply(u-x, 2.0), 1.0), scale-meters)
+
+    firm position-y, multiply(u-y, multiply(scale-meters, 0.35))
+
+    firm position-z
+      multiply(subtract(multiply(u-z, 2.0), 1.0), scale-meters)
+
+    firm tau-value, tau()
+
+    firm normal-azimuth
+      multiply(tau-value, fractional-part(multiply(ordinal, 0.6180339887498949)))
+
+    firm normal-y
+      add 0.15
+        multiply(0.85, fractional-part(multiply(ordinal, 0.3819660112501051)))
+
+    firm normal-ring-squared
+      clamp-float
+        bind value, subtract(1.0, multiply(normal-y, normal-y))
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    firm normal-ring, square-root(normal-ring-squared)
+    firm normal-x, multiply(normal-ring, cosine(normal-azimuth))
+    firm normal-z, multiply(normal-ring, sine(normal-azimuth))
+
+    firm sun-azimuth
+      multiply(tau-value, fractional-part(multiply(ordinal, 0.276393202250021)))
+
+    firm sun-direction-y
+      add 0.1
+        multiply(0.88, fractional-part(multiply(ordinal, 0.7236067977499789)))
+
+    firm sun-ring-squared
+      clamp-float
+        bind value, subtract(1.0, multiply(sun-direction-y, sun-direction-y))
+        bind minimum-value, 0.0
+        bind maximum-value, 1.0
+
+    firm sun-ring, square-root(sun-ring-squared)
+    firm sun-direction-x, multiply(sun-ring, cosine(sun-azimuth))
+    firm sun-direction-z, multiply(sun-ring, sine(sun-azimuth))
+
+    firm sample
+      make parity-probe-sample
+        bind index, probe-index
+        bind scale-meters
+        bind pixel-width-meters
+        bind position-x
+        bind position-y
+        bind position-z
+        bind normal-x
+        bind normal-y
+        bind normal-z
+        bind sun-direction-x
+        bind sun-direction-y
+        bind sun-direction-z
+
+    probes.push(sample)
+
+    save probe-index, add(probe-index, 1)
+
+  back probes

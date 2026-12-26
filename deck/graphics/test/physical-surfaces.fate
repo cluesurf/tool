@@ -1,0 +1,640 @@
+# Pure-Fate verification suite for sub-texel slope-variance mip
+# roughness folding, analytical 3D macro micro-grain detail, Max
+# (1988) horizon elevation map baking and local-patch rebaking,
+# crack-free adaptive RTIN meshlet extraction, and Slang
+# horizon-shadow shader emission.
+mark stable
+
+load @fate/base/float
+  find absolute
+  find is-finite
+  find sine
+  find square-root
+  find to-decimal
+
+load @fate/base/list
+  find list
+
+load @tool/graphics/render/horizon-map
+  find bake-horizon-map-from-heightfield
+  find evaluate-horizon-map-shadow
+  find rebake-horizon-map-patch
+
+load @tool/graphics/render/pbr-displacement-sampler
+  find build-slope-variance-mip-chain
+  find displacement-heightfield
+  find evaluate-macro-micro-grain-detail
+  find fold-slope-variance-into-roughness
+
+load @tool/graphics/render/rtin-meshlet
+  find compute-rtin-error-grid
+  find extract-crack-free-rtin-meshlets
+
+task mean-float-list, mark private
+  take values, like list float
+  like float
+
+  case is-absent(values)
+    back 0.0
+
+  flex total, 0.0
+  flex index, 0
+
+  walk case, is-below(index, values.length)
+    save total, add(total, values.get(index))
+    save index, add(index, 1)
+
+  back divide(total, to-decimal(values.length))
+
+task build-flat-heightfield, mark private
+  take size, like number
+  take level-value, like float
+  like displacement-heightfield
+
+  flex samples, like list float
+    make list
+
+  firm total-count, multiply(size, size)
+  flex index, 0
+
+  walk case, is-below(index, total-count)
+    samples.push(level-value)
+
+    save index, add(index, 1)
+
+  back
+    make displacement-heightfield
+      bind width, size
+      bind height, size
+      bind samples
+      bind meters-per-pixel, 1.0
+      bind amplitude-meters, 10.0
+      bind base-elevation-meters, 0.0
+
+task build-central-ridge-heightfield, mark private
+  take size, like number
+  take amplitude-meters, like float
+  like displacement-heightfield
+
+  flex samples, like list float
+    make list
+
+  firm center-column, divide(size, 2)
+  flex row-index, 0
+
+  walk case, is-below(row-index, size)
+    flex column-index, 0
+
+    walk case, is-below(column-index, size)
+      firm distance-x
+        absolute(to-decimal(subtract(column-index, center-column)))
+
+      flex height-value, 0.0
+
+      case is-below(distance-x, 2.5)
+        save height-value, divide(subtract(2.5, distance-x), 2.5)
+
+      samples.push(height-value)
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  back
+    make displacement-heightfield
+      bind width, size
+      bind height, size
+      bind samples
+      bind meters-per-pixel, 1.0
+      bind amplitude-meters
+      bind base-elevation-meters, 0.0
+
+test 'slope-variance mip roughness folding preserves flat surfaces and roughens distant ridges'
+  # Direct roughness folding checks: zero variance preserves
+  # base, bounds stay in [0.04, 1.0].
+  firm preserved
+    fold-slope-variance-into-roughness
+      bind base-roughness, 0.35
+      bind slope-variance, 0.0
+      bind variance-scale, 0.5
+
+  want is-below(absolute(subtract(preserved, 0.35)), 0.0001)
+
+  firm minimum-clamped
+    fold-slope-variance-into-roughness
+      bind base-roughness, 0.0
+      bind slope-variance, 0.0
+      bind variance-scale, 1.0
+
+  want is-below(absolute(subtract(minimum-clamped, 0.04)), 0.0001)
+
+  firm maximum-clamped
+    fold-slope-variance-into-roughness
+      bind base-roughness, 0.5
+      bind slope-variance, 50.0
+      bind variance-scale, 1.0
+
+  want is-below(absolute(subtract(maximum-clamped, 1.0)), 0.0001)
+
+  # Flat 16x16 heightfield preserves base roughness identically
+  # across every mip level.
+  firm flat-field, build-flat-heightfield(16, 0.5)
+
+  firm flat-chain
+    build-slope-variance-mip-chain
+      bind field, flat-field
+      bind base-roughness, 0.32
+      bind variance-scale, 0.45
+      bind maximum-levels, 5
+
+  want is-same(flat-chain.length, 5)
+
+  flex flat-level-index, 0
+
+  walk case, is-below(flat-level-index, flat-chain.length)
+    firm level, flat-chain.get(flat-level-index)
+
+    walk level.slope-variances
+      take variance-value
+
+      want is-below(absolute(variance-value), 0.00001)
+
+    walk level.effective-roughnesses
+      take roughness-value
+
+      want is-below(absolute(subtract(roughness-value, 0.32)), 0.0001)
+
+    save flat-level-index, add(flat-level-index, 1)
+
+  # High-frequency multi-scale ridge heightfield increases
+  # average mip roughness monotonically.
+  flex ridge-samples, like list float
+    make list
+
+  flex row-index, 0
+
+  walk case, is-below(row-index, 16)
+    flex column-index, 0
+
+    walk case, is-below(column-index, 16)
+      firm fine-wave
+        multiply(0.28, sine(multiply(to-decimal(column-index), 1.9)))
+
+      firm coarse-wave
+        multiply(0.32, sine(multiply(to-decimal(row-index), 0.55)))
+
+      firm combined, add(0.5, add(fine-wave, coarse-wave))
+
+      ridge-samples.push(combined)
+
+      save column-index, add(column-index, 1)
+
+    save row-index, add(row-index, 1)
+
+  firm ridge-field
+    make displacement-heightfield
+      bind width, 16
+      bind height, 16
+      bind samples, ridge-samples
+      bind meters-per-pixel, 0.25
+      bind amplitude-meters, 0.32
+      bind base-elevation-meters, 0.0
+
+  firm ridge-chain
+    build-slope-variance-mip-chain
+      bind field, ridge-field
+      bind base-roughness, 0.22
+      bind variance-scale, 0.35
+      bind maximum-levels, 5
+
+  want is-same(ridge-chain.length, 5)
+  want is-same(ridge-chain.get(0).width, 16)
+  want is-same(ridge-chain.get(1).width, 8)
+  want is-same(ridge-chain.get(2).width, 4)
+  want is-same(ridge-chain.get(3).width, 2)
+  want is-same(ridge-chain.get(4).width, 1)
+
+  flex previous-roughness, 0.0
+  flex ridge-level-index, 0
+
+  walk case, is-below(ridge-level-index, ridge-chain.length)
+    firm level, ridge-chain.get(ridge-level-index)
+
+    walk level.effective-roughnesses
+      take roughness-value
+
+      want is-minimum(roughness-value, 0.04)
+      want is-maximum(roughness-value, 1.0)
+
+    firm level-mean-roughness, mean-float-list(level.effective-roughnesses)
+
+    case is-above(ridge-level-index, 0)
+      want is-minimum(level-mean-roughness, previous-roughness)
+
+    save previous-roughness, level-mean-roughness
+    save ridge-level-index, add(ridge-level-index, 1)
+
+  firm finest-mean
+    mean-float-list(ridge-chain.get(0).effective-roughnesses)
+
+  firm coarsest-mean
+    mean-float-list(ridge-chain.get(4).effective-roughnesses)
+
+  want is-above(coarsest-mean, add(finest-mean, 0.05))
+
+test 'macro micro-grain activates smoothly at close range and stays zero at distance'
+  firm closeup-sample
+    evaluate-macro-micro-grain-detail
+      bind world-x, 1.234
+      bind world-y, 0.567
+      bind world-z, -2.891
+      bind pixel-width-meters, 0.0004
+      bind texel-size-meters, 0.004
+      bind grain-amplitude, 0.35
+      bind seed, 42.0
+
+  want is-above(closeup-sample.blend-weight, 0.5)
+  want is-maximum(closeup-sample.blend-weight, 1.0)
+  want is-finite(closeup-sample.normal-offset-x)
+  want is-finite(closeup-sample.normal-offset-y)
+  want is-finite(closeup-sample.normal-offset-z)
+  want is-minimum(closeup-sample.albedo-multiplier, 0.75)
+  want is-maximum(closeup-sample.albedo-multiplier, 1.25)
+  want is-minimum(closeup-sample.roughness-delta, -0.15)
+  want is-maximum(closeup-sample.roughness-delta, 0.15)
+
+  firm closeup-offset-magnitude
+    add absolute(closeup-sample.normal-offset-x)
+      add absolute(closeup-sample.normal-offset-y)
+        absolute(closeup-sample.normal-offset-z)
+
+  want is-above(closeup-offset-magnitude, 0.0001)
+
+  firm distant-sample
+    evaluate-macro-micro-grain-detail
+      bind world-x, 1.234
+      bind world-y, 0.567
+      bind world-z, -2.891
+      bind pixel-width-meters, 0.02
+      bind texel-size-meters, 0.004
+      bind grain-amplitude, 0.35
+      bind seed, 42.0
+
+  want is-below(absolute(distant-sample.blend-weight), 0.000001)
+  want is-below(absolute(distant-sample.normal-offset-x), 0.000001)
+  want is-below(absolute(distant-sample.normal-offset-y), 0.000001)
+  want is-below(absolute(distant-sample.normal-offset-z), 0.000001)
+  want
+    is-below absolute(subtract(distant-sample.albedo-multiplier, 1.0))
+      0.000001
+  want is-below(absolute(distant-sample.roughness-delta), 0.000001)
+
+  firm transition-sample
+    evaluate-macro-micro-grain-detail
+      bind world-x, 1.234
+      bind world-y, 0.567
+      bind world-z, -2.891
+      bind pixel-width-meters, 0.0025
+      bind texel-size-meters, 0.004
+      bind grain-amplitude, 0.35
+      bind seed, 42.0
+
+  want is-above(transition-sample.blend-weight, 0.1)
+  want is-below(transition-sample.blend-weight, 0.9)
+
+test 'horizon map casts low-sun ridge shadows, stays lit at zenith, and patch-rebakes cleanly'
+  firm ridge-field, build-central-ridge-heightfield(17, 10.0)
+
+  firm baked
+    bake-horizon-map-from-heightfield
+      bind field, ridge-field
+      bind direction-count, 16
+      bind maximum-march-texels, 12
+      bind wrap-tiling, false
+
+  want is-same(baked.width, 17)
+  want is-same(baked.height, 17)
+  want is-same(baked.direction-count, 16)
+  want
+    is-same(baked.elevation-sines.length, multiply(multiply(17, 17), 16))
+
+  # Zenith sun illuminates both lee and windward sides near 1.0.
+  firm zenith-lee
+    evaluate-horizon-map-shadow
+      bind map, baked
+      bind u, 0.25
+      bind v, 0.5
+      bind sun-direction-x, 0.0
+      bind sun-direction-y, 1.0
+      bind sun-direction-z, 0.0
+      bind softness-sine, 0.04
+      bind wrap-tiling, false
+
+  firm zenith-windward
+    evaluate-horizon-map-shadow
+      bind map, baked
+      bind u, 0.75
+      bind v, 0.5
+      bind sun-direction-x, 0.0
+      bind sun-direction-y, 1.0
+      bind sun-direction-z, 0.0
+      bind softness-sine, 0.04
+      bind wrap-tiling, false
+
+  want is-above(zenith-lee, 0.98)
+  want is-above(zenith-windward, 0.98)
+
+  # Low grazing sun from +X: lee side (u=0.25) is shadowed
+  # behind ridge, windward (u=0.75) is lit.
+  firm grazing-lee
+    evaluate-horizon-map-shadow
+      bind map, baked
+      bind u, 0.25
+      bind v, 0.5
+      bind sun-direction-x, 0.98
+      bind sun-direction-y, 0.15
+      bind sun-direction-z, 0.0
+      bind softness-sine, 0.04
+      bind wrap-tiling, false
+
+  firm grazing-windward
+    evaluate-horizon-map-shadow
+      bind map, baked
+      bind u, 0.75
+      bind v, 0.5
+      bind sun-direction-x, 0.98
+      bind sun-direction-y, 0.15
+      bind sun-direction-z, 0.0
+      bind softness-sine, 0.04
+      bind wrap-tiling, false
+
+  want is-below(grazing-lee, 0.15)
+  want is-above(grazing-windward, 0.85)
+
+  # Modify a localized patch [2..4, 2..4], patch-rebake, and
+  # verify exact match to full rebake.
+  flex edited-samples, like list float
+    make list
+
+  flex copy-index, 0
+
+  walk case, is-below(copy-index, ridge-field.samples.length)
+    edited-samples.push(ridge-field.samples.get(copy-index))
+
+    save copy-index, add(copy-index, 1)
+
+  flex patch-y, 2
+
+  walk case, is-maximum(patch-y, 4)
+    flex patch-x, 2
+
+    walk case, is-maximum(patch-x, 4)
+      edited-samples.set(add(multiply(patch-y, 17), patch-x), 0.95)
+
+      save patch-x, add(patch-x, 1)
+
+    save patch-y, add(patch-y, 1)
+
+  firm edited-field
+    make displacement-heightfield
+      bind width, 17
+      bind height, 17
+      bind samples, edited-samples
+      bind meters-per-pixel, 1.0
+      bind amplitude-meters, 10.0
+      bind base-elevation-meters, 0.0
+
+  firm patch-rebaked
+    rebake-horizon-map-patch
+      bind existing, baked
+      bind field, edited-field
+      bind patch-x-minimum, 2
+      bind patch-y-minimum, 2
+      bind patch-x-maximum, 4
+      bind patch-y-maximum, 4
+      bind wrap-tiling, false
+
+  firm full-rebaked
+    bake-horizon-map-from-heightfield
+      bind field, edited-field
+      bind direction-count, 16
+      bind maximum-march-texels, 12
+      bind wrap-tiling, false
+
+  flex verify-y, 2
+
+  walk case, is-maximum(verify-y, 4)
+    flex verify-x, 2
+
+    walk case, is-maximum(verify-x, 4)
+      firm base-offset, multiply(add(multiply(verify-y, 17), verify-x), 16)
+      flex verify-direction, 0
+
+      walk case, is-below(verify-direction, 16)
+        want
+          is-same
+            patch-rebaked.elevation-sines.get(add(base-offset, verify-direction))
+            full-rebaked.elevation-sines.get(add(base-offset, verify-direction))
+
+        save verify-direction, add(verify-direction, 1)
+
+      save verify-x, add(verify-x, 1)
+
+    save verify-y, add(verify-y, 1)
+
+test 'RTIN adaptive meshlets minimize flat terrain, refine ridges, and enforce 64-tri 64-vert caps'
+  firm empty-mask, like list float
+    make list
+
+  firm flat-field, build-flat-heightfield(17, 0.5)
+
+  firm flat-mesh
+    extract-crack-free-rtin-meshlets
+      bind field, flat-field
+      bind error-tolerance-meters, 0.05
+      bind feature-lock-mask, empty-mask
+      bind maximum-triangles-per-meshlet, 64
+      bind maximum-vertices-per-meshlet, 64
+
+  want is-minimum(flat-mesh.triangle-count, 2)
+  want is-maximum(flat-mesh.triangle-count, 8)
+  want is-minimum(flat-mesh.meshlets.meshlet-count, 1)
+
+  # Sharp central ridge produces significantly more triangles
+  # than flat terrain.
+  firm ridge-field, build-central-ridge-heightfield(17, 12.0)
+  firm ridge-errors, compute-rtin-error-grid(ridge-field, empty-mask)
+
+  want is-same(ridge-errors.length, multiply(17, 17))
+  want is-above(ridge-errors.get(add(multiply(8, 17), 8)), 1.0)
+
+  firm ridge-mesh
+    extract-crack-free-rtin-meshlets
+      bind field, ridge-field
+      bind error-tolerance-meters, 0.05
+      bind feature-lock-mask, empty-mask
+      bind maximum-triangles-per-meshlet, 64
+      bind maximum-vertices-per-meshlet, 64
+
+  want is-above(ridge-mesh.triangle-count, 40)
+  want
+    is-same ridge-mesh.triangle-indices.length
+      multiply(ridge-mesh.triangle-count, 3)
+  want is-same(ridge-mesh.vertices-x.length, ridge-mesh.vertex-count)
+  want is-same(ridge-mesh.vertices-y.length, ridge-mesh.vertex-count)
+  want is-same(ridge-mesh.vertices-z.length, ridge-mesh.vertex-count)
+  want is-minimum(ridge-mesh.meshlets.meshlet-count, 1)
+
+  # Verify zero NaNs / non-finite vertex coordinates.
+  flex vertex-cursor, 0
+
+  walk case, is-below(vertex-cursor, ridge-mesh.vertex-count)
+    want is-finite(ridge-mesh.vertices-x.get(vertex-cursor))
+    want is-finite(ridge-mesh.vertices-y.get(vertex-cursor))
+    want is-finite(ridge-mesh.vertices-z.get(vertex-cursor))
+
+    save vertex-cursor, add(vertex-cursor, 1)
+
+  # Verify zero out-of-range indices and zero degenerate
+  # triangles.
+  flex triangle-cursor, 0
+
+  walk case, is-below(triangle-cursor, ridge-mesh.triangle-count)
+    firm base-offset, multiply(triangle-cursor, 3)
+    firm index-0, ridge-mesh.triangle-indices.get(base-offset)
+    firm index-1, ridge-mesh.triangle-indices.get(add(base-offset, 1))
+    firm index-2, ridge-mesh.triangle-indices.get(add(base-offset, 2))
+
+    want is-minimum(index-0, 0)
+    want is-below(index-0, ridge-mesh.vertex-count)
+    want is-minimum(index-1, 0)
+    want is-below(index-1, ridge-mesh.vertex-count)
+    want is-minimum(index-2, 0)
+    want is-below(index-2, ridge-mesh.vertex-count)
+    want is-different(index-0, index-1)
+    want is-different(index-1, index-2)
+    want is-different(index-2, index-0)
+
+    firm edge-1-x
+      subtract ridge-mesh.vertices-x.get(index-1)
+        ridge-mesh.vertices-x.get(index-0)
+
+    firm edge-1-y
+      subtract ridge-mesh.vertices-y.get(index-1)
+        ridge-mesh.vertices-y.get(index-0)
+
+    firm edge-1-z
+      subtract ridge-mesh.vertices-z.get(index-1)
+        ridge-mesh.vertices-z.get(index-0)
+
+    firm edge-2-x
+      subtract ridge-mesh.vertices-x.get(index-2)
+        ridge-mesh.vertices-x.get(index-0)
+
+    firm edge-2-y
+      subtract ridge-mesh.vertices-y.get(index-2)
+        ridge-mesh.vertices-y.get(index-0)
+
+    firm edge-2-z
+      subtract ridge-mesh.vertices-z.get(index-2)
+        ridge-mesh.vertices-z.get(index-0)
+
+    firm cross-x
+      subtract(multiply(edge-1-y, edge-2-z), multiply(edge-1-z, edge-2-y))
+
+    firm cross-y
+      subtract(multiply(edge-1-z, edge-2-x), multiply(edge-1-x, edge-2-z))
+
+    firm cross-z
+      subtract(multiply(edge-1-x, edge-2-y), multiply(edge-1-y, edge-2-x))
+
+    firm area-twice
+      square-root
+        add add(multiply(cross-x, cross-x), multiply(cross-y, cross-y))
+          multiply(cross-z, cross-z)
+
+    want is-above(area-twice, 0.0001)
+
+    save triangle-cursor, add(triangle-cursor, 1)
+
+  # Verify every packed meshlet has <= 64 triangles and <= 64
+  # unique vertices.
+  flex seen-stamp, like list number
+    make list
+
+  flex stamp-initialize, 0
+
+  walk case, is-below(stamp-initialize, ridge-mesh.vertex-count)
+    seen-stamp.push(0)
+
+    save stamp-initialize, add(stamp-initialize, 1)
+
+  flex covered-indices, 0
+  flex meshlet-cursor, 0
+
+  walk case, is-below(meshlet-cursor, ridge-mesh.meshlets.meshlet-count)
+    firm count-offset, multiply(meshlet-cursor, 4)
+    firm first-index, ridge-mesh.meshlets.mesh-counts.get(count-offset)
+
+    firm index-count
+      ridge-mesh.meshlets.mesh-counts.get(add(count-offset, 1))
+
+    firm cluster-triangles, divide(index-count, 3)
+
+    want is-same(first-index, covered-indices)
+    want is-above(cluster-triangles, 0)
+    want is-maximum(cluster-triangles, 64)
+
+    firm stamp-identifier, add(meshlet-cursor, 1)
+    flex unique-vertices, 0
+    flex scan-index, first-index
+    firm end-index, add(first-index, index-count)
+
+    walk case, is-below(scan-index, end-index)
+      firm referenced-vertex, ridge-mesh.triangle-indices.get(scan-index)
+
+      case is-different(seen-stamp.get(referenced-vertex), stamp-identifier)
+        seen-stamp.set(referenced-vertex, stamp-identifier)
+
+        save unique-vertices, add(unique-vertices, 1)
+
+      save scan-index, add(scan-index, 1)
+
+    want is-above(unique-vertices, 0)
+    want is-maximum(unique-vertices, 64)
+
+    save covered-indices, end-index
+    save meshlet-cursor, add(meshlet-cursor, 1)
+
+  want is-same(covered-indices, ridge-mesh.triangle-indices.length)
+
+  # Feature-lock mask forces adaptive refinement along locked
+  # ridge/border texels.
+  flex lock-mask, like list float
+    make list
+
+  flex lock-row, 0
+
+  walk case, is-below(lock-row, 17)
+    flex lock-column, 0
+
+    walk case, is-below(lock-column, 17)
+      fork
+        case is-same(lock-column, 8)
+          lock-mask.push(1.0)
+        miss
+          lock-mask.push(0.0)
+
+      save lock-column, add(lock-column, 1)
+
+    save lock-row, add(lock-row, 1)
+
+  firm locked-flat-mesh
+    extract-crack-free-rtin-meshlets
+      bind field, flat-field
+      bind error-tolerance-meters, 0.05
+      bind feature-lock-mask, lock-mask
+      bind maximum-triangles-per-meshlet, 64
+      bind maximum-vertices-per-meshlet, 64
+
+  want is-above(locked-flat-mesh.triangle-count, flat-mesh.triangle-count)

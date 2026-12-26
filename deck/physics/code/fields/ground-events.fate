@@ -1,0 +1,1405 @@
+# Localized living ground-state simulation
+# (`@tool/physics/fields/ground-events`).
+#
+# Models persistent physical surface deformation and hydrology
+# on a 2D heightfield partitioned into `32x32` dirty tiles for
+# incremental GPU and horizon-map sync:
+#   1. Volume-conserving Bekker terramechanics sinkage with displaced perimeter berm
+#   2. Localized or uniform rainfall impulses onto the surface water sheet
+#   3. 4-neighbor virtual-pipe runoff downhill into depressed ruts and footprints
+#   4. Standing pool classification, evaporation, capillary wicking, and mud formation
+#   5. Angle-of-repose soil slumping when local height gradients exceed repose tangent
+#   6. Slow biological grass recovery modulated by moisture and soil compaction
+mark stable
+
+load @fate/base/float
+  find absolute
+  find round-down
+  find square-root
+  find to-decimal
+  find to-number
+
+load @fate/base/list
+  find list
+
+firm ground-tile-size, 32
+
+task clamp-float, mark private
+  take value, like float
+  take minimum-value, like float
+  take maximum-value, like float
+  like float
+
+  case is-below(value, minimum-value)
+    back minimum-value
+  case is-above(value, maximum-value)
+    back maximum-value
+
+  back value
+
+# Persistent localized ground state tracked on a `32x32`
+# dirty-tile grid.
+form ground-event-grid
+  link width, like number
+  link height, like number
+  link meters-per-texel, like float
+  link tile-size, like number
+  link tiles-x, like number
+  link tiles-y, like number
+  link base-heights, like list float
+  link delta-heights, like list float
+  link moisture, like list float
+  link surface-water, like list float
+  link standing-pool, like list float
+  link mud, like list float
+  link compaction, like list float
+  link disturbance, like list float
+  link grass-cover, like list float
+  link dirty-tiles, like list boolean
+
+# Texel-space inclusive-start, exclusive-end rectangle for
+# incremental re-baking.
+form dirty-tile-rectangle
+  link x-minimum, like number
+  link y-minimum, like number
+  link x-maximum, like number
+  link y-maximum, like number
+
+task minimum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-number, mark private
+  take left, like number
+  take right, like number
+  like number
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task minimum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-below(left, right)
+    back left
+
+  back right
+
+task maximum-float, mark private
+  take left, like float
+  take right, like float
+  like float
+
+  case is-above(left, right)
+    back left
+
+  back right
+
+task copy-float-list, mark private
+  take source, like list float
+  like list float
+
+  flex output, like list float
+    make list
+
+  walk source
+    take value
+
+    output.push(value)
+
+  back output
+
+task copy-boolean-list, mark private
+  take source, like list boolean
+  like list boolean
+
+  flex output, like list boolean
+    make list
+
+  walk source
+    take value
+
+    output.push(value)
+
+  back output
+
+task make-filled-float-list, mark private
+  take count, like number
+  take initial-value, like float
+  like list float
+
+  flex output, like list float
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    output.push(initial-value)
+
+    save index, add(index, 1)
+
+  back output
+
+task make-filled-boolean-list, mark private
+  take count, like number
+  take initial-value, like boolean
+  like list boolean
+
+  flex output, like list boolean
+    make list
+
+  flex index, 0
+
+  walk case, is-below(index, count)
+    output.push(initial-value)
+
+    save index, add(index, 1)
+
+  back output
+
+task mark-cell-tile-dirty, mark private
+  take dirty-tiles, like list boolean
+  take tiles-x, like number
+  take tiles-y, like number
+  take tile-size, like number
+  take cell-x, like number
+  take cell-y, like number
+
+  firm tile-x, divide(cell-x, tile-size)
+  firm tile-y, divide(cell-y, tile-size)
+
+  case
+    and
+      is-minimum(tile-x, 0)
+      is-below(tile-x, tiles-x)
+      is-minimum(tile-y, 0)
+      is-below(tile-y, tiles-y)
+
+    firm tile-index, add(multiply(tile-y, tiles-x), tile-x)
+
+    dirty-tiles.set(tile-index, true)
+
+task cell-offset, mark private
+  take width, like number
+  take cell-x, like number
+  take cell-y, like number
+  like number
+
+  back add(multiply(cell-y, width), cell-x)
+
+# Construct a clean ground-event grid initialized from base
+# terrain heights, uniform soil moisture, and uniform vegetation
+# cover.
+task create-ground-event-grid
+  take width, like number
+  take height, like number
+  take meters-per-texel, like float
+  take base-heights, like list float
+  take initial-moisture, like float
+  take initial-grass-cover, like float
+  like ground-event-grid
+
+  firm safe-width, maximum-number(width, 1)
+  firm safe-height, maximum-number(height, 1)
+  firm safe-meters-per-texel, maximum-float(meters-per-texel, 0.001)
+  firm tile-size, ground-tile-size
+  firm tiles-x, divide(add(safe-width, subtract(tile-size, 1)), tile-size)
+
+  firm tiles-y
+    divide(add(safe-height, subtract(tile-size, 1)), tile-size)
+
+  firm cell-count, multiply(safe-width, safe-height)
+  firm tile-count, multiply(tiles-x, tiles-y)
+
+  firm clamped-moisture
+    clamp-float
+      bind value, initial-moisture
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  firm clamped-grass
+    clamp-float
+      bind value, initial-grass-cover
+      bind minimum-value, 0.0
+      bind maximum-value, 1.0
+
+  flex copied-heights, like list float
+    make list
+
+  flex cell-index, 0
+
+  walk case, is-below(cell-index, cell-count)
+    fork
+      case is-below(cell-index, base-heights.length)
+        copied-heights.push(base-heights.get(cell-index))
+      miss
+        copied-heights.push(0.0)
+
+    save cell-index, add(cell-index, 1)
+
+  back
+    make ground-event-grid
+      bind width, safe-width
+      bind height, safe-height
+      bind meters-per-texel, safe-meters-per-texel
+      bind tile-size
+      bind tiles-x
+      bind tiles-y
+      bind base-heights, copied-heights
+      bind delta-heights, make-filled-float-list(cell-count, 0.0)
+      bind moisture, make-filled-float-list(cell-count, clamped-moisture)
+      bind surface-water, make-filled-float-list(cell-count, 0.0)
+      bind standing-pool, make-filled-float-list(cell-count, 0.0)
+      bind mud, make-filled-float-list(cell-count, 0.0)
+      bind compaction, make-filled-float-list(cell-count, 0.0)
+      bind disturbance, make-filled-float-list(cell-count, 0.0)
+      bind grass-cover, make-filled-float-list(cell-count, clamped-grass)
+      bind dirty-tiles, make-filled-boolean-list(tile-count, false)
+
+# Apply a localized Bekker pressure imprint
+# `z = p / k(moisture, compaction)`, depress the footprint
+# interior, conserve displaced soil volume in a smooth perimeter
+# berm, compact the footprint floor, disturb grass cover, and
+# mark only touched `32x32` tiles dirty.
+task apply-bekker-imprint
+  take grid, like ground-event-grid
+  take center-x-meters, like float
+  take center-z-meters, like float
+  take radius-meters, like float
+  take load-pressure-kilopascals, like float
+  take base-stiffness-kilopascals-per-meter, like float
+  like ground-event-grid
+
+  firm safe-radius
+    maximum-float(radius-meters, multiply(grid.meters-per-texel, 0.5))
+
+  firm safe-pressure, maximum-float(load-pressure-kilopascals, 0.0)
+
+  firm safe-stiffness
+    maximum-float(base-stiffness-kilopascals-per-meter, 1.0)
+
+  firm outer-radius, multiply(safe-radius, 1.85)
+  firm berm-width, subtract(outer-radius, safe-radius)
+
+  flex next-delta-heights, copy-float-list(grid.delta-heights)
+  flex next-compaction, copy-float-list(grid.compaction)
+  flex next-disturbance, copy-float-list(grid.disturbance)
+  flex next-grass-cover, copy-float-list(grid.grass-cover)
+  firm next-dirty-tiles, copy-boolean-list(grid.dirty-tiles)
+
+  case is-maximum(safe-pressure, 0.0)
+    back
+      make ground-event-grid
+        bind width, grid.width
+        bind height, grid.height
+        bind meters-per-texel, grid.meters-per-texel
+        bind tile-size, grid.tile-size
+        bind tiles-x, grid.tiles-x
+        bind tiles-y, grid.tiles-y
+        bind base-heights, copy-float-list(grid.base-heights)
+        bind delta-heights, next-delta-heights
+        bind moisture, copy-float-list(grid.moisture)
+        bind surface-water, copy-float-list(grid.surface-water)
+        bind standing-pool, copy-float-list(grid.standing-pool)
+        bind mud, copy-float-list(grid.mud)
+        bind compaction, next-compaction
+        bind disturbance, next-disturbance
+        bind grass-cover, next-grass-cover
+        bind dirty-tiles, next-dirty-tiles
+
+  firm minimum-x-texel
+    to-number
+      round-down
+        divide(subtract(center-x-meters, outer-radius), grid.meters-per-texel)
+
+  firm maximum-x-texel
+    to-number
+      round-down
+        divide(add(center-x-meters, outer-radius), grid.meters-per-texel)
+
+  firm minimum-y-texel
+    to-number
+      round-down
+        divide(subtract(center-z-meters, outer-radius), grid.meters-per-texel)
+
+  firm maximum-y-texel
+    to-number
+      round-down
+        divide(add(center-z-meters, outer-radius), grid.meters-per-texel)
+
+  firm start-x, maximum-number(0, minimum-x-texel)
+  firm end-x, minimum-number(subtract(grid.width, 1), maximum-x-texel)
+  firm start-y, maximum-number(0, minimum-y-texel)
+  firm end-y, minimum-number(subtract(grid.height, 1), maximum-y-texel)
+
+  flex displaced-volume, 0.0
+  flex berm-weight-sum, 0.0
+  flex cell-y, start-y
+
+  # Pass 1: depress interior footprint via Bekker stiffness and
+  # accumulate berm ring weights.
+  walk case, is-maximum(cell-y, end-y)
+    firm world-z
+      multiply(add(to-decimal(cell-y), 0.5), grid.meters-per-texel)
+
+    firm delta-z, subtract(world-z, center-z-meters)
+    flex cell-x, start-x
+
+    walk case, is-maximum(cell-x, end-x)
+      firm world-x
+        multiply(add(to-decimal(cell-x), 0.5), grid.meters-per-texel)
+
+      firm delta-x, subtract(world-x, center-x-meters)
+
+      firm radial-distance
+        square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+
+      fork
+        case is-below(radial-distance, safe-radius)
+          firm index
+            cell-offset
+              bind width, grid.width
+              bind cell-x
+              bind cell-y
+
+          firm normalized-radius, divide(radial-distance, safe-radius)
+
+          firm radial-drop
+            subtract(1.0, multiply(normalized-radius, normalized-radius))
+
+          firm bowl-profile, multiply(radial-drop, radial-drop)
+          firm local-moisture, grid.moisture.get(index)
+          firm local-compaction, next-compaction.get(index)
+
+          firm moisture-softening
+            clamp-float
+              bind value, subtract(1.0, multiply(0.78, local-moisture))
+              bind minimum-value, 0.14
+              bind maximum-value, 1.0
+
+          firm compaction-hardening, add(1.0, multiply(2.4, local-compaction))
+          firm softened-stiffness, multiply(safe-stiffness, moisture-softening)
+
+          firm effective-stiffness
+            maximum-float(multiply(softened-stiffness, compaction-hardening), 1.0)
+
+          firm sinkage-meters
+            clamp-float
+              bind value, divide(safe-pressure, effective-stiffness)
+              bind minimum-value, 0.0
+              bind maximum-value, 0.45
+
+          firm depression-meters, multiply(sinkage-meters, bowl-profile)
+
+          save next-delta-heights.{index}
+            subtract(next-delta-heights.get(index), depression-meters)
+
+          save displaced-volume, add(displaced-volume, depression-meters)
+
+          firm compaction-gain
+            multiply multiply(0.38, bowl-profile)
+              clamp-float
+                bind value, divide(sinkage-meters, 0.1)
+                bind minimum-value, 0.12
+                bind maximum-value, 1.0
+
+          firm updated-compaction
+            clamp-float
+              bind value, add(local-compaction, compaction-gain)
+              bind minimum-value, 0.0
+              bind maximum-value, 1.0
+
+          save next-compaction.{index}, updated-compaction
+
+          firm updated-disturbance
+            clamp-float
+              bind value
+                add(next-disturbance.get(index), multiply(0.75, bowl-profile))
+              bind minimum-value, 0.0
+              bind maximum-value, 1.0
+
+          save next-disturbance.{index}, updated-disturbance
+
+          firm updated-grass
+            clamp-float
+              bind value
+                multiply next-grass-cover.get(index)
+                  subtract(1.0, multiply(0.8, bowl-profile))
+              bind minimum-value, 0.0
+              bind maximum-value, 1.0
+
+          save next-grass-cover.{index}, updated-grass
+
+          mark-cell-tile-dirty
+            bind dirty-tiles, next-dirty-tiles
+            bind tiles-x, grid.tiles-x
+            bind tiles-y, grid.tiles-y
+            bind tile-size, grid.tile-size
+            bind cell-x
+            bind cell-y
+        case is-below(radial-distance, outer-radius)
+          firm ring-fraction
+            divide(subtract(radial-distance, safe-radius), berm-width)
+
+          firm ring-weight
+            multiply subtract(1.0, ring-fraction)
+              add(0.25, multiply(3.0, ring-fraction))
+
+          save berm-weight-sum, add(berm-weight-sum, ring-weight)
+
+      save cell-x, add(cell-x, 1)
+
+    save cell-y, add(cell-y, 1)
+
+  # Pass 2: push displaced soil volume into the surrounding
+  # perimeter berm.
+  case
+    and
+      is-above(displaced-volume, 0.0)
+      is-above(berm-weight-sum, 0.000001)
+
+    firm berm-scale, divide(displaced-volume, berm-weight-sum)
+    save cell-y, start-y
+
+    walk case, is-maximum(cell-y, end-y)
+      firm world-z
+        multiply(add(to-decimal(cell-y), 0.5), grid.meters-per-texel)
+
+      firm delta-z, subtract(world-z, center-z-meters)
+      flex cell-x, start-x
+
+      walk case, is-maximum(cell-x, end-x)
+        firm world-x
+          multiply(add(to-decimal(cell-x), 0.5), grid.meters-per-texel)
+
+        firm delta-x, subtract(world-x, center-x-meters)
+
+        firm radial-distance
+          square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+
+        case
+          and
+            is-minimum(radial-distance, safe-radius)
+            is-below(radial-distance, outer-radius)
+
+          firm index
+            cell-offset
+              bind width, grid.width
+              bind cell-x
+              bind cell-y
+
+          firm ring-fraction
+            divide(subtract(radial-distance, safe-radius), berm-width)
+
+          firm ring-weight
+            multiply subtract(1.0, ring-fraction)
+              add(0.25, multiply(3.0, ring-fraction))
+
+          firm berm-rise, multiply(berm-scale, ring-weight)
+
+          save next-delta-heights.{index}
+            add(next-delta-heights.get(index), berm-rise)
+
+          firm berm-disturbance
+            clamp-float
+              bind value
+                add(next-disturbance.get(index), multiply(0.32, ring-weight))
+              bind minimum-value, 0.0
+              bind maximum-value, 1.0
+
+          save next-disturbance.{index}, berm-disturbance
+
+          firm berm-grass
+            clamp-float
+              bind value
+                multiply next-grass-cover.get(index)
+                  subtract(1.0, multiply(0.22, ring-weight))
+              bind minimum-value, 0.0
+              bind maximum-value, 1.0
+
+          save next-grass-cover.{index}, berm-grass
+
+          mark-cell-tile-dirty
+            bind dirty-tiles, next-dirty-tiles
+            bind tiles-x, grid.tiles-x
+            bind tiles-y, grid.tiles-y
+            bind tile-size, grid.tile-size
+            bind cell-x
+            bind cell-y
+
+        save cell-x, add(cell-x, 1)
+
+      save cell-y, add(cell-y, 1)
+
+  back
+    make ground-event-grid
+      bind width, grid.width
+      bind height, grid.height
+      bind meters-per-texel, grid.meters-per-texel
+      bind tile-size, grid.tile-size
+      bind tiles-x, grid.tiles-x
+      bind tiles-y, grid.tiles-y
+      bind base-heights, copy-float-list(grid.base-heights)
+      bind delta-heights, next-delta-heights
+      bind moisture, copy-float-list(grid.moisture)
+      bind surface-water, copy-float-list(grid.surface-water)
+      bind standing-pool, copy-float-list(grid.standing-pool)
+      bind mud, copy-float-list(grid.mud)
+      bind compaction, next-compaction
+      bind disturbance, next-disturbance
+      bind grass-cover, next-grass-cover
+      bind dirty-tiles, next-dirty-tiles
+
+# Add uniform (`radius-meters <= 0.0`) or localized
+# (`radius-meters > 0.0`) rainfall depth in meters to the
+# surface water layer, marking touched tiles dirty.
+task apply-rainfall-impulse
+  take grid, like ground-event-grid
+  take center-x-meters, like float
+  take center-z-meters, like float
+  take radius-meters, like float
+  take rainfall-depth-meters, like float
+  like ground-event-grid
+
+  firm safe-rainfall, maximum-float(rainfall-depth-meters, 0.0)
+  flex next-surface-water, copy-float-list(grid.surface-water)
+  firm next-dirty-tiles, copy-boolean-list(grid.dirty-tiles)
+
+  case is-maximum(safe-rainfall, 0.0)
+    back
+      make ground-event-grid
+        bind width, grid.width
+        bind height, grid.height
+        bind meters-per-texel, grid.meters-per-texel
+        bind tile-size, grid.tile-size
+        bind tiles-x, grid.tiles-x
+        bind tiles-y, grid.tiles-y
+        bind base-heights, copy-float-list(grid.base-heights)
+        bind delta-heights, copy-float-list(grid.delta-heights)
+        bind moisture, copy-float-list(grid.moisture)
+        bind surface-water, next-surface-water
+        bind standing-pool, copy-float-list(grid.standing-pool)
+        bind mud, copy-float-list(grid.mud)
+        bind compaction, copy-float-list(grid.compaction)
+        bind disturbance, copy-float-list(grid.disturbance)
+        bind grass-cover, copy-float-list(grid.grass-cover)
+        bind dirty-tiles, next-dirty-tiles
+
+  fork
+    case is-maximum(radius-meters, 0.0)
+      flex cell-y, 0
+
+      walk case, is-below(cell-y, grid.height)
+        flex cell-x, 0
+
+        walk case, is-below(cell-x, grid.width)
+          firm index
+            cell-offset
+              bind width, grid.width
+              bind cell-x
+              bind cell-y
+
+          save next-surface-water.{index}
+            add(next-surface-water.get(index), safe-rainfall)
+
+          mark-cell-tile-dirty
+            bind dirty-tiles, next-dirty-tiles
+            bind tiles-x, grid.tiles-x
+            bind tiles-y, grid.tiles-y
+            bind tile-size, grid.tile-size
+            bind cell-x
+            bind cell-y
+
+          save cell-x, add(cell-x, 1)
+
+        save cell-y, add(cell-y, 1)
+    miss
+      firm minimum-x-texel
+        to-number
+          round-down
+            divide(subtract(center-x-meters, radius-meters), grid.meters-per-texel)
+
+      firm maximum-x-texel
+        to-number
+          round-down
+            divide(add(center-x-meters, radius-meters), grid.meters-per-texel)
+
+      firm minimum-y-texel
+        to-number
+          round-down
+            divide(subtract(center-z-meters, radius-meters), grid.meters-per-texel)
+
+      firm maximum-y-texel
+        to-number
+          round-down
+            divide(add(center-z-meters, radius-meters), grid.meters-per-texel)
+
+      firm start-x, maximum-number(0, minimum-x-texel)
+      firm end-x, minimum-number(subtract(grid.width, 1), maximum-x-texel)
+      firm start-y, maximum-number(0, minimum-y-texel)
+      firm end-y, minimum-number(subtract(grid.height, 1), maximum-y-texel)
+      flex cell-y, start-y
+
+      walk case, is-maximum(cell-y, end-y)
+        firm world-z
+          multiply(add(to-decimal(cell-y), 0.5), grid.meters-per-texel)
+
+        firm delta-z, subtract(world-z, center-z-meters)
+        flex cell-x, start-x
+
+        walk case, is-maximum(cell-x, end-x)
+          firm world-x
+            multiply(add(to-decimal(cell-x), 0.5), grid.meters-per-texel)
+
+          firm delta-x, subtract(world-x, center-x-meters)
+
+          firm radial-distance
+            square-root(add(multiply(delta-x, delta-x), multiply(delta-z, delta-z)))
+
+          case is-below(radial-distance, radius-meters)
+            firm index
+              cell-offset
+                bind width, grid.width
+                bind cell-x
+                bind cell-y
+
+            firm radial-ratio, divide(radial-distance, radius-meters)
+
+            firm edge-weight
+              clamp-float
+                bind value, subtract(1.0, multiply(radial-ratio, radial-ratio))
+                bind minimum-value, 0.0
+                bind maximum-value, 1.0
+
+            firm added-depth, multiply(safe-rainfall, edge-weight)
+
+            save next-surface-water.{index}
+              add(next-surface-water.get(index), added-depth)
+
+            mark-cell-tile-dirty
+              bind dirty-tiles, next-dirty-tiles
+              bind tiles-x, grid.tiles-x
+              bind tiles-y, grid.tiles-y
+              bind tile-size, grid.tile-size
+              bind cell-x
+              bind cell-y
+
+          save cell-x, add(cell-x, 1)
+
+        save cell-y, add(cell-y, 1)
+
+  back
+    make ground-event-grid
+      bind width, grid.width
+      bind height, grid.height
+      bind meters-per-texel, grid.meters-per-texel
+      bind tile-size, grid.tile-size
+      bind tiles-x, grid.tiles-x
+      bind tiles-y, grid.tiles-y
+      bind base-heights, copy-float-list(grid.base-heights)
+      bind delta-heights, copy-float-list(grid.delta-heights)
+      bind moisture, copy-float-list(grid.moisture)
+      bind surface-water, next-surface-water
+      bind standing-pool, copy-float-list(grid.standing-pool)
+      bind mud, copy-float-list(grid.mud)
+      bind compaction, copy-float-list(grid.compaction)
+      bind disturbance, copy-float-list(grid.disturbance)
+      bind grass-cover, copy-float-list(grid.grass-cover)
+      bind dirty-tiles, next-dirty-tiles
+
+# Advance one coupled ground-event step: 4-neighbor virtual-pipe
+# runoff, standing pool classification, evaporation, capillary
+# pore wicking, mud generation, angle-of-repose soil slumping,
+# and biological grass recovery.
+task step-ground-events
+  take grid, like ground-event-grid
+  take delta-seconds, like float
+  take evaporation-rate-meters-per-second, like float
+  take repose-tangent, like float
+  take grass-recovery-rate, like float
+  like ground-event-grid
+
+  firm safe-delta, maximum-float(delta-seconds, 0.0)
+
+  firm safe-evaporation
+    maximum-float(evaporation-rate-meters-per-second, 0.0)
+
+  firm safe-repose, maximum-float(repose-tangent, 0.05)
+  firm safe-grass-rate, maximum-float(grass-recovery-rate, 0.0)
+  firm cell-count, multiply(grid.width, grid.height)
+
+  flex next-delta-heights, copy-float-list(grid.delta-heights)
+  flex next-moisture, copy-float-list(grid.moisture)
+  flex next-surface-water, copy-float-list(grid.surface-water)
+  flex next-standing-pool, copy-float-list(grid.standing-pool)
+  flex next-mud, copy-float-list(grid.mud)
+  flex next-compaction, copy-float-list(grid.compaction)
+  flex next-disturbance, copy-float-list(grid.disturbance)
+  flex next-grass-cover, copy-float-list(grid.grass-cover)
+  firm next-dirty-tiles, copy-boolean-list(grid.dirty-tiles)
+
+  case is-maximum(safe-delta, 0.0)
+    back
+      make ground-event-grid
+        bind width, grid.width
+        bind height, grid.height
+        bind meters-per-texel, grid.meters-per-texel
+        bind tile-size, grid.tile-size
+        bind tiles-x, grid.tiles-x
+        bind tiles-y, grid.tiles-y
+        bind base-heights, copy-float-list(grid.base-heights)
+        bind delta-heights, next-delta-heights
+        bind moisture, next-moisture
+        bind surface-water, next-surface-water
+        bind standing-pool, next-standing-pool
+        bind mud, next-mud
+        bind compaction, next-compaction
+        bind disturbance, next-disturbance
+        bind grass-cover, next-grass-cover
+        bind dirty-tiles, next-dirty-tiles
+
+  # Stage 1: 4-neighbor virtual-pipe surface water runoff
+  # downhill into ruts and pools.
+  flex water-flux, make-filled-float-list(cell-count, 0.0)
+
+  firm runoff-factor
+    clamp-float
+      bind value, multiply(safe-delta, 0.65)
+      bind minimum-value, 0.05
+      bind maximum-value, 0.85
+
+  flex cell-y, 0
+
+  walk case, is-below(cell-y, grid.height)
+    flex cell-x, 0
+
+    walk case, is-below(cell-x, grid.width)
+      firm index
+        cell-offset
+          bind width, grid.width
+          bind cell-x
+          bind cell-y
+
+      firm local-water, next-surface-water.get(index)
+
+      case is-above(local-water, 0.0000001)
+        firm local-head
+          add add(grid.base-heights.get(index), next-delta-heights.get(index))
+            local-water
+
+        flex drop-left, 0.0
+        flex drop-right, 0.0
+        flex drop-up, 0.0
+        flex drop-down, 0.0
+
+        case is-above(cell-x, 0)
+          firm left-index, subtract(index, 1)
+
+          firm left-head
+            add
+              add(grid.base-heights.get(left-index), next-delta-heights.get(left-index))
+              next-surface-water.get(left-index)
+
+          case is-above(local-head, left-head)
+            save drop-left, subtract(local-head, left-head)
+
+        case is-below(add(cell-x, 1), grid.width)
+          firm right-index, add(index, 1)
+
+          firm right-ground
+            add grid.base-heights.get(right-index)
+              next-delta-heights.get(right-index)
+
+          firm right-head, add(right-ground, next-surface-water.get(right-index))
+
+          case is-above(local-head, right-head)
+            save drop-right, subtract(local-head, right-head)
+
+        case is-above(cell-y, 0)
+          firm up-index, subtract(index, grid.width)
+
+          firm up-head
+            add
+              add(grid.base-heights.get(up-index), next-delta-heights.get(up-index))
+              next-surface-water.get(up-index)
+
+          case is-above(local-head, up-head)
+            save drop-up, subtract(local-head, up-head)
+
+        case is-below(add(cell-y, 1), grid.height)
+          firm down-index, add(index, grid.width)
+
+          firm down-head
+            add
+              add(grid.base-heights.get(down-index), next-delta-heights.get(down-index))
+              next-surface-water.get(down-index)
+
+          case is-above(local-head, down-head)
+            save drop-down, subtract(local-head, down-head)
+
+        firm total-drop
+          add(add(drop-left, drop-right), add(drop-up, drop-down))
+
+        case is-above(total-drop, 0.0000001)
+          firm desired-outflow
+            multiply(multiply(0.22, total-drop), runoff-factor)
+
+          firm actual-outflow, minimum-float(local-water, desired-outflow)
+          firm scale, divide(actual-outflow, total-drop)
+          save water-flux.{index}, subtract(water-flux.get(index), actual-outflow)
+
+          case is-above(drop-left, 0.0)
+            firm left-index, subtract(index, 1)
+
+            save water-flux.{left-index}
+              add(water-flux.get(left-index), multiply(drop-left, scale))
+
+          case is-above(drop-right, 0.0)
+            firm right-index, add(index, 1)
+
+            save water-flux.{right-index}
+              add(water-flux.get(right-index), multiply(drop-right, scale))
+
+          case is-above(drop-up, 0.0)
+            firm up-index, subtract(index, grid.width)
+
+            save water-flux.{up-index}
+              add(water-flux.get(up-index), multiply(drop-up, scale))
+
+          case is-above(drop-down, 0.0)
+            firm down-index, add(index, grid.width)
+
+            save water-flux.{down-index}
+              add(water-flux.get(down-index), multiply(drop-down, scale))
+
+      save cell-x, add(cell-x, 1)
+
+    save cell-y, add(cell-y, 1)
+
+  # Apply water fluxes, stage-1 evaporation, pore infiltration,
+  # and standing pool detection.
+  save cell-y, 0
+
+  walk case, is-below(cell-y, grid.height)
+    flex cell-x, 0
+
+    walk case, is-below(cell-x, grid.width)
+      firm index
+        cell-offset
+          bind width, grid.width
+          bind cell-x
+          bind cell-y
+
+      firm flux, water-flux.get(index)
+
+      firm water-after-flow
+        maximum-float(add(next-surface-water.get(index), flux), 0.0)
+
+      firm evaporated-depth
+        minimum-float(water-after-flow, multiply(safe-evaporation, safe-delta))
+
+      firm water-after-evaporation
+        subtract(water-after-flow, evaporated-depth)
+
+      firm current-moisture, next-moisture.get(index)
+      firm current-compaction, next-compaction.get(index)
+      firm pore-space, maximum-float(subtract(1.0, current-moisture), 0.0)
+      firm permeability, subtract(1.0, multiply(0.65, current-compaction))
+
+      firm infiltration-rate
+        clamp-float
+          bind value, multiply(0.06, safe-delta)
+          bind minimum-value, 0.0
+          bind maximum-value, 0.2
+
+      firm infiltration-capacity
+        multiply multiply(pore-space, permeability)
+          multiply(infiltration-rate, 0.025)
+
+      firm infiltration-depth
+        minimum-float(water-after-evaporation, infiltration-capacity)
+
+      firm updated-water
+        subtract(water-after-evaporation, infiltration-depth)
+
+      flex updated-moisture
+        clamp-float
+          bind value, add(current-moisture, divide(infiltration-depth, 0.025))
+          bind minimum-value, 0.0
+          bind maximum-value, 1.0
+
+      case is-maximum(updated-water, 0.000001)
+        firm dry-loss
+          minimum-float updated-moisture
+            multiply(multiply(safe-evaporation, safe-delta), 0.4)
+
+        save updated-moisture, subtract(updated-moisture, dry-loss)
+
+      firm ground-height
+        add(grid.base-heights.get(index), next-delta-heights.get(index))
+
+      flex neighbor-height-sum, 0.0
+      flex neighbor-count, 0
+
+      case is-above(cell-x, 0)
+        firm left-index, subtract(index, 1)
+
+        save neighbor-height-sum
+          add neighbor-height-sum
+            add(grid.base-heights.get(left-index), next-delta-heights.get(left-index))
+
+        save neighbor-count, add(neighbor-count, 1)
+
+      case is-below(add(cell-x, 1), grid.width)
+        firm right-index, add(index, 1)
+
+        save neighbor-height-sum
+          add neighbor-height-sum
+            add(grid.base-heights.get(right-index), next-delta-heights.get(right-index))
+
+        save neighbor-count, add(neighbor-count, 1)
+
+      case is-above(cell-y, 0)
+        firm up-index, subtract(index, grid.width)
+
+        save neighbor-height-sum
+          add neighbor-height-sum
+            add(grid.base-heights.get(up-index), next-delta-heights.get(up-index))
+
+        save neighbor-count, add(neighbor-count, 1)
+
+      case is-below(add(cell-y, 1), grid.height)
+        firm down-index, add(index, grid.width)
+
+        save neighbor-height-sum
+          add neighbor-height-sum
+            add(grid.base-heights.get(down-index), next-delta-heights.get(down-index))
+
+        save neighbor-count, add(neighbor-count, 1)
+
+      flex mean-neighbor-height, ground-height
+
+      case is-above(neighbor-count, 0)
+        save mean-neighbor-height
+          divide(neighbor-height-sum, to-decimal(neighbor-count))
+
+      flex updated-pool, 0.0
+
+      case
+        and
+          is-above(updated-water, 0.0001)
+          or
+            is-maximum(ground-height, add(mean-neighbor-height, 0.0005))
+            is-above(updated-water, 0.002)
+
+        save updated-pool, updated-water
+
+      firm water-changed
+        is-above
+          absolute(subtract(updated-water, next-surface-water.get(index)))
+          0.0000001
+
+      firm moisture-changed
+        is-above absolute(subtract(updated-moisture, current-moisture))
+          0.0000001
+
+      firm pool-changed
+        is-above absolute(subtract(updated-pool, next-standing-pool.get(index)))
+          0.0000001
+
+      save next-surface-water.{index}, updated-water
+      save next-moisture.{index}, updated-moisture
+      save next-standing-pool.{index}, updated-pool
+
+      case or(water-changed, moisture-changed, pool-changed)
+        mark-cell-tile-dirty
+          bind dirty-tiles, next-dirty-tiles
+          bind tiles-x, grid.tiles-x
+          bind tiles-y, grid.tiles-y
+          bind tile-size, grid.tile-size
+          bind cell-x
+          bind cell-y
+
+      save cell-x, add(cell-x, 1)
+
+    save cell-y, add(cell-y, 1)
+
+  # Stage 2: lateral capillary pore wicking and mud generation.
+  firm wicking-moisture, copy-float-list(next-moisture)
+
+  firm wicking-factor
+    clamp-float
+      bind value, multiply(0.08, safe-delta)
+      bind minimum-value, 0.0
+      bind maximum-value, 0.2
+
+  save cell-y, 0
+
+  walk case, is-below(cell-y, grid.height)
+    flex cell-x, 0
+
+    walk case, is-below(cell-x, grid.width)
+      firm index
+        cell-offset
+          bind width, grid.width
+          bind cell-x
+          bind cell-y
+
+      firm center-moisture, wicking-moisture.get(index)
+      flex moisture-sum, 0.0
+      flex neighbor-count, 0
+
+      case is-above(cell-x, 0)
+        save moisture-sum
+          add(moisture-sum, wicking-moisture.get(subtract(index, 1)))
+
+        save neighbor-count, add(neighbor-count, 1)
+
+      case is-below(add(cell-x, 1), grid.width)
+        save moisture-sum
+          add(moisture-sum, wicking-moisture.get(add(index, 1)))
+
+        save neighbor-count, add(neighbor-count, 1)
+
+      case is-above(cell-y, 0)
+        save moisture-sum
+          add(moisture-sum, wicking-moisture.get(subtract(index, grid.width)))
+
+        save neighbor-count, add(neighbor-count, 1)
+
+      case is-below(add(cell-y, 1), grid.height)
+        save moisture-sum
+          add(moisture-sum, wicking-moisture.get(add(index, grid.width)))
+
+        save neighbor-count, add(neighbor-count, 1)
+
+      flex wicked-moisture, center-moisture
+
+      case is-above(neighbor-count, 0)
+        firm mean-moisture, divide(moisture-sum, to-decimal(neighbor-count))
+
+        firm diffused
+          add center-moisture
+            multiply(wicking-factor, subtract(mean-moisture, center-moisture))
+
+        save wicked-moisture
+          clamp-float
+            bind value, diffused
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+
+      flex target-mud, 0.0
+
+      case is-above(wicked-moisture, 0.45)
+        firm excess-wetness, divide(subtract(wicked-moisture, 0.45), 0.55)
+
+        firm churn-weight
+          add(0.25, multiply(0.75, next-disturbance.get(index)))
+
+        save target-mud
+          clamp-float
+            bind value, multiply(excess-wetness, churn-weight)
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+
+      firm mud-blend
+        clamp-float
+          bind value, multiply(0.25, safe-delta)
+          bind minimum-value, 0.02
+          bind maximum-value, 0.5
+
+      firm previous-mud, next-mud.get(index)
+
+      firm updated-mud
+        add previous-mud
+          multiply(mud-blend, subtract(target-mud, previous-mud))
+
+      firm wicked-changed
+        is-above absolute(subtract(wicked-moisture, center-moisture)), 0.0000001
+
+      firm mud-changed
+        is-above(absolute(subtract(updated-mud, previous-mud)), 0.0000001)
+
+      save next-moisture.{index}, wicked-moisture
+      save next-mud.{index}, updated-mud
+
+      case or(wicked-changed, mud-changed)
+        mark-cell-tile-dirty
+          bind dirty-tiles, next-dirty-tiles
+          bind tiles-x, grid.tiles-x
+          bind tiles-y, grid.tiles-y
+          bind tile-size, grid.tile-size
+          bind cell-x
+          bind cell-y
+
+      save cell-x, add(cell-x, 1)
+
+    save cell-y, add(cell-y, 1)
+
+  # Stage 3: volume-conserving angle-of-repose soil slumping
+  # when |dh| / dx > repose-tangent.
+  flex slump-delta, make-filled-float-list(cell-count, 0.0)
+  firm maximum-stable-step, multiply(safe-repose, grid.meters-per-texel)
+
+  firm slump-relaxation
+    clamp-float
+      bind value, multiply(0.18, safe-delta)
+      bind minimum-value, 0.05
+      bind maximum-value, 0.22
+
+  save cell-y, 0
+
+  walk case, is-below(cell-y, grid.height)
+    flex cell-x, 0
+
+    walk case, is-below(cell-x, grid.width)
+      firm index
+        cell-offset
+          bind width, grid.width
+          bind cell-x
+          bind cell-y
+
+      firm own-height
+        add(grid.base-heights.get(index), next-delta-heights.get(index))
+
+      # Check right neighbor pair once per horizontal edge
+      # (symmetric transfer).
+      case is-below(add(cell-x, 1), grid.width)
+        firm right-index, add(index, 1)
+
+        firm right-height
+          add grid.base-heights.get(right-index)
+            next-delta-heights.get(right-index)
+
+        firm height-difference, subtract(own-height, right-height)
+        firm absolute-difference, absolute(height-difference)
+
+        case is-above(absolute-difference, maximum-stable-step)
+          firm excess, subtract(absolute-difference, maximum-stable-step)
+          firm transfer, multiply(excess, slump-relaxation)
+
+          fork
+            case is-above(height-difference, 0.0)
+              save slump-delta.{index}, subtract(slump-delta.get(index), transfer)
+
+              save slump-delta.{right-index}
+                add(slump-delta.get(right-index), transfer)
+            miss
+              save slump-delta.{index}, add(slump-delta.get(index), transfer)
+
+              save slump-delta.{right-index}
+                subtract(slump-delta.get(right-index), transfer)
+
+      # Check down neighbor pair once per vertical edge
+      # (symmetric transfer).
+      case is-below(add(cell-y, 1), grid.height)
+        firm down-index, add(index, grid.width)
+
+        firm down-height
+          add grid.base-heights.get(down-index)
+            next-delta-heights.get(down-index)
+
+        firm height-difference, subtract(own-height, down-height)
+        firm absolute-difference, absolute(height-difference)
+
+        case is-above(absolute-difference, maximum-stable-step)
+          firm excess, subtract(absolute-difference, maximum-stable-step)
+          firm transfer, multiply(excess, slump-relaxation)
+
+          fork
+            case is-above(height-difference, 0.0)
+              save slump-delta.{index}, subtract(slump-delta.get(index), transfer)
+
+              save slump-delta.{down-index}
+                add(slump-delta.get(down-index), transfer)
+            miss
+              save slump-delta.{index}, add(slump-delta.get(index), transfer)
+
+              save slump-delta.{down-index}
+                subtract(slump-delta.get(down-index), transfer)
+
+      save cell-x, add(cell-x, 1)
+
+    save cell-y, add(cell-y, 1)
+
+  # Apply slumping deltas and advance slow biological grass
+  # recovery.
+  save cell-y, 0
+
+  walk case, is-below(cell-y, grid.height)
+    flex cell-x, 0
+
+    walk case, is-below(cell-x, grid.width)
+      firm index
+        cell-offset
+          bind width, grid.width
+          bind cell-x
+          bind cell-y
+
+      firm slump, slump-delta.get(index)
+      flex cell-modified, false
+
+      case is-above(absolute(slump), 0.0000001)
+        save next-delta-heights.{index}
+          add(next-delta-heights.get(index), slump)
+
+        firm slump-disturbance
+          clamp-float
+            bind value
+              add(next-disturbance.get(index), minimum-float(absolute(slump), 0.3))
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+
+        save next-disturbance.{index}, slump-disturbance
+        save cell-modified, true
+
+      firm current-grass, next-grass-cover.get(index)
+
+      case
+        and
+          is-above(safe-grass-rate, 0.0)
+          is-below(current-grass, 1.0)
+          is-maximum(next-standing-pool.get(index), 0.002)
+
+        firm moisture-vigor
+          clamp-float
+            bind value, multiply(next-moisture.get(index), 2.0)
+            bind minimum-value, 0.15
+            bind maximum-value, 1.0
+
+        firm compaction-penalty
+          subtract(1.0, multiply(0.7, next-compaction.get(index)))
+
+        firm grass-growth
+          multiply multiply(safe-grass-rate, safe-delta)
+            multiply(moisture-vigor, compaction-penalty)
+
+        firm updated-grass
+          clamp-float
+            bind value, add(current-grass, grass-growth)
+            bind minimum-value, 0.0
+            bind maximum-value, 1.0
+
+        case
+          is-above(absolute(subtract(updated-grass, current-grass)), 0.0000001)
+
+          save next-grass-cover.{index}, updated-grass
+          save cell-modified, true
+
+      case cell-modified
+        mark-cell-tile-dirty
+          bind dirty-tiles, next-dirty-tiles
+          bind tiles-x, grid.tiles-x
+          bind tiles-y, grid.tiles-y
+          bind tile-size, grid.tile-size
+          bind cell-x
+          bind cell-y
+
+      save cell-x, add(cell-x, 1)
+
+    save cell-y, add(cell-y, 1)
+
+  back
+    make ground-event-grid
+      bind width, grid.width
+      bind height, grid.height
+      bind meters-per-texel, grid.meters-per-texel
+      bind tile-size, grid.tile-size
+      bind tiles-x, grid.tiles-x
+      bind tiles-y, grid.tiles-y
+      bind base-heights, copy-float-list(grid.base-heights)
+      bind delta-heights, next-delta-heights
+      bind moisture, next-moisture
+      bind surface-water, next-surface-water
+      bind standing-pool, next-standing-pool
+      bind mud, next-mud
+      bind compaction, next-compaction
+      bind disturbance, next-disturbance
+      bind grass-cover, next-grass-cover
+      bind dirty-tiles, next-dirty-tiles
+
+# Collect texel bounding rectangles for every dirty `32x32`
+# tile, padded by `halo-radius-texels` and clamped to grid
+# extents for incremental horizon-map and normal-map re-baking.
+task extract-dirty-ground-rectangles
+  take grid, like ground-event-grid
+  take halo-radius-texels, like number
+  like list dirty-tile-rectangle
+
+  firm safe-halo, maximum-number(halo-radius-texels, 0)
+
+  flex rectangles, like list dirty-tile-rectangle
+    make list
+
+  flex tile-y, 0
+
+  walk case, is-below(tile-y, grid.tiles-y)
+    flex tile-x, 0
+
+    walk case, is-below(tile-x, grid.tiles-x)
+      firm tile-index, add(multiply(tile-y, grid.tiles-x), tile-x)
+
+      case grid.dirty-tiles.get(tile-index)
+        firm raw-x-minimum
+          subtract(multiply(tile-x, grid.tile-size), safe-halo)
+
+        firm raw-y-minimum
+          subtract(multiply(tile-y, grid.tile-size), safe-halo)
+
+        firm raw-x-maximum
+          add(multiply(add(tile-x, 1), grid.tile-size), safe-halo)
+
+        firm raw-y-maximum
+          add(multiply(add(tile-y, 1), grid.tile-size), safe-halo)
+
+        firm rectangle
+          make dirty-tile-rectangle
+            bind x-minimum, maximum-number(raw-x-minimum, 0)
+            bind y-minimum, maximum-number(raw-y-minimum, 0)
+            bind x-maximum, minimum-number(raw-x-maximum, grid.width)
+            bind y-maximum, minimum-number(raw-y-maximum, grid.height)
+
+        rectangles.push(rectangle)
+
+      save tile-x, add(tile-x, 1)
+
+    save tile-y, add(tile-y, 1)
+
+  back rectangles
+
+# Clear all dirty-tile flags after incremental GPU texture and
+# horizon sync.
+task clear-dirty-ground-tiles
+  take grid, like ground-event-grid
+  like ground-event-grid
+
+  firm tile-count, multiply(grid.tiles-x, grid.tiles-y)
+
+  back
+    make ground-event-grid
+      bind width, grid.width
+      bind height, grid.height
+      bind meters-per-texel, grid.meters-per-texel
+      bind tile-size, grid.tile-size
+      bind tiles-x, grid.tiles-x
+      bind tiles-y, grid.tiles-y
+      bind base-heights, copy-float-list(grid.base-heights)
+      bind delta-heights, copy-float-list(grid.delta-heights)
+      bind moisture, copy-float-list(grid.moisture)
+      bind surface-water, copy-float-list(grid.surface-water)
+      bind standing-pool, copy-float-list(grid.standing-pool)
+      bind mud, copy-float-list(grid.mud)
+      bind compaction, copy-float-list(grid.compaction)
+      bind disturbance, copy-float-list(grid.disturbance)
+      bind grass-cover, copy-float-list(grid.grass-cover)
+      bind dirty-tiles, make-filled-boolean-list(tile-count, false)
